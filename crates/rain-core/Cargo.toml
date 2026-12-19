@@ -8,10 +8,16 @@ workspace = true
 
 [dependencies]
 chrono.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+notify.workspace = true
 rune-markdown.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
 tear-pbt.workspace = true
+tempfile.workspace = true

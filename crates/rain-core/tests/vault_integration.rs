@@ -1,0 +1,385 @@
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use rain_core::{
+    AppSettings, Block, BlockKind, ConnectionMode, PagePath, PageRevision, ThemeMode, TodoFilter,
+    Vault, VaultError, VaultWatchEvent, VaultWatcher, resolve_vault_path, seed_starter_vault,
+};
+use rusqlite::Connection;
+use tempfile::TempDir;
+
+#[test]
+fn crud_todos_append_and_read_variants() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let path = PagePath::new("projects/rain.md").unwrap();
+    let created = vault
+        .create_page(
+            path.clone(),
+            Some("Rain Spec".into()),
+            Some("Initial intro paragraph.".into()),
+        )
+        .unwrap();
+    assert_eq!(created.rev, PageRevision::new(1));
+    assert_eq!(created.title, "Rain Spec");
+
+    // Read by exact path, without .md, and by title.
+    assert_eq!(
+        vault.read_page("projects/rain.md").unwrap().title,
+        "Rain Spec"
+    );
+    assert_eq!(vault.read_page("projects/rain").unwrap().title, "Rain Spec");
+    assert_eq!(vault.read_page("Rain Spec").unwrap().path, path);
+
+    // List with and without folder filter.
+    let all = vault.list_pages(None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(vault.list_pages(Some("projects")).unwrap().len(), 1);
+    assert_eq!(vault.list_pages(Some("other")).unwrap().len(), 0);
+
+    // Append blocks.
+    let appended = vault
+        .append_blocks(
+            &path,
+            vec![Block {
+                id: "new".into(),
+                indent: 0,
+                kind: BlockKind::Paragraph {
+                    text: "Appended line with [[Inbox]]".into(),
+                },
+            }],
+            Some(created.rev),
+        )
+        .unwrap();
+    assert_eq!(appended.rev, PageRevision::new(2));
+    assert_eq!(appended.blocks.len(), 2);
+
+    // Add todo defaulting to inbox.md (auto-creates inbox.md).
+    let (inbox, todo_idx) = vault.add_todo("Buy milk".into(), None).unwrap();
+    assert_eq!(inbox.path.as_str(), "inbox.md");
+    let open = vault.list_todos(TodoFilter::Open, None).unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].text, "Buy milk");
+
+    // Toggle todo done.
+    let toggled = vault
+        .toggle_todo(&inbox.path, todo_idx, Some(true), Some(inbox.rev))
+        .unwrap();
+    assert!(matches!(
+        toggled.blocks[todo_idx].kind,
+        BlockKind::Todo { checked: true, .. }
+    ));
+    assert_eq!(vault.list_todos(TodoFilter::Open, None).unwrap().len(), 0);
+    assert_eq!(vault.list_todos(TodoFilter::Done, None).unwrap().len(), 1);
+    assert_eq!(vault.list_todos(TodoFilter::All, None).unwrap().len(), 1);
+
+    // Backlink from projects/rain.md to newly created inbox.md resolved automatically!
+    let bl = vault.backlinks(&inbox.path).unwrap();
+    assert_eq!(bl.len(), 1);
+    assert_eq!(bl[0].source_path, path);
+}
+
+#[test]
+fn stale_base_rev_returns_conflict_without_mutating_disk() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let path = PagePath::new("Note.md").unwrap();
+    let p1 = vault
+        .create_page(path.clone(), Some("Note".into()), Some("v1".into()))
+        .unwrap();
+
+    let p2 = vault
+        .write_raw_markdown(&path, "# Note\n\nv2\n", Some(p1.rev))
+        .unwrap();
+    assert_eq!(p2.rev, PageRevision::new(2));
+
+    let disk_before = fs::read_to_string(tmp.path().join("Note.md")).unwrap();
+
+    let err = vault
+        .write_raw_markdown(&path, "# Note\n\nstale\n", Some(p1.rev))
+        .unwrap_err();
+    match err {
+        VaultError::Conflict {
+            current_rev,
+            current_page,
+        } => {
+            assert_eq!(current_rev, p2.rev);
+            assert_eq!(current_page.rev, p2.rev);
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+
+    let disk_after = fs::read_to_string(tmp.path().join("Note.md")).unwrap();
+    assert_eq!(disk_after, disk_before);
+}
+
+#[test]
+fn safe_trash_and_permanent_delete() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let p_trash = PagePath::new("notes/TrashMe.md").unwrap();
+    let p_perm = PagePath::new("notes/KillMe.md").unwrap();
+    vault
+        .create_page(p_trash.clone(), Some("Trash".into()), Some("bye".into()))
+        .unwrap();
+    vault
+        .create_page(p_perm.clone(), Some("Kill".into()), Some("gone".into()))
+        .unwrap();
+
+    vault.delete_page(&p_trash, false).unwrap();
+    assert!(!tmp.path().join("notes/TrashMe.md").exists());
+    assert!(vault.read_page_by_path(&p_trash).is_err());
+    let trash_entries: Vec<_> = fs::read_dir(tmp.path().join(".rain/trash"))
+        .unwrap()
+        .collect();
+    assert_eq!(trash_entries.len(), 1);
+    let trash_name = trash_entries[0]
+        .as_ref()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    assert!(trash_name.ends_with("notes__TrashMe.md"));
+
+    vault.delete_page(&p_perm, true).unwrap();
+    assert!(!tmp.path().join("notes/KillMe.md").exists());
+    // Still only the one trashed file.
+    assert_eq!(
+        fs::read_dir(tmp.path().join(".rain/trash"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert!(vault.list_pages(None).unwrap().is_empty());
+}
+
+#[test]
+fn rename_page_updates_wikilinks_outside_code() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let old_path = PagePath::new("OldName.md").unwrap();
+    let new_path = PagePath::new("NewName.md").unwrap();
+    let src_path = PagePath::new("Referrer.md").unwrap();
+
+    let old_page = vault
+        .create_page(
+            old_path.clone(),
+            Some("OldName".into()),
+            Some("Target".into()),
+        )
+        .unwrap();
+    vault
+        .create_page(
+            src_path.clone(),
+            Some("Referrer".into()),
+            Some(
+                "See [[OldName]] and [[OldName|Custom Alias]].\n\nKeep `[[OldName]]` literal.\n\n```md\n[[OldName]]\n```\n"
+                    .into(),
+            ),
+        )
+        .unwrap();
+
+    assert_eq!(vault.backlinks(&old_path).unwrap().len(), 2);
+
+    vault
+        .rename_page(&old_path, &new_path, true, Some(old_page.rev))
+        .unwrap();
+
+    assert!(!tmp.path().join("OldName.md").exists());
+    assert!(tmp.path().join("NewName.md").exists());
+
+    let rewritten = fs::read_to_string(tmp.path().join("Referrer.md")).unwrap();
+    assert!(rewritten.contains("[[NewName]]"));
+    assert!(rewritten.contains("[[NewName|Custom Alias]]"));
+    assert!(rewritten.contains("`[[OldName]]`"));
+    assert!(rewritten.contains("```md\n[[OldName]]\n```"));
+
+    assert_eq!(vault.backlinks(&new_path).unwrap().len(), 2);
+    let outgoing = vault.outgoing_links(&src_path).unwrap();
+    assert_eq!(outgoing.len(), 2);
+    assert!(
+        outgoing
+            .iter()
+            .all(|l| l.resolved_path.as_ref() == Some(&new_path))
+    );
+}
+
+#[test]
+fn index_rebuilds_identically_after_delete_corrupt_or_version_mismatch() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let alpha = PagePath::new("Alpha.md").unwrap();
+    let beta = PagePath::new("Beta.md").unwrap();
+    vault
+        .create_page(
+            alpha.clone(),
+            Some("Alpha".into()),
+            Some("Quantum coffee notes referencing [[Beta]].\n\n- [ ] Brew espresso\n".into()),
+        )
+        .unwrap();
+    vault
+        .create_page(
+            beta.clone(),
+            Some("Beta".into()),
+            Some("Notes about [[Alpha]] and roasting.\n\n- [x] Order beans\n".into()),
+        )
+        .unwrap();
+
+    let pages_before = vault.list_pages(None).unwrap();
+    let todos_before = vault.list_todos(TodoFilter::All, None).unwrap();
+    let backlinks_before = vault.backlinks(&beta).unwrap();
+    let outgoing_before = vault.outgoing_links(&alpha).unwrap();
+    let search_before = vault.search("quantum", 10).unwrap();
+    drop(vault);
+
+    let db_path = tmp.path().join(".rain/index.db");
+
+    // 1. Delete index.db
+    fs::remove_file(&db_path).unwrap();
+    let reopened = Vault::open(tmp.path()).unwrap();
+    assert_eq!(reopened.list_pages(None).unwrap(), pages_before);
+    assert_eq!(
+        reopened.list_todos(TodoFilter::All, None).unwrap(),
+        todos_before
+    );
+    assert_eq!(reopened.backlinks(&beta).unwrap(), backlinks_before);
+    assert_eq!(reopened.outgoing_links(&alpha).unwrap(), outgoing_before);
+    assert_eq!(
+        reopened
+            .search("quantum", 10)
+            .unwrap()
+            .iter()
+            .map(|h| &h.path)
+            .collect::<Vec<_>>(),
+        search_before.iter().map(|h| &h.path).collect::<Vec<_>>()
+    );
+    drop(reopened);
+
+    // 2. Corrupt index.db
+    fs::write(&db_path, b"not a valid sqlite database").unwrap();
+    let reopened2 = Vault::open(tmp.path()).unwrap();
+    assert_eq!(reopened2.list_pages(None).unwrap().len(), 2);
+    assert_eq!(reopened2.search("espresso", 10).unwrap().len(), 1);
+    drop(reopened2);
+
+    // 3. Mismatched user_version
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", 99u32).unwrap();
+    }
+    let reopened3 = Vault::open(tmp.path()).unwrap();
+    assert_eq!(reopened3.list_pages(None).unwrap().len(), 2);
+    assert_eq!(reopened3.backlinks(&beta).unwrap(), backlinks_before);
+}
+
+#[test]
+fn external_frontmatter_free_file_is_not_rewritten_on_read() {
+    let tmp = TempDir::new().unwrap();
+    let raw = "# External Note\n\nPlain body with no frontmatter.\n";
+    let file_path = tmp.path().join("External.md");
+    fs::write(&file_path, raw).unwrap();
+
+    let vault = Vault::open(tmp.path()).unwrap();
+    let page = vault.read_page("External").unwrap();
+    assert!(page.frontmatter.is_empty());
+    assert_eq!(page.title, "External Note");
+    assert_eq!(fs::read_to_string(&file_path).unwrap(), raw);
+}
+
+#[test]
+fn watcher_emits_external_edits_and_suppresses_self_writes() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let (_watcher, rx) =
+        VaultWatcher::start(tmp.path().to_path_buf(), vault.self_write_cache()).unwrap();
+
+    // Give macOS FSEvents a brief settle window after registration.
+    std::thread::sleep(Duration::from_millis(200));
+
+    // Self-write should be suppressed.
+    let self_path = PagePath::new("Self.md").unwrap();
+    vault
+        .create_page(
+            self_path.clone(),
+            Some("Self".into()),
+            Some("internal".into()),
+        )
+        .unwrap();
+    let unexpected = rx.recv_timeout(Duration::from_millis(450));
+    if let Ok(VaultWatchEvent::PagesChanged(paths)) = unexpected {
+        assert!(
+            !paths.contains(&self_path),
+            "self-write should have been suppressed: {paths:?}"
+        );
+    }
+
+    // External write must emit PagesChanged for External.md.
+    let ext_path = PagePath::new("External.md").unwrap();
+    fs::write(tmp.path().join("External.md"), "# External\n\nhello\n").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut saw_external = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(VaultWatchEvent::PagesChanged(paths)) if paths.contains(&ext_path) => {
+                saw_external = true;
+                break;
+            }
+            Ok(VaultWatchEvent::FullRescan) => {
+                saw_external = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(saw_external, "expected watcher event for External.md");
+}
+
+#[test]
+fn paths_config_and_seed_behavior() {
+    let settings = AppSettings {
+        vault_path: Some(Path::new("/from/settings").to_path_buf()),
+        theme: ThemeMode::Dark,
+        sidebar_open: false,
+        backlinks_open: true,
+        connection_mode: ConnectionMode::Remote,
+        remote_url: Some("http://host.example.ts.net:7426".into()),
+        remote_token: Some("tok".into()),
+        remote_device_id: Some("dev-1".into()),
+        last_open_page: Some("Welcome.md".into()),
+    };
+
+    assert_eq!(
+        resolve_vault_path(Some(Path::new("/from/cli")), Some("/from/env"), &settings),
+        Path::new("/from/cli")
+    );
+    assert_eq!(
+        resolve_vault_path(None, Some("/from/env"), &settings),
+        Path::new("/from/env")
+    );
+    assert_eq!(
+        resolve_vault_path(None, None, &settings),
+        Path::new("/from/settings")
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("settings.json");
+    settings.save(&cfg_path).unwrap();
+    let loaded = AppSettings::load(&cfg_path).unwrap();
+    assert_eq!(loaded, settings);
+
+    let vault_dir = tmp.path().join("vault");
+    assert!(seed_starter_vault(&vault_dir).unwrap());
+    assert!(vault_dir.join("Welcome.md").exists());
+    assert!(vault_dir.join("Inbox.md").exists());
+    assert!(vault_dir.join("Rain Guide.md").exists());
+    // Re-seeding a non-empty vault is a no-op.
+    assert!(!seed_starter_vault(&vault_dir).unwrap());
+}
