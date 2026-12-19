@@ -1,0 +1,288 @@
+use std::collections::BTreeMap;
+
+use rain_core::{
+    Block, BlockKind, DomainError, Frontmatter, PagePath, PageRevision, Wikilink,
+    extract_wikilinks, extract_wikilinks_from_blocks, inline_to_plain, parse_frontmatter,
+    parse_markdown, serialize_markdown, serialize_page,
+};
+
+#[test]
+fn page_path_valid_and_helpers() {
+    let root = PagePath::new("Inbox.md").unwrap();
+    assert_eq!(root.as_str(), "Inbox.md");
+    assert_eq!(root.file_name(), "Inbox.md");
+    assert_eq!(root.file_stem(), "Inbox");
+    assert_eq!(root.folder(), None);
+
+    let nested = PagePath::new("projects/rain/Spec.md").unwrap();
+    assert_eq!(nested.file_name(), "Spec.md");
+    assert_eq!(nested.file_stem(), "Spec");
+    assert_eq!(nested.folder(), Some("projects/rain"));
+
+    let norm = PagePath::normalize_with_extension("notes/daily").unwrap();
+    assert_eq!(norm.as_str(), "notes/daily.md");
+}
+
+#[test]
+fn page_path_rejects_invalid_and_traversal() {
+    let invalid = [
+        "",
+        "/abs/path.md",
+        "C:/win/path.md",
+        "dir\\note.md",
+        "../secret.md",
+        "a/../b.md",
+        "./note.md",
+        "dir//note.md",
+        "dir/",
+        ".rain/index.db",
+        ".rain/secret.md",
+        ".RAIN/secret.md",
+        "sub/.rain/x.md",
+        "notes/readme.txt",
+        ".md",
+        "dir/.md",
+        "bad\0name.md",
+    ];
+    for raw in invalid {
+        let err = PagePath::new(raw).unwrap_err();
+        assert!(
+            matches!(err, DomainError::InvalidPagePath { .. }),
+            "expected InvalidPagePath for {raw:?}, got {err:?}"
+        );
+    }
+
+    let json_err = serde_json::from_str::<PagePath>(r#""../escape.md""#).unwrap_err();
+    assert!(json_err.to_string().contains("invalid page path"));
+}
+
+#[test]
+fn frontmatter_free_page_derives_title_and_stays_clean() {
+    let path = PagePath::new("notes/my-note.md").unwrap();
+    let input = "# Hello *World*\n\nSome body text.\n";
+    let page = parse_markdown(path.clone(), PageRevision::new(1), input);
+    assert!(page.frontmatter.is_empty());
+    assert_eq!(page.title, "Hello World");
+    assert_eq!(serialize_page(&page), input);
+
+    let no_h1 = "Just a paragraph.\n";
+    let page2 = parse_markdown(path, PageRevision::new(1), no_h1);
+    assert!(page2.frontmatter.is_empty());
+    assert_eq!(page2.title, "my-note");
+    assert_eq!(serialize_page(&page2), no_h1);
+}
+
+#[test]
+fn frontmatter_preserves_extra_keys_verbatim() {
+    let input = "\
+---
+id: abc-123
+title: \"Design: Rain v1\"
+created: 2026-12-19T00:00:00Z
+updated: 2026-12-19T01:00:00Z
+custom_list: [rust, rune]
+rating: 5
+---
+
+Body paragraph.
+";
+    let (fm, body) = parse_frontmatter(input);
+    assert_eq!(fm.id.as_deref(), Some("abc-123"));
+    assert_eq!(fm.title.as_deref(), Some("Design: Rain v1"));
+    assert_eq!(
+        fm.extra.get("custom_list").map(String::as_str),
+        Some("[rust, rune]")
+    );
+    assert_eq!(fm.extra.get("rating").map(String::as_str), Some("5"));
+    assert_eq!(body, "\nBody paragraph.\n");
+
+    let page = parse_markdown(
+        PagePath::new("Design.md").unwrap(),
+        PageRevision::new(2),
+        input,
+    );
+    let out = serialize_page(&page);
+    assert_eq!(out, input);
+    let reparsed = parse_markdown(
+        PagePath::new("Design.md").unwrap(),
+        PageRevision::new(2),
+        &out,
+    );
+    assert_eq!(reparsed.frontmatter, page.frontmatter);
+    assert_eq!(reparsed.blocks, page.blocks);
+}
+
+#[test]
+fn raw_extensions_round_trip_losslessly() {
+    let input = "\
+# Extensions
+
+| Name | Role |
+| --- | --- |
+| Chris | Author |
+
+<div class=\"callout\">
+  <p>Raw HTML preserved</p>
+</div>
+
+```rain-habit
+habit: read
+cadence: daily
+```
+
+```rain-db
+query: open todos
+```
+";
+    let path = PagePath::new("Ext.md").unwrap();
+    let page = parse_markdown(path.clone(), PageRevision::new(1), input);
+    assert_eq!(page.blocks.len(), 5);
+    assert!(
+        matches!(&page.blocks[1].kind, BlockKind::RawExtension { kind, .. } if kind == "table")
+    );
+    assert!(matches!(&page.blocks[2].kind, BlockKind::RawExtension { kind, .. } if kind == "html"));
+    assert!(
+        matches!(&page.blocks[3].kind, BlockKind::RawExtension { kind, body } if kind == "rain-habit" && body == "habit: read\ncadence: daily")
+    );
+    assert!(
+        matches!(&page.blocks[4].kind, BlockKind::RawExtension { kind, body } if kind == "rain-db" && body == "query: open todos")
+    );
+
+    let out = serialize_page(&page);
+    assert!(!out.contains("<!--"));
+    assert_eq!(out, input);
+
+    let reparsed = parse_markdown(path, PageRevision::new(1), &out);
+    assert_eq!(reparsed.blocks, page.blocks);
+}
+
+#[test]
+fn extract_wikilinks_skips_code_spans_and_fences() {
+    let md = "\
+See [[Inbox]] and [[projects/rain|Rain Spec]] today.
+Ignore `[[InlineCode]]` and ``[[DoubleTick]]`` and [[]].
+Also [[Bad
+Newline]] and [[Nested [bracket]]].
+
+```markdown
+[[InsideFence]]
+```
+
+~~~txt
+[[InsideTildeFence|Ignored]]
+~~~
+
+After fence: [[Final Target|Final]].
+";
+    let links = extract_wikilinks(md);
+    assert_eq!(
+        links,
+        vec![
+            Wikilink {
+                target: "Inbox".into(),
+                alias: None,
+            },
+            Wikilink {
+                target: "projects/rain".into(),
+                alias: Some("Rain Spec".into()),
+            },
+            Wikilink {
+                target: "Final Target".into(),
+                alias: Some("Final".into()),
+            },
+        ]
+    );
+
+    let blocks = vec![
+        Block {
+            id: "b0".into(),
+            indent: 0,
+            kind: BlockKind::Paragraph {
+                text: "Read [[Guide]]".into(),
+            },
+        },
+        Block {
+            id: "b1".into(),
+            indent: 0,
+            kind: BlockKind::Code {
+                language: Some("md".into()),
+                code: "[[SkipMe]]".into(),
+            },
+        },
+        Block {
+            id: "b2".into(),
+            indent: 0,
+            kind: BlockKind::Todo {
+                checked: false,
+                text: "Finish [[Rain v1|v1]]".into(),
+            },
+        },
+    ];
+    let extracted = extract_wikilinks_from_blocks(&blocks);
+    assert_eq!(extracted.len(), 2);
+    assert_eq!(extracted[0].0, 0);
+    assert_eq!(extracted[0].1.target, "Guide");
+    assert_eq!(extracted[1].0, 2);
+    assert_eq!(extracted[1].1.target, "Rain v1");
+    assert_eq!(extracted[1].1.alias.as_deref(), Some("v1"));
+}
+
+#[test]
+fn inline_to_plain_strips_markdown_and_resolves_wikilinks() {
+    let s = "Hello **bold** *italic* ~~old~~ `[[raw]]` [link](https://example.com) [[Target]] and [[Path|Alias]]!";
+    assert_eq!(
+        inline_to_plain(s),
+        "Hello bold italic old [[raw]] link Target and Alias!"
+    );
+}
+
+#[test]
+fn nested_lists_and_mixed_blocks_round_trip() {
+    let input = "\
+# Plan
+
+Intro paragraph.
+
+- Parent bullet
+  - [ ] Child todo
+  - [x] Done todo
+- Second bullet
+
+1. First
+2. Second
+   - Sub bullet
+
+> Quote line 1
+> Quote line 2
+
+---
+
+```rust
+fn main() {
+    println!(\"hi\");
+}
+```
+";
+    let path = PagePath::new("Plan.md").unwrap();
+    let page = parse_markdown(path.clone(), PageRevision::new(1), input);
+    let serialized = serialize_markdown(&Frontmatter::default(), &page.blocks);
+    let reparsed = parse_markdown(path, PageRevision::new(1), &serialized);
+    assert_eq!(reparsed.blocks, page.blocks);
+    assert_eq!(
+        serialize_markdown(&Frontmatter::default(), &reparsed.blocks),
+        serialized
+    );
+}
+
+#[test]
+fn frontmatter_with_only_extra_keys_is_not_empty() {
+    let mut extra = BTreeMap::new();
+    extra.insert("tag".into(), "focus".into());
+    let fm = Frontmatter {
+        extra,
+        ..Frontmatter::default()
+    };
+    assert!(!fm.is_empty());
+    let md = serialize_markdown(&fm, &[]);
+    assert_eq!(md, "---\ntag: focus\n---\n");
+}

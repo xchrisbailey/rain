@@ -1,0 +1,420 @@
+//! Core domain types shared across Rain's server, clients, CLI, and app.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Domain-level validation error.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DomainError {
+    /// A vault-relative page path failed validation.
+    #[error("invalid page path '{path}': {reason}")]
+    InvalidPagePath {
+        /// Raw path string supplied by the caller.
+        path: String,
+        /// Human-readable reason the path was rejected.
+        reason: &'static str,
+    },
+}
+
+/// Validated vault-relative forward-slash `.md` path (for example `projects/rain.md`).
+///
+/// Rejects empty paths, leading/trailing slashes, backslashes, absolute paths,
+/// Windows drive prefixes, empty segments, `.` / `..` segments, anything inside `.rain/`,
+/// null bytes, non-`.md` extensions, and empty file stems.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PagePath(String);
+
+impl PagePath {
+    /// Validates and constructs a [`PagePath`] from a vault-relative string.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, DomainError> {
+        let s = raw.as_ref();
+        let invalid = |reason: &'static str| DomainError::InvalidPagePath {
+            path: s.to_owned(),
+            reason,
+        };
+
+        if s.is_empty() {
+            return Err(invalid("path cannot be empty"));
+        }
+        if s.contains('\0') {
+            return Err(invalid("path cannot contain null bytes"));
+        }
+        if s.contains('\\') {
+            return Err(invalid("path must use forward slashes"));
+        }
+        if s.starts_with('/') || Path::new(s).is_absolute() || has_windows_drive_prefix(s) {
+            return Err(invalid("path must be relative to the vault"));
+        }
+        if s.ends_with('/') {
+            return Err(invalid("path cannot end with a slash"));
+        }
+
+        let mut segment_count = 0usize;
+        for seg in s.split('/') {
+            segment_count += 1;
+            if seg.is_empty() {
+                return Err(invalid("path cannot contain empty segments"));
+            }
+            if seg == "." || seg == ".." {
+                return Err(invalid("path cannot contain '.' or '..' segments"));
+            }
+            if seg.eq_ignore_ascii_case(".rain") {
+                return Err(invalid("path cannot reference '.rain'"));
+            }
+        }
+        if segment_count == 0 {
+            return Err(invalid("path cannot be empty"));
+        }
+
+        if !s.ends_with(".md") {
+            return Err(invalid("path must end with '.md'"));
+        }
+
+        let file_name = s.rsplit('/').next().unwrap_or(s);
+        let stem = &file_name[..file_name.len() - 3];
+        if stem.is_empty() {
+            return Err(invalid("page filename must have a non-empty stem"));
+        }
+
+        Ok(Self(s.to_owned()))
+    }
+
+    /// Appends `.md` when missing and validates the resulting [`PagePath`].
+    pub fn normalize_with_extension(raw: &str) -> Result<Self, DomainError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with(".md") {
+            Self::new(trimmed)
+        } else {
+            Self::new(format!("{trimmed}.md"))
+        }
+    }
+
+    /// Returns the validated forward-slash vault-relative path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the file name including `.md`.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+
+    /// Returns the file stem without the trailing `.md`.
+    #[must_use]
+    pub fn file_stem(&self) -> &str {
+        let name = self.file_name();
+        &name[..name.len() - 3]
+    }
+
+    /// Returns the parent folder relative to the vault root, if any.
+    #[must_use]
+    pub fn folder(&self) -> Option<&str> {
+        self.0.rsplit_once('/').map(|(folder, _)| folder)
+    }
+
+    /// Returns this path as a relative [`Path`].
+    #[must_use]
+    pub fn to_relative_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+impl fmt::Display for PagePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for PagePath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PagePath {
+    type Error = DomainError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<PagePath> for String {
+    fn from(value: PagePath) -> Self {
+        value.0
+    }
+}
+
+/// Monotonic per-page revision counter used for optimistic concurrency control (`base_rev`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct PageRevision(pub u64);
+
+impl PageRevision {
+    /// Creates a new [`PageRevision`] from a raw counter value.
+    #[must_use]
+    pub const fn new(rev: u64) -> Self {
+        Self(rev)
+    }
+
+    /// Returns the underlying revision number.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+
+    /// Returns the next monotonic revision number.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl From<u64> for PageRevision {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for PageRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Minimal optional YAML frontmatter stored at the top of a Markdown page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frontmatter {
+    /// Optional stable page identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Optional explicit page title overriding the first H1 or filename stem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Optional creation timestamp string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
+    /// Optional last-updated timestamp string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+    /// Unknown frontmatter keys preserved verbatim in deterministic order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, String>,
+}
+
+impl Frontmatter {
+    /// Returns `true` when no known or unknown frontmatter keys are present.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.id.is_none()
+            && self.title.is_none()
+            && self.created.is_none()
+            && self.updated.is_none()
+            && self.extra.is_empty()
+    }
+}
+
+/// Parsed Markdown page with optional frontmatter, derived title, revision, and blocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page {
+    /// Validated vault-relative path ending in `.md`.
+    pub path: PagePath,
+    /// Derived display title (`frontmatter.title` > first H1 > filename stem).
+    pub title: String,
+    /// Monotonic revision for optimistic concurrency checks.
+    pub rev: PageRevision,
+    /// Optional minimal YAML frontmatter.
+    pub frontmatter: Frontmatter,
+    /// Ordered structural blocks of the page body.
+    pub blocks: Vec<Block>,
+}
+
+/// A structural block within a [`Page`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    /// Ephemeral in-memory identifier (never persisted as HTML comments in `.md`).
+    pub id: String,
+    /// List nesting depth (`0` for top-level blocks).
+    pub indent: u8,
+    /// Block variant and payload.
+    pub kind: BlockKind,
+}
+
+/// Structural variants supported by Rain's Markdown <-> Block codec.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BlockKind {
+    /// Plain or formatted prose paragraph.
+    Paragraph {
+        /// Inline Markdown text of the paragraph.
+        text: String,
+    },
+    /// ATX heading (`H1`..=`H6`).
+    Heading {
+        /// Heading level (`1`..=`6`).
+        level: u8,
+        /// Inline Markdown text of the heading.
+        text: String,
+    },
+    /// GFM task list item (`- [ ]` or `- [x]`).
+    Todo {
+        /// Whether the checkbox is checked.
+        checked: bool,
+        /// Inline Markdown text of the todo.
+        text: String,
+    },
+    /// Unordered bullet list item (`- `).
+    Bullet {
+        /// Inline Markdown text of the bullet item.
+        text: String,
+    },
+    /// Ordered list item (`1. `, `2. `, ...).
+    Numbered {
+        /// Ordinal number of the item.
+        number: u64,
+        /// Inline Markdown text of the numbered item.
+        text: String,
+    },
+    /// Blockquote (`> ...`).
+    Quote {
+        /// Text content with one leading quote marker removed per line.
+        text: String,
+    },
+    /// Indented or fenced code block.
+    Code {
+        /// Optional fence info string (language identifier).
+        language: Option<String>,
+        /// Raw code body without surrounding fences.
+        code: String,
+    },
+    /// Thematic break (`---`).
+    Divider,
+    /// Lossless preservation of unknown GFM constructs (tables, raw HTML, footnotes)
+    /// and future typed extension blocks (`rain-habit`, `rain-db`, etc.).
+    RawExtension {
+        /// Extension or construct identifier (e.g. `"table"`, `"html"`, `"rain-habit"`).
+        kind: String,
+        /// Verbatim body preserved across parse/serialize cycles.
+        body: String,
+    },
+}
+
+/// A parsed `[[Target]]` or `[[Target|Alias]]` wikilink.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Wikilink {
+    /// Raw link target inside `[[...]]`.
+    pub target: String,
+    /// Optional display alias after `|`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+/// An outgoing wikilink extracted from a page block, with optional resolution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingLink {
+    /// Raw wikilink target string.
+    pub target_raw: String,
+    /// Optional display alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// Resolved vault page path, if a matching target page exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<PagePath>,
+    /// Zero-based index of the block containing this link.
+    pub block_index: usize,
+}
+
+/// A todo item aggregated across the vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    /// Owning page path.
+    pub page_path: PagePath,
+    /// Owning page title.
+    pub page_title: String,
+    /// Zero-based block index inside the owning page.
+    pub block_index: usize,
+    /// Indentation depth of the todo block.
+    pub indent: u8,
+    /// Whether the todo is completed.
+    pub checked: bool,
+    /// Inline Markdown text of the todo.
+    pub text: String,
+}
+
+/// Full-text search match returned from the derived FTS5 index.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// Matching page path.
+    pub path: PagePath,
+    /// Matching page title.
+    pub title: String,
+    /// Contextual match snippet.
+    pub snippet: String,
+    /// Relevance score (higher is more relevant).
+    pub score: f64,
+}
+
+/// An incoming backlink pointing to a page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backlink {
+    /// Source page path containing the wikilink.
+    pub source_path: PagePath,
+    /// Source page title.
+    pub source_title: String,
+    /// Raw target text as written in the source wikilink.
+    pub target_raw: String,
+    /// Zero-based block index in the source page containing the wikilink.
+    pub block_index: usize,
+    /// Context snippet from the source block.
+    pub snippet: String,
+}
+
+/// Live event broadcast when vault state changes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VaultEvent {
+    /// A new page was created.
+    PageCreated {
+        /// Created page path.
+        path: PagePath,
+        /// Initial revision.
+        rev: PageRevision,
+    },
+    /// An existing page was updated.
+    PageUpdated {
+        /// Updated page path.
+        path: PagePath,
+        /// New revision after the update.
+        rev: PageRevision,
+    },
+    /// A page was deleted (moved to trash or permanently removed).
+    PageDeleted {
+        /// Deleted page path.
+        path: PagePath,
+    },
+    /// A page was renamed or moved.
+    PageRenamed {
+        /// Previous path.
+        from: PagePath,
+        /// New path.
+        to: PagePath,
+        /// Revision of the renamed page.
+        rev: PageRevision,
+    },
+    /// A full vault rescan completed.
+    VaultRescanned,
+}

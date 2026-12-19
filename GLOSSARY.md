@@ -1,0 +1,75 @@
+# Rain
+
+A native, local-first second brain where humans and AI agents share a plain Markdown vault over an authoritative server and thin clients.
+
+## Language
+
+### Storage and Notes
+
+**Vault**:
+The directory of plain GFM `.md` files that is the sole source of truth for a user's notes (default `~/Documents/Rain`), plus internal disposable/runtime state inside `.rain/`.
+_Avoid_: Workspace, repo, database
+
+**Page**:
+A single Markdown file inside the **Vault**, parsed into optional **Frontmatter**, a derived title, a monotonic **PageRevision**, and an ordered list of **Blocks**.
+_Avoid_: Document, note file, entry
+
+**PagePath**:
+A validated vault-relative forward-slash path ending in `.md` (for example `Inbox.md` or `projects/rain.md`). Rejects traversal (`..`), absolute paths, backslashes, and anything inside `.rain/`.
+_Avoid_: File path, slug, URI
+
+**Frontmatter**:
+Optional minimal YAML header at the top of a **Page** carrying `id`, `title`, `created`, `updated`, and any unknown `extra` keys preserved verbatim. External frontmatter-free `.md` files remain valid without rewriting.
+_Avoid_: Metadata block, properties
+
+**Block**:
+A structural unit of a **Page** with an ephemeral in-memory ID, indentation depth, and `BlockKind` (`Paragraph`, `Heading`, `Todo`, `Bullet`, `Numbered`, `Quote`, `Code`, `Divider`, or `RawExtension`). Block IDs are never written as HTML comments into `.md` files.
+_Avoid_: Node, line, element
+
+**RawExtension**:
+A `BlockKind` that preserves unknown GFM constructs (tables, raw HTML, footnotes) and future typed fenced blocks (such as ```` ```rain-habit ```` or ```` ```rain-db ````) losslessly across parse and serialize cycles.
+_Avoid_: Unknown block, fallback
+
+**PageRevision**:
+A monotonic `u64` counter for a **Page** used for optimistic concurrency control (`base_rev`). Writes carrying a stale revision are rejected with `409 Conflict` rather than silently overwriting newer edits.
+_Avoid_: Version hash, etag, timestamp
+
+**Todo**:
+A GFM task-list **Block** (`- [ ]` or `- [x]`) owned by its **Page** and indexed into the **Derived Index** so it can be queried and toggled across the whole **Vault**.
+_Avoid_: Task record, separate checklist item
+
+### Linking and Search
+
+**Wikilink**:
+An inline reference written `[[Target]]` or `[[Target|Alias]]` outside code spans and fenced code blocks.
+_Avoid_: Internal link, hashtag
+
+**Backlink**:
+An incoming reference in the **Derived Index** pointing from a source **Page** block to a target **Page**, including a context snippet.
+_Avoid_: Reference, citation
+
+**Derived Index**:
+The disposable SQLite WAL + FTS5 database at `.rain/index.db` storing `pages`, `pages_fts`, `todos`, and `links`. Deleting it loses zero user data; Rain rebuilds it cleanly from the `.md` files.
+_Avoid_: Primary store, database
+
+**Trash**:
+The `.rain/trash/` directory where deleted **Pages** are moved as `<timestamp>-<name>.md` by default (permanent deletion is explicit).
+_Avoid_: Recycle bin, archive
+
+### Server, Clients, and Pairing
+
+**Rain Server**:
+The single authoritative owner of **Vault** writes, FSEvents watching, REST `/v1/*`, WebSocket `/v1/events`, Streamable HTTP `/mcp`, and device pairing (`rain-server`). Runs standalone (`rain serve`) or embedded in-process by `rain-app`.
+_Avoid_: Sync engine, daemon (when referring to embedded mode)
+
+**Thin Client**:
+Any consumer of **Rain Server** via `rain-client` (`rain-app`, `rain-cli`, `rain-tear`, and future iOS clients). Holds no authoritative vault lock of its own when talking to a server.
+_Avoid_: Replica, peer
+
+**Paired Device**:
+A remote client authorized with a random bearer token stored only as a SHA-256 hash in `.rain/devices.json`. Can be revoked immediately.
+_Avoid_: Session, user account
+
+**Pairing Code**:
+A single-use 128-bit secret with a 120 s TTL encoded into `rain://pair?url=http://<host>:<port>&code=<code>` (and rendered as a QR code) to mint a **Paired Device** token over Tailscale.
+_Avoid_: Invite link, password
