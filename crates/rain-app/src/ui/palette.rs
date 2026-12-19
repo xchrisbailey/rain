@@ -1,0 +1,343 @@
+//! `Cmd+K` Quick Switcher & Command Palette modal overlay backed by server FTS5 search.
+
+use rain_core::{PagePath, SearchHit};
+use rune::{
+    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+    text_input,
+};
+
+use crate::app::RainApp;
+use crate::ui::theme::ThemePalette;
+
+/// State for the `Cmd+K` Quick Switcher & Command Palette.
+#[derive(Clone, Debug)]
+pub struct PaletteState {
+    pub query: TextEdit,
+    pub hits: Vec<SearchHit>,
+    pub selected: usize,
+}
+
+impl Default for PaletteState {
+    fn default() -> Self {
+        Self {
+            query: TextEdit::new(""),
+            hits: Vec::new(),
+            selected: 0,
+        }
+    }
+}
+
+/// Quick actions surfaced in the palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
+    NewPage,
+    ViewTodos,
+    ToggleSidebar,
+    ToggleBacklinks,
+    ToggleTheme,
+    ConnectDevice,
+    RevealVault,
+}
+
+impl PaletteAction {
+    pub const ALL: &'static [Self] = &[
+        Self::NewPage,
+        Self::ViewTodos,
+        Self::ToggleSidebar,
+        Self::ToggleBacklinks,
+        Self::ToggleTheme,
+        Self::ConnectDevice,
+        Self::RevealVault,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NewPage => "New Page",
+            Self::ViewTodos => "View All Todos",
+            Self::ToggleSidebar => "Toggle Sidebar",
+            Self::ToggleBacklinks => "Toggle Backlinks",
+            Self::ToggleTheme => "Toggle Theme",
+            Self::ConnectDevice => "Connect Device...",
+            Self::RevealVault => "Reveal Vault in Finder",
+        }
+    }
+
+    #[must_use]
+    pub const fn hint(self) -> &'static str {
+        match self {
+            Self::NewPage => "⌘N",
+            Self::ViewTodos => "⌘2",
+            Self::ToggleSidebar => "⌘\\",
+            Self::ToggleBacklinks => "⌘⇧B",
+            Self::ToggleTheme => "",
+            Self::ConnectDevice => "⌘⇧P",
+            Self::RevealVault => "",
+        }
+    }
+}
+
+/// Unified entry shown in the palette list.
+#[derive(Clone, Debug)]
+pub enum PaletteEntry {
+    Hit(SearchHit),
+    CreatePage(String),
+    Action(PaletteAction),
+}
+
+/// Builds the ordered list of palette entries for the current query and FTS5 hits.
+#[must_use]
+pub fn build_entries(state: &RainApp) -> Vec<PaletteEntry> {
+    let query = state.palette.query.text.trim();
+    let q_lower = query.to_ascii_lowercase();
+    let mut out = Vec::new();
+
+    for hit in &state.palette.hits {
+        out.push(PaletteEntry::Hit(hit.clone()));
+    }
+
+    if !query.is_empty() {
+        let exact_match = state.pages.iter().any(|p| {
+            p.title.to_ascii_lowercase() == q_lower
+                || p.path.file_stem().eq_ignore_ascii_case(query)
+                || p.path.as_str().eq_ignore_ascii_case(query)
+        });
+        if !exact_match {
+            out.push(PaletteEntry::CreatePage(query.to_owned()));
+        }
+    }
+
+    for action in PaletteAction::ALL {
+        if q_lower.is_empty() || action.label().to_ascii_lowercase().contains(&q_lower) {
+            out.push(PaletteEntry::Action(*action));
+        }
+    }
+
+    out
+}
+
+/// Executes the currently selected palette entry and closes the palette.
+pub fn execute_selected(app: &mut RainApp) -> bool {
+    let entries = build_entries(app);
+    if entries.is_empty() {
+        return false;
+    }
+    let idx = app.palette.selected.min(entries.len() - 1);
+    let entry = entries[idx].clone();
+    execute_entry(app, entry);
+    true
+}
+
+/// Executes a specific [`PaletteEntry`] and closes the palette.
+pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
+    app.palette_open = false;
+    app.palette.query.clear();
+    app.palette.selected = 0;
+    match entry {
+        PaletteEntry::Hit(hit) => {
+            app.open_page(hit.path.as_str());
+        }
+        PaletteEntry::CreatePage(title) => {
+            if let Ok(path) = PagePath::normalize_with_extension(&title) {
+                app.create_page(path, Some(title), None);
+            }
+        }
+        PaletteEntry::Action(action) => match action {
+            PaletteAction::NewPage => app.create_untitled_page(),
+            PaletteAction::ViewTodos => app.open_todos_view(),
+            PaletteAction::ToggleSidebar => {
+                app.sidebar_open = !app.sidebar_open;
+                app.settings.sidebar_open = app.sidebar_open;
+            }
+            PaletteAction::ToggleBacklinks => app.toggle_backlinks(),
+            PaletteAction::ToggleTheme => app.cycle_theme(),
+            PaletteAction::ConnectDevice => app.open_pair_modal(),
+            PaletteAction::RevealVault => app.reveal_vault_in_finder(),
+        },
+    }
+}
+
+fn handle_key(app: &mut RainApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    let count = build_entries(app).len();
+    match ev.key {
+        Key::Escape => {
+            app.palette_open = false;
+            true
+        }
+        Key::Down if count > 0 => {
+            app.palette.selected = (app.palette.selected + 1) % count;
+            true
+        }
+        Key::Up if count > 0 => {
+            app.palette.selected = if app.palette.selected == 0 {
+                count - 1
+            } else {
+                app.palette.selected - 1
+            };
+            true
+        }
+        Key::Enter => execute_selected(app),
+        _ => false,
+    }
+}
+
+/// Renders the `Cmd+K` Quick Switcher & Command Palette overlay.
+pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
+    let body_style = TextStyle::new(13.5, 450.0).family(Family::Sans);
+    let title_style = TextStyle::new(13.5, 600.0).family(Family::Sans);
+    let snippet_style = TextStyle::new(11.5, 400.0).family(Family::Sans);
+    let kbd_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
+
+    let entries = build_entries(state);
+    let selected = if entries.is_empty() {
+        0
+    } else {
+        state.palette.selected.min(entries.len() - 1)
+    };
+
+    let input = text_input(&state.palette.query, body_style)
+        .key("palette-input")
+        .label("Search pages or run a command")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .radius(8.0)
+        .fill(palette.well)
+        .border(1.0, palette.border_strong)
+        .color(palette.fg)
+        .placeholder("Search pages or run a command...", palette.fg_subtle)
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .autofocus()
+        .on_edit(|app: &mut RainApp| &mut app.palette.query)
+        .on_input_change(|app: &mut RainApp, _tx| {
+            app.palette.selected = 0;
+            app.refresh_palette_search();
+        })
+        .on_submit(|app: &mut RainApp, _tx: &mut Tx| {
+            execute_selected(app);
+        })
+        .on_input_key(handle_key);
+
+    let mut list = col()
+        .key("palette-list")
+        .role("listbox")
+        .w_full()
+        .max_h(340.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+
+    if entries.is_empty() {
+        list = list.child(
+            el().key("palette-empty")
+                .w_full()
+                .py(16.0)
+                .center()
+                .child(text("No matches").font(body_style).color(palette.fg_subtle)),
+        );
+    } else {
+        for (i, entry) in entries.into_iter().enumerate() {
+            let is_sel = i == selected;
+            let e_clone = entry.clone();
+            let mut item_row = row()
+                .key(format!("palette-entry-{i}"))
+                .role("option")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(6.0)
+                .fill(if is_sel {
+                    palette.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .justify_between()
+                .center_y()
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    execute_entry(app, e_clone.clone());
+                });
+
+            match entry {
+                PaletteEntry::Hit(hit) => {
+                    let mut left = col().grow(1.0).min_w(0.0).gap(1.0).child(
+                        text(hit.title)
+                            .font(if is_sel { title_style } else { body_style })
+                            .color(palette.fg),
+                    );
+                    if !hit.snippet.is_empty() {
+                        left = left.child(
+                            el().w_full().clip_x().child(
+                                text(hit.snippet)
+                                    .font(snippet_style)
+                                    .color(palette.fg_subtle)
+                                    .truncate(),
+                            ),
+                        );
+                    }
+                    item_row = item_row.child(left).child(
+                        text(hit.path.as_str())
+                            .font(kbd_style)
+                            .color(palette.fg_subtle),
+                    );
+                }
+                PaletteEntry::CreatePage(name) => {
+                    item_row = item_row.child(
+                        text(format!("Create page \"{name}\""))
+                            .font(title_style)
+                            .color(palette.accent),
+                    );
+                }
+                PaletteEntry::Action(action) => {
+                    item_row = item_row.child(
+                        text(action.label())
+                            .font(if is_sel { title_style } else { body_style })
+                            .color(palette.fg),
+                    );
+                    let hint = action.hint();
+                    if !hint.is_empty() {
+                        item_row = item_row.child(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(palette.well)
+                                .border(1.0, palette.border)
+                                .child(text(hint).font(kbd_style).color(palette.fg_muted)),
+                        );
+                    }
+                }
+            }
+            list = list.child(item_row);
+        }
+    }
+
+    let dialog = col()
+        .key("palette-modal")
+        .role("dialog")
+        .label("Quick Switcher")
+        .w(560.0)
+        .max_h(460.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(12.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border_strong)
+        .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
+            app.palette_open = false;
+        })
+        .on_key(handle_key)
+        .child(input)
+        .child(list);
+
+    el().key("palette-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.42,
+        })
+        .child(dialog)
+}

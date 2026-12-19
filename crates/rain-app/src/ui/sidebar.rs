@@ -56,7 +56,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         .justify_between()
         .center_y()
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.palette_open = true;
+            app.open_palette();
         })
         .child(text("Search...").font(body_style).color(palette.fg_subtle))
         .child(text("⌘K").font(small_style).color(palette.fg_subtle));
@@ -80,7 +80,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         .justify_between()
         .center_y()
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.active_view = ActiveView::Todos;
+            app.open_todos_view();
         })
         .child(
             text("Todos")
@@ -278,7 +278,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                 .border(1.0, palette.border)
                 .center()
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.pair_modal_open = true;
+                    app.open_pair_modal();
                 })
                 .child(text("Connect Device").font(small_style).color(palette.fg)),
         );

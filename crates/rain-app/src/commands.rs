@@ -1,0 +1,103 @@
+//! Native macOS application menu bar and shortcut wiring for Rain.
+
+#[cfg(target_os = "macos")]
+use rune::{App, MenuItem, Shortcut};
+
+#[cfg(target_os = "macos")]
+use crate::app::{ActiveView, RainApp};
+
+/// Installs standard macOS menus plus Rain's shortcuts (`Cmd+N`, `Cmd+K`, `Cmd+S`,
+/// `Cmd+\`, `Cmd+Shift+B`, `Cmd+1`, `Cmd+2`, `Cmd+Shift+P`).
+#[cfg(target_os = "macos")]
+pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
+    app = app.standard_menus();
+
+    let add_item = |app: App<RainApp>,
+                    id: &'static str,
+                    menu: &'static str,
+                    title: &'static str,
+                    shortcut: Option<&'static str>,
+                    action: fn(&mut RainApp)|
+     -> App<RainApp> {
+        let mut item = MenuItem::with_action(title, move |state: &mut RainApp, _tx| {
+            action(state);
+        })
+        .id(id)
+        .menu(menu);
+        if let Some(sc) = shortcut
+            && let Ok(parsed) = sc.parse::<Shortcut>()
+        {
+            item = item.key_equivalent(parsed).keys_first();
+        }
+        app.menu_item(item)
+    };
+
+    app = add_item(
+        app,
+        "file.new_page",
+        "File",
+        "New Page",
+        Some("mod+n"),
+        |s| {
+            s.create_untitled_page();
+        },
+    );
+    app = add_item(app, "file.save", "File", "Save", Some("mod+s"), |s| {
+        s.flush_save(false);
+    });
+    app = add_item(
+        app,
+        "file.connect_device",
+        "File",
+        "Connect Device...",
+        Some("mod+shift+p"),
+        |s| {
+            s.open_pair_modal();
+        },
+    );
+    app = add_item(
+        app,
+        "nav.quick_switcher",
+        "Navigate",
+        "Quick Switcher",
+        Some("mod+k"),
+        |s| {
+            if s.palette_open {
+                s.palette_open = false;
+            } else {
+                s.open_palette();
+            }
+        },
+    );
+    app = add_item(
+        app,
+        "view.sidebar",
+        "View",
+        "Toggle Sidebar",
+        Some("mod+backslash"),
+        |s| {
+            s.sidebar_open = !s.sidebar_open;
+            s.settings.sidebar_open = s.sidebar_open;
+        },
+    );
+    app = add_item(
+        app,
+        "view.backlinks",
+        "View",
+        "Toggle Backlinks",
+        Some("mod+shift+b"),
+        |s| {
+            s.toggle_backlinks();
+        },
+    );
+    app = add_item(app, "view.editor", "View", "Editor", Some("mod+1"), |s| {
+        s.active_view = ActiveView::Editor;
+    });
+    app = add_item(app, "view.todos", "View", "All Todos", Some("mod+2"), |s| {
+        s.open_todos_view();
+    });
+    app = add_item(app, "view.theme", "View", "Cycle Theme", None, |s| {
+        s.cycle_theme();
+    });
+    app
+}

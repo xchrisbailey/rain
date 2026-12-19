@@ -5,26 +5,27 @@ use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use rain_client::{ClientError, RainClient};
+use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
-    AppSettings, ConnectionMode, Page, PagePath, PageRevision, PageSummary, ThemeMode, VaultEvent,
-    default_settings_path, resolve_vault_path_from_env,
+    AppSettings, ConnectionMode, Page, PagePath, PageRevision, PageSummary, SearchHit, ThemeMode,
+    TodoItem, VaultEvent, default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
-use rune::{
-    AppHandle, AppSpec, Color, Cx, El, Family, Key, KeyEvent, TextEdit, TextStyle, Tx, Waker, el,
-    row, text,
-};
+use rune::{AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, el, row};
 use tokio::runtime::{Builder, Runtime};
 
 use crate::editor::inline::WIKILINK_PILL_PREFIX;
 use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
+use crate::ui::backlinks::BacklinksState;
+use crate::ui::pair_modal::PairModalState;
+use crate::ui::palette::PaletteState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
-use crate::ui::{editor_view, sidebar};
+use crate::ui::todos_view::TodosViewState;
+use crate::ui::{backlinks, editor_view, pair_modal, palette, sidebar, todos_view};
 
 /// Primary content surface shown beside the sidebar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,6 +61,25 @@ pub enum AppMsg {
     },
     WsEvent(VaultEvent),
     WsStatus(bool),
+    SearchResults {
+        query: String,
+        hits: Vec<SearchHit>,
+    },
+    TodosLoaded(Vec<TodoItem>),
+    TodoMutated(Page),
+    BacklinksLoaded {
+        path: PagePath,
+        bundle: BacklinksBundle,
+    },
+    PairStarted(PairStartInfo),
+    DevicesLoaded(Vec<DeviceInfo>),
+    DeviceRevoked(String),
+    RemoteConnected {
+        url: String,
+        token: String,
+        device_id: Option<String>,
+    },
+    PairError(String),
     Notice(String),
 }
 
@@ -77,6 +97,11 @@ pub struct RainApp {
     pub backlinks_open: bool,
     pub palette_open: bool,
     pub pair_modal_open: bool,
+    pub palette: PaletteState,
+    pub todos: TodosViewState,
+    pub backlinks: BacklinksState,
+    pub pair_modal: PairModalState,
+    pub pending_focus_block: Option<usize>,
     pub collapsed_folders: BTreeSet<String>,
     pub renaming_page: Option<(PagePath, TextEdit)>,
     pub status_notice: Option<String>,
@@ -211,6 +236,11 @@ impl RainApp {
             backlinks_open,
             palette_open: false,
             pair_modal_open: false,
+            palette: PaletteState::default(),
+            todos: TodosViewState::default(),
+            backlinks: BacklinksState::default(),
+            pair_modal: PairModalState::default(),
+            pending_focus_block: None,
             collapsed_folders: BTreeSet::new(),
             renaming_page: None,
             status_notice: None,
@@ -503,6 +533,278 @@ impl RainApp {
         });
     }
 
+    /// Opens the `Cmd+K` Quick Switcher and kicks off an FTS5 search refresh.
+    pub fn open_palette(&mut self) {
+        self.pair_modal_open = false;
+        self.palette_open = true;
+        self.palette.query.clear();
+        self.palette.selected = 0;
+        self.refresh_palette_search();
+    }
+
+    /// Queries server FTS5 for the current palette query string.
+    pub fn refresh_palette_search(&self) {
+        let query = self.palette.query.text.trim().to_owned();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(hits) = client.search(&query, 15).await {
+                let _ = tx.send(AppMsg::SearchResults { query, hits });
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Switches to the Aggregated Todos view (`Cmd+2`) and refreshes todos.
+    pub fn open_todos_view(&mut self) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Todos;
+        self.refresh_todos();
+    }
+
+    /// Fetches cross-page todos matching the active filter.
+    pub fn refresh_todos(&self) {
+        let filter = self.todos.filter;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(items) = client.list_todos(filter, None).await {
+                let _ = tx.send(AppMsg::TodosLoaded(items));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Quick-captures a new todo into Inbox from the Aggregated Todos view.
+    pub fn quick_add_todo(&mut self) {
+        let text = self.todos.quick_add.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.todos.quick_add.clear();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.add_todo(&text, None).await {
+                Ok(res) => {
+                    let _ = tx.send(AppMsg::TodoMutated(res.page));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("add todo failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Toggles a todo directly from the Aggregated Todos view.
+    pub fn toggle_aggregated_todo(&mut self, page: PagePath, block_index: usize, checked: bool) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .toggle_todo(&page, block_index, Some(checked), None)
+                .await
+            {
+                Ok(updated) => {
+                    let _ = tx.send(AppMsg::TodoMutated(updated));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("toggle todo failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens a page and focuses a specific block index once loaded.
+    pub fn open_page_at_block(&mut self, target: &str, block_index: usize) {
+        self.pending_focus_block = Some(block_index);
+        self.open_page(target);
+    }
+
+    /// Toggles the collapsible right-hand Backlinks panel (`Cmd+Shift+B`).
+    pub fn toggle_backlinks(&mut self) {
+        self.backlinks_open = !self.backlinks_open;
+        self.settings.backlinks_open = self.backlinks_open;
+        if self.backlinks_open {
+            self.refresh_backlinks();
+        }
+    }
+
+    /// Fetches incoming backlinks and outgoing links for the active page.
+    pub fn refresh_backlinks(&self) {
+        let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) else {
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(bundle) = client.backlinks(path.as_str()).await {
+                let _ = tx.send(AppMsg::BacklinksLoaded { path, bundle });
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Opens the Connect Device QR pairing modal (`Cmd+Shift+P`).
+    pub fn open_pair_modal(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = true;
+        self.pair_modal.status_msg = None;
+        self.refresh_devices();
+        self.start_pairing();
+    }
+
+    /// Requests a new single-use QR pairing code from the server.
+    pub fn start_pairing(&mut self) {
+        let host_raw = self.pair_modal.host_override.text.trim().to_owned();
+        let host = (!host_raw.is_empty()).then_some(host_raw);
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.pair_start(host.as_deref()).await {
+                Ok(info) => {
+                    let _ = tx.send(AppMsg::PairStarted(info));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::PairError(format!("pair start failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Fetches the list of paired devices from the server.
+    pub fn refresh_devices(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(devices) = client.list_devices().await {
+                let _ = tx.send(AppMsg::DevicesLoaded(devices));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Revokes a paired device immediately.
+    pub fn revoke_paired_device(&mut self, id: &str) {
+        let device_id = id.to_owned();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.revoke_device(&device_id).await {
+                Ok(()) => {
+                    let _ = tx.send(AppMsg::DeviceRevoked(device_id));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::PairError(format!("revoke failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Claims a `rain://pair?...` URI and switches this app into remote mode.
+    pub fn connect_remote_via_uri(&mut self, uri: &str) {
+        let uri_owned = uri.trim().to_owned();
+        if uri_owned.is_empty() {
+            self.pair_modal.status_msg = Some("Enter a rain://pair?... URI".to_owned());
+            return;
+        }
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match RainClient::pair_claim(&uri_owned, "Rain Desktop").await {
+                Ok((_c, info)) => {
+                    let _ = tx.send(AppMsg::RemoteConnected {
+                        url: info.server_url,
+                        token: info.token,
+                        device_id: Some(info.device_id),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::PairError(format!("pairing failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Connects directly to a remote server URL + bearer token.
+    pub fn connect_remote_direct(&mut self, url: &str, token: &str) {
+        let url_owned = url.trim().trim_end_matches('/').to_owned();
+        let tok_owned = token.trim().to_owned();
+        if url_owned.is_empty() || tok_owned.is_empty() {
+            self.pair_modal.status_msg = Some("Enter both server URL and token".to_owned());
+            return;
+        }
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let client = RainClient::new(&url_owned, &tok_owned);
+            match client.list_pages(None).await {
+                Ok(_) => {
+                    let _ = tx.send(AppMsg::RemoteConnected {
+                        url: url_owned,
+                        token: tok_owned,
+                        device_id: None,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::PairError(format!("connect failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens the active local vault directory in Finder (macOS).
+    pub fn reveal_vault_in_finder(&self) {
+        let vault_path = self
+            .connection
+            .embedded_server
+            .as_ref()
+            .map(|h| h.vault_path().clone())
+            .unwrap_or_else(|| resolve_vault_path_from_env(None));
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(vault_path).spawn();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = vault_path;
+        }
+    }
+
     /// Cycles theme preference (`System -> Light -> Dark -> System`).
     pub fn cycle_theme(&mut self) {
         self.settings.theme = match self.settings.theme {
@@ -540,12 +842,18 @@ impl RainApp {
                     self.settings.last_open_page = Some(page.path.as_str().to_owned());
                     self.doc = Some(EditorDoc::from_page(page));
                     self.active_view = ActiveView::Editor;
+                    if self.backlinks_open {
+                        self.refresh_backlinks();
+                    }
                 }
                 AppMsg::PageCreated(page) => {
                     self.settings.last_open_page = Some(page.path.as_str().to_owned());
                     self.doc = Some(EditorDoc::from_page(page));
                     self.active_view = ActiveView::Editor;
                     self.refresh_pages();
+                    if self.backlinks_open {
+                        self.refresh_backlinks();
+                    }
                 }
                 AppMsg::PageSaved(page) => {
                     if let Some(doc) = self.doc.as_mut()
@@ -556,6 +864,9 @@ impl RainApp {
                         doc.conflict = None;
                     }
                     self.refresh_pages();
+                    if self.backlinks_open {
+                        self.refresh_backlinks();
+                    }
                 }
                 AppMsg::PageConflict {
                     path,
@@ -590,6 +901,12 @@ impl RainApp {
                 }
                 AppMsg::WsEvent(ev) => {
                     self.refresh_pages();
+                    if self.active_view == ActiveView::Todos {
+                        self.refresh_todos();
+                    }
+                    if self.backlinks_open {
+                        self.refresh_backlinks();
+                    }
                     let active_path = self.doc.as_ref().map(|d| (d.path.clone(), d.dirty, d.rev));
                     match ev {
                         VaultEvent::PageUpdated { path, rev }
@@ -628,6 +945,69 @@ impl RainApp {
                 }
                 AppMsg::WsStatus(connected) => {
                     self.connection.ws_connected = connected;
+                }
+                AppMsg::SearchResults { query, hits } => {
+                    if self.palette.query.text.trim() == query {
+                        self.palette.hits = hits;
+                        self.palette.selected = 0;
+                    }
+                }
+                AppMsg::TodosLoaded(items) => {
+                    self.todos.items = items;
+                }
+                AppMsg::TodoMutated(updated) => {
+                    if let Some(doc) = self.doc.as_mut()
+                        && doc.path == updated.path
+                        && !doc.dirty
+                    {
+                        self.doc = Some(EditorDoc::from_page(updated));
+                    }
+                    self.refresh_pages();
+                    self.refresh_todos();
+                }
+                AppMsg::BacklinksLoaded { path, bundle } => {
+                    if self.doc.as_ref().is_some_and(|d| d.path == path) {
+                        self.backlinks.for_path = Some(path);
+                        self.backlinks.backlinks = bundle.backlinks;
+                        self.backlinks.outgoing = bundle.outgoing;
+                    }
+                }
+                AppMsg::PairStarted(info) => {
+                    self.pair_modal.active_pair = Some(info);
+                    self.pair_modal.pair_started_at = Some(Instant::now());
+                    self.pair_modal.status_msg = None;
+                }
+                AppMsg::DevicesLoaded(devices) => {
+                    self.pair_modal.devices = devices;
+                }
+                AppMsg::DeviceRevoked(id) => {
+                    if let Some(dev) = self.pair_modal.devices.iter_mut().find(|d| d.id == id) {
+                        dev.revoked = true;
+                    }
+                    self.refresh_devices();
+                }
+                AppMsg::RemoteConnected {
+                    url,
+                    token,
+                    device_id,
+                } => {
+                    self.client = RainClient::new(&url, &token);
+                    self.connection.mode = ConnectionMode::Remote;
+                    self.connection.server_url = url.clone();
+                    self.connection.embedded_server = None;
+                    self.settings.connection_mode = ConnectionMode::Remote;
+                    self.settings.remote_url = Some(url);
+                    self.settings.remote_token = Some(token);
+                    self.settings.remote_device_id = device_id;
+                    let _ = self.settings.save(&self.settings_path);
+                    self.pair_modal_open = false;
+                    self.pair_modal.status_msg = None;
+                    self.doc = None;
+                    self.start_ws_forwarder();
+                    self.refresh_pages();
+                }
+                AppMsg::PairError(msg) => {
+                    self.pair_modal.status_msg = Some(msg);
                 }
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
@@ -685,7 +1065,31 @@ impl RainApp {
                 }
             }
             ('k', false) => {
-                self.palette_open = !self.palette_open;
+                if self.palette_open {
+                    self.palette_open = false;
+                } else {
+                    self.open_palette();
+                }
+                true
+            }
+            ('b', true) => {
+                self.toggle_backlinks();
+                true
+            }
+            ('1', false) => {
+                self.active_view = ActiveView::Editor;
+                true
+            }
+            ('2', false) => {
+                self.open_todos_view();
+                true
+            }
+            ('p', true) => {
+                if self.pair_modal_open {
+                    self.pair_modal_open = false;
+                } else {
+                    self.open_pair_modal();
+                }
                 true
             }
             _ => false,
@@ -749,8 +1153,20 @@ fn setup(app: &mut RainApp, waker: Waker) {
     app.start_ws_forwarder();
 }
 
-fn poll(app: &mut RainApp, _now_s: f64, _tx: &mut Tx) -> bool {
+fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
     let mut changed = app.drain_messages();
+    if let Some(target_idx) = app.pending_focus_block
+        && let Some(doc) = app.doc.as_mut()
+    {
+        let idx = target_idx.min(doc.blocks.len().saturating_sub(1));
+        if let Some(block) = doc.blocks.get(idx) {
+            let id = block.id.clone();
+            doc.focused_block = idx;
+            tx.focus(EditorDoc::block_key(&id), false);
+            app.pending_focus_block = None;
+            changed = true;
+        }
+    }
     if let Some(doc) = app.doc.as_ref()
         && doc.dirty
         && !doc.save_in_flight
@@ -770,30 +1186,32 @@ fn on_key(app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     let palette = ThemePalette::for_mode(state.settings.theme, cx.env().system_dark);
-    let mut root = row().key("root").w_full().h_full().fill(palette.bg);
+    let mut layout = row().key("layout").w_full().h_full().fill(palette.bg);
 
     if state.sidebar_open {
-        root = root.child(sidebar::view(state, &palette));
-        root = root.child(el().w(1.0).h_full().fill(palette.border));
+        layout = layout.child(sidebar::view(state, &palette));
+        layout = layout.child(el().w(1.0).h_full().fill(palette.border));
     }
 
     let main_pane = match state.active_view {
         ActiveView::Editor => editor_view::view(state, &palette),
-        ActiveView::Todos => el()
-            .key("todos-placeholder")
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
-            .center()
-            .child(
-                text("Todos view")
-                    .font(TextStyle::new(15.0, 500.0).family(Family::Sans))
-                    .color(palette.fg_muted),
-            ),
+        ActiveView::Todos => todos_view::view(state, &palette),
     };
-    root = root.child(main_pane);
+    layout = layout.child(main_pane);
 
-    // Ensure unused Color import isn't flagged in future extensions.
+    if state.backlinks_open && state.active_view == ActiveView::Editor {
+        layout = layout.child(el().w(1.0).h_full().fill(palette.border));
+        layout = layout.child(backlinks::view(state, &palette));
+    }
+
+    let mut root = el().key("root").w_full().h_full().child(layout);
+
+    if state.palette_open {
+        root = root.child(palette::view(state, &palette));
+    } else if state.pair_modal_open {
+        root = root.child(pair_modal::view(state, &palette));
+    }
+
     let _ = Color::TRANSPARENT;
     root
 }

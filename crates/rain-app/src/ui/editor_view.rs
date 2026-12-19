@@ -102,8 +102,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                         })
                         .border(1.0, palette.border)
                         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                            app.backlinks_open = !app.backlinks_open;
-                            app.settings.backlinks_open = app.backlinks_open;
+                            app.toggle_backlinks();
                         })
                         .child(text("Links").font(small_style).color(palette.fg_muted)),
                 ),
@@ -373,6 +372,7 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
 
             let input = text_input(&block.edit, style)
                 .key(EditorDoc::block_key(&id))
+                .label("Block content")
                 .grow(1.0)
                 .min_w(0.0)
                 .py(2.0)
