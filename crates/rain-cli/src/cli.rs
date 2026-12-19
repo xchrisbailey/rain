@@ -1,0 +1,211 @@
+//! Command-line argument definitions for the `rain` binary.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser, Debug)]
+#[command(name = "rain", version, about = "Local-first Markdown second brain")]
+pub struct Cli {
+    /// Vault directory override (precedence: --vault > RAIN_VAULT > settings.json > ~/Documents/Rain).
+    #[arg(long, global = true)]
+    pub vault: Option<PathBuf>,
+
+    /// Explicit rain-server base URL (e.g. http://127.0.0.1:7426).
+    #[arg(long, global = true)]
+    pub server: Option<String>,
+
+    /// Bearer token override for authenticating with rain-server.
+    #[arg(long, global = true)]
+    pub token: Option<String>,
+
+    /// Emit stable JSON envelopes ({ "ok": true, "data": ... } / { "ok": false, "error": ... }).
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Command {
+    /// Run the authoritative rain-server HTTP, WebSocket, and Streamable HTTP MCP daemon.
+    Serve {
+        /// Address to bind.
+        #[arg(long, default_value = "127.0.0.1:7426")]
+        bind: String,
+        /// Detect Tailscale host and expose the server on 0.0.0.0 when using the default loopback bind.
+        #[arg(long)]
+        tailscale: bool,
+    },
+    /// Mint a single-use pairing code and display a terminal QR code.
+    Pair {
+        /// Optional hostname or IP override for the pairing URI.
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// List or revoke paired devices.
+    Devices {
+        #[command(subcommand)]
+        cmd: DevicesCmd,
+    },
+    /// Inspect vault metadata and counts.
+    Vault {
+        #[command(subcommand)]
+        cmd: VaultCmd,
+    },
+    /// Read, create, write, append, rename, delete, or list pages.
+    Page {
+        #[command(subcommand)]
+        cmd: PageCmd,
+    },
+    /// List, add, or toggle todos across the vault.
+    Todo {
+        #[command(subcommand)]
+        cmd: TodoCmd,
+    },
+    /// Full-text search across the vault via SQLite FTS5.
+    Search {
+        /// Search query string.
+        query: String,
+        /// Maximum number of results to return.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// List incoming backlinks and outgoing wikilinks for a page.
+    Backlinks {
+        /// Target page path, path without .md, or title.
+        target: String,
+    },
+    /// Run the stdio JSON-RPC 2.0 MCP server bridge.
+    Mcp,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DevicesCmd {
+    /// List paired devices.
+    List,
+    /// Revoke a paired device by ID.
+    Revoke {
+        /// Device ID to revoke.
+        id: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum VaultCmd {
+    /// Show vault path, page count, and todo totals.
+    Info,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PageCmd {
+    /// List pages in the vault.
+    List {
+        /// Optional vault-relative folder prefix.
+        #[arg(long)]
+        folder: Option<String>,
+    },
+    /// Read a page by path, path without .md, or title.
+    Read {
+        /// Target page path, stem, or title.
+        target: String,
+        /// Show structured blocks instead of Markdown text.
+        #[arg(long)]
+        blocks: bool,
+    },
+    /// Create a new page.
+    Create {
+        /// Vault-relative path (appends .md if omitted).
+        path: String,
+        /// Optional explicit page title.
+        #[arg(long)]
+        title: Option<String>,
+        /// Optional initial Markdown body.
+        #[arg(long)]
+        body: Option<String>,
+        /// Read initial body from stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Overwrite an existing or new page with raw Markdown.
+    Write {
+        /// Vault-relative path (appends .md if omitted).
+        path: String,
+        /// Markdown body text.
+        #[arg(long)]
+        body: Option<String>,
+        /// Read Markdown body from stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Append text or a todo block to an existing page.
+    Append {
+        /// Vault-relative path (appends .md if omitted).
+        path: String,
+        /// Markdown text to append.
+        #[arg(long)]
+        text: Option<String>,
+        /// Todo item text to append (`- [ ] <todo>`).
+        #[arg(long)]
+        todo: Option<String>,
+        /// Read Markdown text to append from stdin.
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Delete a page (moves to .rain/trash/ by default).
+    Delete {
+        /// Vault-relative path (appends .md if omitted).
+        path: String,
+        /// Permanently unlink the .md file instead of moving to trash.
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Rename or move a page.
+    Rename {
+        /// Existing vault-relative path.
+        from: String,
+        /// Destination vault-relative path.
+        to: String,
+        /// Rewrite incoming [[wikilinks]] in referencing pages.
+        #[arg(long)]
+        update_links: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TodoCmd {
+    /// List todos across the vault.
+    List {
+        /// Show only open (unchecked) todos.
+        #[arg(long)]
+        open: bool,
+        /// Show only done (checked) todos.
+        #[arg(long)]
+        done: bool,
+        /// Show both open and done todos.
+        #[arg(long)]
+        all: bool,
+        /// Restrict results to a single page path.
+        #[arg(long)]
+        page: Option<String>,
+    },
+    /// Add a new unchecked todo (defaults to Inbox).
+    Add {
+        /// Todo text.
+        text: String,
+        /// Optional target page path.
+        #[arg(long)]
+        page: Option<String>,
+    },
+    /// Toggle or explicitly set a todo checkbox.
+    Toggle {
+        /// Owning page path.
+        page: String,
+        /// Zero-based block index of the todo.
+        block_index: usize,
+        /// Explicit checked state (`true` or `false`); toggles when omitted.
+        #[arg(long)]
+        checked: Option<bool>,
+    },
+}

@@ -1,0 +1,552 @@
+//! Single `rain` CLI binary: human/`--json` commands, `rain serve`, `rain pair`,
+//! `rain devices`, and stdio `rain mcp` bridge.
+
+mod backend;
+mod cli;
+mod mcp_stdio;
+mod output;
+
+use std::io::Read as _;
+use std::net::SocketAddr;
+use std::process::ExitCode;
+
+use clap::Parser as _;
+use rain_core::{PagePath, TodoFilter, serialize_page};
+use rain_server::auth::DeviceStore;
+use rain_server::pairing::detect_tailscale_host;
+use rain_server::{RainServer, ServerConfig};
+use serde_json::{Value, json};
+
+use crate::backend::{
+    Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
+};
+use crate::cli::{Cli, Command, DevicesCmd, PageCmd, TodoCmd, VaultCmd};
+use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let json_mode = cli.json;
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            if json_mode {
+                emit_json_err(&e.to_string());
+            } else {
+                eprintln!("error: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(dispatch(cli)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            if json_mode {
+                emit_json_err(&msg);
+            } else {
+                eprintln!("error: {msg}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<(), String> {
+    let json_out = cli.json;
+    let vault_flag = cli.vault.as_deref();
+    let server_flag = cli.server.as_deref();
+    let token_flag = cli.token.as_deref();
+
+    match cli.command {
+        Command::Serve { bind, tailscale } => {
+            let vault_path = resolve_vault_dir(vault_flag);
+            let effective_bind = if tailscale && bind == "127.0.0.1:7426" {
+                "0.0.0.0:7426".to_owned()
+            } else {
+                bind
+            };
+            let bind_addr: SocketAddr = effective_bind
+                .parse()
+                .map_err(|e| format!("invalid bind address '{effective_bind}': {e}"))?;
+
+            let mut cfg = ServerConfig::new(vault_path);
+            cfg.bind_addr = bind_addr;
+            if tailscale {
+                cfg.advertise_host = detect_tailscale_host();
+            }
+
+            let handle = RainServer::start(cfg).await.map_err(|e| e.to_string())?;
+            if json_out {
+                emit_json_ok(&json!({
+                    "url": handle.base_url(),
+                    "bind_addr": handle.addr().to_string(),
+                    "vault_path": handle.vault_path().to_string_lossy(),
+                }));
+            } else {
+                println!(
+                    "Rain server listening on {} (vault: {})",
+                    handle.base_url(),
+                    handle.vault_path().display()
+                );
+            }
+
+            tokio::signal::ctrl_c()
+                .await
+                .map_err(|e| format!("signal error: {e}"))?;
+            handle.shutdown().await;
+            Ok(())
+        }
+        Command::Pair { host } => {
+            let client = require_remote_client(vault_flag, server_flag, token_flag).await?;
+            let info = client
+                .pair_start(host.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            if json_out {
+                emit_json_ok(&info);
+            } else {
+                println!("{}", render_qr_unicode(&info.qr_modules));
+                println!("Pairing URI: {}", info.uri);
+                println!("Code:        {}", info.code);
+                println!("Expires:     {} ({}s)", info.expires_at, info.ttl_seconds);
+            }
+            Ok(())
+        }
+        Command::Devices { cmd } => {
+            let remote = try_remote_client(vault_flag, server_flag, token_flag).await?;
+            match cmd {
+                DevicesCmd::List => {
+                    let devices_json: Value = if let Some(client) = remote {
+                        let devs = client.list_devices().await.map_err(|e| e.to_string())?;
+                        serde_json::to_value(devs).map_err(|e| e.to_string())?
+                    } else {
+                        let vp = resolve_vault_dir(vault_flag);
+                        let store = DeviceStore::load(vp.join(".rain").join("devices.json"))
+                            .map_err(|e| e.to_string())?;
+                        serde_json::to_value(store.list()).map_err(|e| e.to_string())?
+                    };
+                    if json_out {
+                        emit_json_ok(&json!({ "devices": devices_json }));
+                    } else if let Some(arr) = devices_json.as_array() {
+                        if arr.is_empty() {
+                            println!("No paired devices.");
+                        }
+                        for d in arr {
+                            let status = if d["revoked"].as_bool().unwrap_or(false) {
+                                "revoked"
+                            } else {
+                                "active"
+                            };
+                            println!(
+                                "{}  {}  [{}]",
+                                d["id"].as_str().unwrap_or(""),
+                                d["name"].as_str().unwrap_or(""),
+                                status
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                DevicesCmd::Revoke { id } => {
+                    if let Some(client) = remote {
+                        client.revoke_device(&id).await.map_err(|e| e.to_string())?;
+                    } else {
+                        let vp = resolve_vault_dir(vault_flag);
+                        let mut store = DeviceStore::load(vp.join(".rain").join("devices.json"))
+                            .map_err(|e| e.to_string())?;
+                        let found = store.revoke(&id).map_err(|e| e.to_string())?;
+                        if !found {
+                            return Err(format!("device not found: {id}"));
+                        }
+                    }
+                    if json_out {
+                        emit_json_ok(&json!({ "revoked": id }));
+                    } else {
+                        println!("Revoked device {id}");
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Command::Vault {
+            cmd: VaultCmd::Info,
+        } => {
+            let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            let data = match backend {
+                Backend::Remote(client) => {
+                    let info = client.vault_info().await.map_err(|e| e.to_string())?;
+                    serde_json::to_value(info).map_err(|e| e.to_string())?
+                }
+                Backend::Local(vault) => {
+                    let pages = vault.list_pages(None).map_err(|e| e.to_string())?;
+                    let open_todos: usize = pages.iter().map(|p| p.open_todos).sum();
+                    let total_todos: usize = pages.iter().map(|p| p.total_todos).sum();
+                    json!({
+                        "vault_path": vault.root().to_string_lossy(),
+                        "page_count": pages.len(),
+                        "open_todos": open_todos,
+                        "total_todos": total_todos,
+                    })
+                }
+            };
+            if json_out {
+                emit_json_ok(&data);
+            } else {
+                println!("Vault: {}", data["vault_path"].as_str().unwrap_or(""));
+                println!("Pages: {}", data["page_count"].as_u64().unwrap_or(0));
+                println!(
+                    "Todos: {} open / {} total",
+                    data["open_todos"].as_u64().unwrap_or(0),
+                    data["total_todos"].as_u64().unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        Command::Page { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_page_cmd(&mut backend, cmd, json_out).await
+        }
+        Command::Todo { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_todo_cmd(&mut backend, cmd, json_out).await
+        }
+        Command::Search { query, limit } => {
+            let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            let hits = match backend {
+                Backend::Remote(client) => client
+                    .search(&query, limit)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault.search(&query, limit).map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "hits": hits }));
+            } else if hits.is_empty() {
+                println!("No matches.");
+            } else {
+                for h in hits {
+                    println!("{}  ({}) — {}", h.path, h.title, h.snippet);
+                }
+            }
+            Ok(())
+        }
+        Command::Backlinks { target } => {
+            let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            let (backlinks, outgoing) = match backend {
+                Backend::Remote(client) => {
+                    let b = client.backlinks(&target).await.map_err(|e| e.to_string())?;
+                    (b.backlinks, b.outgoing)
+                }
+                Backend::Local(vault) => {
+                    let path = vault
+                        .resolve_wikilink(&target)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("page not found: {target}"))?;
+                    let bl = vault.backlinks(&path).map_err(|e| e.to_string())?;
+                    let out = vault.outgoing_links(&path).map_err(|e| e.to_string())?;
+                    (bl, out)
+                }
+            };
+            if json_out {
+                emit_json_ok(&json!({ "backlinks": backlinks, "outgoing": outgoing }));
+            } else {
+                println!("Backlinks ({}):", backlinks.len());
+                for b in backlinks {
+                    println!("  <- {} (b{}): {}", b.source_path, b.block_index, b.snippet);
+                }
+                println!("Outgoing ({}):", outgoing.len());
+                for o in outgoing {
+                    let dst = o
+                        .resolved_path
+                        .as_ref()
+                        .map_or("unresolved", PagePath::as_str);
+                    println!("  -> [[{}]] ({dst})", o.target_raw);
+                }
+            }
+            Ok(())
+        }
+        Command::Mcp => {
+            let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            mcp_stdio::run_stdio_mcp(backend).await
+        }
+    }
+}
+
+async fn handle_page_cmd(
+    backend: &mut Backend,
+    cmd: PageCmd,
+    json_out: bool,
+) -> Result<(), String> {
+    match cmd {
+        PageCmd::List { folder } => {
+            let pages = match backend {
+                Backend::Remote(c) => c
+                    .list_pages(folder.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v.list_pages(folder.as_deref()).map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "pages": pages }));
+            } else {
+                for p in pages {
+                    println!(
+                        "{}  (r{}, {} open)  {}",
+                        p.path,
+                        p.rev.value(),
+                        p.open_todos,
+                        p.title
+                    );
+                }
+            }
+            Ok(())
+        }
+        PageCmd::Read { target, blocks } => {
+            let page = match backend {
+                Backend::Remote(c) => c.read_page(&target).await.map_err(|e| e.to_string())?,
+                Backend::Local(v) => v.read_page(&target).map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&page);
+            } else if blocks {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&page.blocks).unwrap_or_default()
+                );
+            } else {
+                print!("{}", serialize_page(&page));
+            }
+            Ok(())
+        }
+        PageCmd::Create {
+            path,
+            title,
+            body,
+            stdin,
+        } => {
+            let pp = PagePath::normalize_with_extension(&path).map_err(|e| e.to_string())?;
+            let content = read_content_arg(body, stdin)?;
+            let page = match backend {
+                Backend::Remote(c) => c
+                    .create_page(&pp, title.as_deref(), content.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .create_page(pp, title, content)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&page);
+            } else {
+                println!("Created {} (r{})", page.path, page.rev.value());
+            }
+            Ok(())
+        }
+        PageCmd::Write { path, body, stdin } => {
+            let pp = PagePath::normalize_with_extension(&path).map_err(|e| e.to_string())?;
+            let content = read_content_arg(body, stdin)?.unwrap_or_default();
+            let page = match backend {
+                Backend::Remote(c) => c
+                    .update_page_markdown(&pp, &content, None)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .write_raw_markdown(&pp, &content, None)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&page);
+            } else {
+                println!("Wrote {} (r{})", page.path, page.rev.value());
+            }
+            Ok(())
+        }
+        PageCmd::Append {
+            path,
+            text,
+            todo,
+            stdin,
+        } => {
+            let pp = PagePath::normalize_with_extension(&path).map_err(|e| e.to_string())?;
+            let md = if let Some(t) = todo {
+                format!("- [ ] {t}\n")
+            } else {
+                read_content_arg(text, stdin)?.ok_or("provide --text, --todo, or --stdin")?
+            };
+            let page = match backend {
+                Backend::Remote(c) => c
+                    .append_markdown(&pp, &md, None)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => {
+                    let parsed =
+                        rain_core::parse_markdown(pp.clone(), rain_core::PageRevision::new(1), &md);
+                    v.append_blocks(&pp, parsed.blocks, None)
+                        .map_err(|e| e.to_string())?
+                }
+            };
+            if json_out {
+                emit_json_ok(&page);
+            } else {
+                println!("Appended to {} (r{})", page.path, page.rev.value());
+            }
+            Ok(())
+        }
+        PageCmd::Delete { path, permanent } => {
+            let pp = PagePath::normalize_with_extension(&path).map_err(|e| e.to_string())?;
+            match backend {
+                Backend::Remote(c) => c
+                    .delete_page(&pp, permanent)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v.delete_page(&pp, permanent).map_err(|e| e.to_string())?,
+            }
+            if json_out {
+                emit_json_ok(&json!({ "deleted": pp, "permanent": permanent }));
+            } else if permanent {
+                println!("Deleted {pp} permanently");
+            } else {
+                println!("Moved {pp} to trash");
+            }
+            Ok(())
+        }
+        PageCmd::Rename {
+            from,
+            to,
+            update_links,
+        } => {
+            let from_pp = PagePath::normalize_with_extension(&from).map_err(|e| e.to_string())?;
+            let to_pp = PagePath::normalize_with_extension(&to).map_err(|e| e.to_string())?;
+            let page = match backend {
+                Backend::Remote(c) => c
+                    .rename_page(&from_pp, &to_pp, update_links, None)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .rename_page(&from_pp, &to_pp, update_links, None)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&page);
+            } else {
+                println!("Renamed {from_pp} -> {to_pp} (r{})", page.rev.value());
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_todo_cmd(
+    backend: &mut Backend,
+    cmd: TodoCmd,
+    json_out: bool,
+) -> Result<(), String> {
+    match cmd {
+        TodoCmd::List {
+            open,
+            done,
+            all,
+            page,
+        } => {
+            let filter = if all || (open && done) {
+                TodoFilter::All
+            } else if done {
+                TodoFilter::Done
+            } else {
+                TodoFilter::Open
+            };
+            let page_filter = match page {
+                Some(raw) => {
+                    Some(PagePath::normalize_with_extension(&raw).map_err(|e| e.to_string())?)
+                }
+                None => None,
+            };
+            let todos = match backend {
+                Backend::Remote(c) => c
+                    .list_todos(filter, page_filter.as_ref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .list_todos(filter, page_filter.as_ref())
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "todos": todos }));
+            } else if todos.is_empty() {
+                println!("No todos.");
+            } else {
+                for t in todos {
+                    let box_char = if t.checked { 'x' } else { ' ' };
+                    println!("[{box_char}] {}#{}  {}", t.page_path, t.block_index, t.text);
+                }
+            }
+            Ok(())
+        }
+        TodoCmd::Add { text, page } => {
+            let page_opt = match page {
+                Some(raw) => {
+                    Some(PagePath::normalize_with_extension(&raw).map_err(|e| e.to_string())?)
+                }
+                None => None,
+            };
+            let (updated, block_index) = match backend {
+                Backend::Remote(c) => {
+                    let r = c
+                        .add_todo(&text, page_opt.as_ref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    (r.page, r.block_index)
+                }
+                Backend::Local(v) => v.add_todo(text, page_opt).map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "page": updated, "block_index": block_index }));
+            } else {
+                println!("Added todo to {}#{block_index}", updated.path);
+            }
+            Ok(())
+        }
+        TodoCmd::Toggle {
+            page,
+            block_index,
+            checked,
+        } => {
+            let pp = PagePath::normalize_with_extension(&page).map_err(|e| e.to_string())?;
+            let updated = match backend {
+                Backend::Remote(c) => c
+                    .toggle_todo(&pp, block_index, checked, None)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .toggle_todo(&pp, block_index, checked, None)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&updated);
+            } else {
+                println!(
+                    "Updated todo {}#{block_index} (r{})",
+                    updated.path,
+                    updated.rev.value()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn read_content_arg(inline: Option<String>, use_stdin: bool) -> Result<Option<String>, String> {
+    if use_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("stdin read failed: {e}"))?;
+        Ok(Some(buf))
+    } else {
+        Ok(inline)
+    }
+}

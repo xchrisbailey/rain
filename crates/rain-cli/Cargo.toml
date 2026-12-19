@@ -1,0 +1,23 @@
+[package]
+name = "rain-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rain"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+rain-client.workspace = true
+rain-core.workspace = true
+rain-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
