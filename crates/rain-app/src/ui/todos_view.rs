@@ -85,6 +85,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
     // Inline text filter
     let search_input = text_input(&state.todos.search, body_style)
         .key("todos-search-input")
+        .label("Filter todos")
         .w_full()
         .px(10.0)
         .py(7.0)
@@ -105,6 +106,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         .child(
             text_input(&state.todos.quick_add, body_style)
                 .key("todos-quick-add")
+                .label("Add todo to Inbox")
                 .grow(1.0)
                 .min_w(0.0)
                 .px(10.0)

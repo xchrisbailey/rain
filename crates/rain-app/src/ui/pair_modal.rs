@@ -175,6 +175,7 @@ fn share_tab_view(
         .child(
             text_input(&state.pair_modal.host_override, body_style)
                 .key("pair-host-input")
+                .label("Tailscale host override")
                 .grow(1.0)
                 .min_w(0.0)
                 .px(8.0)

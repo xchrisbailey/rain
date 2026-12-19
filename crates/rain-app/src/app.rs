@@ -47,6 +47,7 @@ pub struct ConnectionInfo {
 pub enum AppMsg {
     PagesLoaded(Vec<PageSummary>),
     PageLoaded(Page),
+    PageReloaded(Page),
     PageSaved(Page),
     PageConflict {
         path: PagePath,
@@ -314,6 +315,22 @@ impl RainApp {
             }
             if let Some(w) = waker {
                 w();
+            }
+        });
+    }
+
+    /// Background reload triggered by a WebSocket event; never overwrites dirty/in-flight edits.
+    fn reload_page_if_clean(&self, target: &str) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let tgt = target.to_owned();
+        self.rt.spawn(async move {
+            if let Ok(page) = client.read_page(&tgt).await {
+                let _ = tx.send(AppMsg::PageReloaded(page));
+                if let Some(w) = waker {
+                    w();
+                }
             }
         });
     }
@@ -846,6 +863,19 @@ impl RainApp {
                         self.refresh_backlinks();
                     }
                 }
+                AppMsg::PageReloaded(page) => {
+                    if let Some(doc) = self.doc.as_ref()
+                        && !doc.dirty
+                        && !doc.save_in_flight
+                        && (doc.path != page.path || page.rev > doc.rev)
+                    {
+                        self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                        self.doc = Some(EditorDoc::from_page(page));
+                        if self.backlinks_open {
+                            self.refresh_backlinks();
+                        }
+                    }
+                }
                 AppMsg::PageCreated(page) => {
                     self.settings.last_open_page = Some(page.path.as_str().to_owned());
                     self.doc = Some(EditorDoc::from_page(page));
@@ -907,38 +937,44 @@ impl RainApp {
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
-                    let active_path = self.doc.as_ref().map(|d| (d.path.clone(), d.dirty, d.rev));
+                    let active_path = self
+                        .doc
+                        .as_ref()
+                        .map(|d| (d.path.clone(), d.dirty, d.save_in_flight, d.rev));
                     match ev {
                         VaultEvent::PageUpdated { path, rev }
                         | VaultEvent::PageCreated { path, rev } => {
-                            if let Some((cur, dirty, cur_rev)) = active_path
+                            if let Some((cur, dirty, in_flight, cur_rev)) = active_path
                                 && cur == path
                                 && !dirty
+                                && !in_flight
                                 && rev > cur_rev
                             {
-                                self.open_page(path.as_str());
+                                self.reload_page_if_clean(path.as_str());
                             }
                         }
                         VaultEvent::PageDeleted { path } => {
-                            if let Some((cur, _, _)) = active_path
+                            if let Some((cur, _, _, _)) = active_path
                                 && cur == path
                             {
                                 self.doc = None;
                             }
                         }
                         VaultEvent::PageRenamed { from, to, .. } => {
-                            if let Some((cur, dirty, _)) = active_path
+                            if let Some((cur, dirty, in_flight, _)) = active_path
                                 && cur == from
                                 && !dirty
+                                && !in_flight
                             {
-                                self.open_page(to.as_str());
+                                self.reload_page_if_clean(to.as_str());
                             }
                         }
                         VaultEvent::VaultRescanned => {
-                            if let Some((cur, dirty, _)) = active_path
+                            if let Some((cur, dirty, in_flight, _)) = active_path
                                 && !dirty
+                                && !in_flight
                             {
-                                self.open_page(cur.as_str());
+                                self.reload_page_if_clean(cur.as_str());
                             }
                         }
                     }

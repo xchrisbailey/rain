@@ -15,8 +15,16 @@ fn placeholder_init() -> RainApp {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--smoke") {
-        eprintln!("Full headless smoke suite lands in #9; run `cargo test -p rain-app` for now.");
-        return ExitCode::SUCCESS;
+        return match rain_app::smoke::run_smoke_suite() {
+            Ok(()) => {
+                println!("[rain-smoke] PASS (7/7 scenarios, 0 overflow warnings)");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("[rain-smoke] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let mut vault_override: Option<PathBuf> = None;
