@@ -1,0 +1,199 @@
+//! Wire-compatible protocol types for [`crate::RainClient`].
+
+use rain_core::{
+    Backlink, Block, Frontmatter, OutgoingLink, Page, PagePath, PageRevision, PageSummary,
+    SearchHit, TodoItem,
+};
+use serde::{Deserialize, Serialize};
+
+/// Response for `GET /v1/health`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthInfo {
+    /// Service status string (`"ok"`).
+    pub status: String,
+    /// Server version.
+    pub version: String,
+}
+
+/// Response for `GET /v1/vault`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultInfo {
+    /// Server vault path.
+    pub vault_path: String,
+    /// Indexed page count.
+    pub page_count: usize,
+    /// Open todo count.
+    pub open_todos: usize,
+    /// Total todo count.
+    pub total_todos: usize,
+    /// Bound socket address.
+    pub bind_addr: String,
+    /// Detected or advertised Tailscale host, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_host: Option<String>,
+}
+
+/// Response for `POST /v1/todos`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddTodoResult {
+    /// Updated owning page.
+    pub page: Page,
+    /// Zero-based block index of the added todo.
+    pub block_index: usize,
+}
+
+/// Response for `GET /v1/backlinks/{*path}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklinksBundle {
+    /// Incoming backlinks pointing to the page.
+    pub backlinks: Vec<Backlink>,
+    /// Outgoing wikilinks from the page.
+    pub outgoing: Vec<OutgoingLink>,
+}
+
+/// Response for `POST /v1/pair/start`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairStartInfo {
+    /// Single-use 128-bit hex pairing code.
+    pub code: String,
+    /// RFC 3339 expiration timestamp.
+    pub expires_at: String,
+    /// Time-to-live in seconds.
+    pub ttl_seconds: u64,
+    /// `rain://pair?url=http://<host>:<port>&code=<code>` URI.
+    pub uri: String,
+    /// QR module matrix (`true` = dark module).
+    pub qr_modules: Vec<Vec<bool>>,
+    /// Base HTTP URL encoded in the pairing URI.
+    pub server_url: String,
+}
+
+/// Response for `POST /v1/pair/claim`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairClaimInfo {
+    /// Registered device identifier.
+    pub device_id: String,
+    /// Newly issued bearer token.
+    pub token: String,
+    /// Server base HTTP URL.
+    pub server_url: String,
+}
+
+/// Public metadata for a paired device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    /// Unique device identifier.
+    pub id: String,
+    /// Human-readable device name.
+    pub name: String,
+    /// RFC 3339 pairing timestamp.
+    pub created_at: String,
+    /// Whether this device has been revoked.
+    pub revoked: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PageListEnvelope {
+    pub(crate) pages: Vec<PageSummary>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TodoListEnvelope {
+    pub(crate) todos: Vec<TodoItem>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchEnvelope {
+    pub(crate) hits: Vec<SearchHit>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeviceListEnvelope {
+    pub(crate) devices: Vec<DeviceInfo>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ConflictEnvelope {
+    pub(crate) current_rev: PageRevision,
+    pub(crate) current_page: Page,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ErrorEnvelope {
+    pub(crate) error: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CreatePageBody<'a> {
+    pub(crate) path: &'a PagePath,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) body: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UpdateBlocksBody<'a> {
+    pub(crate) frontmatter: &'a Frontmatter,
+    pub(crate) blocks: &'a [Block],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_rev: Option<PageRevision>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UpdateMarkdownBody<'a> {
+    pub(crate) markdown: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_rev: Option<PageRevision>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AppendBlocksBody<'a> {
+    pub(crate) blocks: &'a [Block],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_rev: Option<PageRevision>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AppendMarkdownBody<'a> {
+    pub(crate) markdown: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_rev: Option<PageRevision>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RenamePageBody<'a> {
+    pub(crate) to: &'a PagePath,
+    pub(crate) update_links: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_rev: Option<PageRevision>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AddTodoBody<'a> {
+    pub(crate) text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) page: Option<&'a PagePath>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ToggleTodoBody<'a> {
+    pub(crate) page: &'a PagePath,
+    pub(crate) block_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) checked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_rev: Option<PageRevision>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PairStartBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) host: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PairClaimBody<'a> {
+    pub(crate) code: &'a str,
+    pub(crate) device_name: &'a str,
+}

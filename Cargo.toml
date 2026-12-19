@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/rain-core",
     "crates/rain-server",
+    "crates/rain-client",
+    "crates/rain-tear",
 ]
 
 [workspace.package]
@@ -19,6 +21,8 @@ dbg_macro = "deny"
 [workspace.dependencies]
 rain-core = { path = "crates/rain-core" }
 rain-server = { path = "crates/rain-server" }
+rain-client = { path = "crates/rain-client" }
+url = "2.5"
 futures-util = "0.3"
 rune = { git = "https://github.com/anomalyco/rune", rev = "5139366a59856140d5703463abc706679560d013" }
 rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "5139366a59856140d5703463abc706679560d013" }

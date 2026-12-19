@@ -65,6 +65,10 @@ pub fn parse_frontmatter(input: &str) -> (Frontmatter, &str) {
         }
     }
 
+    if fm.is_empty() {
+        return (Frontmatter::default(), input);
+    }
+
     (fm, body)
 }
 

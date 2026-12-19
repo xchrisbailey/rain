@@ -1,0 +1,6 @@
+fn main() -> std::io::Result<()> {
+    tear_host::serve_tests(vec![
+        Box::new(rain_tear::vault_concurrent_sync::VaultConcurrentSyncTest),
+        Box::new(rain_tear::pairing_auth::PairingAuthTest),
+    ])
+}

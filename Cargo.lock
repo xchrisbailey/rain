@@ -1029,6 +1029,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
+name = "rain-client"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "rain-core",
+ "rain-server",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.26.2",
+ "url",
+]
+
+[[package]]
 name = "rain-core"
 version = "0.1.0"
 dependencies = [
@@ -1065,6 +1082,22 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.26.2",
+]
+
+[[package]]
+name = "rain-tear"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "rain-client",
+ "rain-core",
+ "rain-server",
+ "serde",
+ "serde_json",
+ "tear-host",
+ "tear-run",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1451,6 +1484,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "tear-det"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "tear-host"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tear-protocol",
+]
+
+[[package]]
+name = "tear-mbt-core"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tear-pbt-core",
+ "tear-protocol",
+]
+
+[[package]]
 name = "tear-pbt"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
@@ -1477,6 +1540,29 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tear-protocol"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "tear-run"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/tear?rev=0ec1fd441f5b0ab795ccaf195c20804da3d31a1a#0ec1fd441f5b0ab795ccaf195c20804da3d31a1a"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tear-det",
+ "tear-mbt-core",
+ "tear-pbt-core",
+ "tear-protocol",
 ]
 
 [[package]]

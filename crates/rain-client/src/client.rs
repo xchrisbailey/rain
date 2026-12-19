@@ -1,0 +1,483 @@
+//! Typed async HTTP client for `rain-server`.
+
+use rain_core::{
+    Block, Frontmatter, Page, PagePath, PageRevision, PageSummary, SearchHit, TodoFilter, TodoItem,
+};
+use reqwest::{Client, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use url::Url;
+
+use crate::error::ClientError;
+use crate::pairing::parse_pairing_uri;
+use crate::types::{
+    AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
+    ConflictEnvelope, CreatePageBody, DeviceInfo, DeviceListEnvelope, ErrorEnvelope, HealthInfo,
+    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenamePageBody,
+    SearchEnvelope, TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateMarkdownBody,
+    VaultInfo,
+};
+use crate::ws::EventSubscription;
+
+/// Platform-agnostic thin typed client for `rain-server`.
+#[derive(Clone, Debug)]
+pub struct RainClient {
+    http: Client,
+    base_url: String,
+    token: String,
+}
+
+impl RainClient {
+    /// Creates a new [`RainClient`] targeting `base_url` with bearer `token`.
+    #[must_use]
+    pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        Self {
+            http: Client::new(),
+            base_url,
+            token: token.into(),
+        }
+    }
+
+    /// Returns the server base HTTP URL.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns the bearer token used for requests.
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Claims a `rain://pair?url=...&code=...` URI and returns `(RainClient, PairClaimInfo)`.
+    pub async fn pair_claim(
+        uri: &str,
+        device_name: impl Into<String>,
+    ) -> Result<(Self, PairClaimInfo), ClientError> {
+        let parsed = parse_pairing_uri(uri)?;
+        let info = Self::pair_claim_raw(&parsed.server_url, &parsed.code, device_name).await?;
+        let client = Self::new(&info.server_url, &info.token);
+        Ok((client, info))
+    }
+
+    /// Claims a single-use pairing code directly against `server_url`.
+    pub async fn pair_claim_raw(
+        server_url: &str,
+        code: &str,
+        device_name: impl Into<String>,
+    ) -> Result<PairClaimInfo, ClientError> {
+        let http = Client::new();
+        let url = format!("{}/v1/pair/claim", server_url.trim_end_matches('/'));
+        let name = device_name.into();
+        let resp = http
+            .post(url)
+            .json(&PairClaimBody {
+                code,
+                device_name: &name,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/health`
+    pub async fn health(&self) -> Result<HealthInfo, ClientError> {
+        let url = format!("{}/v1/health", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/vault`
+    pub async fn vault_info(&self) -> Result<VaultInfo, ClientError> {
+        let url = format!("{}/v1/vault", self.base_url);
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/pages`
+    pub async fn list_pages(&self, folder: Option<&str>) -> Result<Vec<PageSummary>, ClientError> {
+        let mut url = self.endpoint(&["v1", "pages"])?;
+        if let Some(f) = folder {
+            url.query_pairs_mut().append_pair("folder", f);
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: PageListEnvelope = decode_response(resp).await?;
+        Ok(env.pages)
+    }
+
+    /// `GET /v1/pages/{*path}`
+    pub async fn read_page(&self, target: &str) -> Result<Page, ClientError> {
+        let url = self.path_endpoint(&["v1", "pages"], target, None)?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/pages`
+    pub async fn create_page(
+        &self,
+        path: &PagePath,
+        title: Option<&str>,
+        body: Option<&str>,
+    ) -> Result<Page, ClientError> {
+        let url = self.endpoint(&["v1", "pages"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&CreatePageBody { path, title, body })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `PUT /v1/pages/{*path}` with structured frontmatter and blocks.
+    pub async fn update_page_blocks(
+        &self,
+        path: &PagePath,
+        frontmatter: &Frontmatter,
+        blocks: &[Block],
+        base_rev: Option<PageRevision>,
+    ) -> Result<Page, ClientError> {
+        let url = self.path_endpoint(&["v1", "pages"], path.as_str(), None)?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .json(&UpdateBlocksBody {
+                frontmatter,
+                blocks,
+                base_rev,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `PUT /v1/pages/{*path}` with raw Markdown.
+    pub async fn update_page_markdown(
+        &self,
+        path: &PagePath,
+        markdown: &str,
+        base_rev: Option<PageRevision>,
+    ) -> Result<Page, ClientError> {
+        let url = self.path_endpoint(&["v1", "pages"], path.as_str(), None)?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .json(&UpdateMarkdownBody { markdown, base_rev })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/pages/{*path}/append` with structured blocks.
+    pub async fn append_blocks(
+        &self,
+        path: &PagePath,
+        blocks: &[Block],
+        base_rev: Option<PageRevision>,
+    ) -> Result<Page, ClientError> {
+        let url = self.path_endpoint(&["v1", "pages"], path.as_str(), Some("append"))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&AppendBlocksBody { blocks, base_rev })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/pages/{*path}/append` with Markdown text.
+    pub async fn append_markdown(
+        &self,
+        path: &PagePath,
+        markdown: &str,
+        base_rev: Option<PageRevision>,
+    ) -> Result<Page, ClientError> {
+        let url = self.path_endpoint(&["v1", "pages"], path.as_str(), Some("append"))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&AppendMarkdownBody { markdown, base_rev })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/pages/{*path}/rename`
+    pub async fn rename_page(
+        &self,
+        from: &PagePath,
+        to: &PagePath,
+        update_links: bool,
+        base_rev: Option<PageRevision>,
+    ) -> Result<Page, ClientError> {
+        let url = self.path_endpoint(&["v1", "pages"], from.as_str(), Some("rename"))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&RenamePageBody {
+                to,
+                update_links,
+                base_rev,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `DELETE /v1/pages/{*path}`
+    pub async fn delete_page(&self, path: &PagePath, permanent: bool) -> Result<(), ClientError> {
+        let mut url = self.path_endpoint(&["v1", "pages"], path.as_str(), None)?;
+        if permanent {
+            url.query_pairs_mut().append_pair("permanent", "true");
+        }
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(decode_error(status, resp).await)
+        }
+    }
+
+    /// `GET /v1/todos`
+    pub async fn list_todos(
+        &self,
+        filter: TodoFilter,
+        page: Option<&PagePath>,
+    ) -> Result<Vec<TodoItem>, ClientError> {
+        let mut url = self.endpoint(&["v1", "todos"])?;
+        let filter_str = match filter {
+            TodoFilter::Open => "open",
+            TodoFilter::Done => "done",
+            TodoFilter::All => "all",
+        };
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("filter", filter_str);
+            if let Some(p) = page {
+                q.append_pair("page", p.as_str());
+            }
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: TodoListEnvelope = decode_response(resp).await?;
+        Ok(env.todos)
+    }
+
+    /// `POST /v1/todos`
+    pub async fn add_todo(
+        &self,
+        text: &str,
+        page: Option<&PagePath>,
+    ) -> Result<AddTodoResult, ClientError> {
+        let url = self.endpoint(&["v1", "todos"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&AddTodoBody { text, page })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/todos/toggle`
+    pub async fn toggle_todo(
+        &self,
+        page: &PagePath,
+        block_index: usize,
+        checked: Option<bool>,
+        base_rev: Option<PageRevision>,
+    ) -> Result<Page, ClientError> {
+        let url = self.endpoint(&["v1", "todos", "toggle"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&ToggleTodoBody {
+                page,
+                block_index,
+                checked,
+                base_rev,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/search`
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, ClientError> {
+        let mut url = self.endpoint(&["v1", "search"])?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("q", query);
+            q.append_pair("limit", &limit.to_string());
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: SearchEnvelope = decode_response(resp).await?;
+        Ok(env.hits)
+    }
+
+    /// `GET /v1/backlinks/{*path}`
+    pub async fn backlinks(&self, target: &str) -> Result<BacklinksBundle, ClientError> {
+        let url = self.path_endpoint(&["v1", "backlinks"], target, None)?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/pair/start`
+    pub async fn pair_start(&self, host: Option<&str>) -> Result<PairStartInfo, ClientError> {
+        let url = self.endpoint(&["v1", "pair", "start"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&PairStartBody { host })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/devices`
+    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>, ClientError> {
+        let url = self.endpoint(&["v1", "devices"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: DeviceListEnvelope = decode_response(resp).await?;
+        Ok(env.devices)
+    }
+
+    /// `DELETE /v1/devices/{id}`
+    pub async fn revoke_device(&self, id: &str) -> Result<(), ClientError> {
+        let url = self.endpoint(&["v1", "devices", id])?;
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(decode_error(status, resp).await)
+        }
+    }
+
+    /// Sends a raw JSON-RPC 2.0 request to `POST /mcp` and returns the JSON response.
+    pub async fn mcp_call(&self, request: &Value) -> Result<Option<Value>, ClientError> {
+        let url = self.endpoint(&["mcp"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(request)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::ACCEPTED {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(decode_error(status, resp).await);
+        }
+        let val: Value = resp.json().await?;
+        Ok(Some(val))
+    }
+
+    /// Opens an auto-reconnecting WebSocket subscription to `/v1/events`.
+    pub fn subscribe_events(&self) -> Result<EventSubscription, ClientError> {
+        EventSubscription::spawn(&self.base_url, &self.token)
+    }
+
+    fn endpoint(&self, segments: &[&str]) -> Result<Url, ClientError> {
+        let mut url =
+            Url::parse(&self.base_url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| ClientError::InvalidUrl("base URL cannot be a base".to_owned()))?;
+            segs.pop_if_empty();
+            for s in segments {
+                segs.push(s);
+            }
+        }
+        Ok(url)
+    }
+
+    fn path_endpoint(
+        &self,
+        prefix: &[&str],
+        rel_path: &str,
+        suffix: Option<&str>,
+    ) -> Result<Url, ClientError> {
+        let mut url =
+            Url::parse(&self.base_url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| ClientError::InvalidUrl("base URL cannot be a base".to_owned()))?;
+            segs.pop_if_empty();
+            for s in prefix {
+                segs.push(s);
+            }
+            for s in rel_path.trim_matches('/').split('/') {
+                if !s.is_empty() {
+                    segs.push(s);
+                }
+            }
+            if let Some(suf) = suffix {
+                segs.push(suf);
+            }
+        }
+        Ok(url)
+    }
+}
+
+async fn decode_response<T: DeserializeOwned>(resp: Response) -> Result<T, ClientError> {
+    let status = resp.status();
+    if status.is_success() {
+        let body = resp.json::<T>().await?;
+        Ok(body)
+    } else {
+        Err(decode_error(status, resp).await)
+    }
+}
+
+async fn decode_error(status: StatusCode, resp: Response) -> ClientError {
+    let text = resp.text().await.unwrap_or_default();
+    if status == StatusCode::CONFLICT
+        && let Ok(conflict) = serde_json::from_str::<ConflictEnvelope>(&text)
+    {
+        return ClientError::Conflict {
+            current_rev: conflict.current_rev,
+            current_page: Box::new(conflict.current_page),
+        };
+    }
+
+    let message = serde_json::from_str::<ErrorEnvelope>(&text)
+        .map(|e| e.error)
+        .unwrap_or(text);
+
+    match status {
+        StatusCode::UNAUTHORIZED => ClientError::Unauthorized(message),
+        StatusCode::TOO_MANY_REQUESTS => ClientError::RateLimited(message),
+        StatusCode::NOT_FOUND => ClientError::NotFound(message),
+        StatusCode::BAD_REQUEST => ClientError::BadRequest(message),
+        other => ClientError::Server {
+            status: other.as_u16(),
+            message,
+        },
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "rain-tear"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util.workspace = true
+rain-client.workspace = true
+rain-core.workspace = true
+rain-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tear-host.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tear-run.workspace = true

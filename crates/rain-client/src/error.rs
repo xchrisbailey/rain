@@ -1,0 +1,52 @@
+//! Errors returned by [`crate::RainClient`].
+
+use rain_core::{Page, PageRevision};
+use thiserror::Error;
+
+/// Client-side error covering network, auth, conflict, and protocol failures.
+#[derive(Debug, Error)]
+pub enum ClientError {
+    /// HTTP transport error.
+    #[error("http error: {0}")]
+    Http(#[from] reqwest::Error),
+    /// WebSocket error.
+    #[error("websocket error: {0}")]
+    WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
+    /// JSON serialization or deserialization error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Server rejected authentication (`401 Unauthorized`).
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    /// Rate limited (`429 Too Many Requests`).
+    #[error("rate limited: {0}")]
+    RateLimited(String),
+    /// Requested resource does not exist (`404 Not Found`).
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// Optimistic concurrency mismatch (`409 Conflict`).
+    #[error("revision conflict: current revision is {current_rev}")]
+    Conflict {
+        /// Latest revision persisted on the server.
+        current_rev: PageRevision,
+        /// Latest page payload returned by the server.
+        current_page: Box<Page>,
+    },
+    /// Invalid request (`400 Bad Request`).
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    /// Unexpected HTTP error status.
+    #[error("server error ({status}): {message}")]
+    Server {
+        /// HTTP status code.
+        status: u16,
+        /// Error message from response body.
+        message: String,
+    },
+    /// Invalid `rain://pair?...` URI.
+    #[error("invalid pairing URI: {0}")]
+    InvalidPairingUri(String),
+    /// URL construction error.
+    #[error("invalid URL: {0}")]
+    InvalidUrl(String),
+}
