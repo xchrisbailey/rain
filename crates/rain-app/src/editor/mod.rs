@@ -1,0 +1,5 @@
+//! Per-block rich Markdown editor model, inline mark codec, and pure editing operations.
+
+pub mod inline;
+pub mod model;
+pub mod ops;

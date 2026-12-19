@@ -5,6 +5,7 @@ members = [
     "crates/rain-server",
     "crates/rain-client",
     "crates/rain-cli",
+    "crates/rain-app",
     "crates/rain-tear",
 ]
 

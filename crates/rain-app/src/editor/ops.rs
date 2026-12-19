@@ -1,0 +1,485 @@
+//! Pure, unit-tested block editing operations on [`EditorDoc`].
+
+use rune::{Mark, TextEdit};
+
+use crate::editor::inline::{WIKILINK_PILL_PREFIX, markdown_to_text_edit, text_edit_to_markdown};
+use crate::editor::model::{
+    EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, SlashMenuState, WikilinkMenuState,
+};
+
+/// Checks if a `Paragraph` block begins with a live Markdown prefix trigger
+/// (`# `, `## `, `### `, `- [ ] `, `[] `, `[x] `, `- `, `1. `, `> `, ```` ``` ````, `---`)
+/// and converts the block in place.
+pub fn check_live_prefix(doc: &mut EditorDoc, idx: usize) -> bool {
+    let Some(block) = doc.blocks.get(idx) else {
+        return false;
+    };
+    if !matches!(block.kind, EditorBlockKind::Paragraph) {
+        return false;
+    }
+
+    let text = block.edit.text.clone();
+    let conversion: Option<(EditorBlockKind, usize)> = if let Some(rest) = text.strip_prefix("### ")
+    {
+        Some((
+            EditorBlockKind::Heading { level: 3 },
+            text.len() - rest.len(),
+        ))
+    } else if let Some(rest) = text.strip_prefix("## ") {
+        Some((
+            EditorBlockKind::Heading { level: 2 },
+            text.len() - rest.len(),
+        ))
+    } else if let Some(rest) = text.strip_prefix("# ") {
+        Some((
+            EditorBlockKind::Heading { level: 1 },
+            text.len() - rest.len(),
+        ))
+    } else if let Some(rest) = text.strip_prefix("- [ ] ") {
+        Some((
+            EditorBlockKind::Todo { checked: false },
+            text.len() - rest.len(),
+        ))
+    } else if let Some(rest) = text
+        .strip_prefix("- [x] ")
+        .or_else(|| text.strip_prefix("- [X] "))
+    {
+        Some((
+            EditorBlockKind::Todo { checked: true },
+            text.len() - rest.len(),
+        ))
+    } else if let Some(rest) = text.strip_prefix("[] ") {
+        Some((
+            EditorBlockKind::Todo { checked: false },
+            text.len() - rest.len(),
+        ))
+    } else if let Some(rest) = text
+        .strip_prefix("[x] ")
+        .or_else(|| text.strip_prefix("[X] "))
+    {
+        Some((
+            EditorBlockKind::Todo { checked: true },
+            text.len() - rest.len(),
+        ))
+    } else if let Some(rest) = text.strip_prefix("- ") {
+        Some((EditorBlockKind::Bullet, text.len() - rest.len()))
+    } else if let Some(rest) = text.strip_prefix("1. ") {
+        Some((EditorBlockKind::Numbered, text.len() - rest.len()))
+    } else if let Some(rest) = text.strip_prefix("> ") {
+        Some((EditorBlockKind::Quote, text.len() - rest.len()))
+    } else if text == "---" {
+        Some((EditorBlockKind::Divider, text.len()))
+    } else if let Some(lang) = text.strip_prefix("```") {
+        let trimmed = lang.trim();
+        let language = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        Some((EditorBlockKind::Code { language }, text.len()))
+    } else {
+        None
+    };
+
+    let Some((new_kind, strip_len)) = conversion else {
+        return false;
+    };
+
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+
+    let block = &mut doc.blocks[idx];
+    let remainder = if strip_len <= block.edit.text.len() {
+        block.edit.text[strip_len..].to_owned()
+    } else {
+        String::new()
+    };
+    block.kind = new_kind;
+    if matches!(block.kind, EditorBlockKind::Divider) {
+        block.edit = TextEdit::new("");
+        // Ensure user can keep typing right after a newly created divider.
+        let new_id = doc.fresh_block_id();
+        doc.blocks.insert(
+            idx + 1,
+            EditorBlock {
+                id: new_id,
+                indent: 0,
+                kind: EditorBlockKind::Paragraph,
+                edit: TextEdit::new("").rich(),
+            },
+        );
+        doc.focused_block = idx + 1;
+    } else if matches!(block.kind, EditorBlockKind::Code { .. }) {
+        block.edit = TextEdit::new("");
+    } else {
+        block.edit = markdown_to_text_edit(&remainder);
+        block.edit.anchor = 0;
+        block.edit.focus = 0;
+    }
+    doc.slash_menu = None;
+    doc.mark_dirty();
+    true
+}
+
+/// Handles `Enter` inside a block: splits at caret, continues lists, or downgrades empty list items.
+///
+/// Returns the block index that should receive focus next.
+pub fn split_block_on_enter(doc: &mut EditorDoc, idx: usize) -> usize {
+    if idx >= doc.blocks.len() {
+        return 0;
+    }
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+
+    let is_empty_list = doc.blocks[idx].is_list_item() && doc.blocks[idx].edit.text.is_empty();
+    if is_empty_list {
+        if doc.blocks[idx].indent > 0 {
+            doc.blocks[idx].indent -= 1;
+        } else {
+            doc.blocks[idx].kind = EditorBlockKind::Paragraph;
+        }
+        doc.mark_dirty();
+        return idx;
+    }
+
+    let (before, after, had_marks, next_kind, next_indent) = {
+        let b = &doc.blocks[idx];
+        let caret = b.edit.focus.min(b.edit.text.len());
+        let caret = clamp_boundary(&b.edit.text, caret);
+        let full = text_edit_to_markdown(&b.edit);
+        let had_marks = !b.edit.marks().is_empty();
+        let (left_str, right_str) = if !had_marks {
+            (
+                b.edit.text[..caret].to_owned(),
+                b.edit.text[caret..].to_owned(),
+            )
+        } else if caret == b.edit.text.len() {
+            (full, String::new())
+        } else if caret == 0 {
+            (String::new(), full)
+        } else {
+            (
+                b.edit.text[..caret].to_owned(),
+                b.edit.text[caret..].to_owned(),
+            )
+        };
+        let next_kind = match &b.kind {
+            EditorBlockKind::Todo { .. } => EditorBlockKind::Todo { checked: false },
+            EditorBlockKind::Bullet => EditorBlockKind::Bullet,
+            EditorBlockKind::Numbered => EditorBlockKind::Numbered,
+            _ => EditorBlockKind::Paragraph,
+        };
+        let next_indent = if b.is_list_item() { b.indent } else { 0 };
+        (left_str, right_str, had_marks, next_kind, next_indent)
+    };
+
+    doc.blocks[idx].edit = if had_marks {
+        markdown_to_text_edit(&before)
+    } else {
+        TextEdit::new(before).rich()
+    };
+    let end_len = doc.blocks[idx].edit.text.len();
+    doc.blocks[idx].edit.anchor = end_len;
+    doc.blocks[idx].edit.focus = end_len;
+
+    let new_id = doc.fresh_block_id();
+    doc.blocks.insert(
+        idx + 1,
+        EditorBlock {
+            id: new_id,
+            indent: next_indent,
+            kind: next_kind,
+            edit: if had_marks {
+                markdown_to_text_edit(&after)
+            } else {
+                TextEdit::new(after).rich()
+            },
+        },
+    );
+    doc.blocks[idx + 1].edit.anchor = 0;
+    doc.blocks[idx + 1].edit.focus = 0;
+    doc.focused_block = idx + 1;
+    doc.slash_menu = None;
+    doc.wikilink_menu = None;
+    doc.mark_dirty();
+    idx + 1
+}
+
+/// Handles `Backspace` at caret offset 0 with an empty selection.
+///
+/// Outdents -> downgrades non-paragraph to paragraph -> merges into previous block (or deletes divider).
+/// Returns the block index to focus if the active block changed.
+pub fn backspace_at_start(doc: &mut EditorDoc, idx: usize) -> Option<usize> {
+    let block = doc.blocks.get(idx)?;
+    if block.edit.anchor != 0 || block.edit.focus != 0 {
+        return None;
+    }
+
+    let snap = doc.snapshot();
+    if block.indent > 0 {
+        doc.undo.push_before_edit(snap);
+        doc.blocks[idx].indent -= 1;
+        doc.mark_dirty();
+        return Some(idx);
+    }
+
+    if !matches!(block.kind, EditorBlockKind::Paragraph) {
+        doc.undo.push_before_edit(snap);
+        doc.blocks[idx].kind = EditorBlockKind::Paragraph;
+        doc.mark_dirty();
+        return Some(idx);
+    }
+
+    if idx == 0 {
+        return None;
+    }
+
+    doc.undo.push_before_edit(snap);
+    if matches!(doc.blocks[idx - 1].kind, EditorBlockKind::Divider) {
+        doc.blocks.remove(idx - 1);
+        doc.focused_block = idx - 1;
+        doc.mark_dirty();
+        return Some(idx - 1);
+    }
+
+    if !doc.blocks[idx - 1].is_text_editable() {
+        return None;
+    }
+
+    let removed = doc.blocks.remove(idx);
+    let prev = &mut doc.blocks[idx - 1];
+    let join_pos = prev.edit.text.len();
+    let had_marks = !prev.edit.marks().is_empty() || !removed.edit.marks().is_empty();
+    let prev_md = text_edit_to_markdown(&prev.edit);
+    let cur_md = text_edit_to_markdown(&removed.edit);
+    let merged_md = format!("{prev_md}{cur_md}");
+    prev.edit = if had_marks {
+        markdown_to_text_edit(&merged_md)
+    } else {
+        TextEdit::new(merged_md).rich()
+    };
+    let clamped = clamp_boundary(&prev.edit.text, join_pos);
+    prev.edit.anchor = clamped;
+    prev.edit.focus = clamped;
+    doc.focused_block = idx - 1;
+    doc.mark_dirty();
+    Some(idx - 1)
+}
+
+/// Adjusts indentation depth of block `idx` within `0..=6`.
+pub fn indent_block(doc: &mut EditorDoc, idx: usize, delta: i8) -> bool {
+    let Some(block) = doc.blocks.get(idx) else {
+        return false;
+    };
+    let next = (i16::from(block.indent) + i16::from(delta)).clamp(0, 6) as u8;
+    if next == block.indent {
+        return false;
+    }
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+    doc.blocks[idx].indent = next;
+    doc.mark_dirty();
+    true
+}
+
+/// Moves block `idx` up (`delta < 0`) or down (`delta > 0`).
+pub fn reorder_block(doc: &mut EditorDoc, idx: usize, delta: i8) -> Option<usize> {
+    let target = if delta < 0 {
+        idx.checked_sub(1)?
+    } else {
+        let t = idx + 1;
+        if t >= doc.blocks.len() {
+            return None;
+        }
+        t
+    };
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+    doc.blocks.swap(idx, target);
+    doc.focused_block = target;
+    doc.mark_dirty();
+    Some(target)
+}
+
+/// Toggles a `Todo` block's checkbox.
+pub fn toggle_todo_block(doc: &mut EditorDoc, idx: usize) -> bool {
+    let Some(block) = doc.blocks.get_mut(idx) else {
+        return false;
+    };
+    if let EditorBlockKind::Todo { checked: _ } = &mut block.kind {
+        let snap = doc.snapshot();
+        doc.undo.push_before_edit(snap);
+        if let EditorBlockKind::Todo { checked } = &mut doc.blocks[idx].kind {
+            *checked = !*checked;
+        }
+        doc.mark_dirty();
+        true
+    } else {
+        false
+    }
+}
+
+/// Updates the active `/` slash menu based on block `idx`'s current text.
+pub fn sync_slash_menu(doc: &mut EditorDoc, idx: usize) {
+    let Some(block) = doc.blocks.get(idx) else {
+        doc.slash_menu = None;
+        return;
+    };
+    if !matches!(block.kind, EditorBlockKind::Paragraph) {
+        doc.slash_menu = None;
+        return;
+    }
+    if let Some(query) = block.edit.text.strip_prefix('/')
+        && !query.contains(' ')
+    {
+        let selected = doc
+            .slash_menu
+            .as_ref()
+            .filter(|m| m.block_idx == idx)
+            .map_or(0, |m| m.selected);
+        let count = SlashCommand::filter(query).len();
+        doc.slash_menu = Some(SlashMenuState {
+            block_idx: idx,
+            query: query.to_owned(),
+            selected: if count == 0 {
+                0
+            } else {
+                selected.min(count - 1)
+            },
+        });
+    } else if doc.slash_menu.as_ref().is_some_and(|m| m.block_idx == idx) {
+        doc.slash_menu = None;
+    }
+}
+
+/// Applies the selected [`SlashCommand`] to the active slash-menu block.
+pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
+    let Some(menu) = doc.slash_menu.take() else {
+        return false;
+    };
+    let idx = menu.block_idx;
+    if idx >= doc.blocks.len() {
+        return false;
+    }
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+
+    let kind = match cmd {
+        SlashCommand::Paragraph => EditorBlockKind::Paragraph,
+        SlashCommand::Heading1 => EditorBlockKind::Heading { level: 1 },
+        SlashCommand::Heading2 => EditorBlockKind::Heading { level: 2 },
+        SlashCommand::Heading3 => EditorBlockKind::Heading { level: 3 },
+        SlashCommand::Todo => EditorBlockKind::Todo { checked: false },
+        SlashCommand::Bullet => EditorBlockKind::Bullet,
+        SlashCommand::Numbered => EditorBlockKind::Numbered,
+        SlashCommand::Quote => EditorBlockKind::Quote,
+        SlashCommand::Code => EditorBlockKind::Code { language: None },
+        SlashCommand::Divider => EditorBlockKind::Divider,
+    };
+
+    doc.blocks[idx].kind = kind;
+    doc.blocks[idx].edit = TextEdit::new("").rich();
+    if matches!(cmd, SlashCommand::Divider) {
+        let new_id = doc.fresh_block_id();
+        doc.blocks.insert(
+            idx + 1,
+            EditorBlock {
+                id: new_id,
+                indent: 0,
+                kind: EditorBlockKind::Paragraph,
+                edit: TextEdit::new("").rich(),
+            },
+        );
+        doc.focused_block = idx + 1;
+    } else {
+        doc.focused_block = idx;
+    }
+    doc.mark_dirty();
+    true
+}
+
+/// Updates the active `[[` wikilink autocomplete menu based on the caret position.
+pub fn sync_wikilink_menu(doc: &mut EditorDoc, idx: usize) {
+    let Some(block) = doc.blocks.get(idx) else {
+        doc.wikilink_menu = None;
+        return;
+    };
+    if !block.is_text_editable() || matches!(block.kind, EditorBlockKind::Code { .. }) {
+        doc.wikilink_menu = None;
+        return;
+    }
+    let text = &block.edit.text;
+    let caret = clamp_boundary(text, block.edit.focus.min(text.len()));
+    let before = &text[..caret];
+    if let Some(open_pos) = before.rfind("[[") {
+        let query = &before[open_pos + 2..];
+        if !query.contains(']') && !query.contains('\n') {
+            let selected = doc
+                .wikilink_menu
+                .as_ref()
+                .filter(|m| m.block_idx == idx)
+                .map_or(0, |m| m.selected);
+            doc.wikilink_menu = Some(WikilinkMenuState {
+                block_idx: idx,
+                trigger_byte: open_pos,
+                query: query.to_owned(),
+                selected,
+            });
+            return;
+        }
+    }
+    if doc
+        .wikilink_menu
+        .as_ref()
+        .is_some_and(|m| m.block_idx == idx)
+    {
+        doc.wikilink_menu = None;
+    }
+}
+
+/// Replaces the active `[[query` trigger with an atomic `wikilink:<target>` pill.
+pub fn apply_wikilink_selection(doc: &mut EditorDoc, target: &str) -> bool {
+    let Some(menu) = doc.wikilink_menu.take() else {
+        return false;
+    };
+    let idx = menu.block_idx;
+    if idx >= doc.blocks.len() {
+        return false;
+    }
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+
+    let edit = &mut doc.blocks[idx].edit;
+    let caret = clamp_boundary(&edit.text, edit.focus.min(edit.text.len()));
+    let start = clamp_boundary(&edit.text, menu.trigger_byte.min(caret));
+    edit.anchor = start;
+    edit.focus = caret;
+    edit.insert_pill(format!("{WIKILINK_PILL_PREFIX}{target}"), target);
+    let _ = Mark::Bold; // keeps inline module aligned with rune::Mark
+    doc.mark_dirty();
+    true
+}
+
+/// Undoes the last page-level edit.
+pub fn undo_doc(doc: &mut EditorDoc) -> bool {
+    let cur = doc.snapshot();
+    let Some(prev) = doc.undo.undo(cur) else {
+        return false;
+    };
+    doc.restore_snapshot(prev);
+    true
+}
+
+/// Redoes the last undone page-level edit.
+pub fn redo_doc(doc: &mut EditorDoc) -> bool {
+    let cur = doc.snapshot();
+    let Some(next) = doc.undo.redo(cur) else {
+        return false;
+    };
+    doc.restore_snapshot(next);
+    true
+}
+
+fn clamp_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}

@@ -1,0 +1,5 @@
+//! Native macOS Rune thin client for Rain.
+
+pub mod app;
+pub mod editor;
+pub mod ui;

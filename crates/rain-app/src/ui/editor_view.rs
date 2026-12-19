@@ -1,0 +1,835 @@
+//! Centered per-block Notion-style Markdown editor view with live triggers,
+//! slash command menu, wikilink autocomplete, and non-destructive conflict banner.
+
+use rune::{
+    Color, El, Family, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, edit_access_opt, el, row,
+    text, text_input,
+};
+
+use crate::app::RainApp;
+use crate::editor::inline::apply_inline_shortcut;
+use crate::editor::model::{
+    EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, compute_numbered_ordinals,
+};
+use crate::editor::ops::{
+    apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
+    indent_block, reorder_block, split_block_on_enter, sync_slash_menu, sync_wikilink_menu,
+    toggle_todo_block,
+};
+use crate::ui::theme::ThemePalette;
+
+/// Renders the main scrollable block editor column.
+pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
+    let Some(doc) = state.doc.as_ref() else {
+        return el()
+            .key("editor-empty")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .center()
+            .child(
+                col()
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        text("Select or create a page")
+                            .font(TextStyle::new(16.0, 500.0).family(Family::Sans))
+                            .color(palette.fg_muted),
+                    )
+                    .child(
+                        el().key("empty-new-page-btn")
+                            .role("button")
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .fill(palette.surface)
+                            .border(1.0, palette.border)
+                            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                                app.create_untitled_page();
+                            })
+                            .child(
+                                text("+ New Page")
+                                    .font(TextStyle::new(13.0, 500.0).family(Family::Sans))
+                                    .color(palette.fg),
+                            ),
+                    ),
+            );
+    };
+
+    let small_style = TextStyle::new(12.0, 450.0).family(Family::Sans);
+    let mono_small = TextStyle::new(12.0, 450.0).family(Family::Mono);
+    let title_style = TextStyle::new(28.0, 700.0).family(Family::Sans);
+
+    // Top breadcrumb + save status + backlinks toggle
+    let status_label = if doc.save_in_flight {
+        "Saving..."
+    } else if doc.dirty {
+        "Unsaved"
+    } else {
+        "Saved"
+    };
+    let breadcrumb = row()
+        .key("editor-breadcrumb")
+        .w_full()
+        .min_w(0.0)
+        .justify_between()
+        .center_y()
+        .child(
+            text(doc.path.as_str())
+                .font(mono_small)
+                .color(palette.fg_subtle),
+        )
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(format!("r{} · {status_label}", doc.rev.value()))
+                        .font(small_style)
+                        .color(palette.fg_subtle),
+                )
+                .child(
+                    el().key("editor-backlinks-btn")
+                        .role("button")
+                        .label("Toggle Backlinks")
+                        .px(8.0)
+                        .py(3.0)
+                        .radius(5.0)
+                        .fill(if state.backlinks_open {
+                            palette.accent_soft
+                        } else {
+                            palette.surface
+                        })
+                        .border(1.0, palette.border)
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.backlinks_open = !app.backlinks_open;
+                            app.settings.backlinks_open = app.backlinks_open;
+                        })
+                        .child(text("Links").font(small_style).color(palette.fg_muted)),
+                ),
+        );
+
+    let mut column = col()
+        .key("editor-column")
+        .w_full()
+        .max_w(740.0)
+        .gap(6.0)
+        .child(breadcrumb);
+
+    // Non-destructive 409 Conflict banner
+    if let Some(ref banner) = doc.conflict {
+        column = column.child(conflict_banner(banner.current_rev.value(), palette));
+    }
+
+    // Editable page title
+    column = column.child(
+        text_input(&doc.title_edit, title_style)
+            .key("editor-title")
+            .label("Page title")
+            .w_full()
+            .pt(12.0)
+            .pb(6.0)
+            .color(palette.fg)
+            .placeholder("Untitled", palette.fg_subtle)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
+                app.doc.as_mut().map(|d| &mut d.title_edit)
+            }))
+            .on_input_change(|app: &mut RainApp, _tx| {
+                if let Some(doc) = app.doc.as_mut() {
+                    doc.mark_dirty();
+                }
+            })
+            .on_submit(|app: &mut RainApp, tx: &mut Tx| {
+                if let Some(first_id) = app
+                    .doc
+                    .as_ref()
+                    .and_then(|d| d.blocks.first().map(|b| b.id.clone()))
+                {
+                    tx.focus(EditorDoc::block_key(&first_id), false);
+                }
+            }),
+    );
+
+    // Block rows
+    let ordinals = compute_numbered_ordinals(&doc.blocks);
+    for (idx, block) in doc.blocks.iter().enumerate() {
+        let ordinal = ordinals.get(idx).copied().unwrap_or(1);
+        column = column.child(render_block_row(block, idx, ordinal, palette));
+
+        // Floating Slash Command Menu directly under its trigger block.
+        if let Some(ref menu) = doc.slash_menu
+            && menu.block_idx == idx
+        {
+            column = column.child(render_slash_menu(&menu.query, menu.selected, palette));
+        }
+
+        // Floating Wikilink Autocomplete Popover directly under its trigger block.
+        if let Some(ref menu) = doc.wikilink_menu
+            && menu.block_idx == idx
+        {
+            let candidates = wikilink_candidates(state, &menu.query);
+            column = column.child(render_wikilink_menu(&candidates, menu.selected, palette));
+        }
+    }
+
+    // Bottom breathing room for comfortable scrolling.
+    column = column.child(el().w_full().h(120.0));
+
+    el().key("editor-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .scroll(ScrollSpec::default())
+        .px(32.0)
+        .py(20.0)
+        .items_center()
+        .child(column)
+}
+
+fn conflict_banner(server_rev: u64, palette: &ThemePalette) -> El {
+    let label_style = TextStyle::new(12.5, 550.0).family(Family::Sans);
+    let btn_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
+
+    row()
+        .key("conflict-banner")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(palette.warning_soft)
+        .border(1.0, palette.warning)
+        .justify_between()
+        .center_y()
+        .child(
+            text(format!(
+                "Conflict: server has newer revision r{server_rev}."
+            ))
+            .font(label_style)
+            .color(palette.fg),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(
+                    el().key("conflict-reload-btn")
+                        .role("button")
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.resolve_conflict_reload();
+                        })
+                        .child(text("Reload Latest").font(btn_style).color(palette.fg)),
+                )
+                .child(
+                    el().key("conflict-overwrite-btn")
+                        .role("button")
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.danger)
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.resolve_conflict_overwrite();
+                        })
+                        .child(text("Overwrite").font(btn_style).color(palette.danger)),
+                )
+                .child(
+                    el().key("conflict-save-copy-btn")
+                        .role("button")
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.resolve_conflict_save_copy();
+                        })
+                        .child(text("Save Copy").font(btn_style).color(palette.fg)),
+                ),
+        )
+}
+
+fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &ThemePalette) -> El {
+    let indent_px = f32::from(block.indent) * 24.0;
+    let id = block.id.clone();
+
+    match &block.kind {
+        EditorBlockKind::Divider => el()
+            .key(format!("editor-row-{id}"))
+            .w_full()
+            .pl(indent_px)
+            .py(10.0)
+            .child(el().w_full().h(1.0).fill(palette.border_strong)),
+        EditorBlockKind::RawExtension { kind, body } => col()
+            .key(format!("editor-row-{id}"))
+            .w_full()
+            .pl(indent_px)
+            .px(12.0)
+            .py(8.0)
+            .gap(4.0)
+            .radius(8.0)
+            .fill(palette.well)
+            .border(1.0, palette.border)
+            .child(
+                text(kind)
+                    .font(TextStyle::new(11.0, 600.0).family(Family::Mono))
+                    .color(palette.accent),
+            )
+            .child(
+                text(body)
+                    .font(TextStyle::new(12.0, 400.0).family(Family::Mono))
+                    .color(palette.fg_muted),
+            ),
+        EditorBlockKind::Code { language } => {
+            let lang_label = language.as_deref().unwrap_or("plain");
+            let id_edit = id.clone();
+            let id_key = id.clone();
+            let id_chg = id.clone();
+            col()
+                .key(format!("editor-row-{id}"))
+                .w_full()
+                .pl(indent_px)
+                .px(12.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(palette.rich_style.code_block_bg)
+                .border(1.0, palette.border)
+                .child(
+                    text(lang_label)
+                        .font(TextStyle::new(10.5, 600.0).family(Family::Mono))
+                        .color(palette.fg_subtle),
+                )
+                .child(
+                    text_input(
+                        &block.edit,
+                        TextStyle::new(13.0, 400.0).family(Family::Mono),
+                    )
+                    .key(EditorDoc::block_key(&id))
+                    .w_full()
+                    .color(palette.fg)
+                    .caret(palette.accent, palette.sel)
+                    .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                        app.doc.as_mut().and_then(|d| {
+                            d.blocks
+                                .iter_mut()
+                                .find(|b| b.id == id_edit)
+                                .map(|b| &mut b.edit)
+                        })
+                    }))
+                    .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                        handle_block_key(app, &id_key, ev, tx)
+                    })
+                    .on_input_change(move |app: &mut RainApp, _tx| {
+                        if let Some(doc) = app.doc.as_mut()
+                            && doc.blocks.iter().any(|b| b.id == id_chg)
+                        {
+                            doc.mark_dirty();
+                        }
+                    }),
+                )
+        }
+        _ => {
+            let (style, placeholder) = match &block.kind {
+                EditorBlockKind::Heading { level: 1 } => (
+                    TextStyle::new(22.0, 700.0).family(Family::Sans),
+                    "Heading 1",
+                ),
+                EditorBlockKind::Heading { level: 2 } => (
+                    TextStyle::new(18.0, 650.0).family(Family::Sans),
+                    "Heading 2",
+                ),
+                EditorBlockKind::Heading { .. } => (
+                    TextStyle::new(15.5, 650.0).family(Family::Sans),
+                    "Heading 3",
+                ),
+                _ => (
+                    TextStyle::new(14.5, 400.0).family(Family::Sans),
+                    if idx == 0 {
+                        "Type '/' for commands, '[[' to link..."
+                    } else {
+                        ""
+                    },
+                ),
+            };
+
+            let id_edit = id.clone();
+            let id_focus = id.clone();
+            let id_key = id.clone();
+            let id_chg = id.clone();
+            let id_toggle = id.clone();
+
+            let text_color = match &block.kind {
+                EditorBlockKind::Todo { checked: true } => palette.fg_subtle,
+                EditorBlockKind::Quote => palette.fg_muted,
+                _ => palette.fg,
+            };
+
+            let input = text_input(&block.edit, style)
+                .key(EditorDoc::block_key(&id))
+                .grow(1.0)
+                .min_w(0.0)
+                .py(2.0)
+                .color(text_color)
+                .placeholder(placeholder, palette.fg_subtle)
+                .caret(palette.accent, palette.sel)
+                .rich_style(palette.rich_style)
+                .pill_colors(palette.pill_bg, Some(palette.pill_fg))
+                .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                    app.doc.as_mut().and_then(|d| {
+                        d.blocks
+                            .iter_mut()
+                            .find(|b| b.id == id_edit)
+                            .map(|b| &mut b.edit)
+                    })
+                }))
+                .on_pill_press(|app: &mut RainApp, pill_id: &str, _press, _tx| {
+                    if let Some(target) = RainApp::wikilink_target_of_pill(pill_id) {
+                        let owned = target.to_owned();
+                        app.open_or_create_wikilink(&owned);
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+                    if focused
+                        && let Some(doc) = app.doc.as_mut()
+                        && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus)
+                    {
+                        doc.focused_block = pos;
+                    }
+                })
+                .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                    handle_block_key(app, &id_key, ev, tx)
+                })
+                .on_input_change(move |app: &mut RainApp, _tx| {
+                    if let Some(doc) = app.doc.as_mut()
+                        && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
+                    {
+                        check_live_prefix(doc, pos);
+                        sync_slash_menu(doc, pos);
+                        sync_wikilink_menu(doc, pos);
+                        doc.mark_dirty();
+                    }
+                });
+
+            let mut r = row()
+                .key(format!("editor-row-{id}"))
+                .w_full()
+                .min_w(0.0)
+                .pl(indent_px)
+                .gap(8.0)
+                .py(2.0);
+
+            match &block.kind {
+                EditorBlockKind::Todo { checked } => {
+                    let mark = if *checked { "✓" } else { "" };
+                    r = r.child(
+                        el().key(format!("todo-check-{id}"))
+                            .role("checkbox")
+                            .label("Toggle todo")
+                            .w(18.0)
+                            .h(18.0)
+                            .mt(2.0)
+                            .radius(4.0)
+                            .fill(if *checked {
+                                palette.accent
+                            } else {
+                                palette.surface
+                            })
+                            .border(
+                                1.0,
+                                if *checked {
+                                    palette.accent
+                                } else {
+                                    palette.border_strong
+                                },
+                            )
+                            .center()
+                            .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                                if let Some(doc) = app.doc.as_mut()
+                                    && let Some(pos) =
+                                        doc.blocks.iter().position(|b| b.id == id_toggle)
+                                    && toggle_todo_block(doc, pos)
+                                {
+                                    app.flush_save(false);
+                                }
+                            })
+                            .child(
+                                text(mark)
+                                    .font(TextStyle::new(11.0, 700.0).family(Family::Sans))
+                                    .color(Color::WHITE),
+                            ),
+                    );
+                }
+                EditorBlockKind::Bullet => {
+                    r = r.child(
+                        el().w(18.0).pt(2.0).center().child(
+                            text("•")
+                                .font(TextStyle::new(15.0, 700.0).family(Family::Sans))
+                                .color(palette.fg_muted),
+                        ),
+                    );
+                }
+                EditorBlockKind::Numbered => {
+                    r = r.child(
+                        el().min_w(20.0).pt(3.0).child(
+                            text(format!("{ordinal}."))
+                                .font(TextStyle::new(13.5, 500.0).family(Family::Sans))
+                                .color(palette.fg_muted),
+                        ),
+                    );
+                }
+                EditorBlockKind::Quote => {
+                    r = r
+                        .child(
+                            el().w(3.0)
+                                .min_h(20.0)
+                                .radius(2.0)
+                                .fill(palette.rich_style.quote_bar),
+                        )
+                        .pl(indent_px + 4.0);
+                }
+                _ => {}
+            }
+
+            r.child(input)
+        }
+    }
+}
+
+fn render_slash_menu(query: &str, selected: usize, palette: &ThemePalette) -> El {
+    let cmds = SlashCommand::filter(query);
+    let label_style = TextStyle::new(13.0, 500.0).family(Family::Sans);
+    let hint_style = TextStyle::new(11.5, 450.0).family(Family::Mono);
+
+    let mut menu = col()
+        .key("slash-menu")
+        .w(280.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border_strong);
+
+    if cmds.is_empty() {
+        menu = menu.child(
+            el().px(8.0).py(6.0).child(
+                text("No commands")
+                    .font(label_style)
+                    .color(palette.fg_subtle),
+            ),
+        );
+    } else {
+        for (i, cmd) in cmds.iter().enumerate() {
+            let is_sel = i == selected.min(cmds.len() - 1);
+            let chosen = *cmd;
+            menu = menu.child(
+                row()
+                    .key(format!("slash-item-{}", cmd.label()))
+                    .role("button")
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(if is_sel {
+                        palette.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .justify_between()
+                    .center_y()
+                    .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                        if let Some(doc) = app.doc.as_mut()
+                            && apply_slash_command(doc, chosen)
+                        {
+                            let focus_id = doc.blocks[doc.focused_block].id.clone();
+                            tx.focus(EditorDoc::block_key(&focus_id), false);
+                        }
+                    })
+                    .child(text(cmd.label()).font(label_style).color(palette.fg))
+                    .child(text(cmd.hint()).font(hint_style).color(palette.fg_subtle)),
+            );
+        }
+    }
+    menu
+}
+
+fn wikilink_candidates(state: &RainApp, query: &str) -> Vec<String> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out: Vec<String> = state
+        .pages
+        .iter()
+        .filter(|p| {
+            q.is_empty()
+                || p.title.to_ascii_lowercase().contains(&q)
+                || p.path.as_str().to_ascii_lowercase().contains(&q)
+        })
+        .take(8)
+        .map(|p| p.title.clone())
+        .collect();
+    if out.is_empty() && !query.trim().is_empty() {
+        out.push(query.trim().to_owned());
+    }
+    out
+}
+
+fn render_wikilink_menu(candidates: &[String], selected: usize, palette: &ThemePalette) -> El {
+    let label_style = TextStyle::new(13.0, 500.0).family(Family::Sans);
+    let mut menu = col()
+        .key("wikilink-menu")
+        .w(280.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border_strong);
+
+    if candidates.is_empty() {
+        menu = menu.child(
+            el().px(8.0)
+                .py(6.0)
+                .child(text("No pages").font(label_style).color(palette.fg_subtle)),
+        );
+    } else {
+        for (i, target) in candidates.iter().enumerate() {
+            let is_sel = i == selected.min(candidates.len() - 1);
+            let t = target.clone();
+            menu = menu.child(
+                row()
+                    .key(format!("wikilink-item-{i}"))
+                    .role("button")
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(if is_sel {
+                        palette.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                        if let Some(doc) = app.doc.as_mut()
+                            && apply_wikilink_selection(doc, &t)
+                        {
+                            let focus_id = doc.blocks[doc.focused_block].id.clone();
+                            tx.focus(EditorDoc::block_key(&focus_id), false);
+                        }
+                    })
+                    .child(text(target).font(label_style).color(palette.fg)),
+            );
+        }
+    }
+    menu
+}
+
+fn handle_block_key(app: &mut RainApp, block_id: &str, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(pos) = app
+        .doc
+        .as_ref()
+        .and_then(|d| d.blocks.iter().position(|b| b.id == block_id))
+    else {
+        return false;
+    };
+
+    // 1. Slash menu keyboard navigation
+    if let Some(menu) = app
+        .doc
+        .as_ref()
+        .and_then(|d| d.slash_menu.as_ref())
+        .filter(|m| m.block_idx == pos)
+        .cloned()
+    {
+        let cmds = SlashCommand::filter(&menu.query);
+        match ev.key {
+            Key::Escape => {
+                if let Some(doc) = app.doc.as_mut() {
+                    doc.slash_menu = None;
+                }
+                return true;
+            }
+            Key::Down if !cmds.is_empty() => {
+                if let Some(m) = app.doc.as_mut().and_then(|d| d.slash_menu.as_mut()) {
+                    m.selected = (m.selected + 1) % cmds.len();
+                }
+                return true;
+            }
+            Key::Up if !cmds.is_empty() => {
+                if let Some(m) = app.doc.as_mut().and_then(|d| d.slash_menu.as_mut()) {
+                    m.selected = if m.selected == 0 {
+                        cmds.len() - 1
+                    } else {
+                        m.selected - 1
+                    };
+                }
+                return true;
+            }
+            Key::Enter if !cmds.is_empty() => {
+                let chosen = cmds[menu.selected.min(cmds.len() - 1)];
+                if let Some(doc) = app.doc.as_mut()
+                    && apply_slash_command(doc, chosen)
+                {
+                    let focus_id = doc.blocks[doc.focused_block].id.clone();
+                    tx.focus(EditorDoc::block_key(&focus_id), false);
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Wikilink menu keyboard navigation
+    if let Some(menu) = app
+        .doc
+        .as_ref()
+        .and_then(|d| d.wikilink_menu.as_ref())
+        .filter(|m| m.block_idx == pos)
+        .cloned()
+    {
+        let cands = wikilink_candidates(app, &menu.query);
+        match ev.key {
+            Key::Escape => {
+                if let Some(doc) = app.doc.as_mut() {
+                    doc.wikilink_menu = None;
+                }
+                return true;
+            }
+            Key::Down if !cands.is_empty() => {
+                if let Some(m) = app.doc.as_mut().and_then(|d| d.wikilink_menu.as_mut()) {
+                    m.selected = (m.selected + 1) % cands.len();
+                }
+                return true;
+            }
+            Key::Up if !cands.is_empty() => {
+                if let Some(m) = app.doc.as_mut().and_then(|d| d.wikilink_menu.as_mut()) {
+                    m.selected = if m.selected == 0 {
+                        cands.len() - 1
+                    } else {
+                        m.selected - 1
+                    };
+                }
+                return true;
+            }
+            Key::Enter if !cands.is_empty() => {
+                let target = cands[menu.selected.min(cands.len() - 1)].clone();
+                if let Some(doc) = app.doc.as_mut()
+                    && apply_wikilink_selection(doc, &target)
+                {
+                    let focus_id = doc.blocks[doc.focused_block].id.clone();
+                    tx.focus(EditorDoc::block_key(&focus_id), false);
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Inline formatting shortcuts (Cmd+B/I/E/Shift+X)
+    if let Some(doc) = app.doc.as_mut()
+        && let Some(block) = doc.blocks.get_mut(pos)
+        && !matches!(block.kind, EditorBlockKind::Code { .. })
+        && apply_inline_shortcut(&mut block.edit, ev)
+    {
+        doc.mark_dirty();
+        return true;
+    }
+
+    // 4. Block-level keys
+    match ev.key {
+        Key::Enter if ev.mods.cmd => {
+            if let Some(doc) = app.doc.as_mut()
+                && toggle_todo_block(doc, pos)
+            {
+                app.flush_save(false);
+                return true;
+            }
+            false
+        }
+        Key::Enter if !ev.mods.shift => {
+            let is_code = app
+                .doc
+                .as_ref()
+                .and_then(|d| d.blocks.get(pos))
+                .is_some_and(|b| matches!(b.kind, EditorBlockKind::Code { .. }));
+            if is_code {
+                return false;
+            }
+            if let Some(doc) = app.doc.as_mut() {
+                let next_idx = split_block_on_enter(doc, pos);
+                let next_id = doc.blocks[next_idx].id.clone();
+                tx.focus(EditorDoc::block_key(&next_id), false);
+                return true;
+            }
+            false
+        }
+        Key::Tab => {
+            let delta = if ev.mods.shift { -1 } else { 1 };
+            if let Some(doc) = app.doc.as_mut() {
+                indent_block(doc, pos, delta);
+                return true;
+            }
+            false
+        }
+        Key::Backspace => {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(next_idx) = backspace_at_start(doc, pos)
+            {
+                let next_id = doc.blocks[next_idx].id.clone();
+                tx.focus(EditorDoc::block_key(&next_id), false);
+                return true;
+            }
+            false
+        }
+        Key::Up if ev.mods.cmd && ev.mods.alt => {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(next_idx) = reorder_block(doc, pos, -1)
+            {
+                let next_id = doc.blocks[next_idx].id.clone();
+                tx.focus(EditorDoc::block_key(&next_id), false);
+                return true;
+            }
+            false
+        }
+        Key::Down if ev.mods.cmd && ev.mods.alt => {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(next_idx) = reorder_block(doc, pos, 1)
+            {
+                let next_id = doc.blocks[next_idx].id.clone();
+                tx.focus(EditorDoc::block_key(&next_id), false);
+                return true;
+            }
+            false
+        }
+        Key::Up => {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(target_idx) = (0..pos).rev().find(|&i| doc.blocks[i].is_text_editable())
+            {
+                let target_id = doc.blocks[target_idx].id.clone();
+                doc.focused_block = target_idx;
+                tx.focus(EditorDoc::block_key(&target_id), false);
+                return true;
+            }
+            false
+        }
+        Key::Down => {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(target_idx) =
+                    (pos + 1..doc.blocks.len()).find(|&i| doc.blocks[i].is_text_editable())
+            {
+                let target_id = doc.blocks[target_idx].id.clone();
+                doc.focused_block = target_idx;
+                tx.focus(EditorDoc::block_key(&target_id), false);
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}

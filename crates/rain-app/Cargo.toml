@@ -1,0 +1,25 @@
+[package]
+name = "rain-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rain-app"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono.workspace = true
+rain-client.workspace = true
+rain-core.workspace = true
+rain-server.workspace = true
+rune.workspace = true
+rune-markdown.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

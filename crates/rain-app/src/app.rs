@@ -1,0 +1,810 @@
+//! Core `RainApp` state, background Tokio/WebSocket bridge, connection modes, and Rune `AppSpec`.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use rain_client::{ClientError, RainClient};
+use rain_core::{
+    AppSettings, ConnectionMode, Page, PagePath, PageRevision, PageSummary, ThemeMode, VaultEvent,
+    default_settings_path, resolve_vault_path_from_env,
+};
+use rain_server::protocol::ServerDiscoveryInfo;
+use rain_server::{RainServer, ServerConfig, ServerHandle};
+use rune::{
+    AppHandle, AppSpec, Color, Cx, El, Family, Key, KeyEvent, TextEdit, TextStyle, Tx, Waker, el,
+    row, text,
+};
+use tokio::runtime::{Builder, Runtime};
+
+use crate::editor::inline::WIKILINK_PILL_PREFIX;
+use crate::editor::model::{ConflictBanner, EditorDoc};
+use crate::editor::ops::{redo_doc, undo_doc};
+use crate::ui::theme::{ThemePalette, color_scheme_of};
+use crate::ui::{editor_view, sidebar};
+
+/// Primary content surface shown beside the sidebar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActiveView {
+    #[default]
+    Editor,
+    Todos,
+}
+
+/// Active connection metadata (plus embedded server handle when running in-process).
+pub struct ConnectionInfo {
+    pub mode: ConnectionMode,
+    pub server_url: String,
+    pub ws_connected: bool,
+    pub embedded_server: Option<ServerHandle>,
+}
+
+/// Async messages sent from background Tokio tasks to the Rune UI thread.
+pub enum AppMsg {
+    PagesLoaded(Vec<PageSummary>),
+    PageLoaded(Page),
+    PageSaved(Page),
+    PageConflict {
+        path: PagePath,
+        current_rev: PageRevision,
+        current_page: Box<Page>,
+    },
+    PageCreated(Page),
+    PageDeleted(PagePath),
+    PageRenamed {
+        from: PagePath,
+        page: Page,
+    },
+    WsEvent(VaultEvent),
+    WsStatus(bool),
+    Notice(String),
+}
+
+/// Top-level Rune application state for Rain desktop.
+pub struct RainApp {
+    pub rt: Arc<Runtime>,
+    pub client: RainClient,
+    pub connection: ConnectionInfo,
+    pub settings: AppSettings,
+    pub settings_path: PathBuf,
+    pub pages: Vec<PageSummary>,
+    pub doc: Option<EditorDoc>,
+    pub active_view: ActiveView,
+    pub sidebar_open: bool,
+    pub backlinks_open: bool,
+    pub palette_open: bool,
+    pub pair_modal_open: bool,
+    pub collapsed_folders: BTreeSet<String>,
+    pub renaming_page: Option<(PagePath, TextEdit)>,
+    pub status_notice: Option<String>,
+    pub msg_tx: mpsc::Sender<AppMsg>,
+    pub msg_rx: mpsc::Receiver<AppMsg>,
+    pub waker: Option<Waker>,
+    pub app_handle: Option<AppHandle<RainApp>>,
+    pub ws_task: Option<tokio::task::JoinHandle<()>>,
+    new_page_seq: u64,
+}
+
+impl RainApp {
+    /// Connects to a remote/running `rain-server` or automatically embeds one locally on `127.0.0.1:0`.
+    pub fn connect_or_embed(
+        vault_override: Option<&Path>,
+        server_override: Option<&str>,
+        token_override: Option<&str>,
+        seed_if_empty: bool,
+    ) -> Result<Self, String> {
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .map_err(|e| format!("failed to build Tokio runtime: {e}"))?,
+        );
+        let settings_path = default_settings_path();
+        let settings = AppSettings::load(&settings_path).unwrap_or_default();
+        let vault_path = resolve_vault_path_from_env(vault_override);
+
+        let (client, connection) = if let Some(url) = server_override {
+            let tok = resolve_remote_token(&vault_path, token_override, &settings)?;
+            (
+                RainClient::new(url, tok),
+                ConnectionInfo {
+                    mode: ConnectionMode::Remote,
+                    server_url: url.trim_end_matches('/').to_owned(),
+                    ws_connected: false,
+                    embedded_server: None,
+                },
+            )
+        } else if settings.connection_mode == ConnectionMode::Remote
+            && let (Some(url), Some(tok)) = (&settings.remote_url, &settings.remote_token)
+        {
+            (
+                RainClient::new(url, tok),
+                ConnectionInfo {
+                    mode: ConnectionMode::Remote,
+                    server_url: url.trim_end_matches('/').to_owned(),
+                    ws_connected: false,
+                    embedded_server: None,
+                },
+            )
+        } else if let Some(existing) = rt.block_on(try_discover_local(&vault_path, token_override))
+        {
+            let url = existing.base_url().to_owned();
+            (
+                existing,
+                ConnectionInfo {
+                    mode: ConnectionMode::Local,
+                    server_url: url,
+                    ws_connected: false,
+                    embedded_server: None,
+                },
+            )
+        } else {
+            let mut cfg = ServerConfig::new(vault_path);
+            cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.seed_if_empty = seed_if_empty;
+            let handle = rt
+                .block_on(RainServer::start(cfg))
+                .map_err(|e| format!("failed to embed local rain-server: {e}"))?;
+            let client = RainClient::new(handle.base_url(), handle.local_token());
+            let url = handle.base_url().to_owned();
+            (
+                client,
+                ConnectionInfo {
+                    mode: ConnectionMode::Local,
+                    server_url: url,
+                    ws_connected: false,
+                    embedded_server: Some(handle),
+                },
+            )
+        };
+
+        Self::from_existing_client(rt, client, connection, settings, settings_path)
+    }
+
+    /// Constructs a [`RainApp`] connected to an already-started server via `client`.
+    pub fn from_existing_client(
+        rt: Arc<Runtime>,
+        client: RainClient,
+        connection: ConnectionInfo,
+        settings: AppSettings,
+        settings_path: PathBuf,
+    ) -> Result<Self, String> {
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let pages = rt.block_on(client.list_pages(None)).unwrap_or_default();
+
+        let initial_target = settings
+            .last_open_page
+            .as_deref()
+            .filter(|p| pages.iter().any(|s| s.path.as_str() == *p))
+            .or_else(|| {
+                pages
+                    .iter()
+                    .find(|p| p.path.as_str().eq_ignore_ascii_case("welcome.md"))
+                    .map(|p| p.path.as_str())
+            })
+            .or_else(|| pages.first().map(|p| p.path.as_str()))
+            .map(str::to_owned);
+
+        let doc = initial_target.and_then(|target| {
+            rt.block_on(client.read_page(&target))
+                .ok()
+                .map(EditorDoc::from_page)
+        });
+
+        let sidebar_open = settings.sidebar_open;
+        let backlinks_open = settings.backlinks_open;
+
+        let mut app = Self {
+            rt,
+            client,
+            connection,
+            settings,
+            settings_path,
+            pages,
+            doc,
+            active_view: ActiveView::Editor,
+            sidebar_open,
+            backlinks_open,
+            palette_open: false,
+            pair_modal_open: false,
+            collapsed_folders: BTreeSet::new(),
+            renaming_page: None,
+            status_notice: None,
+            msg_tx,
+            msg_rx,
+            waker: None,
+            app_handle: None,
+            ws_task: None,
+            new_page_seq: 1,
+        };
+        app.start_ws_forwarder();
+        Ok(app)
+    }
+
+    /// Starts (or restarts) the background WebSocket `/v1/events` forwarder task.
+    pub fn start_ws_forwarder(&mut self) {
+        if let Some(prev) = self.ws_task.take() {
+            prev.abort();
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let _guard = self.rt.enter();
+        if let Ok(mut sub) = client.subscribe_events() {
+            let task = self.rt.spawn(async move {
+                let mut last_connected = false;
+                while let Some(ev) = sub.recv().await {
+                    let now_connected = sub.is_connected();
+                    if now_connected != last_connected {
+                        last_connected = now_connected;
+                        let _ = tx.send(AppMsg::WsStatus(now_connected));
+                    }
+                    let _ = tx.send(AppMsg::WsEvent(ev));
+                    if let Some(ref w) = waker {
+                        w();
+                    }
+                }
+                let _ = tx.send(AppMsg::WsStatus(false));
+            });
+            self.ws_task = Some(task);
+        }
+    }
+
+    /// Re-attaches the Rune waker (called from `AppSpec::setup`).
+    pub fn attach_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    /// Total open todo count aggregated across the cached page summaries.
+    #[must_use]
+    pub fn open_todo_count(&self) -> usize {
+        self.pages.iter().map(|p| p.open_todos).sum()
+    }
+
+    /// Requests loading a page by path or title.
+    pub fn open_page(&mut self, target: &str) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Editor;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let tgt = target.to_owned();
+        self.rt.spawn(async move {
+            match client.read_page(&tgt).await {
+                Ok(page) => {
+                    let _ = tx.send(AppMsg::PageLoaded(page));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("open failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens an existing page matching `target` or creates a new `<target>.md` page.
+    pub fn open_or_create_wikilink(&mut self, target: &str) {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let with_md = if lower.ends_with(".md") {
+            lower.clone()
+        } else {
+            format!("{lower}.md")
+        };
+        if let Some(found) = self.pages.iter().find(|p| {
+            p.path.as_str().eq_ignore_ascii_case(trimmed)
+                || p.path.as_str().eq_ignore_ascii_case(&with_md)
+                || p.title.to_ascii_lowercase() == lower
+                || p.path.file_stem().eq_ignore_ascii_case(trimmed)
+        }) {
+            let path = found.path.as_str().to_owned();
+            self.open_page(&path);
+            return;
+        }
+        if let Ok(path) = PagePath::normalize_with_extension(trimmed) {
+            self.create_page(path, Some(trimmed.to_owned()), None);
+        }
+    }
+
+    /// Creates a new untitled page and opens it immediately.
+    pub fn create_untitled_page(&mut self) {
+        let mut candidate = format!("Untitled {}.md", self.new_page_seq);
+        self.new_page_seq += 1;
+        while self
+            .pages
+            .iter()
+            .any(|p| p.path.as_str().eq_ignore_ascii_case(&candidate))
+        {
+            candidate = format!("Untitled {}.md", self.new_page_seq);
+            self.new_page_seq += 1;
+        }
+        if let Ok(path) = PagePath::new(&candidate) {
+            let title = path.file_stem().to_owned();
+            self.create_page(path, Some(title), None);
+        }
+    }
+
+    /// Creates a page on the server and switches focus to it.
+    pub fn create_page(&mut self, path: PagePath, title: Option<String>, body: Option<String>) {
+        self.flush_save_if_dirty();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .create_page(&path, title.as_deref(), body.as_deref())
+                .await
+            {
+                Ok(page) => {
+                    let _ = tx.send(AppMsg::PageCreated(page));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("create failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Deletes a page (moves to `.rain/trash/`).
+    pub fn delete_page(&mut self, path: PagePath) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.delete_page(&path, false).await {
+                Ok(()) => {
+                    let _ = tx.send(AppMsg::PageDeleted(path));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("delete failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Renames a page and rewrites incoming wikilinks.
+    pub fn rename_page(&mut self, from: PagePath, to: PagePath) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.rename_page(&from, &to, true, None).await {
+                Ok(page) => {
+                    let _ = tx.send(AppMsg::PageRenamed { from, page });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("rename failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Flushes dirty edits to the server via `PUT /v1/pages/{*path}`.
+    pub fn flush_save(&mut self, force_overwrite: bool) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        if doc.save_in_flight && !force_overwrite {
+            return;
+        }
+        let path = doc.path.clone();
+        let fm = doc.build_frontmatter();
+        let blocks = doc.to_core_blocks();
+        let base_rev = (!force_overwrite).then_some(doc.rev);
+        doc.dirty = false;
+        doc.dirty_since = None;
+        doc.save_in_flight = true;
+
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .update_page_blocks(&path, &fm, &blocks, base_rev)
+                .await
+            {
+                Ok(page) => {
+                    let _ = tx.send(AppMsg::PageSaved(page));
+                }
+                Err(ClientError::Conflict {
+                    current_rev,
+                    current_page,
+                }) => {
+                    let _ = tx.send(AppMsg::PageConflict {
+                        path,
+                        current_rev,
+                        current_page,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("save failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Flushes if the active document has unsaved edits.
+    pub fn flush_save_if_dirty(&mut self) {
+        if self.doc.as_ref().is_some_and(|d| d.dirty) {
+            self.flush_save(false);
+        }
+    }
+
+    /// Reloads the latest server revision from an active conflict banner.
+    pub fn resolve_conflict_reload(&mut self) {
+        if let Some(banner) = self.doc.as_mut().and_then(|d| d.conflict.take()) {
+            self.doc = Some(EditorDoc::from_page(banner.current_page));
+        }
+    }
+
+    /// Forces overwriting the server with the local editor state.
+    pub fn resolve_conflict_overwrite(&mut self) {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.conflict = None;
+        }
+        self.flush_save(true);
+    }
+
+    /// Saves the local conflicting version to a sibling `*-conflict.md` copy and reloads latest.
+    pub fn resolve_conflict_save_copy(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let Some(banner) = doc.conflict.clone() else {
+            return;
+        };
+        let stem = doc.path.file_stem();
+        let copy_str = match doc.path.folder() {
+            Some(f) => format!("{f}/{stem}-conflict.md"),
+            None => format!("{stem}-conflict.md"),
+        };
+        if let Ok(copy_path) = PagePath::new(copy_str) {
+            let body =
+                rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+            let title = format!("{} (Copy)", doc.title_edit.text);
+            self.create_page(copy_path, Some(title), Some(body));
+        }
+        self.doc = Some(EditorDoc::from_page(banner.current_page));
+    }
+
+    /// Triggers an async refresh of the sidebar page summaries.
+    pub fn refresh_pages(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(pages) = client.list_pages(None).await {
+                let _ = tx.send(AppMsg::PagesLoaded(pages));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Cycles theme preference (`System -> Light -> Dark -> System`).
+    pub fn cycle_theme(&mut self) {
+        self.settings.theme = match self.settings.theme {
+            ThemeMode::System => ThemeMode::Light,
+            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        };
+        if let Some(ref handle) = self.app_handle {
+            handle.set_color_scheme(color_scheme_of(self.settings.theme));
+        }
+        let _ = self.settings.save(&self.settings_path);
+    }
+
+    /// Closes transient menus and overlays.
+    pub fn close_overlays(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.renaming_page = None;
+        if let Some(doc) = self.doc.as_mut() {
+            doc.slash_menu = None;
+            doc.wikilink_menu = None;
+        }
+    }
+
+    /// Drains all queued background messages, returning `true` if any visible state changed.
+    pub fn drain_messages(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.msg_rx.try_recv() {
+            changed = true;
+            match msg {
+                AppMsg::PagesLoaded(pages) => {
+                    self.pages = pages;
+                }
+                AppMsg::PageLoaded(page) => {
+                    self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                    self.doc = Some(EditorDoc::from_page(page));
+                    self.active_view = ActiveView::Editor;
+                }
+                AppMsg::PageCreated(page) => {
+                    self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                    self.doc = Some(EditorDoc::from_page(page));
+                    self.active_view = ActiveView::Editor;
+                    self.refresh_pages();
+                }
+                AppMsg::PageSaved(page) => {
+                    if let Some(doc) = self.doc.as_mut()
+                        && doc.path == page.path
+                    {
+                        doc.rev = page.rev;
+                        doc.save_in_flight = false;
+                        doc.conflict = None;
+                    }
+                    self.refresh_pages();
+                }
+                AppMsg::PageConflict {
+                    path,
+                    current_rev,
+                    current_page,
+                } => {
+                    if let Some(doc) = self.doc.as_mut()
+                        && doc.path == path
+                    {
+                        doc.save_in_flight = false;
+                        doc.conflict = Some(ConflictBanner {
+                            current_rev,
+                            current_page: *current_page,
+                        });
+                    }
+                }
+                AppMsg::PageDeleted(path) => {
+                    self.pages.retain(|p| p.path != path);
+                    if self.doc.as_ref().is_some_and(|d| d.path == path) {
+                        let next = self.pages.first().map(|p| p.path.as_str().to_owned());
+                        self.doc = None;
+                        if let Some(target) = next {
+                            self.open_page(&target);
+                        }
+                    }
+                }
+                AppMsg::PageRenamed { from, page } => {
+                    if self.doc.as_ref().is_some_and(|d| d.path == from) {
+                        self.doc = Some(EditorDoc::from_page(page));
+                    }
+                    self.refresh_pages();
+                }
+                AppMsg::WsEvent(ev) => {
+                    self.refresh_pages();
+                    let active_path = self.doc.as_ref().map(|d| (d.path.clone(), d.dirty, d.rev));
+                    match ev {
+                        VaultEvent::PageUpdated { path, rev }
+                        | VaultEvent::PageCreated { path, rev } => {
+                            if let Some((cur, dirty, cur_rev)) = active_path
+                                && cur == path
+                                && !dirty
+                                && rev > cur_rev
+                            {
+                                self.open_page(path.as_str());
+                            }
+                        }
+                        VaultEvent::PageDeleted { path } => {
+                            if let Some((cur, _, _)) = active_path
+                                && cur == path
+                            {
+                                self.doc = None;
+                            }
+                        }
+                        VaultEvent::PageRenamed { from, to, .. } => {
+                            if let Some((cur, dirty, _)) = active_path
+                                && cur == from
+                                && !dirty
+                            {
+                                self.open_page(to.as_str());
+                            }
+                        }
+                        VaultEvent::VaultRescanned => {
+                            if let Some((cur, dirty, _)) = active_path
+                                && !dirty
+                            {
+                                self.open_page(cur.as_str());
+                            }
+                        }
+                    }
+                }
+                AppMsg::WsStatus(connected) => {
+                    self.connection.ws_connected = connected;
+                }
+                AppMsg::Notice(msg) => {
+                    if let Some(doc) = self.doc.as_mut() {
+                        doc.save_in_flight = false;
+                    }
+                    self.status_notice = Some(msg);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Global key shortcut handler.
+    pub fn handle_global_key(&mut self, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+        if ev.key == Key::Escape {
+            self.close_overlays();
+            return true;
+        }
+        let ch = match &ev.key {
+            Key::Command(c) => Some(c.to_ascii_lowercase()),
+            Key::Text(t) if ev.mods.cmd && t.chars().count() == 1 => {
+                t.chars().next().map(|c| c.to_ascii_lowercase())
+            }
+            _ => None,
+        };
+        let Some(c) = ch else {
+            return false;
+        };
+        match (c, ev.mods.shift) {
+            ('n', false) => {
+                self.create_untitled_page();
+                true
+            }
+            ('s', false) => {
+                self.flush_save(false);
+                true
+            }
+            ('\\', false) => {
+                self.sidebar_open = !self.sidebar_open;
+                self.settings.sidebar_open = self.sidebar_open;
+                true
+            }
+            ('z', false) => {
+                if let Some(doc) = self.doc.as_mut() {
+                    undo_doc(doc)
+                } else {
+                    false
+                }
+            }
+            ('z', true) => {
+                if let Some(doc) = self.doc.as_mut() {
+                    redo_doc(doc)
+                } else {
+                    false
+                }
+            }
+            ('k', false) => {
+                self.palette_open = !self.palette_open;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Extracts wikilink target from a Rune pill ID (`"wikilink:<target>"`).
+    #[must_use]
+    pub fn wikilink_target_of_pill(pill_id: &str) -> Option<&str> {
+        pill_id.strip_prefix(WIKILINK_PILL_PREFIX)
+    }
+}
+
+fn resolve_remote_token(
+    vault_path: &Path,
+    token_override: Option<&str>,
+    settings: &AppSettings,
+) -> Result<String, String> {
+    if let Some(t) = token_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(t.to_owned());
+    }
+    if let Ok(env) = std::env::var("RAIN_TOKEN")
+        && !env.trim().is_empty()
+    {
+        return Ok(env.trim().to_owned());
+    }
+    if let Ok(raw) = fs::read_to_string(vault_path.join(".rain").join("local.token"))
+        && !raw.trim().is_empty()
+    {
+        return Ok(raw.trim().to_owned());
+    }
+    if let Some(t) = settings
+        .remote_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(t.to_owned());
+    }
+    Err("missing bearer token for remote server".to_owned())
+}
+
+async fn try_discover_local(vault_path: &Path, token_override: Option<&str>) -> Option<RainClient> {
+    let raw = fs::read_to_string(vault_path.join(".rain").join("server.json")).ok()?;
+    let info: ServerDiscoveryInfo = serde_json::from_str(&raw).ok()?;
+    let token = token_override.map(str::to_owned).or_else(|| {
+        fs::read_to_string(vault_path.join(".rain").join("local.token"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+    })?;
+    let client = RainClient::new(info.url, token);
+    tokio::time::timeout(Duration::from_millis(400), client.health())
+        .await
+        .ok()?
+        .ok()?;
+    Some(client)
+}
+
+fn setup(app: &mut RainApp, waker: Waker) {
+    app.attach_waker(waker);
+    app.start_ws_forwarder();
+}
+
+fn poll(app: &mut RainApp, _now_s: f64, _tx: &mut Tx) -> bool {
+    let mut changed = app.drain_messages();
+    if let Some(doc) = app.doc.as_ref()
+        && doc.dirty
+        && !doc.save_in_flight
+        && doc
+            .dirty_since
+            .is_some_and(|ts| ts.elapsed() >= Duration::from_millis(200))
+    {
+        app.flush_save(false);
+        changed = true;
+    }
+    changed
+}
+
+fn on_key(app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    app.handle_global_key(ev, tx)
+}
+
+fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
+    let palette = ThemePalette::for_mode(state.settings.theme, cx.env().system_dark);
+    let mut root = row().key("root").w_full().h_full().fill(palette.bg);
+
+    if state.sidebar_open {
+        root = root.child(sidebar::view(state, &palette));
+        root = root.child(el().w(1.0).h_full().fill(palette.border));
+    }
+
+    let main_pane = match state.active_view {
+        ActiveView::Editor => editor_view::view(state, &palette),
+        ActiveView::Todos => el()
+            .key("todos-placeholder")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .center()
+            .child(
+                text("Todos view")
+                    .font(TextStyle::new(15.0, 500.0).family(Family::Sans))
+                    .color(palette.fg_muted),
+            ),
+    };
+    root = root.child(main_pane);
+
+    // Ensure unused Color import isn't flagged in future extensions.
+    let _ = Color::TRANSPARENT;
+    root
+}
+
+/// Builds the Rune [`AppSpec`] for `RainApp`.
+pub fn app_spec(init: fn() -> RainApp) -> AppSpec<RainApp> {
+    AppSpec {
+        min_size: Some((760.0, 520.0)),
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("Rain", (1280.0, 820.0), init, view)
+    }
+}

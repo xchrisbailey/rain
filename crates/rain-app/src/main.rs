@@ -1,0 +1,69 @@
+//! Binary entry point for the native Rain desktop app.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use rain_app::app::{RainApp, app_spec};
+use rain_app::ui::theme::color_scheme_of;
+use rune::App;
+
+fn placeholder_init() -> RainApp {
+    unreachable!("App::init supplies runtime state")
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--smoke") {
+        eprintln!("Full headless smoke suite lands in #9; run `cargo test -p rain-app` for now.");
+        return ExitCode::SUCCESS;
+    }
+
+    let mut vault_override: Option<PathBuf> = None;
+    let mut server_override: Option<String> = None;
+    let mut token_override: Option<String> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--vault" if i + 1 < args.len() => {
+                vault_override = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--server" if i + 1 < args.len() => {
+                server_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--token" if i + 1 < args.len() => {
+                token_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let rain_app = match RainApp::connect_or_embed(
+        vault_override.as_deref(),
+        server_override.as_deref(),
+        token_override.as_deref(),
+        true,
+    ) {
+        Ok(app) => app,
+        Err(err) => {
+            eprintln!("rain-app: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let initial_scheme = color_scheme_of(rain_app.settings.theme);
+    let app = App::new(app_spec(placeholder_init)).with_state(rain_app);
+    let handle = app.handle();
+    handle.set_color_scheme(initial_scheme);
+    let h_clone = handle.clone();
+    handle.update(move |state, _tx| {
+        state.app_handle = Some(h_clone);
+    });
+    app.run();
+    ExitCode::SUCCESS
+}
