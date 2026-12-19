@@ -1,0 +1,532 @@
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use rain_core::{Page, PagePath, VaultEvent};
+use rain_server::mcp::JsonRpcResponse;
+use rain_server::protocol::{
+    AddTodoResponse, BacklinksResponse, ConflictResponse, DeviceListResponse, HealthResponse,
+    PageListResponse, PairClaimResponse, PairStartResponse, SearchResponse, TodoListResponse,
+    VaultInfoResponse,
+};
+use rain_server::{RainServer, ServerConfig};
+use reqwest::{Client, StatusCode};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+fn ephemeral_config(tmp: &TempDir) -> ServerConfig {
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg
+}
+
+#[tokio::test]
+async fn rest_lifecycle_and_optimistic_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    // Public health endpoint requires no auth.
+    let health: HealthResponse = client
+        .get(format!("{base}/v1/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health.status, "ok");
+
+    // Protected route rejects unauthenticated calls.
+    let unauth = client.get(format!("{base}/v1/pages")).send().await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Create nested page.
+    let created: Page = client
+        .post(format!("{base}/v1/pages"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "path": "projects/rain.md",
+            "title": "Rain Spec",
+            "body": "Initial body mentioning [[Inbox]].\n"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.path.as_str(), "projects/rain.md");
+    assert_eq!(created.rev.value(), 1);
+
+    // Append markdown.
+    let appended: Page = client
+        .post(format!("{base}/v1/pages/projects/rain.md/append"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "markdown": "Appended paragraph about astrophysics.",
+            "base_rev": created.rev.value()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(appended.rev.value(), 2);
+
+    // Stale PUT returns 409 Conflict with latest revision and page body without mutating disk.
+    let disk_before = fs::read_to_string(tmp.path().join("projects/rain.md")).unwrap();
+    let conflict_resp = client
+        .put(format!("{base}/v1/pages/projects/rain.md"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "markdown": "# Rain Spec\n\nStale overwrite\n",
+            "base_rev": 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    let conflict: ConflictResponse = conflict_resp.json().await.unwrap();
+    assert_eq!(conflict.current_rev.value(), 2);
+    assert_eq!(conflict.current_page.rev.value(), 2);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("projects/rain.md")).unwrap(),
+        disk_before
+    );
+
+    // Add todo (auto-creates inbox.md) and toggle it.
+    let added_todo: AddTodoResponse = client
+        .post(format!("{base}/v1/todos"))
+        .bearer_auth(tok)
+        .json(&json!({ "text": "Ship server" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(added_todo.page.path.as_str(), "inbox.md");
+
+    let open_todos: TodoListResponse = client
+        .get(format!("{base}/v1/todos?filter=open"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(open_todos.todos.len(), 1);
+
+    let toggled = client
+        .post(format!("{base}/v1/todos/toggle"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "page": added_todo.page.path.as_str(),
+            "block_index": added_todo.block_index,
+            "checked": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggled.status(), StatusCode::OK);
+
+    // Search hits astrophysics.
+    let search: SearchResponse = client
+        .get(format!("{base}/v1/search?q=astrophysics&limit=10"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search.hits.len(), 1);
+    assert_eq!(search.hits[0].path.as_str(), "projects/rain.md");
+
+    // Backlinks for inbox.md include projects/rain.md.
+    let bl: BacklinksResponse = client
+        .get(format!("{base}/v1/backlinks/inbox.md"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bl.backlinks.len(), 1);
+    assert_eq!(bl.backlinks[0].source_path.as_str(), "projects/rain.md");
+
+    // Rename page and verify vault info + list + delete.
+    let renamed: Page = client
+        .post(format!("{base}/v1/pages/projects/rain.md/rename"))
+        .bearer_auth(tok)
+        .json(&json!({ "to": "projects/rain-v1.md", "update_links": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(renamed.path.as_str(), "projects/rain-v1.md");
+
+    let info: VaultInfoResponse = client
+        .get(format!("{base}/v1/vault"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info.page_count, 2);
+
+    let del = client
+        .delete(format!("{base}/v1/pages/projects/rain-v1.md"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    let pages: PageListResponse = client
+        .get(format!("{base}/v1/pages"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pages.pages.len(), 1);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn pairing_single_use_expiry_and_device_revocation() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.advertise_host = Some("host.example.ts.net".into());
+    cfg.pairing_ttl = Duration::from_millis(250);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    // Start pairing session.
+    let start: PairStartResponse = client
+        .post(format!("{base}/v1/pair/start"))
+        .bearer_auth(tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        start
+            .uri
+            .starts_with("rain://pair?url=http://host.example.ts.net:")
+    );
+    assert!(start.uri.contains(&format!("&code={}", start.code)));
+    assert!(!start.qr_modules.is_empty());
+
+    // Claim succeeds once.
+    let claimed: PairClaimResponse = client
+        .post(format!("{base}/v1/pair/claim"))
+        .json(&json!({
+            "code": start.code,
+            "device_name": "Test MacBook"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Second claim of the same code is rejected.
+    let second = client
+        .post(format!("{base}/v1/pair/claim"))
+        .json(&json!({
+            "code": start.code,
+            "device_name": "Attacker"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+
+    // Paired device token authenticates protected routes.
+    let ok = client
+        .get(format!("{base}/v1/pages"))
+        .bearer_auth(&claimed.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Device appears in list.
+    let devices: DeviceListResponse = client
+        .get(format!("{base}/v1/devices"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices.devices.len(), 1);
+    assert_eq!(devices.devices[0].id, claimed.device_id);
+    assert!(!devices.devices[0].revoked);
+
+    // Revoking immediately invalidates the device token.
+    let revoked = client
+        .delete(format!("{base}/v1/devices/{}", claimed.device_id))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+
+    let after_revoke = client
+        .get(format!("{base}/v1/pages"))
+        .bearer_auth(&claimed.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+
+    // Expired pairing code is rejected.
+    let expiring: PairStartResponse = client
+        .post(format!("{base}/v1/pair/start"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let expired_claim = client
+        .post(format!("{base}/v1/pair/claim"))
+        .json(&json!({
+            "code": expiring.code,
+            "device_name": "Late Device"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired_claim.status(), StatusCode::UNAUTHORIZED);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn websocket_delivers_rest_and_external_fsevents_updates() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    // Give FSEvents a brief settle window after server start.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let ws_url = format!("ws://{}/v1/events", handle.addr());
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {tok}").parse().unwrap());
+    let (mut ws, _) = connect_async(req).await.unwrap();
+
+    // REST mutation triggers PageCreated over WS.
+    client
+        .post(format!("{base}/v1/pages"))
+        .bearer_auth(tok)
+        .json(&json!({ "path": "Live.md", "title": "Live", "body": "initial" }))
+        .send()
+        .await
+        .unwrap();
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(Ok(WsMessage::Text(txt))) = ws.next().await
+                && let Ok(ev) = serde_json::from_str::<VaultEvent>(&txt)
+            {
+                return ev;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ev1,
+        VaultEvent::PageCreated { path, .. } if path == PagePath::new("Live.md").unwrap()
+    ));
+
+    // External .md write on disk triggers re-indexing and broadcasts over WS.
+    fs::write(tmp.path().join("External.md"), "# External\n\ndisk edit\n").unwrap();
+    let ev2 = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(Ok(WsMessage::Text(txt))) = ws.next().await
+                && let Ok(ev) = serde_json::from_str::<VaultEvent>(&txt)
+                && matches!(&ev, VaultEvent::PageCreated { path, .. } | VaultEvent::PageUpdated { path, .. } if path.as_str() == "External.md")
+            {
+                return ev;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        ev2,
+        VaultEvent::PageCreated { .. } | VaultEvent::PageUpdated { .. }
+    ));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_tools_and_resources() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let mcp_url = format!("{}/mcp", handle.base_url());
+    let tok = handle.local_token();
+
+    // initialize
+    let init: JsonRpcResponse = client
+        .post(&mcp_url)
+        .bearer_auth(tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(init.result.unwrap()["protocolVersion"].is_string());
+
+    // tools/list returns all 10 tools.
+    let tools_resp: JsonRpcResponse = client
+        .post(&mcp_url)
+        .bearer_auth(tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = tools_resp.result.unwrap()["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(tools.len(), 10);
+    for expected in [
+        "list_pages",
+        "read_page",
+        "create_page",
+        "write_page",
+        "append_blocks",
+        "search_pages",
+        "list_todos",
+        "add_todo",
+        "toggle_todo",
+        "get_backlinks",
+    ] {
+        assert!(
+            tools.contains(&expected.to_owned()),
+            "missing tool {expected}"
+        );
+    }
+
+    // tools/call create_page + resources/list + resources/read.
+    let create: JsonRpcResponse = client
+        .post(&mcp_url)
+        .bearer_auth(tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "create_page",
+                "arguments": {
+                    "path": "Agent.md",
+                    "title": "Agent Note",
+                    "body": "Written over MCP"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(create.result.unwrap()["isError"], false);
+
+    let res_list: JsonRpcResponse = client
+        .post(&mcp_url)
+        .bearer_auth(tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/list"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        res_list.result.unwrap()["resources"][0]["uri"],
+        "rain://page/Agent.md"
+    );
+
+    let res_read: JsonRpcResponse = client
+        .post(&mcp_url)
+        .bearer_auth(tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": { "uri": "rain://page/Agent.md" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        res_read.result.unwrap()["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Written over MCP")
+    );
+
+    handle.shutdown().await;
+}

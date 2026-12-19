@@ -1,0 +1,263 @@
+//! Shared HTTP REST, WebSocket, and pairing protocol DTOs for `rain-server`.
+
+use rain_core::{
+    Backlink, Block, Frontmatter, OutgoingLink, Page, PagePath, PageRevision, PageSummary,
+    SearchHit, TodoItem,
+};
+use serde::{Deserialize, Serialize};
+
+/// Response for `GET /v1/health`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    /// Service status string (`"ok"`).
+    pub status: String,
+    /// Server crate version.
+    pub version: String,
+}
+
+/// Response for `GET /v1/vault`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultInfoResponse {
+    /// Absolute path to the vault directory on the server host.
+    pub vault_path: String,
+    /// Number of indexed pages.
+    pub page_count: usize,
+    /// Total open (unchecked) todos across the vault.
+    pub open_todos: usize,
+    /// Total todos across the vault.
+    pub total_todos: usize,
+    /// Bound socket address.
+    pub bind_addr: String,
+    /// Advertised or detected Tailscale host/IP, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale_host: Option<String>,
+}
+
+/// Response for `GET /v1/pages`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageListResponse {
+    /// Indexed page summaries.
+    pub pages: Vec<PageSummary>,
+}
+
+/// Request body for `POST /v1/pages`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePageRequest {
+    /// Target vault-relative page path.
+    pub path: PagePath,
+    /// Optional explicit page title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Optional initial Markdown body.
+    #[serde(default)]
+    pub body: Option<String>,
+}
+
+/// Request body for `PUT /v1/pages/{*path}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePageRequest {
+    /// Optional structured frontmatter (paired with `blocks`).
+    #[serde(default)]
+    pub frontmatter: Option<Frontmatter>,
+    /// Optional structured block list.
+    #[serde(default)]
+    pub blocks: Option<Vec<Block>>,
+    /// Optional raw Markdown body (takes precedence when `blocks` is omitted).
+    #[serde(default)]
+    pub markdown: Option<String>,
+    /// Optional optimistic concurrency revision check.
+    #[serde(default)]
+    pub base_rev: Option<PageRevision>,
+}
+
+/// Request body for `POST /v1/pages/{*path}/append`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppendPageRequest {
+    /// Optional structured blocks to append.
+    #[serde(default)]
+    pub blocks: Option<Vec<Block>>,
+    /// Optional Markdown snippet parsed into blocks and appended.
+    #[serde(default)]
+    pub markdown: Option<String>,
+    /// Optional optimistic concurrency revision check.
+    #[serde(default)]
+    pub base_rev: Option<PageRevision>,
+}
+
+/// Request body for `POST /v1/pages/{*path}/rename`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenamePageRequest {
+    /// Destination vault-relative page path.
+    pub to: PagePath,
+    /// Whether to rewrite incoming wikilinks in referencing pages.
+    #[serde(default)]
+    pub update_links: Option<bool>,
+    /// Optional optimistic concurrency revision check.
+    #[serde(default)]
+    pub base_rev: Option<PageRevision>,
+}
+
+/// Response for `DELETE /v1/pages/{*path}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletePageResponse {
+    /// Path of the deleted page.
+    pub deleted: PagePath,
+}
+
+/// Response body for `409 Conflict`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictResponse {
+    /// Human-readable conflict message.
+    pub error: String,
+    /// Latest revision stored on the server.
+    pub current_rev: PageRevision,
+    /// Latest parsed page from the server.
+    pub current_page: Page,
+}
+
+/// Response for `GET /v1/todos`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoListResponse {
+    /// Matching todo items across the vault.
+    pub todos: Vec<TodoItem>,
+}
+
+/// Request body for `POST /v1/todos`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddTodoRequest {
+    /// Todo inline Markdown text.
+    pub text: String,
+    /// Optional target page path (defaults to Inbox).
+    #[serde(default)]
+    pub page: Option<PagePath>,
+}
+
+/// Response for `POST /v1/todos`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddTodoResponse {
+    /// Updated owning page.
+    pub page: Page,
+    /// Zero-based block index of the added todo.
+    pub block_index: usize,
+}
+
+/// Request body for `POST /v1/todos/toggle`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToggleTodoRequest {
+    /// Owning page path.
+    pub page: PagePath,
+    /// Zero-based block index of the todo.
+    pub block_index: usize,
+    /// Explicit checked state; toggles when omitted.
+    #[serde(default)]
+    pub checked: Option<bool>,
+    /// Optional optimistic concurrency revision check.
+    #[serde(default)]
+    pub base_rev: Option<PageRevision>,
+}
+
+/// Response for `GET /v1/search`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    /// Ranked full-text search hits.
+    pub hits: Vec<SearchHit>,
+}
+
+/// Response for `GET /v1/backlinks/{*path}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BacklinksResponse {
+    /// Incoming backlinks pointing to the page.
+    pub backlinks: Vec<Backlink>,
+    /// Outgoing wikilinks from the page.
+    pub outgoing: Vec<OutgoingLink>,
+}
+
+/// Request body for `POST /v1/pair/start`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairStartRequest {
+    /// Optional hostname/IP override for the pairing URI.
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+/// Response for `POST /v1/pair/start`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairStartResponse {
+    /// Single-use 128-bit hex pairing code.
+    pub code: String,
+    /// RFC 3339 expiration timestamp.
+    pub expires_at: String,
+    /// Time-to-live in seconds.
+    pub ttl_seconds: u64,
+    /// `rain://pair?url=http://<host>:<port>&code=<code>` URI.
+    pub uri: String,
+    /// QR code module grid (`true` = dark module).
+    pub qr_modules: Vec<Vec<bool>>,
+    /// Base HTTP URL embedded in the pairing URI.
+    pub server_url: String,
+}
+
+/// Request body for `POST /v1/pair/claim`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairClaimRequest {
+    /// Single-use pairing code scanned from the QR code.
+    pub code: String,
+    /// Human-readable device name.
+    pub device_name: String,
+}
+
+/// Response for `POST /v1/pair/claim`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairClaimResponse {
+    /// Unique identifier for the newly paired device.
+    pub device_id: String,
+    /// Plaintext bearer token (returned exactly once; stored hashed on the server).
+    pub token: String,
+    /// Base HTTP URL of the server.
+    pub server_url: String,
+}
+
+/// Public metadata for a paired device (never includes token hash).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    /// Unique device identifier.
+    pub id: String,
+    /// Human-readable device name.
+    pub name: String,
+    /// RFC 3339 pairing timestamp.
+    pub created_at: String,
+    /// Whether this device has been revoked.
+    pub revoked: bool,
+}
+
+/// Response for `GET /v1/devices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceListResponse {
+    /// Registered paired devices.
+    pub devices: Vec<DeviceInfo>,
+}
+
+/// Response for `DELETE /v1/devices/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeDeviceResponse {
+    /// ID of the revoked device.
+    pub revoked: String,
+}
+
+/// Generic JSON error envelope for non-conflict HTTP errors.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    /// Human-readable error message.
+    pub error: String,
+}
+
+/// Loopback server discovery record persisted at `.rain/server.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerDiscoveryInfo {
+    /// Base HTTP URL (`http://127.0.0.1:<port>`).
+    pub url: String,
+    /// Server process ID.
+    pub pid: u32,
+    /// Bound socket address.
+    pub bind_addr: String,
+}

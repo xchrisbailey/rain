@@ -1,0 +1,320 @@
+//! Authoritative HTTP REST, WebSocket, Streamable HTTP MCP, and Tailscale pairing server for Rain.
+
+pub mod auth;
+pub mod mcp;
+pub mod pairing;
+pub mod protocol;
+mod routes;
+
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::middleware::from_fn_with_state;
+use axum::routing::{delete, get, post};
+use rain_core::{Vault, VaultError, VaultEvent, VaultWatchEvent, VaultWatcher};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
+
+use crate::auth::{DeviceStore, load_or_create_local_token, sha256_hex, write_secret_atomic};
+use crate::pairing::PairingStore;
+use crate::protocol::ServerDiscoveryInfo;
+
+/// Optional fault-injection flags used strictly by `rain-tear` planted-bug verification.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FaultInjection {
+    /// When `true`, skips optimistic `base_rev` checking on page updates/appends/renames/toggles.
+    pub skip_rev_check: bool,
+    /// When `true`, allows a single-use pairing code to be claimed more than once.
+    pub reuse_pairing_code: bool,
+}
+
+/// Configuration for launching a [`RainServer`].
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    /// Vault directory path.
+    pub vault_path: PathBuf,
+    /// Address to bind (`127.0.0.1:7426` default, `127.0.0.1:0` for ephemeral).
+    pub bind_addr: SocketAddr,
+    /// Seed starter pages when opening a brand-new empty vault.
+    pub seed_if_empty: bool,
+    /// Optional explicit hostname/IP advertised in pairing URIs.
+    pub advertise_host: Option<String>,
+    /// Lifetime for newly minted single-use pairing codes (default 120 s).
+    pub pairing_ttl: Duration,
+    /// Whether to start the FSEvents watcher for external `.md` edits.
+    pub enable_watcher: bool,
+    /// Per-minute rate limit for `POST /v1/pair/claim`.
+    pub claim_rate_limit_per_min: usize,
+    /// Optional fault-injection hooks (disabled by default).
+    pub fault_injection: FaultInjection,
+}
+
+impl ServerConfig {
+    /// Creates a standard local configuration for `vault_path`.
+    #[must_use]
+    pub fn new(vault_path: PathBuf) -> Self {
+        Self {
+            vault_path,
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7426),
+            seed_if_empty: false,
+            advertise_host: None,
+            pairing_ttl: Duration::from_secs(120),
+            enable_watcher: true,
+            claim_rate_limit_per_min: 60,
+            fault_injection: FaultInjection::default(),
+        }
+    }
+}
+
+/// Errors produced while starting or running [`RainServer`].
+#[derive(Debug, Error)]
+pub enum ServerError {
+    /// Underlying vault error.
+    #[error(transparent)]
+    Vault(#[from] VaultError),
+    /// Filesystem or networking I/O error.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// JSON error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Internal server error.
+    #[error("{0}")]
+    Internal(String),
+}
+
+pub(crate) struct AppState {
+    pub(crate) vault: Mutex<Vault>,
+    pub(crate) events_tx: broadcast::Sender<VaultEvent>,
+    pub(crate) local_token_sha256: String,
+    pub(crate) devices: Mutex<DeviceStore>,
+    pub(crate) pairing: Mutex<PairingStore>,
+    pub(crate) bind_addr: SocketAddr,
+    pub(crate) advertise_host: Option<String>,
+    pub(crate) pairing_ttl: Duration,
+    pub(crate) fault_injection: FaultInjection,
+}
+
+/// Handle to a running [`RainServer`] instance.
+pub struct ServerHandle {
+    addr: SocketAddr,
+    base_url: String,
+    local_token: String,
+    vault_path: PathBuf,
+    discovery_path: PathBuf,
+    events_tx: broadcast::Sender<VaultEvent>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: Option<JoinHandle<()>>,
+    watcher_task: Option<JoinHandle<()>>,
+    _watcher: Option<VaultWatcher>,
+}
+
+impl ServerHandle {
+    /// Returns the actual bound socket address.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Returns the HTTP base URL (`http://<ip>:<port>`).
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Returns the loopback bearer token stored in `.rain/local.token`.
+    #[must_use]
+    pub fn local_token(&self) -> &str {
+        &self.local_token
+    }
+
+    /// Returns the vault directory path.
+    #[must_use]
+    pub fn vault_path(&self) -> &PathBuf {
+        &self.vault_path
+    }
+
+    /// Subscribes directly to in-process live [`VaultEvent`] notifications.
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<VaultEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// Gracefully stops the server, watcher, and cleans up `.rain/server.json`.
+    pub async fn shutdown(mut self) {
+        self.cleanup_discovery();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self._watcher.take();
+        if let Some(task) = self.watcher_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.server_task.take() {
+            let _ = task.await;
+        }
+    }
+
+    fn cleanup_discovery(&self) {
+        if let Ok(raw) = fs::read_to_string(&self.discovery_path)
+            && let Ok(info) = serde_json::from_str::<ServerDiscoveryInfo>(&raw)
+            && info.pid == std::process::id()
+            && info.bind_addr == self.addr.to_string()
+        {
+            let _ = fs::remove_file(&self.discovery_path);
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.cleanup_discovery();
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Authoritative Rain server owning a single [`Vault`].
+pub struct RainServer;
+
+impl RainServer {
+    /// Starts the server on `config.bind_addr` and returns a [`ServerHandle`].
+    pub async fn start(config: ServerConfig) -> Result<ServerHandle, ServerError> {
+        let vault = if config.seed_if_empty {
+            Vault::open_or_seed(&config.vault_path)?
+        } else {
+            Vault::open(&config.vault_path)?
+        };
+        let vault_path = vault.root().to_path_buf();
+        let self_writes = vault.self_write_cache();
+
+        let local_token = load_or_create_local_token(&vault_path)?;
+        let local_token_sha256 = sha256_hex(&local_token);
+        let devices = DeviceStore::load(vault_path.join(".rain").join("devices.json"))?;
+
+        let listener = TcpListener::bind(config.bind_addr).await?;
+        let addr = listener.local_addr()?;
+        let base_url = format!("http://{addr}");
+
+        let (events_tx, _) = broadcast::channel::<VaultEvent>(256);
+
+        let discovery_path = vault_path.join(".rain").join("server.json");
+        let discovery = ServerDiscoveryInfo {
+            url: base_url.clone(),
+            pid: std::process::id(),
+            bind_addr: addr.to_string(),
+        };
+        let discovery_json = serde_json::to_vec_pretty(&discovery)?;
+        let _ = write_secret_atomic(&discovery_path, &discovery_json);
+
+        let state = Arc::new(AppState {
+            vault: Mutex::new(vault),
+            events_tx: events_tx.clone(),
+            local_token_sha256,
+            devices: Mutex::new(devices),
+            pairing: Mutex::new(PairingStore::new(config.claim_rate_limit_per_min)),
+            bind_addr: addr,
+            advertise_host: config.advertise_host,
+            pairing_ttl: config.pairing_ttl,
+            fault_injection: config.fault_injection,
+        });
+
+        let (watcher, watcher_task) = if config.enable_watcher {
+            let (w, std_rx) = VaultWatcher::start(vault_path.clone(), self_writes)?;
+            let (tok_tx, mut tok_rx) = mpsc::unbounded_channel::<VaultWatchEvent>();
+            std::thread::Builder::new()
+                .name("rain-watcher-bridge".to_owned())
+                .spawn(move || {
+                    while let Ok(ev) = std_rx.recv() {
+                        if tok_tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+
+            let st = Arc::clone(&state);
+            let task = tokio::spawn(async move {
+                while let Some(ev) = tok_rx.recv().await {
+                    let emitted = {
+                        let mut vault = st.vault.lock().await;
+                        match ev {
+                            VaultWatchEvent::PagesChanged(paths) => {
+                                vault.resync_paths(&paths).unwrap_or_default()
+                            }
+                            VaultWatchEvent::FullRescan => {
+                                let _ = vault.resync_all();
+                                vec![VaultEvent::VaultRescanned]
+                            }
+                        }
+                    };
+                    for vault_ev in emitted {
+                        let _ = st.events_tx.send(vault_ev);
+                    }
+                }
+            });
+            (Some(w), Some(task))
+        } else {
+            (None, None)
+        };
+
+        let protected = Router::new()
+            .route("/v1/vault", get(routes::vault_info))
+            .route(
+                "/v1/pages",
+                get(routes::list_pages).post(routes::create_page),
+            )
+            .route(
+                "/v1/pages/{*path}",
+                get(routes::get_page)
+                    .put(routes::update_page)
+                    .delete(routes::delete_page)
+                    .post(routes::post_page_action),
+            )
+            .route("/v1/todos", get(routes::list_todos).post(routes::add_todo))
+            .route("/v1/todos/toggle", post(routes::toggle_todo))
+            .route("/v1/search", get(routes::search))
+            .route("/v1/backlinks/{*path}", get(routes::backlinks))
+            .route("/v1/events", get(routes::ws_events))
+            .route("/v1/pair/start", post(routes::pair_start))
+            .route("/v1/devices", get(routes::list_devices))
+            .route("/v1/devices/{id}", delete(routes::revoke_device))
+            .route("/mcp", post(routes::mcp_http))
+            .layer(from_fn_with_state(Arc::clone(&state), routes::require_auth));
+
+        let app = Router::new()
+            .route("/v1/health", get(routes::health))
+            .route("/v1/pair/claim", post(routes::pair_claim))
+            .merge(protected)
+            .with_state(state);
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        Ok(ServerHandle {
+            addr,
+            base_url,
+            local_token,
+            vault_path,
+            discovery_path,
+            events_tx,
+            shutdown_tx: Some(shutdown_tx),
+            server_task: Some(server_task),
+            watcher_task,
+            _watcher: watcher,
+        })
+    }
+}

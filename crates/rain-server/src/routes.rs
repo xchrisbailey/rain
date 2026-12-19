@@ -1,0 +1,608 @@
+//! Axum HTTP REST, WebSocket, and Streamable HTTP MCP route handlers.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use rain_core::{
+    Frontmatter, PagePath, PageRevision, TodoFilter, VaultError, VaultEvent, parse_markdown,
+};
+use serde::Deserialize;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::AppState;
+use crate::mcp::{JsonRpcRequest, handle_mcp_request};
+use crate::pairing::{PairingClaimError, detect_tailscale_host};
+use crate::protocol::{
+    AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, ConflictResponse,
+    CreatePageRequest, DeletePageResponse, DeviceListResponse, ErrorResponse, HealthResponse,
+    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, RenamePageRequest,
+    RevokeDeviceResponse, SearchResponse, TodoListResponse, ToggleTodoRequest, UpdatePageRequest,
+    VaultInfoResponse,
+};
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(ErrorResponse { error: msg.into() })).into_response()
+}
+
+fn map_vault_error(err: VaultError) -> Response {
+    match err {
+        VaultError::Conflict {
+            current_rev,
+            current_page,
+        } => (
+            StatusCode::CONFLICT,
+            Json(ConflictResponse {
+                error: format!("revision conflict: current revision is {current_rev}"),
+                current_rev,
+                current_page: *current_page,
+            }),
+        )
+            .into_response(),
+        VaultError::NotFound(msg) => json_error(StatusCode::NOT_FOUND, msg),
+        VaultError::AlreadyExists(path) => {
+            json_error(StatusCode::CONFLICT, format!("page already exists: {path}"))
+        }
+        VaultError::Domain(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        VaultError::InvalidBlockIndex { path, block_index } => json_error(
+            StatusCode::BAD_REQUEST,
+            format!("block index {block_index} out of range in {path}"),
+        ),
+        VaultError::NotATodo { path, block_index } => json_error(
+            StatusCode::BAD_REQUEST,
+            format!("block index {block_index} in {path} is not a todo"),
+        ),
+        other => json_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+/// Bearer token auth middleware accepting `.rain/local.token` or non-revoked device tokens.
+/// Also accepts `?token=<token>` on WebSocket upgrade requests.
+pub(crate) async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let bearer_from_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
+        .map(str::trim)
+        .map(str::to_owned);
+
+    let token = bearer_from_header.or_else(|| {
+        let query = req.uri().query()?;
+        extract_query_param(query, "token")
+    });
+
+    let Some(token) = token else {
+        return json_error(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+
+    let valid = {
+        let devices = state.devices.lock().await;
+        devices.verify_token(&state.local_token_sha256, &token)
+    };
+    if !valid {
+        return json_error(StatusCode::UNAUTHORIZED, "invalid or revoked token");
+    }
+
+    next.run(req).await
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) async fn health() -> impl IntoResponse {
+    Json(HealthResponse {
+        status: "ok".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+}
+
+pub(crate) async fn vault_info(State(state): State<Arc<AppState>>) -> Response {
+    let (vault_path, page_count, open_todos, total_todos) = {
+        let vault = state.vault.lock().await;
+        let pages = match vault.list_pages(None) {
+            Ok(p) => p,
+            Err(e) => return map_vault_error(e),
+        };
+        let open: usize = pages.iter().map(|p| p.open_todos).sum();
+        let total: usize = pages.iter().map(|p| p.total_todos).sum();
+        (
+            vault.root().to_string_lossy().into_owned(),
+            pages.len(),
+            open,
+            total,
+        )
+    };
+
+    let tailscale_host = match state.advertise_host.clone() {
+        Some(h) => Some(h),
+        None => tokio::task::spawn_blocking(detect_tailscale_host)
+            .await
+            .ok()
+            .flatten(),
+    };
+
+    Json(VaultInfoResponse {
+        vault_path,
+        page_count,
+        open_todos,
+        total_todos,
+        bind_addr: state.bind_addr.to_string(),
+        tailscale_host,
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListPagesQuery {
+    folder: Option<String>,
+}
+
+pub(crate) async fn list_pages(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListPagesQuery>,
+) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.list_pages(query.folder.as_deref()) {
+        Ok(pages) => Json(PageListResponse { pages }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn get_page(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.read_page(&raw_path) {
+        Ok(page) => Json(page).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn create_page(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreatePageRequest>,
+) -> Response {
+    let mut vault = state.vault.lock().await;
+    match vault.create_page(req.path.clone(), req.title, req.body) {
+        Ok(page) => {
+            let _ = state.events_tx.send(VaultEvent::PageCreated {
+                path: req.path,
+                rev: page.rev,
+            });
+            (StatusCode::CREATED, Json(page)).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn update_page(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    Json(req): Json<UpdatePageRequest>,
+) -> Response {
+    let page_path = match PagePath::new(&raw_path) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+
+    let base_rev = if state.fault_injection.skip_rev_check {
+        None
+    } else {
+        req.base_rev
+    };
+
+    let mut vault = state.vault.lock().await;
+    let res = if let Some(blocks) = req.blocks {
+        let fm = match req.frontmatter {
+            Some(fm) => fm,
+            None => vault
+                .read_page_by_path(&page_path)
+                .map(|p| p.frontmatter)
+                .unwrap_or_else(|_| Frontmatter::default()),
+        };
+        vault.write_page(&page_path, fm, blocks, base_rev)
+    } else if let Some(md) = req.markdown {
+        vault.write_raw_markdown(&page_path, &md, base_rev)
+    } else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "update request must include 'blocks' or 'markdown'",
+        );
+    };
+
+    match res {
+        Ok(page) => {
+            let _ = state.events_tx.send(VaultEvent::PageUpdated {
+                path: page_path,
+                rev: page.rev,
+            });
+            Json(page).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn delete_page(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> Response {
+    let page_path = match PagePath::new(&raw_path) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let permanent = query.permanent.unwrap_or(false);
+    let mut vault = state.vault.lock().await;
+    match vault.delete_page(&page_path, permanent) {
+        Ok(()) => {
+            let _ = state.events_tx.send(VaultEvent::PageDeleted {
+                path: page_path.clone(),
+            });
+            Json(DeletePageResponse { deleted: page_path }).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeleteQuery {
+    permanent: Option<bool>,
+}
+
+/// Dispatches `POST /v1/pages/{*path}/append` and `POST /v1/pages/{*path}/rename`
+/// (Axum 0.8 requires `{*path}` to be the final segment of a route pattern).
+pub(crate) async fn post_page_action(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(page_raw) = raw_path.strip_suffix("/append") {
+        let req: AppendPageRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let page_path = match PagePath::new(page_raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let blocks = if let Some(blocks) = req.blocks {
+            blocks
+        } else if let Some(md) = req.markdown {
+            parse_markdown(page_path.clone(), PageRevision::new(1), &md).blocks
+        } else {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "append request must include 'blocks' or 'markdown'",
+            );
+        };
+        let base_rev = if state.fault_injection.skip_rev_check {
+            None
+        } else {
+            req.base_rev
+        };
+        let mut vault = state.vault.lock().await;
+        return match vault.append_blocks(&page_path, blocks, base_rev) {
+            Ok(page) => {
+                let _ = state.events_tx.send(VaultEvent::PageUpdated {
+                    path: page_path,
+                    rev: page.rev,
+                });
+                Json(page).into_response()
+            }
+            Err(e) => map_vault_error(e),
+        };
+    }
+
+    if let Some(page_raw) = raw_path.strip_suffix("/rename") {
+        let req: RenamePageRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let from = match PagePath::new(page_raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let base_rev = if state.fault_injection.skip_rev_check {
+            None
+        } else {
+            req.base_rev
+        };
+        let mut vault = state.vault.lock().await;
+        return match vault.rename_page(&from, &req.to, req.update_links.unwrap_or(true), base_rev) {
+            Ok(page) => {
+                let _ = state.events_tx.send(VaultEvent::PageRenamed {
+                    from,
+                    to: req.to,
+                    rev: page.rev,
+                });
+                Json(page).into_response()
+            }
+            Err(e) => map_vault_error(e),
+        };
+    }
+
+    json_error(
+        StatusCode::NOT_FOUND,
+        format!("unknown page action: {raw_path}"),
+    )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListTodosQuery {
+    filter: Option<String>,
+    page: Option<String>,
+}
+
+pub(crate) async fn list_todos(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListTodosQuery>,
+) -> Response {
+    let filter = match query.filter.as_deref() {
+        Some("done") => TodoFilter::Done,
+        Some("all") => TodoFilter::All,
+        _ => TodoFilter::Open,
+    };
+    let page = match query.page {
+        Some(raw) => match PagePath::normalize_with_extension(&raw) {
+            Ok(p) => Some(p),
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        },
+        None => None,
+    };
+    let vault = state.vault.lock().await;
+    match vault.list_todos(filter, page.as_ref()) {
+        Ok(todos) => Json(TodoListResponse { todos }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn add_todo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddTodoRequest>,
+) -> Response {
+    let mut vault = state.vault.lock().await;
+    match vault.add_todo(req.text, req.page) {
+        Ok((page, block_index)) => {
+            let _ = state.events_tx.send(VaultEvent::PageUpdated {
+                path: page.path.clone(),
+                rev: page.rev,
+            });
+            (
+                StatusCode::CREATED,
+                Json(AddTodoResponse { page, block_index }),
+            )
+                .into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn toggle_todo(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ToggleTodoRequest>,
+) -> Response {
+    let base_rev = if state.fault_injection.skip_rev_check {
+        None
+    } else {
+        req.base_rev
+    };
+    let mut vault = state.vault.lock().await;
+    match vault.toggle_todo(&req.page, req.block_index, req.checked, base_rev) {
+        Ok(page) => {
+            let _ = state.events_tx.send(VaultEvent::PageUpdated {
+                path: req.page,
+                rev: page.rev,
+            });
+            Json(page).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SearchQuery {
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn search(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    let vault = state.vault.lock().await;
+    match vault.search(&query.q, limit) {
+        Ok(hits) => Json(SearchResponse { hits }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn backlinks(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+) -> Response {
+    let vault = state.vault.lock().await;
+    let resolved = match vault.resolve_wikilink(&raw_path) {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return json_error(StatusCode::NOT_FOUND, format!("page not found: {raw_path}"));
+        }
+        Err(e) => return map_vault_error(e),
+    };
+    let backlinks = match vault.backlinks(&resolved) {
+        Ok(b) => b,
+        Err(e) => return map_vault_error(e),
+    };
+    let outgoing = match vault.outgoing_links(&resolved) {
+        Ok(o) => o,
+        Err(e) => return map_vault_error(e),
+    };
+    Json(BacklinksResponse {
+        backlinks,
+        outgoing,
+    })
+    .into_response()
+}
+
+pub(crate) async fn ws_events(
+    State(state): State<Arc<AppState>>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws_client(socket, state))
+}
+
+async fn handle_ws_client(mut socket: WebSocket, state: Arc<AppState>) {
+    let mut rx = state.events_tx.subscribe();
+    loop {
+        tokio::select! {
+            event = rx.recv() => {
+                match event {
+                    Ok(ev) => {
+                        if let Ok(json) = serde_json::to_string(&ev)
+                            && socket.send(Message::Text(json.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        if let Ok(json) = serde_json::to_string(&VaultEvent::VaultRescanned)
+                            && socket.send(Message::Text(json.into())).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Ping(data))) => {
+                        if socket.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) async fn pair_start(
+    State(state): State<Arc<AppState>>,
+    req: Option<Json<PairStartRequest>>,
+) -> Response {
+    let requested_host = req
+        .and_then(|Json(r)| r.host)
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty());
+
+    let host = if let Some(h) = requested_host {
+        h
+    } else if let Some(ref adv) = state.advertise_host {
+        adv.clone()
+    } else {
+        tokio::task::spawn_blocking(detect_tailscale_host)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| state.bind_addr.ip().to_string())
+    };
+
+    let server_url = format!("http://{host}:{}", state.bind_addr.port());
+    let mut pairing = state.pairing.lock().await;
+    match pairing.start(server_url, state.pairing_ttl) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(crate) async fn pair_claim(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PairClaimRequest>,
+) -> Response {
+    let server_url = {
+        let mut pairing = state.pairing.lock().await;
+        match pairing.claim(&req.code, state.fault_injection.reuse_pairing_code) {
+            Ok(url) => url,
+            Err(PairingClaimError::InvalidOrExpired) => {
+                return json_error(StatusCode::UNAUTHORIZED, "invalid or expired pairing code");
+            }
+            Err(PairingClaimError::RateLimited) => {
+                return json_error(StatusCode::TOO_MANY_REQUESTS, "too many pairing attempts");
+            }
+        }
+    };
+
+    let mut devices = state.devices.lock().await;
+    match devices.register_device(req.device_name) {
+        Ok((info, token)) => Json(PairClaimResponse {
+            device_id: info.id,
+            token,
+            server_url,
+        })
+        .into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(crate) async fn list_devices(State(state): State<Arc<AppState>>) -> Response {
+    let devices = state.devices.lock().await;
+    Json(DeviceListResponse {
+        devices: devices.list(),
+    })
+    .into_response()
+}
+
+pub(crate) async fn revoke_device(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut devices = state.devices.lock().await;
+    match devices.revoke(&id) {
+        Ok(true) => Json(RevokeDeviceResponse { revoked: id }).into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, format!("device not found: {id}")),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+pub(crate) async fn mcp_http(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<JsonRpcRequest>,
+) -> Response {
+    let (resp, events) = {
+        let mut vault = state.vault.lock().await;
+        handle_mcp_request(&mut vault, req)
+    };
+    for ev in events {
+        let _ = state.events_tx.send(ev);
+    }
+    match resp {
+        Some(r) => Json(r).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
