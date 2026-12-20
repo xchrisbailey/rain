@@ -240,13 +240,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(topbar)
         .child(el().w_full().h(1.0).fill(palette.border))
         .child(
-            el().key("editor-pane")
+            col()
+                .key("editor-pane")
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
                 .scroll(ScrollSpec::default())
                 .px(32.0)
-                .py(20.0)
+                .py(24.0)
                 .items_center()
                 .child(column),
         )

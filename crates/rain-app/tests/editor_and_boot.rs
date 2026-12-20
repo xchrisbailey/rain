@@ -271,6 +271,57 @@ fn headless_boot_renders_seeded_vault_with_zero_overflows() {
         overlaps.is_empty(),
         "unexpected traffic-light overlaps: {overlaps:?}"
     );
+
+    // Editor column starts near the top (below the 38 pt topbar) and centers horizontally.
+    let rect_of = |rt: &rune::Runtime<RainApp>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    };
+    let editor_pane = rect_of(&rt, "editor-pane");
+    let editor_col = rect_of(&rt, "editor-column");
+    assert!(
+        editor_col[1] < 90.0,
+        "expected editor-column near top, got y={}",
+        editor_col[1]
+    );
+    assert!(
+        (editor_col[2] - 740.0).abs() < 1.0,
+        "expected 740 pt reading column, got w={}",
+        editor_col[2]
+    );
+    let editor_pane_cx = editor_pane[0] + editor_pane[2] / 2.0;
+    let editor_col_cx = editor_col[0] + editor_col[2] / 2.0;
+    assert!(
+        (editor_pane_cx - editor_col_cx).abs() < 1.5,
+        "expected editor-column centered horizontally: pane_cx={editor_pane_cx}, col_cx={editor_col_cx}"
+    );
+
+    // Todos column also starts near the top and centers horizontally.
+    rt.update(|app, _tx| {
+        app.open_todos_view();
+    });
+    rt.frame(1.0 / 60.0);
+    let todos_pane = rect_of(&rt, "todos-view");
+    let todos_col = rect_of(&rt, "todos-column");
+    assert!(
+        todos_col[1] < 90.0,
+        "expected todos-column near top, got y={}",
+        todos_col[1]
+    );
+    assert!(
+        (todos_col[2] - 740.0).abs() < 1.0,
+        "expected 740 pt todos column, got w={}",
+        todos_col[2]
+    );
+    let todos_pane_cx = todos_pane[0] + todos_pane[2] / 2.0;
+    let todos_col_cx = todos_col[0] + todos_col[2] / 2.0;
+    assert!(
+        (todos_pane_cx - todos_col_cx).abs() < 1.5,
+        "expected todos-column centered horizontally: pane_cx={todos_pane_cx}, col_cx={todos_col_cx}"
+    );
 }
 
 #[test]
