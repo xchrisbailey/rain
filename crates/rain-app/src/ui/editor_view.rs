@@ -2,11 +2,11 @@
 //! slash command menu, wikilink autocomplete, and non-destructive conflict banner.
 
 use rune::{
-    Color, El, Family, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, edit_access_opt, el, row,
-    text, text_input,
+    Color, El, Family, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, edit_access_opt, el, icon,
+    row, text, text_input,
 };
 
-use crate::app::RainApp;
+use crate::app::{RainApp, WindowChrome};
 use crate::editor::inline::apply_inline_shortcut;
 use crate::editor::model::{
     EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, compute_numbered_ordinals,
@@ -16,51 +16,105 @@ use crate::editor::ops::{
     indent_block, reorder_block, split_block_on_enter, sync_slash_menu, sync_wikilink_menu,
     toggle_todo_block,
 };
+use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
-/// Renders the main scrollable block editor column.
-pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
+/// Renders the main scrollable block editor column beneath a unified draggable top bar.
+pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
+    let small_style = TextStyle::new(12.0, 450.0).family(Family::Sans);
+    let mono_small = TextStyle::new(12.0, 450.0).family(Family::Mono);
+    let title_style = TextStyle::new(28.0, 700.0).family(Family::Sans);
+
+    let leading_pad = if !state.sidebar_open && chrome.leading_inset > 0.0 {
+        chrome.leading_inset + 16.0
+    } else {
+        16.0
+    };
+
+    let mut left_group = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
+    if !state.sidebar_open {
+        left_group = left_group.child(
+            el().key("topbar-sidebar-btn")
+                .role("button")
+                .label("Show Sidebar")
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.sidebar_open = true;
+                    app.settings.sidebar_open = true;
+                })
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(icon(&icons::PANEL_LEFT, 13.0).color(palette.fg_muted))
+                        .child(text("Sidebar").font(small_style).color(palette.fg_muted)),
+                ),
+        );
+    }
+
     let Some(doc) = state.doc.as_ref() else {
-        return el()
-            .key("editor-empty")
+        let topbar = row()
+            .key("editor-topbar")
+            .w_full()
+            .h(chrome.bar_height)
+            .pl(leading_pad)
+            .pr(16.0)
+            .gap(12.0)
+            .justify_between()
+            .center_y()
+            .window_drag()
+            .child(left_group);
+
+        return col()
+            .key("editor-shell")
             .grow(1.0)
             .min_w(0.0)
             .h_full()
-            .center()
+            .child(topbar)
+            .child(el().w_full().h(1.0).fill(palette.border))
             .child(
-                col()
-                    .gap(10.0)
-                    .center_y()
+                el().key("editor-empty")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .w_full()
+                    .center()
                     .child(
-                        text("Select or create a page")
-                            .font(TextStyle::new(16.0, 500.0).family(Family::Sans))
-                            .color(palette.fg_muted),
-                    )
-                    .child(
-                        el().key("empty-new-page-btn")
-                            .role("button")
-                            .px(12.0)
-                            .py(6.0)
-                            .radius(6.0)
-                            .fill(palette.surface)
-                            .border(1.0, palette.border)
-                            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                                app.create_untitled_page();
-                            })
+                        col()
+                            .gap(10.0)
+                            .center_y()
                             .child(
-                                text("+ New Page")
-                                    .font(TextStyle::new(13.0, 500.0).family(Family::Sans))
-                                    .color(palette.fg),
+                                text("Select or create a page")
+                                    .font(TextStyle::new(16.0, 500.0).family(Family::Sans))
+                                    .color(palette.fg_muted),
+                            )
+                            .child(
+                                el().key("empty-new-page-btn")
+                                    .role("button")
+                                    .label("New Page")
+                                    .px(12.0)
+                                    .py(6.0)
+                                    .radius(6.0)
+                                    .fill(palette.surface)
+                                    .border(1.0, palette.border)
+                                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                                        app.create_untitled_page();
+                                    })
+                                    .child(
+                                        text("+ New Page")
+                                            .font(TextStyle::new(13.0, 500.0).family(Family::Sans))
+                                            .color(palette.fg),
+                                    ),
                             ),
                     ),
             );
     };
 
-    let small_style = TextStyle::new(12.0, 450.0).family(Family::Sans);
-    let mono_small = TextStyle::new(12.0, 450.0).family(Family::Mono);
-    let title_style = TextStyle::new(28.0, 700.0).family(Family::Sans);
-
-    // Top breadcrumb + save status + backlinks toggle
+    // Fixed top bar: sidebar toggle (when collapsed) + breadcrumb + save status + backlinks toggle
     let status_label = if doc.save_in_flight {
         "Saving..."
     } else if doc.dirty {
@@ -68,52 +122,54 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
     } else {
         "Saved"
     };
-    let breadcrumb = row()
-        .key("editor-breadcrumb")
-        .w_full()
-        .min_w(0.0)
-        .justify_between()
-        .center_y()
-        .child(
+    left_group = left_group.child(
+        el().grow(1.0).min_w(0.0).clip_x().child(
             text(doc.path.as_str())
                 .font(mono_small)
+                .color(palette.fg_subtle)
+                .truncate(),
+        ),
+    );
+    let right_group = row()
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(format!("r{} · {status_label}", doc.rev.value()))
+                .font(small_style)
                 .color(palette.fg_subtle),
         )
         .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text(format!("r{} · {status_label}", doc.rev.value()))
-                        .font(small_style)
-                        .color(palette.fg_subtle),
-                )
-                .child(
-                    el().key("editor-backlinks-btn")
-                        .role("button")
-                        .label("Toggle Backlinks")
-                        .px(8.0)
-                        .py(3.0)
-                        .radius(5.0)
-                        .fill(if state.backlinks_open {
-                            palette.accent_soft
-                        } else {
-                            palette.surface
-                        })
-                        .border(1.0, palette.border)
-                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                            app.toggle_backlinks();
-                        })
-                        .child(text("Links").font(small_style).color(palette.fg_muted)),
-                ),
+            el().key("editor-backlinks-btn")
+                .role("button")
+                .label("Toggle Backlinks")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(if state.backlinks_open {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                })
+                .border(1.0, palette.border)
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.toggle_backlinks();
+                })
+                .child(text("Links").font(small_style).color(palette.fg_muted)),
         );
-
-    let mut column = col()
-        .key("editor-column")
+    let topbar = row()
+        .key("editor-topbar")
         .w_full()
-        .max_w(740.0)
-        .gap(6.0)
-        .child(breadcrumb);
+        .h(chrome.bar_height)
+        .pl(leading_pad)
+        .pr(16.0)
+        .gap(12.0)
+        .justify_between()
+        .center_y()
+        .window_drag()
+        .child(left_group)
+        .child(right_group);
+
+    let mut column = col().key("editor-column").w_full().max_w(740.0).gap(6.0);
 
     // Non-destructive 409 Conflict banner
     if let Some(ref banner) = doc.conflict {
@@ -176,15 +232,24 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
     // Bottom breathing room for comfortable scrolling.
     column = column.child(el().w_full().h(120.0));
 
-    el().key("editor-pane")
+    col()
+        .key("editor-shell")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .scroll(ScrollSpec::default())
-        .px(32.0)
-        .py(20.0)
-        .items_center()
-        .child(column)
+        .child(topbar)
+        .child(el().w_full().h(1.0).fill(palette.border))
+        .child(
+            el().key("editor-pane")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .px(32.0)
+                .py(20.0)
+                .items_center()
+                .child(column),
+        )
 }
 
 fn conflict_banner(server_rev: u64, palette: &ThemePalette) -> El {

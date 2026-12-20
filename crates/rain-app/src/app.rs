@@ -14,7 +14,36 @@ use rain_core::{
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
-use rune::{AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, el, row};
+use rune::{
+    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx, Waker, el, row,
+};
+
+/// Unified custom titlebar height in points across macOS chrome bands.
+pub const TITLEBAR_HEIGHT: f32 = 38.0;
+
+/// Window chrome metrics read from Rune's `Cx` during view construction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowChrome {
+    pub bar_height: f32,
+    pub leading_inset: f32,
+    pub top_inset: f32,
+}
+
+impl Default for WindowChrome {
+    fn default() -> Self {
+        Self {
+            bar_height: TITLEBAR_HEIGHT,
+            leading_inset: 0.0,
+            top_inset: 0.0,
+        }
+    }
+}
+
+/// Custom Rune [`Titlebar`] configuration for Rain.
+#[must_use]
+pub const fn app_titlebar() -> Titlebar {
+    Titlebar::new(TITLEBAR_HEIGHT)
+}
 use tokio::runtime::{Builder, Runtime};
 
 use crate::editor::inline::WIKILINK_PILL_PREFIX;
@@ -1222,22 +1251,37 @@ fn on_key(app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     let palette = ThemePalette::for_mode(state.settings.theme, cx.env().system_dark);
-    let mut layout = row().key("layout").w_full().h_full().fill(palette.bg);
+    let insets = cx.chrome_insets();
+    let chrome = WindowChrome {
+        bar_height: if insets.height > 0.0 {
+            insets.height
+        } else {
+            TITLEBAR_HEIGHT
+        },
+        leading_inset: cx.titlebar_inset().max(insets.leading),
+        top_inset: insets.top,
+    };
+    let mut layout = row()
+        .key("layout")
+        .w_full()
+        .h_full()
+        .pt(chrome.top_inset)
+        .fill(palette.bg);
 
     if state.sidebar_open {
-        layout = layout.child(sidebar::view(state, &palette));
+        layout = layout.child(sidebar::view(state, &palette, chrome));
         layout = layout.child(el().w(1.0).h_full().fill(palette.border));
     }
 
     let main_pane = match state.active_view {
-        ActiveView::Editor => editor_view::view(state, &palette),
-        ActiveView::Todos => todos_view::view(state, &palette),
+        ActiveView::Editor => editor_view::view(state, &palette, chrome),
+        ActiveView::Todos => todos_view::view(state, &palette, chrome),
     };
     layout = layout.child(main_pane);
 
     if state.backlinks_open && state.active_view == ActiveView::Editor {
         layout = layout.child(el().w(1.0).h_full().fill(palette.border));
-        layout = layout.child(backlinks::view(state, &palette));
+        layout = layout.child(backlinks::view(state, &palette, chrome));
     }
 
     let mut root = el().key("root").w_full().h_full().child(layout);

@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec};
+use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
 use rain_app::ui::palette::{self, PaletteEntry};
 use rain_client::{ClientError, RainClient};
 use rain_core::{AppSettings, ConnectionMode, PagePath, TodoFilter};
@@ -43,6 +43,7 @@ fn make_runtime(tmp: &TempDir) -> (Runtime<RainApp>, RainClient) {
     .unwrap();
     let mut rt = App::new(app_spec(|| unreachable!()))
         .with_state(app_state)
+        .titlebar(app_titlebar())
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
     rt.frame(1.0 / 60.0);
     (rt, client)

@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 use rain_client::{ClientError, RainClient};
 use rain_core::{AppSettings, BlockKind, ConnectionMode, PagePath, TodoFilter};
 use rain_server::{RainServer, ServerConfig};
-use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::{App, Chrome, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
-use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec};
+use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
 use crate::editor::model::{EditorBlockKind, SlashCommand};
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
@@ -68,6 +68,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
         .with_state(app_state)
+        .titlebar(app_titlebar())
         .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
     rt.frame(1.0 / 60.0);
 
@@ -76,6 +77,17 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 1: Seeded vault loads, sidebar renders pages, zero overflow warnings.
     scenario_1_seeded_vault(&rt)?;
+
+    // Toggle sidebar closed via Cmd+\ and verify traffic lights stay clear, then restore.
+    send_cmd(&mut rt, '\\', false);
+    if rt.state.sidebar_open {
+        return Err("scenario 1: expected Cmd+\\ to collapse sidebar".into());
+    }
+    assert_no_overflows(&rt, "scenario 1 (sidebar collapsed)")?;
+    send_cmd(&mut rt, '\\', false);
+    if !rt.state.sidebar_open {
+        return Err("scenario 1: expected Cmd+\\ to reopen sidebar".into());
+    }
 
     // Scenario 2: Create page, live Markdown prefixes, Enter split, Backspace downgrade & merge,
     // Tab indent, `/` slash menu, save, and verify `.md` on disk.
@@ -571,11 +583,56 @@ fn pump_until(
     Err(format!("timed out waiting for: {label}"))
 }
 
+/// Returns visible text, icon, button, or textbox elements intersecting Rune's 4 pt clearance box
+/// around the macOS traffic lights configured by [`app_titlebar`].
+#[must_use]
+pub fn traffic_light_overlaps(rt: &Runtime<RainApp>) -> Vec<(String, [f32; 4])> {
+    let Some(lights) = app_titlebar()
+        .mac_chrome(Chrome::DEFAULT)
+        .traffic_light_rects()
+    else {
+        return Vec::new();
+    };
+    let m = 4.0;
+    let left = lights.iter().map(|r| r[0]).fold(f32::INFINITY, f32::min);
+    let top = lights.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+    let right = lights
+        .iter()
+        .map(|r| r[0] + r[2])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let bottom = lights
+        .iter()
+        .map(|r| r[1] + r[3])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let zone = [left - m, top - m, right + m, bottom + m];
+
+    rt.elements()
+        .into_iter()
+        .filter_map(|e| {
+            let drawn = e.text.is_some() || matches!(e.role, "icon" | "button" | "textbox");
+            let v = e.visible;
+            let (x1, y1) = (v[0] + v[2], v[1] + v[3]);
+            (drawn
+                && e.opacity > 0.01
+                && v[2] > 0.0
+                && v[3] > 0.0
+                && v[0] < zone[2]
+                && x1 > zone[0]
+                && v[1] < zone[3]
+                && y1 > zone[1])
+                .then_some((e.path, e.visible))
+        })
+        .collect()
+}
+
 fn assert_no_overflows(rt: &Runtime<RainApp>, label: &str) -> Result<(), String> {
     let warnings = rt.overflow_warnings();
-    if warnings.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("layout overflow warnings in {label}: {warnings:?}"))
+    if !warnings.is_empty() {
+        return Err(format!("layout overflow warnings in {label}: {warnings:?}"));
     }
+    let overlaps = traffic_light_overlaps(rt);
+    if !overlaps.is_empty() {
+        return Err(format!("traffic-light overlaps in {label}: {overlaps:?}"));
+    }
+    Ok(())
 }

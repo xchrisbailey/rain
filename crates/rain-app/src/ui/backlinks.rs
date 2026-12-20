@@ -3,7 +3,7 @@
 use rain_core::{Backlink, OutgoingLink, PagePath};
 use rune::{El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
 
-use crate::app::RainApp;
+use crate::app::{RainApp, WindowChrome};
 use crate::ui::theme::ThemePalette;
 
 /// Cached backlinks and outgoing links for the active page.
@@ -14,8 +14,8 @@ pub struct BacklinksState {
     pub outgoing: Vec<OutgoingLink>,
 }
 
-/// Renders the 270 px right-hand Backlinks panel.
-pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
+/// Renders the 270 px right-hand Backlinks panel aligned to the unified top bar.
+pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
     let header_style = TextStyle::new(12.0, 650.0).family(Family::Sans);
     let title_style = TextStyle::new(13.0, 550.0).family(Family::Sans);
     let snippet_style = TextStyle::new(11.5, 400.0).family(Family::Sans);
@@ -137,17 +137,20 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         .min_w(270.0)
         .h_full()
         .fill(palette.sidebar_bg)
-        .padding(12.0)
-        .gap(10.0)
         .child(
             row()
+                .key("backlinks-topbar")
                 .w_full()
+                .h(chrome.bar_height)
+                .px(12.0)
                 .justify_between()
                 .center_y()
+                .window_drag()
                 .child(text("Links").font(header_style).color(palette.fg))
                 .child(
                     el().key("backlinks-close-btn")
                         .role("button")
+                        .label("Close Backlinks")
                         .px(6.0)
                         .py(2.0)
                         .radius(4.0)
@@ -157,11 +160,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                         .child(text("×").font(header_style).color(palette.fg_subtle)),
                 ),
         )
+        .child(el().w_full().h(1.0).fill(palette.border))
         .child(
             col()
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
+                .padding(12.0)
                 .scroll(ScrollSpec::default())
                 .child(content),
         )

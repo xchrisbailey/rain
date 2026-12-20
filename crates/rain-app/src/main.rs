@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use rain_app::app::{RainApp, app_spec};
+use rain_app::app::{RainApp, app_spec, app_titlebar};
 use rain_app::commands::configure_app_menus;
 use rain_app::ui::theme::color_scheme_of;
 use rune::App;
@@ -66,7 +66,9 @@ fn main() -> ExitCode {
     };
 
     let initial_scheme = color_scheme_of(rain_app.settings.theme);
-    let app = App::new(app_spec(placeholder_init)).with_state(rain_app);
+    let app = App::new(app_spec(placeholder_init))
+        .with_state(rain_app)
+        .titlebar(app_titlebar());
     #[cfg(target_os = "macos")]
     let app = configure_app_menus(app);
     let handle = app.handle();

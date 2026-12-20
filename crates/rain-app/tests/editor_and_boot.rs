@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use rain_app::app::{ConnectionInfo, RainApp, app_spec};
+use rain_app::app::{ConnectionInfo, RainApp, app_spec, app_titlebar};
 use rain_app::editor::inline::{
     WIKILINK_PILL_PREFIX, apply_inline_shortcut, markdown_to_text_edit, text_edit_to_markdown,
 };
@@ -13,12 +13,13 @@ use rain_app::editor::ops::{
     indent_block, redo_doc, reorder_block, split_block_on_enter, sync_slash_menu,
     sync_wikilink_menu, toggle_todo_block, undo_doc,
 };
+use rain_app::smoke::traffic_light_overlaps;
 use rain_client::RainClient;
 use rain_core::{
     AppSettings, Block, BlockKind, ConnectionMode, Frontmatter, Page, PagePath, PageRevision,
 };
 use rain_server::{RainServer, ServerConfig};
-use rune::{App, Env, Key, KeyEvent, Mark, Mods, TextEdit};
+use rune::{App, ChromeInsets, Env, Key, KeyEvent, Mark, Mods, TextEdit};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
@@ -257,11 +258,120 @@ fn headless_boot_renders_seeded_vault_with_zero_overflows() {
 
     let mut rt = App::new(app_spec(|| unreachable!()))
         .with_state(app_state)
+        .titlebar(app_titlebar())
         .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
     rt.frame(1.0 / 60.0);
     let overflows = rt.overflow_warnings();
     assert!(
         overflows.is_empty(),
         "unexpected layout overflow warnings: {overflows:?}"
+    );
+    let overlaps = traffic_light_overlaps(&rt);
+    assert!(
+        overlaps.is_empty(),
+        "unexpected traffic-light overlaps: {overlaps:?}"
+    );
+}
+
+#[test]
+fn titlebar_keeps_traffic_lights_clear_across_layouts_and_fullscreen() {
+    let tmp = TempDir::new().unwrap();
+    let rt_tokio = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.seed_if_empty = true;
+    let handle = rt_tokio.block_on(RainServer::start(cfg)).unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Local,
+        server_url: handle.base_url().to_owned(),
+        ws_connected: true,
+        embedded_server: Some(handle),
+    };
+    let settings_path = tmp.path().join(".rain/settings.json");
+    let app_state = RainApp::from_existing_client(
+        rt_tokio,
+        client,
+        conn,
+        AppSettings::default(),
+        settings_path,
+    )
+    .unwrap();
+
+    // Check minimum window size (760x520) with sidebar open, collapsed in Editor, and collapsed in Todos.
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((760.0, 520.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        traffic_light_overlaps(&rt).is_empty(),
+        "{:?}",
+        traffic_light_overlaps(&rt)
+    );
+    assert!(rt.find("sidebar-titlebar-drag").is_some());
+
+    // Collapse sidebar in Editor view at minimum width.
+    rt.key(KeyEvent {
+        key: Key::Command('\\'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.sidebar_open);
+    assert!(rt.find("topbar-sidebar-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        traffic_light_overlaps(&rt).is_empty(),
+        "{:?}",
+        traffic_light_overlaps(&rt)
+    );
+
+    // Switch to Todos view with sidebar still collapsed.
+    rt.update(|app, _tx| {
+        app.open_todos_view();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("topbar-sidebar-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        traffic_light_overlaps(&rt).is_empty(),
+        "{:?}",
+        traffic_light_overlaps(&rt)
+    );
+
+    // Reopen sidebar and simulate macOS fullscreen (zero titlebar inset & chrome insets).
+    rt.update(|app, _tx| {
+        app.sidebar_open = true;
+    });
+    rt.set_titlebar_inset(0.0);
+    rt.set_chrome_insets(ChromeInsets::default());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sidebar-titlebar-drag").is_none());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
     );
 }

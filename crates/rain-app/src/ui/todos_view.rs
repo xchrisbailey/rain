@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 
 use rain_core::{PagePath, TodoFilter, TodoItem};
 use rune::{
-    Color, El, Family, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+    Color, El, Family, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input,
 };
 
-use crate::app::RainApp;
+use crate::app::{RainApp, WindowChrome};
+use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
 /// State for the Aggregated Todos view.
@@ -30,12 +31,59 @@ impl Default for TodosViewState {
     }
 }
 
-/// Renders the Aggregated Todos view.
-pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
+/// Renders the Aggregated Todos view beneath a unified draggable top bar.
+pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
     let title_style = TextStyle::new(24.0, 700.0).family(Family::Sans);
     let body_style = TextStyle::new(13.5, 450.0).family(Family::Sans);
     let bold_style = TextStyle::new(13.0, 600.0).family(Family::Sans);
     let small_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
+
+    let leading_pad = if !state.sidebar_open && chrome.leading_inset > 0.0 {
+        chrome.leading_inset + 16.0
+    } else {
+        16.0
+    };
+    let mut top_left = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
+    if !state.sidebar_open {
+        top_left = top_left.child(
+            el().key("topbar-sidebar-btn")
+                .role("button")
+                .label("Show Sidebar")
+                .px(8.0)
+                .py(3.0)
+                .radius(6.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.sidebar_open = true;
+                    app.settings.sidebar_open = true;
+                })
+                .child(
+                    row()
+                        .gap(5.0)
+                        .center_y()
+                        .child(icon(&icons::PANEL_LEFT, 13.0).color(palette.fg_muted))
+                        .child(text("Sidebar").font(small_style).color(palette.fg_muted)),
+                ),
+        );
+    }
+    top_left = top_left.child(
+        text("Todos")
+            .font(TextStyle::new(12.0, 450.0).family(Family::Mono))
+            .color(palette.fg_subtle),
+    );
+    let topbar = row()
+        .key("todos-topbar")
+        .w_full()
+        .h(chrome.bar_height)
+        .pl(leading_pad)
+        .pr(16.0)
+        .gap(12.0)
+        .justify_between()
+        .center_y()
+        .window_drag()
+        .child(top_left);
 
     // Filter tabs
     let tab = |label: &'static str, f: TodoFilter, key: &'static str| {
@@ -264,13 +312,22 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
 
     column = column.child(el().w_full().h(64.0));
 
-    el().key("todos-view")
+    col()
+        .key("todos-shell")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .scroll(ScrollSpec::default())
-        .px(32.0)
-        .py(20.0)
-        .items_center()
-        .child(column)
+        .child(topbar)
+        .child(el().w_full().h(1.0).fill(palette.border))
+        .child(
+            el().key("todos-view")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .scroll(ScrollSpec::default())
+                .px(32.0)
+                .py(20.0)
+                .items_center()
+                .child(column),
+        )
 }
