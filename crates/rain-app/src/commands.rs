@@ -1,7 +1,7 @@
 //! Native macOS application menu bar and shortcut wiring for Rain.
 
 #[cfg(target_os = "macos")]
-use rune::{App, MenuItem, Shortcut};
+use rune::{AboutPanel, App, MenuItem, Shortcut};
 
 #[cfg(target_os = "macos")]
 use crate::app::{ActiveView, RainApp};
@@ -11,6 +11,20 @@ use crate::app::{ActiveView, RainApp};
 #[cfg(target_os = "macos")]
 pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
     app = app.standard_menus();
+    app = app.menu_item(MenuItem::about(
+        "About Rain",
+        |_state: &mut RainApp, _tx| {
+            let panel = AboutPanel::new()
+                .name("Rain")
+                .version(env!("CARGO_PKG_VERSION"))
+                .build("")
+                .credits("Local-first Markdown second brain.")
+                .icon(crate::icon::APP_ICON_PNG);
+            if let Err(err) = panel.show() {
+                eprintln!("rain-app: failed to show About panel: {err}");
+            }
+        },
+    ));
 
     let add_item = |app: App<RainApp>,
                     id: &'static str,

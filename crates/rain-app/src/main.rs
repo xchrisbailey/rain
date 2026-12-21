@@ -66,6 +66,9 @@ fn main() -> ExitCode {
     };
 
     let initial_scheme = color_scheme_of(rain_app.settings.theme);
+    if let Err(err) = rain_app::icon::apply_app_icon() {
+        eprintln!("rain-app: failed to set app icon: {err}");
+    }
     let app = App::new(app_spec(placeholder_init))
         .with_state(rain_app)
         .titlebar(app_titlebar());

@@ -21,3 +21,10 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+
+[package.metadata.rune.bundle]
+name = "Rain"
+id = "com.xchrisbailey.rain"
+icon = "assets/AppIcon.icns"
+category = "public.app-category.productivity"
+schemes = ["rain"]
