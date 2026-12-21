@@ -82,6 +82,11 @@ pub enum Command {
         /// Target page path, path without .md, or title.
         target: String,
     },
+    /// Inspect, sync, and open event notes for macOS EventKit calendars.
+    Cal {
+        #[command(subcommand)]
+        cmd: CalCmd,
+    },
     /// Run the stdio JSON-RPC 2.0 MCP server bridge.
     Mcp,
 }
@@ -258,5 +263,24 @@ pub enum TodoCmd {
         /// Explicit checked state (`true` or `false`); toggles when omitted.
         #[arg(long)]
         checked: Option<bool>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CalCmd {
+    /// Show calendar permission and sync status.
+    Status,
+    /// List cached calendars (iCloud, Gmail, etc.).
+    Sources,
+    /// Show today's calendar events.
+    Today,
+    /// Show calendar events for the next 7 days.
+    Week,
+    /// Trigger an immediate EventKit sync against a running rain-server.
+    Sync,
+    /// Open or create a Markdown event note for a calendar event UID.
+    Note {
+        /// Calendar event occurrence UID.
+        event_uid: String,
     },
 }

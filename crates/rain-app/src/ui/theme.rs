@@ -199,3 +199,21 @@ pub fn color_scheme_of(mode: ThemeMode) -> ColorScheme {
         ThemeMode::Dark => ColorScheme::Dark,
     }
 }
+
+/// Parses a `#RRGGBB` hex color string (as returned by EventKit) into a Rune [`Color`].
+#[must_use]
+pub fn parse_hex_color(raw: &str) -> Option<Color> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some(Color {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
+    })
+}

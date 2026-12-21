@@ -194,7 +194,7 @@ pub fn handle_mcp_request(
     }
 }
 
-/// Returns the static MCP tool definitions for all 15 Rain vault tools.
+/// Returns the static MCP tool definitions for all 18 Rain vault tools.
 #[must_use]
 pub fn tool_specs() -> Vec<Value> {
     vec![
@@ -375,6 +375,37 @@ pub fn tool_specs() -> Vec<Value> {
                     "permanent": { "type": "boolean" }
                 },
                 "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "list_calendars",
+            "description": "List cached calendars (iCloud, Gmail, etc.) and whether each is enabled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "list_calendar_events",
+            "description": "List cached calendar events optionally bounded by RFC 3339 from/to timestamps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "include_disabled": { "type": "boolean" }
+                }
+            }
+        }),
+        json!({
+            "name": "create_event_note",
+            "description": "Open or idempotently create a Markdown event note linked to a calendar event UID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "event_uid": { "type": "string" }
+                },
+                "required": ["event_uid"]
             }
         }),
     ]
@@ -608,6 +639,37 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
             events.push(VaultEvent::VaultRescanned);
             events.push(VaultEvent::FoldersChanged);
             Ok(json!({ "deleted": path }))
+        }
+        "list_calendars" => {
+            let calendars = vault.list_calendars().map_err(|e| e.to_string())?;
+            Ok(json!({ "calendars": calendars }))
+        }
+        "list_calendar_events" => {
+            let from = args.get("from").and_then(Value::as_str);
+            let to = args.get("to").and_then(Value::as_str);
+            let include_disabled = args
+                .get("include_disabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let evs = vault
+                .list_calendar_events(from, to, include_disabled)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "events": evs }))
+        }
+        "create_event_note" => {
+            let event_uid = args
+                .get("event_uid")
+                .and_then(Value::as_str)
+                .ok_or("missing 'event_uid'")?;
+            let page = vault
+                .create_or_open_event_note(event_uid)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::PageCreated {
+                path: page.path.clone(),
+                rev: page.rev,
+            });
+            events.push(VaultEvent::CalendarChanged);
+            serde_json::to_value(page).map_err(|e| e.to_string())
         }
         other => Err(format!("unknown tool: {other}")),
     })();

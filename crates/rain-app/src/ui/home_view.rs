@@ -4,15 +4,16 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Local, Timelike, Utc};
-use rain_core::{PageSummary, TodoItem};
+use rain_core::{CalendarPermission, PageSummary, TodoItem};
 use rune::{
     Color, El, Family, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input,
 };
 
 use crate::app::{ActiveView, RainApp, WindowChrome};
+use crate::ui::calendar_view::{event_local_date, format_event_time_range};
 use crate::ui::icons;
 use crate::ui::sidebar::format_relative_age;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{ThemePalette, parse_hex_color};
 
 const TABULAR: &str = "'tnum' 1";
 const MAX_OPEN_TODOS: usize = 6;
@@ -175,6 +176,16 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         count_style,
     );
 
+    let schedule_card = build_schedule_card(
+        state,
+        palette,
+        card_title_style,
+        body_style,
+        small_style,
+        count_style,
+        mono_num,
+    );
+
     let column = col()
         .key("home-column")
         .w_full()
@@ -183,6 +194,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(header)
         .child(capture_card)
         .child(pinned_card)
+        .child(schedule_card)
         .child(main_grid)
         .child(folders_card)
         .child(el().w_full().h(48.0));
@@ -1202,6 +1214,319 @@ fn folder_badge(
     } else {
         (palette.fg_muted, palette.well, &icons::FILE_TEXT)
     }
+}
+
+fn build_schedule_card(
+    state: &RainApp,
+    palette: &ThemePalette,
+    card_title_style: TextStyle,
+    body_style: TextStyle,
+    small_style: TextStyle,
+    count_style: TextStyle,
+    mono_num: TextStyle,
+) -> El {
+    let today = Local::now().date_naive();
+    let today_count = state.today_calendar_event_count();
+    let mut header_actions = row().gap(4.0).center_y();
+    if state.calendar.status.permission == CalendarPermission::Authorized {
+        header_actions = header_actions.child(
+            el().key("home-calendar-sync-btn")
+                .role("button")
+                .label("Sync calendars")
+                .w(24.0)
+                .h(24.0)
+                .radius(5.0)
+                .hover(palette.surface_hover)
+                .center()
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.sync_calendar();
+                })
+                .child(icon(&icons::REFRESH, 12.0).color(palette.fg_muted)),
+        );
+    }
+    header_actions = header_actions
+        .child(
+            el().key("home-calendar-manage-btn")
+                .role("button")
+                .label("Calendar settings")
+                .px(7.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_calendar_modal();
+                })
+                .child(text("Calendars").font(small_style).color(palette.fg_muted)),
+        )
+        .child(
+            el().key("home-calendar-open-view")
+                .role("button")
+                .label("Open calendar agenda")
+                .px(7.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_calendar_view();
+                })
+                .child(text("All").font(small_style).color(palette.fg_muted)),
+        );
+
+    let mut title_group = row()
+        .gap(7.0)
+        .center_y()
+        .child(icon(&icons::CALENDAR, 14.0).color(palette.accent))
+        .child(text("Schedule").font(card_title_style).color(palette.fg));
+    if today_count > 0 {
+        title_group = title_group.child(
+            el().px(6.0)
+                .py(1.0)
+                .radius(6.0)
+                .fill(palette.accent_soft)
+                .child(
+                    text(today_count.to_string())
+                        .font(count_style)
+                        .color(palette.accent),
+                ),
+        );
+    }
+
+    let mut card = card_shell("home-schedule-card", palette).child(
+        row()
+            .w_full()
+            .justify_between()
+            .center_y()
+            .child(title_group)
+            .child(header_actions),
+    );
+
+    match state.calendar.status.permission {
+        CalendarPermission::NotDetermined | CalendarPermission::Unknown => {
+            return card.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        el().grow(1.0).min_w(0.0).clip_x().child(
+                            text("Show iCloud and Gmail events from Apple Calendar.")
+                                .font(body_style)
+                                .color(palette.fg_subtle)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        el().key("home-calendar-connect-btn")
+                            .role("button")
+                            .label("Connect Apple Calendar")
+                            .px(11.0)
+                            .py(5.5)
+                            .radius(7.0)
+                            .fill(palette.cta_bg)
+                            .hover(palette.cta_bg_hover)
+                            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                                app.request_calendar_access();
+                            })
+                            .child(
+                                text("Connect Apple Calendar")
+                                    .font(small_style)
+                                    .color(palette.cta_fg),
+                            ),
+                    ),
+            );
+        }
+        CalendarPermission::Denied | CalendarPermission::Restricted => {
+            return card.child(
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .justify_between()
+                    .center_y()
+                    .child(
+                        el().grow(1.0).min_w(0.0).clip_x().child(
+                            text("Calendar access is off in macOS System Settings.")
+                                .font(body_style)
+                                .color(palette.fg_subtle)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .child(
+                                el().key("home-calendar-settings-os-btn")
+                                    .role("button")
+                                    .label("Open System Settings")
+                                    .px(9.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(palette.cta_bg)
+                                    .hover(palette.cta_bg_hover)
+                                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                                        app.open_calendar_privacy_settings();
+                                    })
+                                    .child(
+                                        text("System Settings")
+                                            .font(small_style)
+                                            .color(palette.cta_fg),
+                                    ),
+                            )
+                            .child(
+                                el().key("home-calendar-recheck-btn")
+                                    .role("button")
+                                    .label("Recheck calendar access")
+                                    .px(9.0)
+                                    .py(5.0)
+                                    .radius(6.0)
+                                    .fill(palette.well)
+                                    .border(1.0, palette.border)
+                                    .hover(palette.surface_hover)
+                                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                                        app.refresh_calendar();
+                                    })
+                                    .child(text("Recheck").font(small_style).color(palette.fg)),
+                            ),
+                    ),
+            );
+        }
+        CalendarPermission::Unavailable => {
+            return card.child(
+                text("Calendar sync is unavailable on this server.")
+                    .font(body_style)
+                    .color(palette.fg_subtle),
+            );
+        }
+        CalendarPermission::Authorized => {}
+    }
+
+    let upcoming: Vec<_> = state
+        .calendar
+        .events
+        .iter()
+        .filter(|ev| event_local_date(ev) >= today)
+        .take(5)
+        .collect();
+
+    if upcoming.is_empty() {
+        return card.child(
+            el().key("home-schedule-empty")
+                .w_full()
+                .py(10.0)
+                .center()
+                .child(
+                    text("No upcoming events.")
+                        .font(body_style)
+                        .color(palette.fg_subtle),
+                ),
+        );
+    }
+
+    for ev in upcoming {
+        let dot_color = ev
+            .color_hex
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(palette.accent);
+        let ev_day = event_local_date(ev);
+        let day_prefix = match (ev_day - today).num_days() {
+            0 => String::new(),
+            1 => "Tmrw ".to_owned(),
+            _ => format!("{} ", ev_day.format("%a")),
+        };
+        let when = format!("{day_prefix}{}", format_event_time_range(ev));
+        let mut sub = format!("{} · {}", ev.calendar_title, ev.account);
+        if let Some(ref loc) = ev.location
+            && !loc.trim().is_empty()
+        {
+            sub.push_str(" · ");
+            sub.push_str(loc.trim());
+        }
+        let uid = ev.uid.clone();
+        let has_note = ev.linked_page.is_some();
+
+        card = card.child(
+            row()
+                .key(format!("home-calendar-event-{}", ev.uid))
+                .w_full()
+                .min_w(0.0)
+                .px(6.0)
+                .py(5.0)
+                .gap(8.0)
+                .radius(7.0)
+                .hover(palette.surface_hover)
+                .justify_between()
+                .center_y()
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().w(7.0).h(7.0).radius(4.0).fill(dot_color))
+                        .child(
+                            el().w(104.0).min_w(104.0).clip_x().child(
+                                text(when).font(mono_num).color(palette.fg_muted).truncate(),
+                            ),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    el().w_full().clip_x().child(
+                                        text(&ev.title)
+                                            .font(body_style)
+                                            .color(palette.fg)
+                                            .truncate(),
+                                    ),
+                                )
+                                .child(
+                                    el().w_full().clip_x().child(
+                                        text(sub)
+                                            .font(TextStyle::new(11.0, 420.0).family(Family::Sans))
+                                            .color(palette.fg_subtle)
+                                            .truncate(),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(
+                    el().key(format!("home-calendar-note-{}", ev.uid))
+                        .role("button")
+                        .label(if has_note {
+                            format!("Open event note for {}", ev.title)
+                        } else {
+                            format!("Create event note for {}", ev.title)
+                        })
+                        .px(8.0)
+                        .py(3.5)
+                        .radius(6.0)
+                        .fill(if has_note {
+                            palette.accent_soft
+                        } else {
+                            palette.well
+                        })
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.open_or_create_event_note(&uid);
+                        })
+                        .child(
+                            text(if has_note { "Note ↗" } else { "+ Note" })
+                                .font(small_style)
+                                .color(if has_note {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                }),
+                        ),
+                ),
+        );
+    }
+
+    card
 }
 
 fn greeting_for_hour(hour: u32) -> &'static str {

@@ -385,6 +385,70 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         );
     }
 
+    let calendar_today_count = state.today_calendar_event_count();
+    let calendar_active = state.active_view == ActiveView::Calendar;
+    let mut calendar_row = row()
+        .key("sidebar-calendar-btn")
+        .role("button")
+        .label("Calendar")
+        .w_full()
+        .px(9.0)
+        .py(6.0)
+        .radius(7.0)
+        .fill(if calendar_active {
+            palette.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if calendar_active {
+            palette.surface_active
+        } else {
+            palette.surface_hover
+        })
+        .justify_between()
+        .center_y()
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_calendar_view();
+        })
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::CALENDAR, 14.0).color(if calendar_active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                }))
+                .child(
+                    text("Calendar")
+                        .font(if calendar_active {
+                            active_style
+                        } else {
+                            body_style
+                        })
+                        .color(if calendar_active {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        }),
+                ),
+        );
+    if calendar_today_count > 0 {
+        calendar_row = calendar_row.child(
+            el().key("sidebar-calendar-badge")
+                .px(6.0)
+                .py(1.0)
+                .radius(6.0)
+                .fill(palette.well)
+                .border(1.0, palette.border)
+                .child(
+                    text(calendar_today_count.to_string())
+                        .font(count_style)
+                        .color(palette.fg_muted),
+                ),
+        );
+    }
+
     // Inline rename bar when active
     let rename_bar = state.renaming_page.as_ref().map(|(target_path, edit)| {
         let from = target_path.clone();
@@ -661,7 +725,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .gap(2.0)
                 .child(home_row)
                 .child(inbox_row)
-                .child(todos_row),
+                .child(todos_row)
+                .child(calendar_row),
         );
     if let Some(rb) = rename_bar {
         top_controls = top_controls.child(rb);

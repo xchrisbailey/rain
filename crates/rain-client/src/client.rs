@@ -1,8 +1,8 @@
 //! Typed async HTTP client for `rain-server`.
 
 use rain_core::{
-    Block, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision, PageSummary,
-    SearchHit, TodoFilter, TodoItem,
+    Block, CalendarSource, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
+    PageSummary, SearchHit, TodoFilter, TodoItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -13,11 +13,12 @@ use crate::error::ClientError;
 use crate::pairing::parse_pairing_uri;
 use crate::types::{
     AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
-    ConflictEnvelope, CreateFolderBody, CreatePageBody, DeviceInfo, DeviceListEnvelope,
+    CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope,
+    CreateEventNoteBody, CreateFolderBody, CreatePageBody, DeviceInfo, DeviceListEnvelope,
     ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope, PairClaimBody, PairClaimInfo,
     PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody, SearchEnvelope,
-    TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateFolderMetaBody, UpdateMarkdownBody,
-    VaultInfo,
+    TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateCalendarPreferencesBody,
+    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -422,6 +423,94 @@ impl RainClient {
     pub async fn backlinks(&self, target: &str) -> Result<BacklinksBundle, ClientError> {
         let url = self.path_endpoint(&["v1", "backlinks"], target, None)?;
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/calendar/status`
+    pub async fn calendar_status(&self) -> Result<CalendarStatusBundle, ClientError> {
+        let url = self.endpoint(&["v1", "calendar", "status"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/calendar/sources`
+    pub async fn list_calendars(&self) -> Result<Vec<CalendarSource>, ClientError> {
+        let url = self.endpoint(&["v1", "calendar", "sources"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: CalendarSourcesEnvelope = decode_response(resp).await?;
+        Ok(env.calendars)
+    }
+
+    /// `PUT /v1/calendar/preferences`
+    pub async fn update_calendar_preferences(
+        &self,
+        enabled: Option<bool>,
+        disabled_calendar_ids: Option<&std::collections::BTreeSet<String>>,
+        events_folder: Option<&str>,
+    ) -> Result<CalendarStatusBundle, ClientError> {
+        let url = self.endpoint(&["v1", "calendar", "preferences"])?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .json(&UpdateCalendarPreferencesBody {
+                enabled,
+                disabled_calendar_ids,
+                events_folder,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/calendar/request-access`
+    pub async fn request_calendar_access(&self) -> Result<CalendarStatusBundle, ClientError> {
+        let url = self.endpoint(&["v1", "calendar", "request-access"])?;
+        let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/calendar/sync`
+    pub async fn sync_calendar(&self) -> Result<CalendarStatusBundle, ClientError> {
+        let url = self.endpoint(&["v1", "calendar", "sync"])?;
+        let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/calendar/events`
+    pub async fn list_calendar_events(
+        &self,
+        from: Option<&str>,
+        to: Option<&str>,
+        include_disabled: bool,
+    ) -> Result<CalendarEventsBundle, ClientError> {
+        let mut url = self.endpoint(&["v1", "calendar", "events"])?;
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(f) = from {
+                q.append_pair("from", f);
+            }
+            if let Some(t) = to {
+                q.append_pair("to", t);
+            }
+            if include_disabled {
+                q.append_pair("include_disabled", "true");
+            }
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/calendar/event-note`
+    pub async fn create_event_note(&self, event_uid: &str) -> Result<Page, ClientError> {
+        let url = self.endpoint(&["v1", "calendar", "event-note"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&CreateEventNoteBody { event_uid })
+            .send()
+            .await?;
         decode_response(resp).await
     }
 

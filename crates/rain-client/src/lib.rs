@@ -10,6 +10,7 @@ pub use client::RainClient;
 pub use error::ClientError;
 pub use pairing::{ParsedPairingUri, parse_pairing_uri};
 pub use types::{
-    AddTodoResult, BacklinksBundle, DeviceInfo, HealthInfo, PairClaimInfo, PairStartInfo, VaultInfo,
+    AddTodoResult, BacklinksBundle, CalendarEventsBundle, CalendarStatusBundle, DeviceInfo,
+    HealthInfo, PairClaimInfo, PairStartInfo, VaultInfo,
 };
 pub use ws::EventSubscription;

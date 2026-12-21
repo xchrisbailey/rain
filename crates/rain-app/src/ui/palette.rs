@@ -36,6 +36,9 @@ pub enum PaletteAction {
     MovePage,
     TogglePinPage,
     ViewTodos,
+    ViewCalendar,
+    CalendarSettings,
+    SyncCalendars,
     ToggleSidebar,
     ToggleBacklinks,
     ToggleTheme,
@@ -51,6 +54,9 @@ impl PaletteAction {
         Self::MovePage,
         Self::TogglePinPage,
         Self::ViewTodos,
+        Self::ViewCalendar,
+        Self::CalendarSettings,
+        Self::SyncCalendars,
         Self::ToggleSidebar,
         Self::ToggleBacklinks,
         Self::ToggleTheme,
@@ -67,6 +73,9 @@ impl PaletteAction {
             Self::MovePage => "Move Page to Folder...",
             Self::TogglePinPage => "Pin / Unpin Current Page",
             Self::ViewTodos => "View All Todos",
+            Self::ViewCalendar => "View Calendar",
+            Self::CalendarSettings => "Calendar Settings...",
+            Self::SyncCalendars => "Sync Calendars",
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::ToggleBacklinks => "Toggle Backlinks",
             Self::ToggleTheme => "Toggle Theme",
@@ -84,6 +93,9 @@ impl PaletteAction {
             Self::MovePage => "",
             Self::TogglePinPage => "",
             Self::ViewTodos => "⌘2",
+            Self::ViewCalendar => "⌘3",
+            Self::CalendarSettings => "",
+            Self::SyncCalendars => "",
             Self::ToggleSidebar => "⌘\\",
             Self::ToggleBacklinks => "⌘⇧B",
             Self::ToggleTheme => "",
@@ -173,6 +185,9 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
                 }
             }
             PaletteAction::ViewTodos => app.open_todos_view(),
+            PaletteAction::ViewCalendar => app.open_calendar_view(),
+            PaletteAction::CalendarSettings => app.open_calendar_modal(),
+            PaletteAction::SyncCalendars => app.sync_calendar(),
             PaletteAction::ToggleSidebar => {
                 app.sidebar_open = !app.sidebar_open;
                 app.settings.sidebar_open = app.sidebar_open;

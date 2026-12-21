@@ -475,3 +475,261 @@ fn home_dashboard_capture_pins_and_todos() {
     let saved = AppSettings::load(&tmp.path().join(".rain/settings.json")).unwrap();
     assert!(saved.pinned_pages.is_empty());
 }
+
+#[test]
+fn calendar_home_card_modal_agenda_and_meeting_notes() {
+    use chrono::{Duration as ChronoDuration, Utc};
+    use rain_core::{
+        CalendarEvent, CalendarEventStatus, CalendarPermission, CalendarProviderKind,
+        CalendarSource,
+    };
+    use rain_server::calendar::MockCalendarProvider;
+
+    let tmp = TempDir::new().unwrap();
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+
+    let now = Utc::now();
+    let start_1 = (now + ChronoDuration::hours(1)).to_rfc3339();
+    let end_1 = (now + ChronoDuration::hours(2)).to_rfc3339();
+    let uid_1 = format!("cal-ev-1@{start_1}");
+    let start_2 = (now + ChronoDuration::hours(3)).to_rfc3339();
+    let end_2 = (now + ChronoDuration::hours(4)).to_rfc3339();
+    let uid_2 = format!("cal-ev-2@{start_2}");
+
+    let mock = Arc::new(MockCalendarProvider::new(
+        CalendarPermission::NotDetermined,
+        vec![
+            CalendarSource {
+                id: "icloud-work".into(),
+                provider: CalendarProviderKind::AppleEventKit,
+                account: "iCloud".into(),
+                title: "Work".into(),
+                color_hex: Some("#2563EB".into()),
+                read_only: false,
+                enabled: true,
+            },
+            CalendarSource {
+                id: "gmail-personal".into(),
+                provider: CalendarProviderKind::AppleEventKit,
+                account: "Gmail".into(),
+                title: "Personal".into(),
+                color_hex: Some("#16A34A".into()),
+                read_only: false,
+                enabled: true,
+            },
+        ],
+        vec![
+            CalendarEvent {
+                uid: uid_1.clone(),
+                event_id: "cal-ev-1".into(),
+                calendar_id: "icloud-work".into(),
+                calendar_title: "Work".into(),
+                account: "iCloud".into(),
+                color_hex: Some("#2563EB".into()),
+                title: "Roadmap Sync".into(),
+                start_at: start_1,
+                end_at: end_1,
+                all_day: false,
+                location: Some("Zoom".into()),
+                url: None,
+                notes: None,
+                status: CalendarEventStatus::Confirmed,
+                linked_page: None,
+            },
+            CalendarEvent {
+                uid: uid_2,
+                event_id: "cal-ev-2".into(),
+                calendar_id: "gmail-personal".into(),
+                calendar_title: "Personal".into(),
+                account: "Gmail".into(),
+                color_hex: Some("#16A34A".into()),
+                title: "Errands".into(),
+                start_at: start_2,
+                end_at: end_2,
+                all_day: false,
+                location: None,
+                url: None,
+                notes: None,
+                status: CalendarEventStatus::Confirmed,
+                linked_page: None,
+            },
+        ],
+    ));
+
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.seed_if_empty = true;
+    cfg.enable_watcher = false;
+    cfg.calendar_provider = Some(mock);
+
+    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Local,
+        server_url: handle.base_url().to_owned(),
+        ws_connected: true,
+        embedded_server: Some(handle),
+    };
+    let settings_path = tmp.path().join(".rain/settings.json");
+    let app_state = RainApp::from_existing_client(
+        tokio_rt,
+        client,
+        conn,
+        AppSettings::default(),
+        settings_path,
+    )
+    .unwrap();
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+
+    // NotDetermined state renders Connect Apple Calendar button cleanly.
+    assert!(rt.find("home-calendar-connect-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+    assert!(rain_app::smoke::traffic_light_overlaps(&rt).is_empty());
+
+    // Request access -> Authorized + both iCloud and Gmail events loaded.
+    rt.update(|app, _tx| {
+        app.request_calendar_access();
+    });
+    pump_until(&mut rt, |app| {
+        app.calendar.status.permission == CalendarPermission::Authorized
+            && app.calendar.events.len() == 2
+    });
+    assert!(rt.find("home-schedule-card").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+    assert!(rain_app::smoke::traffic_light_overlaps(&rt).is_empty());
+
+    // Open Calendar Settings modal and toggle Gmail off.
+    rt.update(|app, _tx| {
+        app.open_calendar_modal();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("calendar-modal").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+
+    rt.update(|app, _tx| {
+        app.toggle_calendar_enabled("gmail-personal");
+    });
+    pump_until(&mut rt, |app| app.calendar.events.len() == 1);
+    assert_eq!(rt.state.calendar.events[0].title, "Roadmap Sync");
+
+    // Switch to dedicated Calendar agenda view (`Cmd+3`) and check top-aligned 740 pt geometry.
+    rt.update(|app, _tx| {
+        app.calendar.modal_open = false;
+        app.open_calendar_view();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_view, ActiveView::Calendar);
+    assert!(rt.find("calendar-view").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+    assert!(rain_app::smoke::traffic_light_overlaps(&rt).is_empty());
+
+    let cal_col = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("calendar-column"))
+        .unwrap()
+        .rect;
+    assert!(
+        cal_col[1] < 90.0,
+        "expected calendar-column near top, got y={}",
+        cal_col[1]
+    );
+    assert!(
+        (cal_col[2] - 740.0).abs() < 1.0,
+        "expected 740 pt column, got w={}",
+        cal_col[2]
+    );
+
+    // Check minimum window width (760x520) on Calendar view with sidebar collapsed.
+    let mut rt_min = App::new(app_spec(|| unreachable!()))
+        .with_state({
+            let tmp2 = TempDir::new().unwrap();
+            let tokio_rt2 = Arc::new(
+                Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            );
+            let mut cfg2 = ServerConfig::new(tmp2.path().to_path_buf());
+            cfg2.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg2.seed_if_empty = true;
+            cfg2.enable_watcher = false;
+            let h2 = tokio_rt2.block_on(RainServer::start(cfg2)).unwrap();
+            let c2 = RainClient::new(h2.base_url(), h2.local_token());
+            let conn2 = ConnectionInfo {
+                mode: ConnectionMode::Local,
+                server_url: h2.base_url().to_owned(),
+                ws_connected: true,
+                embedded_server: Some(h2),
+            };
+            let mut s2 = RainApp::from_existing_client(
+                tokio_rt2,
+                c2,
+                conn2,
+                AppSettings::default(),
+                tmp2.path().join(".rain/settings.json"),
+            )
+            .unwrap();
+            s2.active_view = ActiveView::Calendar;
+            s2.sidebar_open = false;
+            s2
+        })
+        .titlebar(app_titlebar())
+        .headless_runtime((760.0, 520.0), Env::new(true, 2.0));
+    rt_min.frame(1.0 / 60.0);
+    assert!(
+        rt_min.overflow_warnings().is_empty(),
+        "{:?}",
+        rt_min.overflow_warnings()
+    );
+    assert!(rain_app::smoke::traffic_light_overlaps(&rt_min).is_empty());
+
+    // Create linked event note from Calendar event and verify idempotency.
+    let uid_create = uid_1.clone();
+    rt.update(move |app, _tx| {
+        app.open_or_create_event_note(&uid_create);
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str().starts_with("Events/"))
+    });
+    let created_path = rt.state.doc.as_ref().unwrap().path.clone();
+
+    let uid_reopen = uid_1;
+    rt.update(move |app, _tx| {
+        app.open_or_create_event_note(&uid_reopen);
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|d| d.path == created_path)
+    });
+}

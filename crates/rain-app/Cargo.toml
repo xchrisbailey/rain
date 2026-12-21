@@ -28,3 +28,7 @@ id = "com.xchrisbailey.rain"
 icon = "assets/AppIcon.icns"
 category = "public.app-category.productivity"
 schemes = ["rain"]
+
+[package.metadata.rune.bundle.usage_descriptions]
+NSCalendarsFullAccessUsageDescription = "Rain reads your macOS calendars (including iCloud and Gmail) to display your schedule and create linked event notes."
+NSCalendarsUsageDescription = "Rain reads your macOS calendars (including iCloud and Gmail) to display your schedule and create linked event notes."

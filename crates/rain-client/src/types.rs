@@ -1,8 +1,11 @@
 //! Wire-compatible protocol types for [`crate::RainClient`].
 
+use std::collections::BTreeSet;
+
 use rain_core::{
-    Backlink, Block, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageRevision, PageSummary, SearchHit, TodoItem,
+    Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
+    FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
+    PageSummary, SearchHit, TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -224,4 +227,42 @@ pub(crate) struct PairStartBody<'a> {
 pub(crate) struct PairClaimBody<'a> {
     pub(crate) code: &'a str,
     pub(crate) device_name: &'a str,
+}
+
+/// Response for `GET /v1/calendar/status`, `PUT /v1/calendar/preferences`, `POST /v1/calendar/request-access`, `POST /v1/calendar/sync`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarStatusBundle {
+    /// Current calendar provider and sync status.
+    pub status: CalendarSyncStatus,
+    /// Persisted calendar preferences.
+    pub preferences: CalendarPreferences,
+}
+
+/// Response for `GET /v1/calendar/events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEventsBundle {
+    /// Matching cached event occurrences.
+    pub events: Vec<CalendarEvent>,
+    /// Current sync status.
+    pub status: CalendarSyncStatus,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CalendarSourcesEnvelope {
+    pub(crate) calendars: Vec<CalendarSource>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UpdateCalendarPreferencesBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) disabled_calendar_ids: Option<&'a BTreeSet<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) events_folder: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CreateEventNoteBody<'a> {
+    pub(crate) event_uid: &'a str,
 }

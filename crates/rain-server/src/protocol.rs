@@ -1,8 +1,11 @@
 //! Shared HTTP REST, WebSocket, and pairing protocol DTOs for `rain-server`.
 
+use std::collections::BTreeSet;
+
 use rain_core::{
-    Backlink, Block, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageRevision, PageSummary, SearchHit, TodoItem,
+    Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
+    FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
+    PageSummary, SearchHit, TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -308,4 +311,50 @@ pub struct ServerDiscoveryInfo {
     pub pid: u32,
     /// Bound socket address.
     pub bind_addr: String,
+}
+
+/// Response for `GET /v1/calendar/status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarStatusResponse {
+    /// Current provider authorization and sync status.
+    pub status: CalendarSyncStatus,
+    /// Persisted calendar preferences.
+    pub preferences: CalendarPreferences,
+}
+
+/// Response for `GET /v1/calendar/sources`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSourcesResponse {
+    /// Cached calendar sources merged with `enabled` toggles.
+    pub calendars: Vec<CalendarSource>,
+}
+
+/// Request body for `PUT /v1/calendar/preferences`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCalendarPreferencesRequest {
+    /// Optional toggle for enabling/disabling calendar sync.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Optional replacement set of disabled calendar IDs.
+    #[serde(default)]
+    pub disabled_calendar_ids: Option<BTreeSet<String>>,
+    /// Optional events folder override (`""` for vault root).
+    #[serde(default, alias = "meetings_folder")]
+    pub events_folder: Option<String>,
+}
+
+/// Response for `GET /v1/calendar/events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEventsResponse {
+    /// Matching cached event occurrences joined with linked event notes.
+    pub events: Vec<CalendarEvent>,
+    /// Latest sync status.
+    pub status: CalendarSyncStatus,
+}
+
+/// Request body for `POST /v1/calendar/event-note`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateEventNoteRequest {
+    /// Calendar event occurrence UID (`"{event_id}@{start_at}"`).
+    pub event_uid: String,
 }

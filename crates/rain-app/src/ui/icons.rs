@@ -243,6 +243,20 @@ pub static PIN_FILLED: Icon = Icon {
     body: r#"<path d="M5.7 2.2H10.3L9.8 6.0L12.1 8.1V9.7H8.65V13.7C8.65 14.05 8.36 14.35 8 14.35C7.64 14.35 7.35 14.05 7.35 13.7V9.7H3.9V8.1L6.2 6.0L5.7 2.2Z" fill="currentColor"/>"#,
 };
 
+/// Calendar icon for Schedule card and Calendar agenda view.
+pub static CALENDAR: Icon = Icon {
+    name: "rain-calendar",
+    view: 16.0,
+    body: r#"<rect x="2.25" y="3.25" width="11.5" height="10.5" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M2.25 6.6H13.75M5.3 2V4.3M10.7 2V4.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Circular refresh arrow icon for calendar sync.
+pub static REFRESH: Icon = Icon {
+    name: "rain-refresh",
+    view: 16.0,
+    body: r#"<path d="M13 8A5 5 0 1 1 11.45 4.4L13 5.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M13 2.9V5.8H10.1" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 /// Curated folder icon picker catalog: `(slug, label, icon)`.
 pub const FOLDER_ICONS: &[(&str, &str, &Icon)] = &[
     ("folder", "Folder", &FOLDER),

@@ -1,6 +1,6 @@
 //! Core domain types shared across Rain's server, clients, CLI, and app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -573,4 +573,205 @@ pub enum VaultEvent {
     VaultRescanned,
     /// Folder structure or folder icon/color metadata changed.
     FoldersChanged,
+    /// Cached calendar sources, events, or preferences changed.
+    CalendarChanged,
+}
+
+/// Supported calendar sync provider backends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarProviderKind {
+    /// macOS EventKit (`EKEventStore`), surfacing iCloud, Gmail, and other Apple Calendar accounts.
+    #[default]
+    AppleEventKit,
+}
+
+impl CalendarProviderKind {
+    /// Stable wire string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AppleEventKit => "apple_event_kit",
+        }
+    }
+
+    /// Parses a provider string from storage.
+    #[must_use]
+    pub fn from_storage(raw: &str) -> Self {
+        match raw {
+            "apple_event_kit" => Self::AppleEventKit,
+            _ => Self::AppleEventKit,
+        }
+    }
+}
+
+/// OS authorization state for reading calendars.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarPermission {
+    /// Status has not yet been queried.
+    #[default]
+    Unknown,
+    /// User has not yet been prompted.
+    NotDetermined,
+    /// Full event read access is granted.
+    Authorized,
+    /// User denied calendar access.
+    Denied,
+    /// Calendar access is restricted by system policy.
+    Restricted,
+    /// Calendar integration is unavailable on this host/configuration.
+    Unavailable,
+}
+
+/// Status of an individual calendar event.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CalendarEventStatus {
+    /// Event is confirmed.
+    #[default]
+    Confirmed,
+    /// Event is tentative.
+    Tentative,
+    /// Event is canceled.
+    Canceled,
+}
+
+impl CalendarEventStatus {
+    /// Stable wire string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Tentative => "tentative",
+            Self::Canceled => "canceled",
+        }
+    }
+
+    /// Parses an event status from storage.
+    #[must_use]
+    pub fn from_storage(raw: &str) -> Self {
+        match raw {
+            "tentative" => Self::Tentative,
+            "canceled" | "cancelled" => Self::Canceled,
+            _ => Self::Confirmed,
+        }
+    }
+}
+
+/// A calendar exposed by a provider (e.g. an iCloud or Gmail calendar in Apple Calendar).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSource {
+    /// Provider-stable calendar identifier.
+    pub id: String,
+    /// Backing provider kind.
+    pub provider: CalendarProviderKind,
+    /// Account group label (e.g. `"iCloud"`, `"Gmail"`).
+    pub account: String,
+    /// Human-readable calendar name.
+    pub title: String,
+    /// Optional `#RRGGBB` calendar color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_hex: Option<String>,
+    /// Whether the calendar is read-only.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Whether this calendar is enabled (not hidden via preferences).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_events_folder() -> String {
+    "Events".to_owned()
+}
+
+/// A single expanded calendar event occurrence cached in `.rain/index.db`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarEvent {
+    /// Unique occurrence identifier (`"{event_id}@{start_at}"`).
+    pub uid: String,
+    /// Underlying provider event identifier.
+    pub event_id: String,
+    /// Owning calendar identifier.
+    pub calendar_id: String,
+    /// Display title of the owning calendar.
+    pub calendar_title: String,
+    /// Account group label (`"iCloud"`, `"Gmail"`, etc.).
+    pub account: String,
+    /// Optional `#RRGGBB` color inherited from the owning calendar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_hex: Option<String>,
+    /// Event title.
+    pub title: String,
+    /// RFC 3339 UTC start timestamp.
+    pub start_at: String,
+    /// RFC 3339 UTC end timestamp.
+    pub end_at: String,
+    /// Whether the event spans whole day(s).
+    #[serde(default)]
+    pub all_day: bool,
+    /// Optional location string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// Optional meeting URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional event notes/description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    /// Confirmation status.
+    #[serde(default)]
+    pub status: CalendarEventStatus,
+    /// Linked Markdown event note path in the vault, if one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_page: Option<PagePath>,
+}
+
+/// Current sync state reported by the server's calendar manager.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarSyncStatus {
+    /// Active provider kind.
+    pub provider: CalendarProviderKind,
+    /// Current authorization state.
+    pub permission: CalendarPermission,
+    /// RFC 3339 timestamp of the last successful sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<String>,
+    /// Last sync error message, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Number of cached calendars.
+    #[serde(default)]
+    pub calendar_count: usize,
+    /// Number of cached event occurrences.
+    #[serde(default)]
+    pub event_count: usize,
+}
+
+/// Persisted calendar preferences stored at `.rain/calendar.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarPreferences {
+    /// Whether calendar syncing is enabled.
+    pub enabled: bool,
+    /// Calendar IDs hidden from default agenda/schedule views.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_calendar_ids: BTreeSet<String>,
+    /// Vault-relative folder where new event notes are created (`""` for vault root).
+    #[serde(default = "default_events_folder", alias = "meetings_folder")]
+    pub events_folder: String,
+}
+
+impl Default for CalendarPreferences {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disabled_calendar_ids: BTreeSet::new(),
+            events_folder: default_events_folder(),
+        }
+    }
 }

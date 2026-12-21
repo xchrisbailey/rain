@@ -19,12 +19,14 @@ use crate::AppState;
 use crate::mcp::{JsonRpcRequest, handle_mcp_request};
 use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
-    AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, ConflictResponse,
+    AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, CalendarEventsResponse,
+    CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest,
     CreateFolderRequest, CreatePageRequest, DeleteFolderResponse, DeletePageResponse,
     DeviceListResponse, ErrorResponse, FolderListResponse, HealthResponse, PageListResponse,
     PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
     RevokeDeviceResponse, SearchResponse, TodoListResponse, ToggleTodoRequest,
-    UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
+    UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest,
+    VaultInfoResponse,
 };
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -708,5 +710,123 @@ pub(crate) async fn mcp_http(
     match resp {
         Some(r) => Json(r).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+pub(crate) async fn calendar_status(State(state): State<Arc<AppState>>) -> Response {
+    let status = state.calendar.refresh_permission().await;
+    let preferences = { state.vault.lock().await.load_calendar_preferences() };
+    Json(CalendarStatusResponse {
+        status,
+        preferences,
+    })
+    .into_response()
+}
+
+pub(crate) async fn calendar_sources(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.list_calendars() {
+        Ok(calendars) => Json(CalendarSourcesResponse { calendars }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn update_calendar_preferences(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateCalendarPreferencesRequest>,
+) -> Response {
+    let next_prefs = {
+        let vault = state.vault.lock().await;
+        let mut prefs = vault.load_calendar_preferences();
+        if let Some(enabled) = req.enabled {
+            prefs.enabled = enabled;
+        }
+        if let Some(disabled) = req.disabled_calendar_ids {
+            prefs.disabled_calendar_ids = disabled;
+        }
+        if let Some(folder) = req.events_folder {
+            prefs.events_folder = folder.trim().trim_matches('/').to_owned();
+        }
+        if let Err(e) = vault.save_calendar_preferences(&prefs) {
+            return map_vault_error(e);
+        }
+        prefs
+    };
+    let status = state.calendar.status().await;
+    let _ = state.events_tx.send(VaultEvent::CalendarChanged);
+    Json(CalendarStatusResponse {
+        status,
+        preferences: next_prefs,
+    })
+    .into_response()
+}
+
+pub(crate) async fn request_calendar_access(State(state): State<Arc<AppState>>) -> Response {
+    let status = state
+        .calendar
+        .request_access(&state.vault, &state.events_tx)
+        .await;
+    let preferences = { state.vault.lock().await.load_calendar_preferences() };
+    Json(CalendarStatusResponse {
+        status,
+        preferences,
+    })
+    .into_response()
+}
+
+pub(crate) async fn sync_calendar(State(state): State<Arc<AppState>>) -> Response {
+    let status = state
+        .calendar
+        .sync_now(&state.vault, &state.events_tx)
+        .await;
+    let preferences = { state.vault.lock().await.load_calendar_preferences() };
+    Json(CalendarStatusResponse {
+        status,
+        preferences,
+    })
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListCalendarEventsQuery {
+    from: Option<String>,
+    to: Option<String>,
+    include_disabled: Option<bool>,
+}
+
+pub(crate) async fn list_calendar_events(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListCalendarEventsQuery>,
+) -> Response {
+    let events = {
+        let vault = state.vault.lock().await;
+        match vault.list_calendar_events(
+            query.from.as_deref(),
+            query.to.as_deref(),
+            query.include_disabled.unwrap_or(false),
+        ) {
+            Ok(evs) => evs,
+            Err(e) => return map_vault_error(e),
+        }
+    };
+    let status = state.calendar.status().await;
+    Json(CalendarEventsResponse { events, status }).into_response()
+}
+
+pub(crate) async fn create_event_note(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateEventNoteRequest>,
+) -> Response {
+    let mut vault = state.vault.lock().await;
+    match vault.create_or_open_event_note(&req.event_uid) {
+        Ok(page) => {
+            let _ = state.events_tx.send(VaultEvent::PageCreated {
+                path: page.path.clone(),
+                rev: page.rev,
+            });
+            let _ = state.events_tx.send(VaultEvent::CalendarChanged);
+            Json(page).into_response()
+        }
+        Err(e) => map_vault_error(e),
     }
 }

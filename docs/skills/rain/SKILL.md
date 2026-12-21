@@ -48,10 +48,11 @@ Always pass `--json` for structured scripting. Every `--json` command emits:
 - `rain todo toggle <page> <block-index> [--checked true|false] --json`
 - `rain search <query> [--limit <n>] --json`
 - `rain backlinks <target> --json`
+- `rain cal status|sources|today|week|sync|note <event-uid> --json`
 
 ### MCP
 
-- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 15 tools (`list_pages`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`) and `rain://page/<path>` resources.
+- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 18 tools (`list_pages`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`, `list_calendars`, `list_calendar_events`, `create_event_note`) and `rain://page/<path>` resources.
 - `POST /mcp`: Streamable HTTP MCP endpoint on `rain-server` with the same tools and resources.
 
 ## Vault Conventions

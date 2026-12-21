@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::backend::{
     Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
 };
-use crate::cli::{Cli, Command, DevicesCmd, FolderCmd, PageCmd, TodoCmd, VaultCmd};
+use crate::cli::{CalCmd, Cli, Command, DevicesCmd, FolderCmd, PageCmd, TodoCmd, VaultCmd};
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
 fn main() -> ExitCode {
@@ -75,6 +75,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
 
             let mut cfg = ServerConfig::new(vault_path);
             cfg.bind_addr = bind_addr;
+            cfg.enable_calendar = true;
             if tailscale {
                 cfg.advertise_host = detect_tailscale_host();
             }
@@ -272,6 +273,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        Command::Cal { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_cal_cmd(&mut backend, cmd, json_out).await
         }
         Command::Mcp => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
@@ -647,6 +652,151 @@ async fn handle_todo_cmd(
                     updated.path,
                     updated.rev.value()
                 );
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_cal_cmd(backend: &mut Backend, cmd: CalCmd, json_out: bool) -> Result<(), String> {
+    use chrono::{Duration, Local, NaiveTime, TimeZone, Utc};
+    match cmd {
+        CalCmd::Status => match backend {
+            Backend::Remote(c) => {
+                let bundle = c.calendar_status().await.map_err(|e| e.to_string())?;
+                if json_out {
+                    emit_json_ok(&bundle);
+                } else {
+                    println!(
+                        "Permission: {:?} | Calendars: {} | Events: {} | Last sync: {}",
+                        bundle.status.permission,
+                        bundle.status.calendar_count,
+                        bundle.status.event_count,
+                        bundle.status.last_synced_at.as_deref().unwrap_or("never")
+                    );
+                }
+                Ok(())
+            }
+            Backend::Local(v) => {
+                let prefs = v.load_calendar_preferences();
+                let cals = v.list_calendars().map_err(|e| e.to_string())?;
+                let evs = v
+                    .list_calendar_events(None, None, true)
+                    .map_err(|e| e.to_string())?;
+                if json_out {
+                    emit_json_ok(&json!({
+                        "permission": "unknown",
+                        "calendar_count": cals.len(),
+                        "event_count": evs.len(),
+                        "preferences": prefs,
+                    }));
+                } else {
+                    println!(
+                        "Offline cache | Calendars: {} | Events: {} | Events folder: {}",
+                        cals.len(),
+                        evs.len(),
+                        prefs.events_folder
+                    );
+                }
+                Ok(())
+            }
+        },
+        CalCmd::Sources => {
+            let calendars = match backend {
+                Backend::Remote(c) => c.list_calendars().await.map_err(|e| e.to_string())?,
+                Backend::Local(v) => v.list_calendars().map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "calendars": calendars }));
+            } else if calendars.is_empty() {
+                println!("No calendars cached. Start Rain or run `rain cal sync`.");
+            } else {
+                for cal in calendars {
+                    let flag = if cal.enabled { "on" } else { "off" };
+                    println!("[{flag}] {} ({}) — {}", cal.title, cal.account, cal.id);
+                }
+            }
+            Ok(())
+        }
+        CalCmd::Today | CalCmd::Week => {
+            let is_today = matches!(cmd, CalCmd::Today);
+            let today = Local::now().date_naive();
+            let start_local = Local
+                .from_local_datetime(&today.and_time(NaiveTime::MIN))
+                .single()
+                .unwrap_or_else(Local::now);
+            let end_local = start_local + Duration::days(if is_today { 1 } else { 7 });
+            let from_s = start_local.with_timezone(&Utc).to_rfc3339();
+            let to_s = end_local.with_timezone(&Utc).to_rfc3339();
+
+            let events = match backend {
+                Backend::Remote(c) => {
+                    c.list_calendar_events(Some(&from_s), Some(&to_s), false)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .events
+                }
+                Backend::Local(v) => v
+                    .list_calendar_events(Some(&from_s), Some(&to_s), false)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "events": events }));
+            } else if events.is_empty() {
+                println!("No events.");
+            } else {
+                for ev in events {
+                    let note = ev
+                        .linked_page
+                        .as_ref()
+                        .map(|p| format!(" [note: {p}]"))
+                        .unwrap_or_default();
+                    let when = if ev.all_day {
+                        "all day".to_owned()
+                    } else {
+                        ev.start_at.clone()
+                    };
+                    println!(
+                        "{when}  {} ({} · {}){note}\n  uid: {}",
+                        ev.title, ev.calendar_title, ev.account, ev.uid
+                    );
+                }
+            }
+            Ok(())
+        }
+        CalCmd::Sync => match backend {
+            Backend::Remote(c) => {
+                let bundle = c.sync_calendar().await.map_err(|e| e.to_string())?;
+                if json_out {
+                    emit_json_ok(&bundle);
+                } else {
+                    println!(
+                        "Synced {:?}: {} calendars, {} events",
+                        bundle.status.permission,
+                        bundle.status.calendar_count,
+                        bundle.status.event_count
+                    );
+                }
+                Ok(())
+            }
+            Backend::Local(_) => {
+                Err("calendar sync requires a running rain-server (`rain serve`)".to_owned())
+            }
+        },
+        CalCmd::Note { event_uid } => {
+            let page = match backend {
+                Backend::Remote(c) => c
+                    .create_event_note(&event_uid)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .create_or_open_event_note(&event_uid)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&page);
+            } else {
+                println!("Event note: {} (r{})", page.path, page.rev.value());
             }
             Ok(())
         }

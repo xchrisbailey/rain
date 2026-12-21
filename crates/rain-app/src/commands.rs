@@ -113,6 +113,16 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
     app = add_item(app, "view.todos", "View", "All Todos", Some("mod+2"), |s| {
         s.open_todos_view();
     });
+    app = add_item(
+        app,
+        "view.calendar",
+        "View",
+        "Calendar",
+        Some("mod+3"),
+        |s| {
+            s.open_calendar_view();
+        },
+    );
     app = add_item(app, "view.theme", "View", "Cycle Theme", None, |s| {
         s.cycle_theme();
     });

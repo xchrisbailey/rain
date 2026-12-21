@@ -1,6 +1,7 @@
 //! Authoritative HTTP REST, WebSocket, Streamable HTTP MCP, and Tailscale pairing server for Rain.
 
 pub mod auth;
+pub mod calendar;
 pub mod mcp;
 pub mod pairing;
 pub mod protocol;
@@ -22,6 +23,7 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::auth::{DeviceStore, load_or_create_local_token, sha256_hex, write_secret_atomic};
+use crate::calendar::{CalendarManager, CalendarProvider, default_provider};
 use crate::pairing::PairingStore;
 use crate::protocol::ServerDiscoveryInfo;
 
@@ -37,7 +39,7 @@ pub struct FaultInjection {
 }
 
 /// Configuration for launching a [`RainServer`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerConfig {
     /// Vault directory path.
     pub vault_path: PathBuf,
@@ -51,10 +53,31 @@ pub struct ServerConfig {
     pub pairing_ttl: Duration,
     /// Whether to start the FSEvents watcher for external `.md` edits.
     pub enable_watcher: bool,
+    /// Whether to enable macOS EventKit calendar syncing (defaults `false` to avoid TCC dialogs in tests).
+    pub enable_calendar: bool,
+    /// Optional injected calendar provider (overrides the platform default, used by tests).
+    pub calendar_provider: Option<Arc<dyn CalendarProvider>>,
     /// Per-minute rate limit for `POST /v1/pair/claim`.
     pub claim_rate_limit_per_min: usize,
     /// Optional fault-injection hooks (disabled by default).
     pub fault_injection: FaultInjection,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("vault_path", &self.vault_path)
+            .field("bind_addr", &self.bind_addr)
+            .field("seed_if_empty", &self.seed_if_empty)
+            .field("advertise_host", &self.advertise_host)
+            .field("pairing_ttl", &self.pairing_ttl)
+            .field("enable_watcher", &self.enable_watcher)
+            .field("enable_calendar", &self.enable_calendar)
+            .field("has_calendar_provider", &self.calendar_provider.is_some())
+            .field("claim_rate_limit_per_min", &self.claim_rate_limit_per_min)
+            .field("fault_injection", &self.fault_injection)
+            .finish()
+    }
 }
 
 impl ServerConfig {
@@ -68,6 +91,8 @@ impl ServerConfig {
             advertise_host: None,
             pairing_ttl: Duration::from_secs(120),
             enable_watcher: true,
+            enable_calendar: false,
+            calendar_provider: None,
             claim_rate_limit_per_min: 60,
             fault_injection: FaultInjection::default(),
         }
@@ -97,6 +122,7 @@ pub(crate) struct AppState {
     pub(crate) local_token_sha256: String,
     pub(crate) devices: Mutex<DeviceStore>,
     pub(crate) pairing: Mutex<PairingStore>,
+    pub(crate) calendar: CalendarManager,
     pub(crate) bind_addr: SocketAddr,
     pub(crate) advertise_host: Option<String>,
     pub(crate) pairing_ttl: Duration,
@@ -114,6 +140,7 @@ pub struct ServerHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<JoinHandle<()>>,
     watcher_task: Option<JoinHandle<()>>,
+    calendar_task: Option<JoinHandle<()>>,
     _watcher: Option<VaultWatcher>,
 }
 
@@ -156,6 +183,10 @@ impl ServerHandle {
         }
         self._watcher.take();
         if let Some(task) = self.watcher_task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(task) = self.calendar_task.take() {
             task.abort();
             let _ = task.await;
         }
@@ -217,17 +248,45 @@ impl RainServer {
         let discovery_json = serde_json::to_vec_pretty(&discovery)?;
         let _ = write_secret_atomic(&discovery_path, &discovery_json);
 
+        let cal_provider = config
+            .calendar_provider
+            .unwrap_or_else(|| default_provider(config.enable_calendar));
+        let calendar = CalendarManager::new(cal_provider);
+
         let state = Arc::new(AppState {
             vault: Mutex::new(vault),
             events_tx: events_tx.clone(),
             local_token_sha256,
             devices: Mutex::new(devices),
             pairing: Mutex::new(PairingStore::new(config.claim_rate_limit_per_min)),
+            calendar,
             bind_addr: addr,
             advertise_host: config.advertise_host,
             pairing_ttl: config.pairing_ttl,
             fault_injection: config.fault_injection,
         });
+
+        let calendar_task = if config.enable_calendar {
+            let st = Arc::clone(&state);
+            Some(tokio::spawn(async move {
+                // Check permission without prompting on boot; sync automatically when authorized.
+                let status = st.calendar.refresh_permission().await;
+                if status.permission == rain_core::CalendarPermission::Authorized {
+                    let _ = st.calendar.sync_now(&st.vault, &st.events_tx).await;
+                }
+                let mut interval = tokio::time::interval(Duration::from_secs(300));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    let status = st.calendar.refresh_permission().await;
+                    if status.permission == rain_core::CalendarPermission::Authorized {
+                        let _ = st.calendar.sync_now(&st.vault, &st.events_tx).await;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let (watcher, watcher_task) = if config.enable_watcher {
             let (w, std_rx) = VaultWatcher::start(vault_path.clone(), self_writes)?;
@@ -294,6 +353,19 @@ impl RainServer {
             .route("/v1/todos/toggle", post(routes::toggle_todo))
             .route("/v1/search", get(routes::search))
             .route("/v1/backlinks/{*path}", get(routes::backlinks))
+            .route("/v1/calendar/status", get(routes::calendar_status))
+            .route("/v1/calendar/sources", get(routes::calendar_sources))
+            .route(
+                "/v1/calendar/preferences",
+                put(routes::update_calendar_preferences),
+            )
+            .route(
+                "/v1/calendar/request-access",
+                post(routes::request_calendar_access),
+            )
+            .route("/v1/calendar/sync", post(routes::sync_calendar))
+            .route("/v1/calendar/events", get(routes::list_calendar_events))
+            .route("/v1/calendar/event-note", post(routes::create_event_note))
             .route("/v1/events", get(routes::ws_events))
             .route("/v1/pair/start", post(routes::pair_start))
             .route("/v1/devices", get(routes::list_devices))
@@ -326,6 +398,7 @@ impl RainServer {
             shutdown_tx: Some(shutdown_tx),
             server_task: Some(server_task),
             watcher_task,
+            calendar_task,
             _watcher: watcher,
         })
     }

@@ -422,7 +422,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .unwrap();
     assert!(init.result.unwrap()["protocolVersion"].is_string());
 
-    // tools/list returns all 15 tools.
+    // tools/list returns all 18 tools.
     let tools_resp: JsonRpcResponse = client
         .post(&mcp_url)
         .bearer_auth(tok)
@@ -443,7 +443,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 18);
     for expected in [
         "list_pages",
         "read_page",
@@ -460,6 +460,9 @@ async fn streamable_http_mcp_tools_and_resources() {
         "update_folder_meta",
         "rename_folder",
         "delete_folder",
+        "list_calendars",
+        "list_calendar_events",
+        "create_event_note",
     ] {
         assert!(
             tools.contains(&expected.to_owned()),
@@ -531,6 +534,227 @@ async fn streamable_http_mcp_tools_and_resources() {
             .as_str()
             .unwrap()
             .contains("Written over MCP")
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn calendar_rest_mcp_and_idempotent_meeting_notes() {
+    use chrono::{Duration, Utc};
+    use rain_core::{
+        CalendarEvent, CalendarEventStatus, CalendarPermission, CalendarProviderKind,
+        CalendarSource, VaultEvent,
+    };
+    use rain_server::calendar::MockCalendarProvider;
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let now = Utc::now();
+    let start_a = (now + Duration::hours(1)).to_rfc3339();
+    let end_a = (now + Duration::hours(2)).to_rfc3339();
+    let uid_a = format!("ev-a@{start_a}");
+    let start_b = (now + Duration::hours(3)).to_rfc3339();
+    let end_b = (now + Duration::hours(4)).to_rfc3339();
+    let uid_b = format!("ev-b@{start_b}");
+
+    let mock = Arc::new(MockCalendarProvider::new(
+        CalendarPermission::NotDetermined,
+        vec![
+            CalendarSource {
+                id: "icloud-work".into(),
+                provider: CalendarProviderKind::AppleEventKit,
+                account: "iCloud".into(),
+                title: "Work".into(),
+                color_hex: Some("#2563EB".into()),
+                read_only: false,
+                enabled: true,
+            },
+            CalendarSource {
+                id: "gmail-home".into(),
+                provider: CalendarProviderKind::AppleEventKit,
+                account: "Gmail".into(),
+                title: "Personal".into(),
+                color_hex: Some("#16A34A".into()),
+                read_only: false,
+                enabled: true,
+            },
+        ],
+        vec![
+            CalendarEvent {
+                uid: uid_a.clone(),
+                event_id: "ev-a".into(),
+                calendar_id: "icloud-work".into(),
+                calendar_title: "Work".into(),
+                account: "iCloud".into(),
+                color_hex: Some("#2563EB".into()),
+                title: "Sprint Planning".into(),
+                start_at: start_a,
+                end_at: end_a,
+                all_day: false,
+                location: Some("Room 4".into()),
+                url: None,
+                notes: None,
+                status: CalendarEventStatus::Confirmed,
+                linked_page: None,
+            },
+            CalendarEvent {
+                uid: uid_b.clone(),
+                event_id: "ev-b".into(),
+                calendar_id: "gmail-home".into(),
+                calendar_title: "Personal".into(),
+                account: "Gmail".into(),
+                color_hex: Some("#16A34A".into()),
+                title: "Coffee Chat".into(),
+                start_at: start_b,
+                end_at: end_b,
+                all_day: false,
+                location: None,
+                url: None,
+                notes: None,
+                status: CalendarEventStatus::Confirmed,
+                linked_page: None,
+            },
+        ],
+    ));
+
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.enable_watcher = false;
+    cfg.calendar_provider = Some(mock);
+
+    let handle = RainServer::start(cfg).await.unwrap();
+    let mut rx = handle.subscribe_events();
+    let client = Client::new();
+    let tok = handle.local_token();
+    let base = handle.base_url();
+
+    // Initially NotDetermined.
+    let status: Value = client
+        .get(format!("{base}/v1/calendar/status"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["status"]["permission"], "not_determined");
+
+    // Request access transitions mock NotDetermined -> Authorized and syncs immediately.
+    let req_acc: Value = client
+        .post(format!("{base}/v1/calendar/request-access"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(req_acc["status"]["permission"], "authorized");
+    assert_eq!(req_acc["status"]["calendar_count"], 2);
+    assert_eq!(req_acc["status"]["event_count"], 2);
+
+    let ev = tokio::time::timeout(Duration::seconds(2).to_std().unwrap(), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, VaultEvent::CalendarChanged);
+
+    // Disable Gmail calendar via preferences and confirm filtering.
+    client
+        .put(format!("{base}/v1/calendar/preferences"))
+        .bearer_auth(tok)
+        .json(&json!({ "disabled_calendar_ids": ["gmail-home"] }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    let evs_resp: Value = client
+        .get(format!("{base}/v1/calendar/events"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(evs_resp["events"].as_array().unwrap().len(), 1);
+    assert_eq!(evs_resp["events"][0]["title"], "Sprint Planning");
+
+    // Idempotent event note creation over REST and MCP.
+    let note1: Value = client
+        .post(format!("{base}/v1/calendar/event-note"))
+        .bearer_auth(tok)
+        .json(&json!({ "event_uid": uid_a }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let note_path = note1["path"].as_str().unwrap().to_owned();
+    assert!(note_path.starts_with("Events/"), "{note_path}");
+
+    let mcp_note: JsonRpcResponse = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "create_event_note",
+                "arguments": { "event_uid": uid_a }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mcp_res = mcp_note.result.unwrap();
+    assert_eq!(mcp_res["isError"], false);
+    let parsed_note: Value =
+        serde_json::from_str(mcp_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_note["path"].as_str().unwrap(), note_path);
+
+    // MCP list_calendar_events returns the linked page.
+    let mcp_evs: JsonRpcResponse = client
+        .post(format!("{base}/mcp"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "list_calendar_events",
+                "arguments": { "include_disabled": true }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let parsed_evs: Value = serde_json::from_str(
+        mcp_evs.result.unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed_evs["events"].as_array().unwrap().len(), 2);
+    assert!(
+        parsed_evs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["linked_page"].as_str() == Some(note_path.as_str()))
     );
 
     handle.shutdown().await;

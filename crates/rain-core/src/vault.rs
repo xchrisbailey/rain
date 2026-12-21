@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::domain::{
-    Backlink, Block, BlockKind, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
-    OutgoingLink, Page, PagePath, PageRevision, SearchHit, TodoItem, VaultEvent,
+    Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource, DomainError,
+    FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
+    SearchHit, TodoItem, VaultEvent,
 };
 use crate::index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 use crate::markdown::{parse_frontmatter, parse_markdown, serialize_markdown};
@@ -790,6 +791,221 @@ impl Vault {
         Ok(())
     }
 
+    fn calendar_prefs_path(&self) -> PathBuf {
+        self.root.join(".rain").join("calendar.json")
+    }
+
+    /// Loads persisted calendar preferences from `.rain/calendar.json`.
+    #[must_use]
+    pub fn load_calendar_preferences(&self) -> CalendarPreferences {
+        let path = self.calendar_prefs_path();
+        if !path.exists() {
+            return CalendarPreferences::default();
+        }
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves calendar preferences atomically to `.rain/calendar.json` (`0600` on Unix).
+    pub fn save_calendar_preferences(&self, prefs: &CalendarPreferences) -> Result<(), VaultError> {
+        let path = self.calendar_prefs_path();
+        let parent = path.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(prefs)?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".rain-cal-tmp-{}-{seq}", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result?;
+        Ok(())
+    }
+
+    /// Replaces the disposable calendar sources and events cache in `.rain/index.db`.
+    pub fn replace_calendar_cache(
+        &mut self,
+        sources: &[CalendarSource],
+        events: &[CalendarEvent],
+    ) -> Result<(), VaultError> {
+        self.index.replace_calendar_cache(sources, events)
+    }
+
+    /// Lists cached calendar sources merged with `.rain/calendar.json` enabled toggles.
+    pub fn list_calendars(&self) -> Result<Vec<CalendarSource>, VaultError> {
+        let prefs = self.load_calendar_preferences();
+        self.index.list_calendars(&prefs.disabled_calendar_ids)
+    }
+
+    /// Lists cached calendar events intersecting `[from_iso, to_iso]`.
+    pub fn list_calendar_events(
+        &self,
+        from_iso: Option<&str>,
+        to_iso: Option<&str>,
+        include_disabled: bool,
+    ) -> Result<Vec<CalendarEvent>, VaultError> {
+        let prefs = self.load_calendar_preferences();
+        self.index.list_calendar_events(
+            from_iso,
+            to_iso,
+            &prefs.disabled_calendar_ids,
+            include_disabled,
+        )
+    }
+
+    /// Looks up or idempotently creates a linked Markdown event note for `event_uid`.
+    pub fn create_or_open_event_note(&mut self, event_uid: &str) -> Result<Page, VaultError> {
+        if let Some(existing) = self.index.find_page_by_calendar_event_uid(event_uid)?
+            && self.abs_path(&existing).exists()
+        {
+            return self.read_page_by_path(&existing);
+        }
+
+        let event = self
+            .index
+            .get_calendar_event(event_uid)?
+            .ok_or_else(|| VaultError::NotFound(format!("calendar event {event_uid}")))?;
+
+        let prefs = self.load_calendar_preferences();
+        let date_prefix = if event.start_at.len() >= 10 {
+            event.start_at[..10].to_owned()
+        } else {
+            Utc::now().format("%Y-%m-%d").to_string()
+        };
+        let clean_title = sanitize_meeting_title(&event.title);
+        let base_stem = format!("{date_prefix} - {clean_title}");
+        let folder_prefix = prefs.events_folder.trim().trim_matches('/').to_owned();
+        let valid_folder = (!folder_prefix.is_empty())
+            .then(|| FolderPath::new(&folder_prefix).ok())
+            .flatten();
+
+        let make_candidate = |suffix: usize| -> Result<PagePath, VaultError> {
+            let stem = if suffix == 0 {
+                base_stem.clone()
+            } else {
+                format!("{base_stem} ({suffix})")
+            };
+            let raw = match &valid_folder {
+                Some(f) => format!("{}/{stem}.md", f.as_str()),
+                None => format!("{stem}.md"),
+            };
+            Ok(PagePath::new(raw)?)
+        };
+
+        let mut candidate = make_candidate(0)?;
+        let mut n = 2usize;
+        while self.abs_path(&candidate).exists() {
+            candidate = make_candidate(n)?;
+            n += 1;
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let mut extra = BTreeMap::new();
+        extra.insert("calendar_event_uid".to_owned(), event.uid.clone());
+        extra.insert("calendar".to_owned(), event.calendar_title.clone());
+        let fm = Frontmatter {
+            id: None,
+            title: Some(event.title.clone()),
+            created: Some(now.clone()),
+            updated: Some(now),
+            extra,
+        };
+
+        let when_str = if event.all_day {
+            format!("{date_prefix} (All day)")
+        } else {
+            format!("{} – {}", event.start_at, event.end_at)
+        };
+        let mut meta_lines = vec![
+            format!("**When:** {when_str}"),
+            format!("**Calendar:** {} ({})", event.calendar_title, event.account),
+        ];
+        if let Some(ref loc) = event.location
+            && !loc.trim().is_empty()
+        {
+            meta_lines.push(format!("**Location:** {}", loc.trim()));
+        }
+        if let Some(ref url) = event.url
+            && !url.trim().is_empty()
+        {
+            meta_lines.push(format!("**Link:** {}", url.trim()));
+        }
+
+        let blocks = vec![
+            Block {
+                id: "b0".to_owned(),
+                indent: 0,
+                kind: BlockKind::Heading {
+                    level: 1,
+                    text: event.title.clone(),
+                },
+            },
+            Block {
+                id: "b1".to_owned(),
+                indent: 0,
+                kind: BlockKind::Paragraph {
+                    text: meta_lines.join("  \n"),
+                },
+            },
+            Block {
+                id: "b2".to_owned(),
+                indent: 0,
+                kind: BlockKind::Heading {
+                    level: 2,
+                    text: "Notes".to_owned(),
+                },
+            },
+            Block {
+                id: "b3".to_owned(),
+                indent: 0,
+                kind: BlockKind::Paragraph {
+                    text: String::new(),
+                },
+            },
+            Block {
+                id: "b4".to_owned(),
+                indent: 0,
+                kind: BlockKind::Heading {
+                    level: 2,
+                    text: "Action Items".to_owned(),
+                },
+            },
+            Block {
+                id: "b5".to_owned(),
+                indent: 0,
+                kind: BlockKind::Todo {
+                    checked: false,
+                    text: String::new(),
+                },
+            },
+        ];
+
+        let serialized = serialize_markdown(&fm, &blocks);
+        let _lock = self.acquire_lock()?;
+        self.write_atomic(&candidate, serialized.as_bytes())?;
+        let page = self
+            .index
+            .reindex_file(&self.root, &candidate, Some(PageRevision::new(1)))?;
+        Ok(page)
+    }
+
     /// Resolves a wikilink target string to a [`PagePath`].
     pub fn resolve_wikilink(&self, target: &str) -> Result<Option<PagePath>, VaultError> {
         self.index.resolve_target(target)
@@ -1179,4 +1395,34 @@ fn target_matches_page_path(target: &str, path: &PagePath) -> bool {
     norm.eq_ignore_ascii_case(path.as_str())
         || norm.eq_ignore_ascii_case(without_md)
         || norm.eq_ignore_ascii_case(path.file_stem())
+}
+
+fn sanitize_meeting_title(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t' => ' ',
+            other => other,
+        };
+        if mapped.is_whitespace() {
+            if !prev_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                prev_space = true;
+            }
+        } else {
+            cleaned.push(mapped);
+            prev_space = false;
+        }
+    }
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return "Event".to_owned();
+    }
+    trimmed
+        .chars()
+        .take(60)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }

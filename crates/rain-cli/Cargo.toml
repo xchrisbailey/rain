@@ -11,6 +11,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 rain-client.workspace = true
 rain-core.workspace = true

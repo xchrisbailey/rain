@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
-    AppSettings, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
+    AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
+    CalendarSyncStatus, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
     PageSummary, SearchHit, ThemeMode, TodoFilter, TodoItem, VaultEvent, default_settings_path,
     resolve_vault_path_from_env,
 };
@@ -57,7 +58,10 @@ use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
 use crate::ui::todos_view::TodosViewState;
-use crate::ui::{backlinks, editor_view, folder_modal, pair_modal, palette, sidebar, todos_view};
+use crate::ui::{
+    backlinks, calendar_modal, calendar_view, editor_view, folder_modal, pair_modal, palette,
+    sidebar, todos_view,
+};
 
 /// Sidebar drag-and-drop destination target.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +77,37 @@ pub enum ActiveView {
     Home,
     Editor,
     Todos,
+    Calendar,
+}
+
+/// Cached calendar state displayed on Home, Calendar agenda view, and Calendar modal.
+#[derive(Clone, Debug)]
+pub struct CalendarAppState {
+    pub status: CalendarSyncStatus,
+    pub preferences: CalendarPreferences,
+    pub sources: Vec<CalendarSource>,
+    pub events: Vec<CalendarEvent>,
+    pub syncing: bool,
+    pub modal_open: bool,
+    pub events_folder_edit: TextEdit,
+    pub search: TextEdit,
+}
+
+impl Default for CalendarAppState {
+    fn default() -> Self {
+        let preferences = CalendarPreferences::default();
+        let events_folder_edit = TextEdit::new(&preferences.events_folder);
+        Self {
+            status: CalendarSyncStatus::default(),
+            preferences,
+            sources: Vec::new(),
+            events: Vec::new(),
+            syncing: false,
+            modal_open: false,
+            events_folder_edit,
+            search: TextEdit::new(""),
+        }
+    }
 }
 
 /// Active connection metadata (plus embedded server handle when running in-process).
@@ -120,6 +155,13 @@ pub enum AppMsg {
         summary: String,
     },
     TodoMutated(Page),
+    CalendarLoaded {
+        status: CalendarSyncStatus,
+        preferences: CalendarPreferences,
+        sources: Vec<CalendarSource>,
+        events: Vec<CalendarEvent>,
+    },
+    EventNoteOpened(Page),
     BacklinksLoaded {
         path: PagePath,
         bundle: BacklinksBundle,
@@ -157,6 +199,7 @@ pub struct RainApp {
     pub palette: PaletteState,
     pub home: HomeViewState,
     pub todos: TodosViewState,
+    pub calendar: CalendarAppState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
     pub pending_focus_block: Option<usize>,
@@ -230,6 +273,7 @@ impl RainApp {
             let mut cfg = ServerConfig::new(vault_path);
             cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
             cfg.seed_if_empty = seed_if_empty;
+            cfg.enable_calendar = true;
             let handle = rt
                 .block_on(RainServer::start(cfg))
                 .map_err(|e| format!("failed to embed local rain-server: {e}"))?;
@@ -263,6 +307,31 @@ impl RainApp {
         let open_todos = rt
             .block_on(client.list_todos(TodoFilter::Open, None))
             .unwrap_or_default();
+        let cal_status_bundle = rt.block_on(client.calendar_status()).ok();
+        let cal_sources = rt.block_on(client.list_calendars()).unwrap_or_default();
+        let cal_events = rt
+            .block_on(client.list_calendar_events(None, None, false))
+            .map(|b| b.events)
+            .unwrap_or_default();
+        let calendar = if let Some(bundle) = cal_status_bundle {
+            let events_folder_edit = TextEdit::new(&bundle.preferences.events_folder);
+            CalendarAppState {
+                status: bundle.status,
+                preferences: bundle.preferences,
+                sources: cal_sources,
+                events: cal_events,
+                syncing: false,
+                modal_open: false,
+                events_folder_edit,
+                search: TextEdit::new(""),
+            }
+        } else {
+            CalendarAppState {
+                sources: cal_sources,
+                events: cal_events,
+                ..CalendarAppState::default()
+            }
+        };
 
         let initial_target = settings
             .last_open_page
@@ -317,6 +386,7 @@ impl RainApp {
             palette: PaletteState::default(),
             home,
             todos: TodosViewState::default(),
+            calendar,
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
             pending_focus_block: None,
@@ -971,6 +1041,250 @@ impl RainApp {
         self.refresh_todos();
     }
 
+    /// Count of today's visible calendar events (used in sidebar and Home badges).
+    #[must_use]
+    pub fn today_calendar_event_count(&self) -> usize {
+        if self.calendar.status.permission != CalendarPermission::Authorized {
+            return 0;
+        }
+        let today = chrono::Local::now().date_naive();
+        self.calendar
+            .events
+            .iter()
+            .filter(|ev| calendar_view::event_local_date(ev) == today)
+            .count()
+    }
+
+    /// Switches to the Calendar agenda view (`Cmd+3`) and refreshes events.
+    pub fn open_calendar_view(&mut self) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Calendar;
+        self.refresh_calendar();
+    }
+
+    /// Opens the Calendar Settings modal.
+    pub fn open_calendar_modal(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.calendar.events_folder_edit = TextEdit::new(&self.calendar.preferences.events_folder);
+        self.calendar.modal_open = true;
+        self.refresh_calendar();
+    }
+
+    /// Refreshes calendar status, preferences, sources, and cached events asynchronously.
+    pub fn refresh_calendar(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let Ok(bundle) = client.calendar_status().await else {
+                return;
+            };
+            let sources = client.list_calendars().await.unwrap_or_default();
+            let events = client
+                .list_calendar_events(None, None, false)
+                .await
+                .map(|b| b.events)
+                .unwrap_or_default();
+            let _ = tx.send(AppMsg::CalendarLoaded {
+                status: bundle.status,
+                preferences: bundle.preferences,
+                sources,
+                events,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Prompts macOS EventKit for calendar access and immediately syncs when granted.
+    pub fn request_calendar_access(&mut self) {
+        self.calendar.syncing = true;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.request_calendar_access().await {
+                Ok(bundle) => {
+                    let sources = client.list_calendars().await.unwrap_or_default();
+                    let events = client
+                        .list_calendar_events(None, None, false)
+                        .await
+                        .map(|b| b.events)
+                        .unwrap_or_default();
+                    let _ = tx.send(AppMsg::CalendarLoaded {
+                        status: bundle.status,
+                        preferences: bundle.preferences,
+                        sources,
+                        events,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("calendar access failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Triggers an immediate sync against the server's calendar provider.
+    pub fn sync_calendar(&mut self) {
+        self.calendar.syncing = true;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.sync_calendar().await {
+                Ok(bundle) => {
+                    let sources = client.list_calendars().await.unwrap_or_default();
+                    let events = client
+                        .list_calendar_events(None, None, false)
+                        .await
+                        .map(|b| b.events)
+                        .unwrap_or_default();
+                    let _ = tx.send(AppMsg::CalendarLoaded {
+                        status: bundle.status,
+                        preferences: bundle.preferences,
+                        sources,
+                        events,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("calendar sync failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Toggles visibility of a single calendar source and persists preferences to the server.
+    pub fn toggle_calendar_enabled(&mut self, calendar_id: &str) {
+        let mut next_disabled = self.calendar.preferences.disabled_calendar_ids.clone();
+        if !next_disabled.remove(calendar_id) {
+            next_disabled.insert(calendar_id.to_owned());
+        }
+        self.calendar.preferences.disabled_calendar_ids = next_disabled.clone();
+        if let Some(src) = self
+            .calendar
+            .sources
+            .iter_mut()
+            .find(|s| s.id == calendar_id)
+        {
+            src.enabled = !next_disabled.contains(calendar_id);
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .update_calendar_preferences(None, Some(&next_disabled), None)
+                .await
+            {
+                Ok(bundle) => {
+                    let sources = client.list_calendars().await.unwrap_or_default();
+                    let events = client
+                        .list_calendar_events(None, None, false)
+                        .await
+                        .map(|b| b.events)
+                        .unwrap_or_default();
+                    let _ = tx.send(AppMsg::CalendarLoaded {
+                        status: bundle.status,
+                        preferences: bundle.preferences,
+                        sources,
+                        events,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("calendar pref failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Persists the configured events folder to `.rain/calendar.json` via the server.
+    pub fn save_events_folder(&mut self) {
+        let folder = self
+            .calendar
+            .events_folder_edit
+            .text
+            .trim()
+            .trim_matches('/')
+            .to_owned();
+        self.calendar.preferences.events_folder = folder.clone();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .update_calendar_preferences(None, None, Some(&folder))
+                .await
+            {
+                Ok(bundle) => {
+                    let sources = client.list_calendars().await.unwrap_or_default();
+                    let events = client
+                        .list_calendar_events(None, None, false)
+                        .await
+                        .map(|b| b.events)
+                        .unwrap_or_default();
+                    let _ = tx.send(AppMsg::CalendarLoaded {
+                        status: bundle.status,
+                        preferences: bundle.preferences,
+                        sources,
+                        events,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("save events folder failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens an existing event note or idempotently creates one for `event_uid`.
+    pub fn open_or_create_event_note(&mut self, event_uid: &str) {
+        self.flush_save_if_dirty();
+        let uid = event_uid.to_owned();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.create_event_note(&uid).await {
+                Ok(page) => {
+                    let _ = tx.send(AppMsg::EventNoteOpened(page));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("event note failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens macOS System Settings directly to the Calendars privacy pane.
+    pub fn open_calendar_privacy_settings(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars")
+                .spawn();
+        }
+    }
+
     /// Fetches cross-page todos matching the active filter.
     pub fn refresh_todos(&self) {
         let filter = self.todos.filter;
@@ -1230,6 +1544,7 @@ impl RainApp {
         self.pair_modal_open = false;
         self.folder_modal = None;
         self.move_modal = None;
+        self.calendar.modal_open = false;
         self.drag_over_target = None;
         self.renaming_page = None;
         if let Some(doc) = self.doc.as_mut() {
@@ -1487,6 +1802,9 @@ impl RainApp {
                         VaultEvent::FoldersChanged => {
                             self.refresh_folders();
                         }
+                        VaultEvent::CalendarChanged => {
+                            self.refresh_calendar();
+                        }
                     }
                 }
                 AppMsg::WsStatus(connected) => {
@@ -1528,6 +1846,26 @@ impl RainApp {
                     self.refresh_pages();
                     self.refresh_todos();
                     self.refresh_home_todos();
+                }
+                AppMsg::CalendarLoaded {
+                    status,
+                    preferences,
+                    sources,
+                    events,
+                } => {
+                    self.calendar.status = status;
+                    self.calendar.preferences = preferences;
+                    self.calendar.sources = sources;
+                    self.calendar.events = events;
+                    self.calendar.syncing = false;
+                }
+                AppMsg::EventNoteOpened(page) => {
+                    self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                    self.doc = Some(EditorDoc::from_page(page));
+                    self.active_view = ActiveView::Editor;
+                    self.refresh_pages();
+                    self.refresh_folders();
+                    self.refresh_calendar();
                 }
                 AppMsg::BacklinksLoaded { path, bundle } => {
                     if self.doc.as_ref().is_some_and(|d| d.path == path) {
@@ -1652,6 +1990,10 @@ impl RainApp {
             }
             ('2', false) => {
                 self.open_todos_view();
+                true
+            }
+            ('3', false) => {
+                self.open_calendar_view();
                 true
             }
             ('p', true) => {
@@ -1782,6 +2124,7 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         ActiveView::Home => home_view::view(state, &palette, chrome),
         ActiveView::Editor => editor_view::view(state, &palette, chrome),
         ActiveView::Todos => todos_view::view(state, &palette, chrome),
+        ActiveView::Calendar => calendar_view::view(state, &palette, chrome),
     };
     layout = layout.child(main_pane);
 
@@ -1800,6 +2143,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(folder_modal::view_folder_modal(state, &palette));
     } else if state.move_modal.is_some() {
         root = root.child(folder_modal::view_move_modal(state, &palette));
+    } else if state.calendar.modal_open {
+        root = root.child(calendar_modal::view(state, &palette));
     }
 
     let _ = Color::TRANSPARENT;

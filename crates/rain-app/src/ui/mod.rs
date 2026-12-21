@@ -1,6 +1,8 @@
 //! Rune UI views and theme palette for Rain.
 
 pub mod backlinks;
+pub mod calendar_modal;
+pub mod calendar_view;
 pub mod editor_view;
 pub mod folder_modal;
 pub mod home_view;

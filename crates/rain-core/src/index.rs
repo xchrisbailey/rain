@@ -1,6 +1,6 @@
 //! Disposable SQLite WAL + FTS5 derived index stored at `.rain/index.db`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -9,13 +9,14 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::domain::{
-    Backlink, BlockKind, OutgoingLink, Page, PagePath, PageRevision, SearchHit, TodoItem,
+    Backlink, BlockKind, CalendarEvent, CalendarEventStatus, CalendarProviderKind, CalendarSource,
+    OutgoingLink, Page, PagePath, PageRevision, SearchHit, TodoItem,
 };
 use crate::markdown::{extract_wikilinks_from_blocks, inline_to_plain, parse_markdown};
 use crate::vault::VaultError;
 
 /// Schema version stored in SQLite `PRAGMA user_version`.
-pub const INDEX_USER_VERSION: u32 = 1;
+pub const INDEX_USER_VERSION: u32 = 2;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE pages (
@@ -55,6 +56,35 @@ CREATE TABLE links (
 );
 CREATE INDEX idx_links_target_path ON links(target_path);
 CREATE INDEX idx_links_source_path ON links(source_path);
+
+CREATE TABLE calendars (
+    id        TEXT PRIMARY KEY,
+    provider  TEXT NOT NULL,
+    account   TEXT NOT NULL,
+    title     TEXT NOT NULL,
+    color_hex TEXT,
+    read_only INTEGER NOT NULL
+);
+
+CREATE TABLE calendar_events (
+    uid         TEXT PRIMARY KEY,
+    event_id    TEXT NOT NULL,
+    calendar_id TEXT NOT NULL REFERENCES calendars(id) ON DELETE CASCADE,
+    title       TEXT NOT NULL,
+    start_at    TEXT NOT NULL,
+    end_at      TEXT NOT NULL,
+    all_day     INTEGER NOT NULL,
+    location    TEXT,
+    url         TEXT,
+    notes       TEXT,
+    status      TEXT NOT NULL
+);
+CREATE INDEX idx_calendar_events_range ON calendar_events(start_at, end_at);
+
+CREATE TABLE calendar_links (
+    event_uid TEXT PRIMARY KEY,
+    page_path TEXT NOT NULL REFERENCES pages(path) ON DELETE CASCADE
+);
 ";
 
 /// Lightweight page metadata returned by listing endpoints.
@@ -606,8 +636,181 @@ impl VaultIndex {
             )?;
         }
 
+        tx.execute(
+            "DELETE FROM calendar_links WHERE page_path = ?1",
+            params![page.path.as_str()],
+        )?;
+        if let Some(uid) = page
+            .frontmatter
+            .extra
+            .get("calendar_event_uid")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tx.execute(
+                "INSERT OR REPLACE INTO calendar_links (event_uid, page_path) VALUES (?1, ?2)",
+                params![uid, page.path.as_str()],
+            )?;
+        }
+
         tx.commit()?;
         Ok(())
+    }
+
+    /// Replaces the disposable calendar sources and events cache in one transaction.
+    pub fn replace_calendar_cache(
+        &mut self,
+        sources: &[CalendarSource],
+        events: &[CalendarEvent],
+    ) -> Result<(), VaultError> {
+        let valid_cals: HashSet<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM calendar_events", [])?;
+        tx.execute("DELETE FROM calendars", [])?;
+
+        for src in sources {
+            tx.execute(
+                "INSERT OR REPLACE INTO calendars (id, provider, account, title, color_hex, read_only)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    src.id,
+                    src.provider.as_str(),
+                    src.account,
+                    src.title,
+                    src.color_hex,
+                    i64::from(src.read_only),
+                ],
+            )?;
+        }
+
+        for ev in events {
+            if !valid_cals.contains(ev.calendar_id.as_str()) {
+                continue;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO calendar_events
+                 (uid, event_id, calendar_id, title, start_at, end_at, all_day, location, url, notes, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    ev.uid,
+                    ev.event_id,
+                    ev.calendar_id,
+                    ev.title,
+                    ev.start_at,
+                    ev.end_at,
+                    i64::from(ev.all_day),
+                    ev.location,
+                    ev.url,
+                    ev.notes,
+                    ev.status.as_str(),
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Lists cached calendar sources ordered by account and title, with `enabled` applied.
+    pub fn list_calendars(
+        &self,
+        disabled_ids: &BTreeSet<String>,
+    ) -> Result<Vec<CalendarSource>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, provider, account, title, color_hex, read_only
+             FROM calendars
+             ORDER BY account ASC, title ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, provider, account, title, color_hex, read_only) = row?;
+            let enabled = !disabled_ids.contains(&id);
+            out.push(CalendarSource {
+                id,
+                provider: CalendarProviderKind::from_storage(&provider),
+                account,
+                title,
+                color_hex,
+                read_only: read_only != 0,
+                enabled,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Lists cached calendar events intersecting `[from_iso, to_iso]`, joined with linked pages.
+    pub fn list_calendar_events(
+        &self,
+        from_iso: Option<&str>,
+        to_iso: Option<&str>,
+        disabled_ids: &BTreeSet<String>,
+        include_disabled: bool,
+    ) -> Result<Vec<CalendarEvent>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.uid, e.event_id, e.calendar_id, c.title, c.account, c.color_hex,
+                    e.title, e.start_at, e.end_at, e.all_day, e.location, e.url, e.notes,
+                    e.status, l.page_path
+             FROM calendar_events e
+             JOIN calendars c ON c.id = e.calendar_id
+             LEFT JOIN calendar_links l ON l.event_uid = e.uid
+             WHERE (?1 IS NULL OR e.end_at >= ?1)
+               AND (?2 IS NULL OR e.start_at <= ?2)
+             ORDER BY e.start_at ASC, e.all_day DESC, e.title ASC",
+        )?;
+        let rows = stmt.query_map(params![from_iso, to_iso], map_calendar_event_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let ev = row?;
+            if !include_disabled && disabled_ids.contains(&ev.calendar_id) {
+                continue;
+            }
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    /// Looks up a single cached calendar event occurrence by `uid`.
+    pub fn get_calendar_event(&self, uid: &str) -> Result<Option<CalendarEvent>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.uid, e.event_id, e.calendar_id, c.title, c.account, c.color_hex,
+                    e.title, e.start_at, e.end_at, e.all_day, e.location, e.url, e.notes,
+                    e.status, l.page_path
+             FROM calendar_events e
+             JOIN calendars c ON c.id = e.calendar_id
+             LEFT JOIN calendar_links l ON l.event_uid = e.uid
+             WHERE e.uid = ?1",
+        )?;
+        let ev = stmt
+            .query_row(params![uid], map_calendar_event_row)
+            .optional()?;
+        Ok(ev)
+    }
+
+    /// Returns the vault page linked to a calendar event occurrence UID, if any.
+    pub fn find_page_by_calendar_event_uid(
+        &self,
+        uid: &str,
+    ) -> Result<Option<PagePath>, VaultError> {
+        let path_str: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT page_path FROM calendar_links WHERE event_uid = ?1",
+                params![uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(path_str.and_then(|s| PagePath::new(s).ok()))
     }
 
     fn resolve_all_links(&mut self) -> Result<(), VaultError> {
@@ -927,4 +1130,26 @@ fn build_fts_query(raw: &str) -> Option<String> {
     } else {
         Some(terms.join(" AND "))
     }
+}
+
+fn map_calendar_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarEvent> {
+    let linked_raw: Option<String> = row.get(14)?;
+    let status_raw: String = row.get(13)?;
+    Ok(CalendarEvent {
+        uid: row.get(0)?,
+        event_id: row.get(1)?,
+        calendar_id: row.get(2)?,
+        calendar_title: row.get(3)?,
+        account: row.get(4)?,
+        color_hex: row.get(5)?,
+        title: row.get(6)?,
+        start_at: row.get(7)?,
+        end_at: row.get(8)?,
+        all_day: row.get::<_, i64>(9)? != 0,
+        location: row.get(10)?,
+        url: row.get(11)?,
+        notes: row.get(12)?,
+        status: CalendarEventStatus::from_storage(&status_raw),
+        linked_page: linked_raw.and_then(|s| PagePath::new(s).ok()),
+    })
 }

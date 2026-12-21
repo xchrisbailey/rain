@@ -491,3 +491,142 @@ fn folders_create_meta_rename_with_links_and_safe_trash_delete() {
     vault.delete_folder(&temp_folder, true).unwrap();
     assert!(!tmp.path().join("Temp").exists());
 }
+
+#[test]
+fn calendar_cache_preferences_and_idempotent_meeting_notes() {
+    use rain_core::{
+        CalendarEvent, CalendarEventStatus, CalendarPreferences, CalendarProviderKind,
+        CalendarSource,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let sources = vec![
+        CalendarSource {
+            id: "icloud-work".into(),
+            provider: CalendarProviderKind::AppleEventKit,
+            account: "iCloud".into(),
+            title: "Work".into(),
+            color_hex: Some("#2563EB".into()),
+            read_only: false,
+            enabled: true,
+        },
+        CalendarSource {
+            id: "gmail-personal".into(),
+            provider: CalendarProviderKind::AppleEventKit,
+            account: "Gmail".into(),
+            title: "Personal".into(),
+            color_hex: Some("#16A34A".into()),
+            read_only: false,
+            enabled: true,
+        },
+    ];
+    let events = vec![
+        CalendarEvent {
+            uid: "ev-standup@2026-12-21T15:00:00Z".into(),
+            event_id: "ev-standup".into(),
+            calendar_id: "icloud-work".into(),
+            calendar_title: "Work".into(),
+            account: "iCloud".into(),
+            color_hex: Some("#2563EB".into()),
+            title: "Design Review: v2".into(),
+            start_at: "2026-12-21T15:00:00Z".into(),
+            end_at: "2026-12-21T15:30:00Z".into(),
+            all_day: false,
+            location: Some("Zoom".into()),
+            url: Some("https://example.com/meet".into()),
+            notes: None,
+            status: CalendarEventStatus::Confirmed,
+            linked_page: None,
+        },
+        CalendarEvent {
+            uid: "ev-standup@2026-12-22T15:00:00Z".into(),
+            event_id: "ev-standup".into(),
+            calendar_id: "icloud-work".into(),
+            calendar_title: "Work".into(),
+            account: "iCloud".into(),
+            color_hex: Some("#2563EB".into()),
+            title: "Design Review: v2".into(),
+            start_at: "2026-12-22T15:00:00Z".into(),
+            end_at: "2026-12-22T15:30:00Z".into(),
+            all_day: false,
+            location: Some("Zoom".into()),
+            url: None,
+            notes: None,
+            status: CalendarEventStatus::Confirmed,
+            linked_page: None,
+        },
+        CalendarEvent {
+            uid: "ev-dentist@2026-12-21T19:00:00Z".into(),
+            event_id: "ev-dentist".into(),
+            calendar_id: "gmail-personal".into(),
+            calendar_title: "Personal".into(),
+            account: "Gmail".into(),
+            color_hex: Some("#16A34A".into()),
+            title: "Dentist".into(),
+            start_at: "2026-12-21T19:00:00Z".into(),
+            end_at: "2026-12-21T20:00:00Z".into(),
+            all_day: false,
+            location: None,
+            url: None,
+            notes: None,
+            status: CalendarEventStatus::Confirmed,
+            linked_page: None,
+        },
+    ];
+
+    vault.replace_calendar_cache(&sources, &events).unwrap();
+    assert_eq!(vault.list_calendars().unwrap().len(), 2);
+    assert_eq!(
+        vault.list_calendar_events(None, None, false).unwrap().len(),
+        3
+    );
+
+    // Disable Gmail Personal calendar via .rain/calendar.json.
+    let mut prefs = CalendarPreferences::default();
+    prefs.disabled_calendar_ids.insert("gmail-personal".into());
+    vault.save_calendar_preferences(&prefs).unwrap();
+    assert_eq!(
+        vault.list_calendar_events(None, None, false).unwrap().len(),
+        2
+    );
+    assert_eq!(
+        vault.list_calendar_events(None, None, true).unwrap().len(),
+        3
+    );
+
+    // Create event note (sanitizes `:`) and confirm idempotency on second call.
+    let note1 = vault
+        .create_or_open_event_note("ev-standup@2026-12-21T15:00:00Z")
+        .unwrap();
+    assert_eq!(
+        note1.path.as_str(),
+        "Events/2026-12-21 - Design Review v2.md"
+    );
+    let note2 = vault
+        .create_or_open_event_note("ev-standup@2026-12-21T15:00:00Z")
+        .unwrap();
+    assert_eq!(note1.path, note2.path);
+
+    let linked_ev = vault
+        .list_calendar_events(None, None, false)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.uid == "ev-standup@2026-12-21T15:00:00Z")
+        .unwrap();
+    assert_eq!(linked_ev.linked_page, Some(note1.path.clone()));
+
+    // Verify frontmatter link survives deleting and rebuilding `.rain/index.db`.
+    drop(vault);
+    fs::remove_file(tmp.path().join(".rain/index.db")).unwrap();
+    let mut reopened = Vault::open(tmp.path()).unwrap();
+    reopened.replace_calendar_cache(&sources, &events).unwrap();
+    let after_rebuild = reopened
+        .list_calendar_events(None, None, false)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.uid == "ev-standup@2026-12-21T15:00:00Z")
+        .unwrap();
+    assert_eq!(after_rebuild.linked_page, Some(note1.path));
+}
