@@ -1,21 +1,40 @@
 //! Elevated 260 px workspace sidebar with bespoke Rain brand mark, primary CTA,
-//! search bar, smart navigation, tree-guided folders, recent pages, and Vault Status card.
+//! search bar, smart navigation, recursive color/icon folders with drag-and-drop,
+//! recent pages, and Vault Status card.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use rain_core::{ConnectionMode, PagePath, PageSummary, ThemeMode};
+use rain_core::{ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, ThemeMode};
 use rune::{
-    Color, El, Family, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, edit_access_opt, el, icon,
-    row, text, text_input,
+    Color, El, Family, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx, col,
+    edit_access_opt, el, icon, row, text, text_input,
 };
 
-use crate::app::{ActiveView, RainApp, WindowChrome};
+use crate::app::{ActiveView, DropTarget, RainApp, WindowChrome};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
 const SIDEBAR_WIDTH: f32 = 260.0;
 const TABULAR: &str = "'tnum' 1";
+
+/// In-app drag payload carried when dragging a page row onto a folder or Vault Root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraggedPage(pub PagePath);
+
+struct FolderTreeNode<'a> {
+    path: FolderPath,
+    icon: Option<String>,
+    color: Option<String>,
+    pages: Vec<&'a PageSummary>,
+    children: BTreeMap<String, FolderTreeNode<'a>>,
+}
+
+impl<'a> FolderTreeNode<'a> {
+    fn total_pages(&self) -> usize {
+        self.pages.len() + self.children.values().map(Self::total_pages).sum::<usize>()
+    }
+}
 
 /// Renders the collapsible 260 px sidebar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
@@ -370,18 +389,63 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             )
     });
 
-    // Scrollable workspace tree: PAGES, FOLDERS (with guide lines), RECENT
+    // Scrollable workspace tree: PAGES (root drop zone), FOLDERS (recursive tree), RECENT
     let mut tree = col().key("sidebar-tree").w_full().gap(2.0);
-    let (root_pages, folders) = group_pages(&state.pages);
+    let (root_pages, folder_tree) = build_folder_tree(&state.folders, &state.pages);
 
-    // PAGES section
-    tree = tree.child(section_header(
-        "PAGES",
-        Some(root_pages.len().to_string()),
-        palette,
-        section_style,
-        count_style,
-    ));
+    // PAGES section header — doubles as drop target to move pages back to vault root.
+    let root_drop_active = state.drag_over_target == Some(DropTarget::Root);
+    let pages_header = row()
+        .key("sidebar-pages-header")
+        .w_full()
+        .px(8.0)
+        .py(3.0)
+        .radius(5.0)
+        .fill(if root_drop_active {
+            palette.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if root_drop_active {
+                palette.accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .justify_between()
+        .center_y()
+        .on_payload_hover(|app: &mut RainApp, hover, _tx| match hover.phase() {
+            PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                app.drag_over_target = Some(DropTarget::Root);
+            }
+            PayloadHoverPhase::Leave => {
+                if app.drag_over_target == Some(DropTarget::Root) {
+                    app.drag_over_target = None;
+                }
+            }
+        })
+        .on_payload_drop_as::<RainApp, DraggedPage>(|app, dragged, _pt, _tx| {
+            app.drag_over_target = None;
+            app.move_page_to_folder(dragged.0.clone(), None);
+        })
+        .child(
+            text("PAGES")
+                .font(section_style)
+                .color(if root_drop_active {
+                    palette.accent
+                } else {
+                    palette.fg_subtle
+                }),
+        )
+        .child(
+            text(root_pages.len().to_string())
+                .font(count_style)
+                .color(palette.fg_subtle),
+        );
+    tree = tree.child(pages_header);
+
     for page in root_pages {
         let is_active = state.active_view == ActiveView::Editor && active_path == Some(&page.path);
         tree = tree.child(page_row(
@@ -394,88 +458,78 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         ));
     }
 
-    // FOLDERS section with tree guide lines
-    if !folders.is_empty() {
-        tree = tree.child(el().w_full().h(10.0)).child(section_header(
-            "FOLDERS",
-            Some(folders.len().to_string()),
-            palette,
-            section_style,
-            count_style,
-        ));
-        for (folder, pages) in folders {
-            let collapsed = state.collapsed_folders.contains(&folder);
-            let folder_id = folder.clone();
-            let chev_icon = if collapsed {
-                &icons::CHEVRON_RIGHT
-            } else {
-                &icons::CHEVRON_DOWN
-            };
-            tree = tree.child(
-                row()
-                    .key(format!("sidebar-folder-{folder}"))
-                    .role("button")
-                    .label(format!("Folder {folder}"))
-                    .w_full()
-                    .min_w(0.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(6.0)
-                    .radius(6.0)
-                    .hover(palette.surface_hover)
-                    .justify_between()
-                    .center_y()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        if !app.collapsed_folders.remove(&folder_id) {
-                            app.collapsed_folders.insert(folder_id.clone());
-                        }
-                    })
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(6.0)
-                            .center_y()
-                            .child(icon(chev_icon, 12.0).color(palette.fg_subtle))
-                            .child(icon(&icons::FOLDER, 13.5).color(palette.fg_muted))
-                            .child(
-                                el().grow(1.0).min_w(0.0).clip_x().child(
-                                    text(&folder)
-                                        .font(TextStyle::new(12.5, 500.0).family(Family::Sans))
-                                        .color(palette.fg_muted)
-                                        .truncate(),
-                                ),
-                            ),
-                    )
-                    .child(
-                        text(pages.len().to_string())
-                            .font(count_style)
-                            .color(palette.fg_subtle),
-                    ),
+    // FOLDERS section — always visible with `+` icon button to create a new folder
+    let folders_header = row()
+        .key("sidebar-folders-header")
+        .w_full()
+        .px(8.0)
+        .pt(10.0)
+        .pb(4.0)
+        .justify_between()
+        .center_y()
+        .child(text("FOLDERS").font(section_style).color(palette.fg_subtle))
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(folder_tree.len().to_string())
+                        .font(count_style)
+                        .color(palette.fg_subtle),
+                )
+                .child(
+                    el().key("sidebar-new-folder-btn")
+                        .role("button")
+                        .label("New Folder")
+                        .w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .hover(palette.surface_hover)
+                        .center()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.open_create_folder_modal(None);
+                        })
+                        .child(icon(&icons::PLUS, 11.5).color(palette.fg_muted)),
+                ),
+        );
+    tree = tree.child(folders_header);
+
+    if folder_tree.is_empty() {
+        tree = tree.child(
+            row()
+                .key("sidebar-empty-folders-cta")
+                .role("button")
+                .label("Create first folder")
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .gap(7.0)
+                .radius(6.0)
+                .hover(palette.surface_hover)
+                .center_y()
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_create_folder_modal(None);
+                })
+                .child(icon(&icons::FOLDER, 13.0).color(palette.fg_subtle))
+                .child(
+                    text("New folder...")
+                        .font(TextStyle::new(12.5, 440.0).family(Family::Sans))
+                        .color(palette.fg_subtle),
+                ),
+        );
+    } else {
+        for node in folder_tree.values() {
+            tree = render_folder_node(
+                tree,
+                node,
+                state,
+                active_path,
+                palette,
+                body_style,
+                active_style,
+                count_style,
+                Vec::new(),
             );
-            if !collapsed {
-                let len = pages.len();
-                for (i, page) in pages.into_iter().enumerate() {
-                    let is_last = i + 1 == len;
-                    let is_active =
-                        state.active_view == ActiveView::Editor && active_path == Some(&page.path);
-                    tree = tree.child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .center_y()
-                            .child(tree_guide(is_last, palette.guide_line))
-                            .child(el().grow(1.0).min_w(0.0).child(page_row(
-                                page,
-                                is_active,
-                                palette,
-                                body_style,
-                                active_style,
-                                count_style,
-                            ))),
-                    );
-                }
-            }
         }
     }
 
@@ -597,40 +651,235 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(footer)
 }
 
-fn section_header(
-    label: &'static str,
-    count: Option<String>,
+#[allow(clippy::too_many_arguments)]
+fn render_folder_node(
+    mut container: El,
+    node: &FolderTreeNode<'_>,
+    state: &RainApp,
+    active_path: Option<&PagePath>,
     palette: &ThemePalette,
-    section_style: TextStyle,
+    body_style: TextStyle,
+    active_style: TextStyle,
     count_style: TextStyle,
+    ancestor_continues: Vec<bool>,
 ) -> El {
-    let mut r = row()
-        .w_full()
-        .px(8.0)
-        .pb(4.0)
+    let collapsed = state.collapsed_folders.contains(node.path.as_str());
+    let drop_target = DropTarget::Folder(node.path.clone());
+    let is_drop_hover = state.drag_over_target.as_ref() == Some(&drop_target);
+    let (fg_color, soft_bg) = palette.folder_color(node.color.as_deref());
+    let folder_icon = icons::folder_icon_by_slug(node.icon.as_deref());
+    let chev_icon = if collapsed {
+        &icons::CHEVRON_RIGHT
+    } else {
+        &icons::CHEVRON_DOWN
+    };
+
+    let toggle_id = node.path.as_str().to_owned();
+    let add_page_folder = node.path.clone();
+    let edit_summary = FolderSummary {
+        path: node.path.clone(),
+        icon: node.icon.clone(),
+        color: node.color.clone(),
+    };
+    let hover_target = drop_target.clone();
+    let leave_target = drop_target;
+    let drop_dest = node.path.clone();
+
+    let mut folder_row = row()
+        .key(format!("sidebar-folder-{}", node.path))
+        .role("button")
+        .label(format!("Folder {}", node.path.name()))
+        .grow(1.0)
+        .min_w(0.0)
+        .px(6.0)
+        .py(4.5)
+        .gap(5.0)
+        .radius(6.0)
+        .fill(if is_drop_hover {
+            palette.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if is_drop_hover {
+                palette.accent
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(if is_drop_hover {
+            palette.accent_soft
+        } else {
+            palette.surface_hover
+        })
         .justify_between()
         .center_y()
-        .child(text(label).font(section_style).color(palette.fg_subtle));
-    if let Some(c) = count {
-        r = r.child(text(c).font(count_style).color(palette.fg_subtle));
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            app.toggle_folder_collapsed(&toggle_id);
+        })
+        .on_payload_hover(move |app: &mut RainApp, hover, _tx| match hover.phase() {
+            PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                app.drag_over_target = Some(hover_target.clone());
+            }
+            PayloadHoverPhase::Leave => {
+                if app.drag_over_target.as_ref() == Some(&leave_target) {
+                    app.drag_over_target = None;
+                }
+            }
+        })
+        .on_payload_drop_as::<RainApp, DraggedPage>(move |app, dragged, _pt, _tx| {
+            app.drag_over_target = None;
+            app.move_page_to_folder(dragged.0.clone(), Some(&drop_dest));
+        })
+        .child(
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .center_y()
+                .child(icon(chev_icon, 11.0).color(palette.fg_subtle))
+                .child(
+                    el().w(20.0)
+                        .h(20.0)
+                        .radius(5.0)
+                        .fill(soft_bg)
+                        .center()
+                        .child(icon(folder_icon, 12.0).color(fg_color)),
+                )
+                .child(
+                    el().grow(1.0).min_w(0.0).clip_x().child(
+                        text(node.path.name())
+                            .font(TextStyle::new(12.5, 520.0).family(Family::Sans))
+                            .color(palette.fg)
+                            .truncate(),
+                    ),
+                ),
+        )
+        .child(
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(
+                    text(node.total_pages().to_string())
+                        .font(count_style)
+                        .color(palette.fg_subtle),
+                )
+                .child(
+                    el().key(format!("sidebar-folder-add-page-{}", node.path))
+                        .role("button")
+                        .label(format!("New page in {}", node.path.name()))
+                        .w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .hover(palette.surface)
+                        .center()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.create_untitled_page_in_folder(Some(&add_page_folder));
+                        })
+                        .child(icon(&icons::PLUS, 10.5).color(palette.fg_subtle)),
+                )
+                .child(
+                    el().key(format!("sidebar-folder-edit-{}", node.path))
+                        .role("button")
+                        .label(format!("Edit folder {}", node.path.name()))
+                        .w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .hover(palette.surface)
+                        .center()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.open_edit_folder_modal(&edit_summary);
+                        })
+                        .child(icon(&icons::SLIDERS, 10.5).color(palette.fg_subtle)),
+                ),
+        );
+
+    // Prepend ancestor guide stems if nested inside a parent folder.
+    if !ancestor_continues.is_empty() {
+        let mut r = row().w_full().min_w(0.0).center_y();
+        let last_idx = ancestor_continues.len() - 1;
+        for (idx, &continues) in ancestor_continues.iter().enumerate() {
+            if idx == last_idx {
+                r = r.child(tree_guide(!continues, palette.guide_line));
+            } else {
+                r = r.child(ancestor_guide_stem(continues, palette.guide_line));
+            }
+        }
+        folder_row = r.child(folder_row);
     }
-    r
+    container = container.child(folder_row);
+
+    if !collapsed {
+        let total_entries = node.children.len() + node.pages.len();
+        let mut entry_idx = 0usize;
+
+        for child in node.children.values() {
+            let is_last = entry_idx + 1 == total_entries;
+            entry_idx += 1;
+            let mut child_ancestors = ancestor_continues.clone();
+            child_ancestors.push(!is_last);
+            container = render_folder_node(
+                container,
+                child,
+                state,
+                active_path,
+                palette,
+                body_style,
+                active_style,
+                count_style,
+                child_ancestors,
+            );
+        }
+
+        for page in &node.pages {
+            let is_last = entry_idx + 1 == total_entries;
+            entry_idx += 1;
+            let is_active =
+                state.active_view == ActiveView::Editor && active_path == Some(&page.path);
+            let mut r = row().w_full().min_w(0.0).center_y();
+            for &continues in &ancestor_continues {
+                r = r.child(ancestor_guide_stem(continues, palette.guide_line));
+            }
+            r = r.child(tree_guide(is_last, palette.guide_line)).child(
+                el().grow(1.0).min_w(0.0).child(page_row(
+                    page,
+                    is_active,
+                    palette,
+                    body_style,
+                    active_style,
+                    count_style,
+                )),
+            );
+            container = container.child(r);
+        }
+    }
+
+    container
+}
+
+fn ancestor_guide_stem(continues: bool, color: Color) -> El {
+    el().w(14.0).h(28.0).child(if continues {
+        el().w(1.0).h(28.0).ml(6.0).fill(color)
+    } else {
+        el().w(1.0).h(1.0)
+    })
 }
 
 fn tree_guide(is_last: bool, color: Color) -> El {
-    // 18 px leading gutter with crisp L-shaped tree connector (stem stops at mid-height on last item).
-    el().w(18.0)
+    // 14 px leading gutter with crisp L-shaped tree connector (stem stops at mid-height on last item).
+    el().w(14.0)
         .h(28.0)
         .child(
             el().w(1.0)
                 .h(if is_last { 14.0 } else { 28.0 })
-                .ml(8.0)
+                .ml(6.0)
                 .fill(color),
         )
         .child(
-            el().w(8.0)
+            el().w(7.0)
                 .h(1.0)
-                .pin(Some(14.0), None, None, Some(8.0))
+                .pin(Some(14.0), None, None, Some(6.0))
                 .fill(color),
         )
 }
@@ -644,6 +893,7 @@ fn page_row(
     count_style: TextStyle,
 ) -> El {
     let path_for_open = page.path.as_str().to_owned();
+    let path_for_move = page.path.clone();
     let path_for_rename = page.path.clone();
     let path_for_delete = page.path.clone();
     let mut r = row()
@@ -652,9 +902,9 @@ fn page_row(
         .label(page.title.clone())
         .w_full()
         .min_w(0.0)
-        .px(8.0)
+        .px(7.0)
         .py(5.0)
-        .gap(7.0)
+        .gap(6.0)
         .radius(6.0)
         .fill(if is_active {
             palette.surface_active
@@ -668,6 +918,8 @@ fn page_row(
         })
         .press(palette.surface_active)
         .center_y()
+        .drag_payload(DraggedPage(page.path.clone()))
+        .drag_preview_label(page.title.clone())
         .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
             app.open_page(&path_for_open);
         })
@@ -692,11 +944,25 @@ fn page_row(
     if is_active {
         r = r
             .child(
+                el().key(format!("sidebar-move-btn-{}", page.path))
+                    .role("button")
+                    .label("Move page")
+                    .w(19.0)
+                    .h(19.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.open_move_page_modal(path_for_move.clone());
+                    })
+                    .child(icon(&icons::MOVE_FOLDER, 11.5).color(palette.fg_muted)),
+            )
+            .child(
                 el().key(format!("sidebar-rename-btn-{}", page.path))
                     .role("button")
                     .label("Rename page")
-                    .w(20.0)
-                    .h(20.0)
+                    .w(19.0)
+                    .h(19.0)
                     .radius(4.0)
                     .hover(palette.surface)
                     .center()
@@ -704,21 +970,21 @@ fn page_row(
                         let initial = path_for_rename.as_str().to_owned();
                         app.renaming_page = Some((path_for_rename.clone(), TextEdit::new(initial)));
                     })
-                    .child(icon(&icons::PENCIL, 11.5).color(palette.fg_muted)),
+                    .child(icon(&icons::PENCIL, 11.0).color(palette.fg_muted)),
             )
             .child(
                 el().key(format!("sidebar-delete-btn-{}", page.path))
                     .role("button")
                     .label("Delete page")
-                    .w(20.0)
-                    .h(20.0)
+                    .w(19.0)
+                    .h(19.0)
                     .radius(4.0)
                     .hover(palette.danger_soft)
                     .center()
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                         app.delete_page(path_for_delete.clone());
                     })
-                    .child(icon(&icons::TRASH, 11.5).color(palette.danger)),
+                    .child(icon(&icons::TRASH, 11.0).color(palette.danger)),
             );
     } else if page.open_todos > 0 {
         r = r.child(
@@ -920,17 +1186,63 @@ fn vault_footer(
         .child(utility)
 }
 
-fn group_pages(pages: &[PageSummary]) -> (Vec<&PageSummary>, BTreeMap<String, Vec<&PageSummary>>) {
-    let mut root = Vec::new();
-    let mut folders: BTreeMap<String, Vec<&PageSummary>> = BTreeMap::new();
+fn ensure_folder_node<'r, 'a>(
+    roots: &'r mut BTreeMap<String, FolderTreeNode<'a>>,
+    path: &FolderPath,
+) -> &'r mut FolderTreeNode<'a> {
+    let mut parts = path.as_str().split('/');
+    let first = parts.next().expect("non-empty folder path");
+    let mut accum = first.to_owned();
+    let mut current = roots
+        .entry(first.to_owned())
+        .or_insert_with(|| FolderTreeNode {
+            path: FolderPath::new(&accum).expect("valid prefix"),
+            icon: None,
+            color: None,
+            pages: Vec::new(),
+            children: BTreeMap::new(),
+        });
+    for seg in parts {
+        accum.push('/');
+        accum.push_str(seg);
+        current = current
+            .children
+            .entry(seg.to_owned())
+            .or_insert_with(|| FolderTreeNode {
+                path: FolderPath::new(&accum).expect("valid prefix"),
+                icon: None,
+                color: None,
+                pages: Vec::new(),
+                children: BTreeMap::new(),
+            });
+    }
+    current
+}
+
+fn build_folder_tree<'a>(
+    folders: &[FolderSummary],
+    pages: &'a [PageSummary],
+) -> (Vec<&'a PageSummary>, BTreeMap<String, FolderTreeNode<'a>>) {
+    let mut root_pages = Vec::new();
+    let mut tree: BTreeMap<String, FolderTreeNode<'a>> = BTreeMap::new();
+
+    for f in folders {
+        let node = ensure_folder_node(&mut tree, &f.path);
+        node.icon.clone_from(&f.icon);
+        node.color.clone_from(&f.color);
+    }
+
     for p in pages {
-        if let Some(f) = p.path.folder() {
-            folders.entry(f.to_owned()).or_default().push(p);
+        if let Some(folder_str) = p.path.folder()
+            && let Ok(fp) = FolderPath::new(folder_str)
+        {
+            ensure_folder_node(&mut tree, &fp).pages.push(p);
         } else {
-            root.push(p);
+            root_pages.push(p);
         }
     }
-    (root, folders)
+
+    (root_pages, tree)
 }
 
 fn recent_pages(pages: &[PageSummary], limit: usize) -> Vec<(&PageSummary, DateTime<Utc>)> {

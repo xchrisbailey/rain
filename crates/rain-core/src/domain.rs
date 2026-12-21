@@ -18,6 +18,160 @@ pub enum DomainError {
         /// Human-readable reason the path was rejected.
         reason: &'static str,
     },
+    /// A vault-relative folder path failed validation.
+    #[error("invalid folder path '{path}': {reason}")]
+    InvalidFolderPath {
+        /// Raw path string supplied by the caller.
+        path: String,
+        /// Human-readable reason the path was rejected.
+        reason: &'static str,
+    },
+}
+
+/// Validated vault-relative forward-slash directory path (for example `Work/Projects`).
+///
+/// Rejects empty paths, leading/trailing slashes, backslashes, absolute paths,
+/// Windows drive prefixes, empty segments, `.` / `..` segments, `.rain`, `.git`,
+/// and null bytes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct FolderPath(String);
+
+impl FolderPath {
+    /// Validates and constructs a [`FolderPath`] from a vault-relative string.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, DomainError> {
+        let s = raw.as_ref().trim();
+        let invalid = |reason: &'static str| DomainError::InvalidFolderPath {
+            path: s.to_owned(),
+            reason,
+        };
+
+        if s.is_empty() {
+            return Err(invalid("path cannot be empty"));
+        }
+        if s.contains('\0') {
+            return Err(invalid("path cannot contain null bytes"));
+        }
+        if s.contains('\\') {
+            return Err(invalid("path must use forward slashes"));
+        }
+        if s.starts_with('/') || Path::new(s).is_absolute() || has_windows_drive_prefix(s) {
+            return Err(invalid("path must be relative to the vault"));
+        }
+        if s.ends_with('/') {
+            return Err(invalid("path cannot end with a slash"));
+        }
+
+        for seg in s.split('/') {
+            if seg.is_empty() {
+                return Err(invalid("path cannot contain empty segments"));
+            }
+            if seg == "." || seg == ".." {
+                return Err(invalid("path cannot contain '.' or '..' segments"));
+            }
+            if seg.eq_ignore_ascii_case(".rain") {
+                return Err(invalid("path cannot reference '.rain'"));
+            }
+            if seg.eq_ignore_ascii_case(".git") {
+                return Err(invalid("path cannot reference '.git'"));
+            }
+        }
+
+        Ok(Self(s.to_owned()))
+    }
+
+    /// Returns the validated forward-slash vault-relative folder path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the leaf folder name.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+
+    /// Returns the parent folder, or `None` for top-level folders.
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        self.0.rsplit_once('/').map(|(p, _)| Self(p.to_owned()))
+    }
+
+    /// Returns zero-based nesting depth (`0` for top-level folders).
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.0.bytes().filter(|&b| b == b'/').count()
+    }
+
+    /// Joins a `.md` filename (or relative page name) inside this folder.
+    pub fn join_page(&self, file_name: &str) -> Result<PagePath, DomainError> {
+        PagePath::normalize_with_extension(&format!("{}/{}", self.0, file_name.trim()))
+    }
+
+    /// Returns this path as a relative [`Path`].
+    #[must_use]
+    pub fn to_relative_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl fmt::Display for FolderPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for FolderPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for FolderPath {
+    type Error = DomainError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<FolderPath> for String {
+    fn from(value: FolderPath) -> Self {
+        value.0
+    }
+}
+
+/// Optional presentation metadata for a vault folder stored in `.rain/folders.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderMeta {
+    /// Optional icon slug (e.g. `"briefcase"`, `"book"`, `"sparkles"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional color swatch slug (e.g. `"blue"`, `"teal"`, `"amber"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+}
+
+impl FolderMeta {
+    /// Returns `true` when neither icon nor color is set.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.icon.is_none() && self.color.is_none()
+    }
+}
+
+/// Folder directory entry combined with optional presentation metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSummary {
+    /// Validated vault-relative folder path.
+    pub path: FolderPath,
+    /// Optional icon slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional color swatch slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
 }
 
 /// Validated vault-relative forward-slash `.md` path (for example `projects/rain.md`).
@@ -417,4 +571,6 @@ pub enum VaultEvent {
     },
     /// A full vault rescan completed.
     VaultRescanned,
+    /// Folder structure or folder icon/color metadata changed.
+    FoldersChanged,
 }

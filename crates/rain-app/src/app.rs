@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
-    AppSettings, ConnectionMode, Page, PagePath, PageRevision, PageSummary, SearchHit, ThemeMode,
-    TodoItem, VaultEvent, default_settings_path, resolve_vault_path_from_env,
+    AppSettings, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
+    PageSummary, SearchHit, ThemeMode, TodoItem, VaultEvent, default_settings_path,
+    resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -50,11 +51,19 @@ use crate::editor::inline::WIKILINK_PILL_PREFIX;
 use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
 use crate::ui::backlinks::BacklinksState;
+use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
 use crate::ui::todos_view::TodosViewState;
-use crate::ui::{backlinks, editor_view, pair_modal, palette, sidebar, todos_view};
+use crate::ui::{backlinks, editor_view, folder_modal, pair_modal, palette, sidebar, todos_view};
+
+/// Sidebar drag-and-drop destination target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DropTarget {
+    Root,
+    Folder(FolderPath),
+}
 
 /// Primary content surface shown beside the sidebar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +84,13 @@ pub struct ConnectionInfo {
 /// Async messages sent from background Tokio tasks to the Rune UI thread.
 pub enum AppMsg {
     PagesLoaded(Vec<PageSummary>),
+    FoldersLoaded(Vec<FolderSummary>),
+    FolderMutated(FolderSummary),
+    FolderRenamed {
+        from: FolderPath,
+        to: FolderPath,
+    },
+    FolderDeleted(FolderPath),
     PageLoaded(Page),
     PageReloaded(Page),
     PageSaved(Page),
@@ -121,12 +137,16 @@ pub struct RainApp {
     pub settings: AppSettings,
     pub settings_path: PathBuf,
     pub pages: Vec<PageSummary>,
+    pub folders: Vec<FolderSummary>,
     pub doc: Option<EditorDoc>,
     pub active_view: ActiveView,
     pub sidebar_open: bool,
     pub backlinks_open: bool,
     pub palette_open: bool,
     pub pair_modal_open: bool,
+    pub folder_modal: Option<FolderModalState>,
+    pub move_modal: Option<MovePageModalState>,
+    pub drag_over_target: Option<DropTarget>,
     pub palette: PaletteState,
     pub todos: TodosViewState,
     pub backlinks: BacklinksState,
@@ -230,6 +250,7 @@ impl RainApp {
     ) -> Result<Self, String> {
         let (msg_tx, msg_rx) = mpsc::channel();
         let pages = rt.block_on(client.list_pages(None)).unwrap_or_default();
+        let folders = rt.block_on(client.list_folders()).unwrap_or_default();
 
         let initial_target = settings
             .last_open_page
@@ -252,6 +273,7 @@ impl RainApp {
 
         let sidebar_open = settings.sidebar_open;
         let backlinks_open = settings.backlinks_open;
+        let collapsed_folders = settings.collapsed_folders.clone();
 
         let mut app = Self {
             rt,
@@ -260,18 +282,22 @@ impl RainApp {
             settings,
             settings_path,
             pages,
+            folders,
             doc,
             active_view: ActiveView::Editor,
             sidebar_open,
             backlinks_open,
             palette_open: false,
             pair_modal_open: false,
+            folder_modal: None,
+            move_modal: None,
+            drag_over_target: None,
             palette: PaletteState::default(),
             todos: TodosViewState::default(),
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
             pending_focus_block: None,
-            collapsed_folders: BTreeSet::new(),
+            collapsed_folders,
             renaming_page: None,
             status_notice: None,
             msg_tx,
@@ -391,22 +417,200 @@ impl RainApp {
         }
     }
 
-    /// Creates a new untitled page and opens it immediately.
+    /// Creates a new untitled page inside the active page's folder (or vault root) and opens it.
     pub fn create_untitled_page(&mut self) {
-        let mut candidate = format!("Untitled {}.md", self.new_page_seq);
+        let folder = (self.active_view == ActiveView::Editor)
+            .then(|| self.doc.as_ref().and_then(|d| d.path.folder()))
+            .flatten()
+            .and_then(|f| FolderPath::new(f).ok());
+        self.create_untitled_page_in_folder(folder.as_ref());
+    }
+
+    /// Creates a new untitled page inside `folder` (or vault root when `None`).
+    pub fn create_untitled_page_in_folder(&mut self, folder: Option<&FolderPath>) {
+        let make_path = |seq: u64| match folder {
+            Some(f) => format!("{}/Untitled {seq}.md", f.as_str()),
+            None => format!("Untitled {seq}.md"),
+        };
+        let mut candidate = make_path(self.new_page_seq);
         self.new_page_seq += 1;
         while self
             .pages
             .iter()
             .any(|p| p.path.as_str().eq_ignore_ascii_case(&candidate))
         {
-            candidate = format!("Untitled {}.md", self.new_page_seq);
+            candidate = make_path(self.new_page_seq);
             self.new_page_seq += 1;
         }
         if let Ok(path) = PagePath::new(&candidate) {
             let title = path.file_stem().to_owned();
+            if let Some(f) = folder {
+                self.collapsed_folders.remove(f.as_str());
+            }
             self.create_page(path, Some(title), None);
         }
+    }
+
+    /// Triggers an async refresh of vault folders and their icon/color metadata.
+    pub fn refresh_folders(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(folders) = client.list_folders().await {
+                let _ = tx.send(AppMsg::FoldersLoaded(folders));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Toggles a folder's collapsed state in the sidebar and persists it to settings.
+    pub fn toggle_folder_collapsed(&mut self, folder_path: &str) {
+        if !self.collapsed_folders.remove(folder_path) {
+            self.collapsed_folders.insert(folder_path.to_owned());
+        }
+        self.settings.collapsed_folders = self.collapsed_folders.clone();
+        let _ = self.settings.save(&self.settings_path);
+    }
+
+    /// Opens the Create Folder modal (optionally nested inside `parent`).
+    pub fn open_create_folder_modal(&mut self, parent: Option<FolderPath>) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.move_modal = None;
+        self.folder_modal = Some(FolderModalState::create(parent));
+    }
+
+    /// Opens the Edit Folder modal for customizing icon, color, name, or deleting a folder.
+    pub fn open_edit_folder_modal(&mut self, folder: &FolderSummary) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.move_modal = None;
+        self.folder_modal = Some(FolderModalState::edit(
+            folder.path.clone(),
+            folder.icon.clone(),
+            folder.color.clone(),
+        ));
+    }
+
+    /// Opens the Move Page picker modal for `page`.
+    pub fn open_move_page_modal(&mut self, page: PagePath) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = Some(MovePageModalState { page });
+    }
+
+    /// Creates a real vault folder with optional icon/color metadata.
+    pub fn create_folder(&mut self, path: FolderPath, icon: Option<String>, color: Option<String>) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .create_folder(&path, icon.as_deref(), color.as_deref())
+                .await
+            {
+                Ok(summary) => {
+                    let _ = tx.send(AppMsg::FolderMutated(summary));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("create folder failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Updates optional icon/color metadata for an existing folder.
+    pub fn update_folder_meta(
+        &mut self,
+        path: FolderPath,
+        icon: Option<String>,
+        color: Option<String>,
+    ) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .update_folder_meta(&path, icon.as_deref(), color.as_deref())
+                .await
+            {
+                Ok(summary) => {
+                    let _ = tx.send(AppMsg::FolderMutated(summary));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("update folder failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Renames or moves a folder and rewrites incoming wikilinks for pages inside it.
+    pub fn rename_folder(&mut self, from: FolderPath, to: FolderPath) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.rename_folder(&from, &to, true).await {
+                Ok(_) => {
+                    let _ = tx.send(AppMsg::FolderRenamed { from, to });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("rename folder failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Safely deletes a folder, moving contained pages into `.rain/trash/`.
+    pub fn delete_folder(&mut self, path: FolderPath) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.delete_folder(&path, false).await {
+                Ok(()) => {
+                    let _ = tx.send(AppMsg::FolderDeleted(path));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("delete folder failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Moves a page into `dest_folder` (or back to vault root when `None`).
+    pub fn move_page_to_folder(&mut self, from: PagePath, dest_folder: Option<&FolderPath>) {
+        let file_name = from.file_name();
+        let target_str = match dest_folder {
+            Some(f) => format!("{}/{file_name}", f.as_str()),
+            None => file_name.to_owned(),
+        };
+        let Ok(to) = PagePath::new(target_str) else {
+            return;
+        };
+        if to == from {
+            return;
+        }
+        if let Some(f) = dest_folder {
+            self.collapsed_folders.remove(f.as_str());
+        }
+        self.rename_page(from, to);
     }
 
     /// Creates a page on the server and switches focus to it.
@@ -868,6 +1072,9 @@ impl RainApp {
     pub fn close_overlays(&mut self) {
         self.palette_open = false;
         self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.drag_over_target = None;
         self.renaming_page = None;
         if let Some(doc) = self.doc.as_mut() {
             doc.slash_menu = None;
@@ -883,6 +1090,67 @@ impl RainApp {
             match msg {
                 AppMsg::PagesLoaded(pages) => {
                     self.pages = pages;
+                }
+                AppMsg::FoldersLoaded(folders) => {
+                    self.folders = folders;
+                }
+                AppMsg::FolderMutated(summary) => {
+                    if let Some(existing) = self.folders.iter_mut().find(|f| f.path == summary.path)
+                    {
+                        *existing = summary;
+                    } else {
+                        self.folders.push(summary);
+                        self.folders.sort_by(|a, b| a.path.cmp(&b.path));
+                    }
+                    self.refresh_folders();
+                }
+                AppMsg::FolderRenamed { from, to } => {
+                    let prefix = format!("{}/", from.as_str());
+                    if let Some(cur) = self.doc.as_ref().map(|d| d.path.clone())
+                        && let Some(rel) = cur.as_str().strip_prefix(&prefix)
+                        && let Ok(next_path) = PagePath::new(format!("{}/{rel}", to.as_str()))
+                    {
+                        self.open_page(next_path.as_str());
+                    }
+                    self.collapsed_folders = self
+                        .collapsed_folders
+                        .iter()
+                        .map(|k| {
+                            if k == from.as_str() {
+                                to.as_str().to_owned()
+                            } else if let Some(rel) = k.strip_prefix(&prefix) {
+                                format!("{}/{rel}", to.as_str())
+                            } else {
+                                k.clone()
+                            }
+                        })
+                        .collect();
+                    self.settings.collapsed_folders = self.collapsed_folders.clone();
+                    let _ = self.settings.save(&self.settings_path);
+                    self.refresh_folders();
+                    self.refresh_pages();
+                }
+                AppMsg::FolderDeleted(path) => {
+                    let prefix = format!("{}/", path.as_str());
+                    self.folders
+                        .retain(|f| f.path != path && !f.path.as_str().starts_with(&prefix));
+                    self.pages.retain(|p| !p.path.as_str().starts_with(&prefix));
+                    self.collapsed_folders
+                        .retain(|k| k != path.as_str() && !k.starts_with(&prefix));
+                    self.settings.collapsed_folders = self.collapsed_folders.clone();
+                    let _ = self.settings.save(&self.settings_path);
+                    if self
+                        .doc
+                        .as_ref()
+                        .is_some_and(|d| d.path.as_str().starts_with(&prefix))
+                    {
+                        self.doc = None;
+                        if let Some(next) = self.pages.first().map(|p| p.path.as_str().to_owned()) {
+                            self.open_page(&next);
+                        }
+                    }
+                    self.refresh_folders();
+                    self.refresh_pages();
                 }
                 AppMsg::PageLoaded(page) => {
                     self.settings.last_open_page = Some(page.path.as_str().to_owned());
@@ -999,12 +1267,16 @@ impl RainApp {
                             }
                         }
                         VaultEvent::VaultRescanned => {
+                            self.refresh_folders();
                             if let Some((cur, dirty, in_flight, _)) = active_path
                                 && !dirty
                                 && !in_flight
                             {
                                 self.reload_page_if_clean(cur.as_str());
                             }
+                        }
+                        VaultEvent::FoldersChanged => {
+                            self.refresh_folders();
                         }
                     }
                 }
@@ -1290,6 +1562,10 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(palette::view(state, &palette));
     } else if state.pair_modal_open {
         root = root.child(pair_modal::view(state, &palette));
+    } else if state.folder_modal.is_some() {
+        root = root.child(folder_modal::view_folder_modal(state, &palette));
+    } else if state.move_modal.is_some() {
+        root = root.child(folder_modal::view_move_modal(state, &palette));
     }
 
     let _ = Color::TRANSPARENT;

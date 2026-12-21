@@ -1,8 +1,8 @@
 //! Wire-compatible protocol types for [`crate::RainClient`].
 
 use rain_core::{
-    Backlink, Block, Frontmatter, OutgoingLink, Page, PagePath, PageRevision, PageSummary,
-    SearchHit, TodoItem,
+    Backlink, Block, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
+    PageRevision, PageSummary, SearchHit, TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -95,6 +95,34 @@ pub struct DeviceInfo {
 #[derive(Deserialize)]
 pub(crate) struct PageListEnvelope {
     pub(crate) pages: Vec<PageSummary>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FolderListEnvelope {
+    pub(crate) folders: Vec<FolderSummary>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CreateFolderBody<'a> {
+    pub(crate) path: &'a FolderPath,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) icon: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) color: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UpdateFolderMetaBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) icon: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) color: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RenameFolderBody<'a> {
+    pub(crate) to: &'a FolderPath,
+    pub(crate) update_links: bool,
 }
 
 #[derive(Deserialize)]

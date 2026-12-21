@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use rain_core::{PagePath, TodoFilter, serialize_page};
+use rain_core::{FolderPath, PagePath, TodoFilter, serialize_page};
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
 use rain_server::{RainServer, ServerConfig};
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use crate::backend::{
     Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
 };
-use crate::cli::{Cli, Command, DevicesCmd, PageCmd, TodoCmd, VaultCmd};
+use crate::cli::{Cli, Command, DevicesCmd, FolderCmd, PageCmd, TodoCmd, VaultCmd};
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
 fn main() -> ExitCode {
@@ -210,6 +210,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_page_cmd(&mut backend, cmd, json_out).await
         }
+        Command::Folder { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_folder_cmd(&mut backend, cmd, json_out).await
+        }
         Command::Todo { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_todo_cmd(&mut backend, cmd, json_out).await
@@ -272,6 +276,116 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Mcp => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             mcp_stdio::run_stdio_mcp(backend).await
+        }
+    }
+}
+
+async fn handle_folder_cmd(
+    backend: &mut Backend,
+    cmd: FolderCmd,
+    json_out: bool,
+) -> Result<(), String> {
+    match cmd {
+        FolderCmd::List => {
+            let folders = match backend {
+                Backend::Remote(client) => {
+                    client.list_folders().await.map_err(|e| e.to_string())?
+                }
+                Backend::Local(v) => v.list_folders().map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "folders": folders }));
+            } else if folders.is_empty() {
+                println!("No folders.");
+            } else {
+                for f in folders {
+                    let meta = match (f.icon.as_deref(), f.color.as_deref()) {
+                        (Some(i), Some(c)) => format!("  [{i}, {c}]"),
+                        (Some(i), None) => format!("  [{i}]"),
+                        (None, Some(c)) => format!("  [{c}]"),
+                        (None, None) => String::new(),
+                    };
+                    println!("{}{meta}", f.path);
+                }
+            }
+            Ok(())
+        }
+        FolderCmd::Create { path, icon, color } => {
+            let fp = FolderPath::new(&path).map_err(|e| e.to_string())?;
+            let summary = match backend {
+                Backend::Remote(client) => client
+                    .create_folder(&fp, icon.as_deref(), color.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .create_folder(fp, icon, color)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&summary);
+            } else {
+                println!("Created folder {}", summary.path);
+            }
+            Ok(())
+        }
+        FolderCmd::Update { path, icon, color } => {
+            let fp = FolderPath::new(&path).map_err(|e| e.to_string())?;
+            let summary = match backend {
+                Backend::Remote(client) => client
+                    .update_folder_meta(&fp, icon.as_deref(), color.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .update_folder_meta(&fp, icon, color)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&summary);
+            } else {
+                println!("Updated folder {}", summary.path);
+            }
+            Ok(())
+        }
+        FolderCmd::Rename {
+            from,
+            to,
+            update_links,
+        } => {
+            let from_fp = FolderPath::new(&from).map_err(|e| e.to_string())?;
+            let to_fp = FolderPath::new(&to).map_err(|e| e.to_string())?;
+            let summary = match backend {
+                Backend::Remote(client) => client
+                    .rename_folder(&from_fp, &to_fp, update_links)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .rename_folder(&from_fp, &to_fp, update_links)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&summary);
+            } else {
+                println!("Renamed folder {from_fp} -> {}", summary.path);
+            }
+            Ok(())
+        }
+        FolderCmd::Delete { path, permanent } => {
+            let fp = FolderPath::new(&path).map_err(|e| e.to_string())?;
+            match backend {
+                Backend::Remote(client) => client
+                    .delete_folder(&fp, permanent)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v.delete_folder(&fp, permanent).map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "deleted": fp }));
+            } else if permanent {
+                println!("Deleted folder {fp} permanently.");
+            } else {
+                println!("Moved pages from {fp} to .rain/trash/ and removed folder.");
+            }
+            Ok(())
         }
     }
 }

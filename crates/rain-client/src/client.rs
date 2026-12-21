@@ -1,7 +1,8 @@
 //! Typed async HTTP client for `rain-server`.
 
 use rain_core::{
-    Block, Frontmatter, Page, PagePath, PageRevision, PageSummary, SearchHit, TodoFilter, TodoItem,
+    Block, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision, PageSummary,
+    SearchHit, TodoFilter, TodoItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -12,9 +13,10 @@ use crate::error::ClientError;
 use crate::pairing::parse_pairing_uri;
 use crate::types::{
     AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
-    ConflictEnvelope, CreatePageBody, DeviceInfo, DeviceListEnvelope, ErrorEnvelope, HealthInfo,
-    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenamePageBody,
-    SearchEnvelope, TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateMarkdownBody,
+    ConflictEnvelope, CreateFolderBody, CreatePageBody, DeviceInfo, DeviceListEnvelope,
+    ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope, PairClaimBody, PairClaimInfo,
+    PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody, SearchEnvelope,
+    TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateFolderMetaBody, UpdateMarkdownBody,
     VaultInfo,
 };
 use crate::ws::EventSubscription;
@@ -235,6 +237,92 @@ impl RainClient {
     /// `DELETE /v1/pages/{*path}`
     pub async fn delete_page(&self, path: &PagePath, permanent: bool) -> Result<(), ClientError> {
         let mut url = self.path_endpoint(&["v1", "pages"], path.as_str(), None)?;
+        if permanent {
+            url.query_pairs_mut().append_pair("permanent", "true");
+        }
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(decode_error(status, resp).await)
+        }
+    }
+
+    /// `GET /v1/folders`
+    pub async fn list_folders(&self) -> Result<Vec<FolderSummary>, ClientError> {
+        let url = self.endpoint(&["v1", "folders"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: FolderListEnvelope = decode_response(resp).await?;
+        Ok(env.folders)
+    }
+
+    /// `POST /v1/folders`
+    pub async fn create_folder(
+        &self,
+        path: &FolderPath,
+        icon: Option<&str>,
+        color: Option<&str>,
+    ) -> Result<FolderSummary, ClientError> {
+        let url = self.endpoint(&["v1", "folders"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&CreateFolderBody { path, icon, color })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `PUT /v1/folders/{*path}`
+    pub async fn update_folder_meta(
+        &self,
+        path: &FolderPath,
+        icon: Option<&str>,
+        color: Option<&str>,
+    ) -> Result<FolderSummary, ClientError> {
+        let url = self.path_endpoint(&["v1", "folders"], path.as_str(), None)?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .json(&UpdateFolderMetaBody { icon, color })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/folders/{*path}/rename`
+    pub async fn rename_folder(
+        &self,
+        from: &FolderPath,
+        to: &FolderPath,
+        update_links: bool,
+    ) -> Result<FolderSummary, ClientError> {
+        let url = self.path_endpoint(&["v1", "folders"], from.as_str(), Some("rename"))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&RenameFolderBody { to, update_links })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `DELETE /v1/folders/{*path}`
+    pub async fn delete_folder(
+        &self,
+        path: &FolderPath,
+        permanent: bool,
+    ) -> Result<(), ClientError> {
+        let mut url = self.path_endpoint(&["v1", "folders"], path.as_str(), None)?;
         if permanent {
             url.query_pairs_mut().append_pair("permanent", "true");
         }

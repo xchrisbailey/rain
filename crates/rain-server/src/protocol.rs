@@ -1,8 +1,8 @@
 //! Shared HTTP REST, WebSocket, and pairing protocol DTOs for `rain-server`.
 
 use rain_core::{
-    Backlink, Block, Frontmatter, OutgoingLink, Page, PagePath, PageRevision, PageSummary,
-    SearchHit, TodoItem,
+    Backlink, Block, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
+    PageRevision, PageSummary, SearchHit, TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +102,54 @@ pub struct RenamePageRequest {
 pub struct DeletePageResponse {
     /// Path of the deleted page.
     pub deleted: PagePath,
+}
+
+/// Response for `GET /v1/folders`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderListResponse {
+    /// Vault folders (including empty folders) merged with icon/color metadata.
+    pub folders: Vec<FolderSummary>,
+}
+
+/// Request body for `POST /v1/folders`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFolderRequest {
+    /// Vault-relative folder path.
+    pub path: FolderPath,
+    /// Optional icon slug.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Optional color swatch slug.
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Request body for `PUT /v1/folders/{*path}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateFolderMetaRequest {
+    /// Optional icon slug (`None` or empty clears).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Optional color swatch slug (`None` or empty clears).
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+/// Request body for `POST /v1/folders/{*path}/rename`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameFolderRequest {
+    /// Destination vault-relative folder path.
+    pub to: FolderPath,
+    /// Whether to rewrite incoming wikilinks for pages inside the folder.
+    #[serde(default)]
+    pub update_links: Option<bool>,
+}
+
+/// Response for `DELETE /v1/folders/{*path}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteFolderResponse {
+    /// Path of the deleted folder.
+    pub deleted: FolderPath,
 }
 
 /// Response body for `409 Conflict`.

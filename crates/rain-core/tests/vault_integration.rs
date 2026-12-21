@@ -3,8 +3,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rain_core::{
-    AppSettings, Block, BlockKind, ConnectionMode, PagePath, PageRevision, ThemeMode, TodoFilter,
-    Vault, VaultError, VaultWatchEvent, VaultWatcher, resolve_vault_path, seed_starter_vault,
+    AppSettings, Block, BlockKind, ConnectionMode, FolderPath, PagePath, PageRevision, ThemeMode,
+    TodoFilter, Vault, VaultError, VaultWatchEvent, VaultWatcher, resolve_vault_path,
+    seed_starter_vault,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -354,6 +355,7 @@ fn paths_config_and_seed_behavior() {
         remote_token: Some("tok".into()),
         remote_device_id: Some("dev-1".into()),
         last_open_page: Some("Welcome.md".into()),
+        collapsed_folders: ["Work".to_owned()].into_iter().collect(),
     };
 
     assert_eq!(
@@ -382,4 +384,109 @@ fn paths_config_and_seed_behavior() {
     assert!(vault_dir.join("Rain Guide.md").exists());
     // Re-seeding a non-empty vault is a no-op.
     assert!(!seed_starter_vault(&vault_dir).unwrap());
+}
+
+#[test]
+fn folders_create_meta_rename_with_links_and_safe_trash_delete() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    // Validation rejects traversal and internal directories.
+    assert!(FolderPath::new("").is_err());
+    assert!(FolderPath::new("../escape").is_err());
+    assert!(FolderPath::new("/abs").is_err());
+    assert!(FolderPath::new(".rain/cache").is_err());
+    assert!(FolderPath::new(".git").is_err());
+    assert!(FolderPath::new("Work\\Sub").is_err());
+
+    let work = FolderPath::new("Work").unwrap();
+    let sub = FolderPath::new("Work/Projects").unwrap();
+
+    // Empty folders appear in list_folders with icon/color metadata.
+    let created = vault
+        .create_folder(work.clone(), Some("briefcase".into()), Some("blue".into()))
+        .unwrap();
+    assert_eq!(created.icon.as_deref(), Some("briefcase"));
+    assert_eq!(created.color.as_deref(), Some("blue"));
+    vault
+        .create_folder(sub.clone(), Some("code".into()), Some("violet".into()))
+        .unwrap();
+
+    let listed = vault.list_folders().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].path, work);
+    assert_eq!(listed[1].path, sub);
+
+    // Update icon/color metadata.
+    let updated = vault
+        .update_folder_meta(&work, Some("star".into()), Some("amber".into()))
+        .unwrap();
+    assert_eq!(updated.icon.as_deref(), Some("star"));
+    assert_eq!(updated.color.as_deref(), Some("amber"));
+
+    // Create a page inside Work/Projects and link to it from root.
+    let page_in_sub = sub.join_page("Rain.md").unwrap();
+    vault
+        .create_page(
+            page_in_sub.clone(),
+            Some("Rain Plan".into()),
+            Some("Hi".into()),
+        )
+        .unwrap();
+    let root_page = PagePath::new("Index.md").unwrap();
+    vault
+        .create_page(
+            root_page.clone(),
+            Some("Index".into()),
+            Some("See [[Work/Projects/Rain]].".into()),
+        )
+        .unwrap();
+
+    // Reject moving folder into its own descendant.
+    let bad_dst = FolderPath::new("Work/Sub").unwrap();
+    assert!(vault.rename_folder(&work, &bad_dst, true).is_err());
+
+    // Rename Work -> Studio and verify nested page, metadata, and wikilinks update.
+    let studio = FolderPath::new("Studio").unwrap();
+    let renamed = vault.rename_folder(&work, &studio, true).unwrap();
+    assert_eq!(renamed.path, studio);
+    assert_eq!(renamed.icon.as_deref(), Some("star"));
+    assert_eq!(renamed.color.as_deref(), Some("amber"));
+
+    let folders_after = vault.list_folders().unwrap();
+    assert_eq!(folders_after.len(), 2);
+    assert_eq!(folders_after[0].path.as_str(), "Studio");
+    assert_eq!(folders_after[1].path.as_str(), "Studio/Projects");
+    assert_eq!(folders_after[1].icon.as_deref(), Some("code"));
+
+    let index_disk = fs::read_to_string(tmp.path().join("Index.md")).unwrap();
+    assert!(
+        index_disk.contains("[[Studio/Projects/Rain]]"),
+        "expected rewritten wikilink, got:\n{index_disk}"
+    );
+
+    // Safe delete moves contained .md pages to .rain/trash/ and removes directories + metadata.
+    vault.delete_folder(&studio, false).unwrap();
+    assert!(!tmp.path().join("Studio").exists());
+    assert!(vault.list_folders().unwrap().is_empty());
+    let trash_entries: Vec<_> = fs::read_dir(tmp.path().join(".rain/trash"))
+        .unwrap()
+        .collect();
+    assert_eq!(trash_entries.len(), 1);
+    assert!(vault.read_page("Studio/Projects/Rain.md").is_err());
+
+    // Permanent delete removes directory immediately without trashing.
+    let temp_folder = FolderPath::new("Temp").unwrap();
+    vault
+        .create_folder(temp_folder.clone(), None, None)
+        .unwrap();
+    vault
+        .create_page(
+            temp_folder.join_page("Scratch").unwrap(),
+            None,
+            Some("x".into()),
+        )
+        .unwrap();
+    vault.delete_folder(&temp_folder, true).unwrap();
+    assert!(!tmp.path().join("Temp").exists());
 }

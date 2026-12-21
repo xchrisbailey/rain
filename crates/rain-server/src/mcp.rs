@@ -4,7 +4,8 @@
 use std::fs;
 
 use rain_core::{
-    PagePath, PageRevision, TodoFilter, Vault, VaultEvent, parse_markdown, serialize_page,
+    FolderPath, PagePath, PageRevision, TodoFilter, Vault, VaultEvent, parse_markdown,
+    serialize_page,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -193,7 +194,7 @@ pub fn handle_mcp_request(
     }
 }
 
-/// Returns the static MCP tool definitions for all 10 Rain vault tools.
+/// Returns the static MCP tool definitions for all 15 Rain vault tools.
 #[must_use]
 pub fn tool_specs() -> Vec<Value> {
     vec![
@@ -315,6 +316,65 @@ pub fn tool_specs() -> Vec<Value> {
                     "target": { "type": "string" }
                 },
                 "required": ["target"]
+            }
+        }),
+        json!({
+            "name": "list_folders",
+            "description": "List all folders in the vault (including empty folders) with icon/color metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "create_folder",
+            "description": "Create a vault folder with optional icon and color metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "icon": { "type": "string" },
+                    "color": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "update_folder_meta",
+            "description": "Update optional icon/color metadata for an existing folder.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "icon": { "type": "string" },
+                    "color": { "type": "string" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
+            "name": "rename_folder",
+            "description": "Rename or move a folder and optionally rewrite incoming wikilinks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "update_links": { "type": "boolean" }
+                },
+                "required": ["from", "to"]
+            }
+        }),
+        json!({
+            "name": "delete_folder",
+            "description": "Delete a folder, moving contained pages to .rain/trash/ by default.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "permanent": { "type": "boolean" }
+                },
+                "required": ["path"]
             }
         }),
     ]
@@ -477,6 +537,77 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
             let backlinks = vault.backlinks(&path).map_err(|e| e.to_string())?;
             let outgoing = vault.outgoing_links(&path).map_err(|e| e.to_string())?;
             Ok(json!({ "backlinks": backlinks, "outgoing": outgoing }))
+        }
+        "list_folders" => {
+            let folders = vault.list_folders().map_err(|e| e.to_string())?;
+            Ok(json!({ "folders": folders }))
+        }
+        "create_folder" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing 'path'")?;
+            let path = FolderPath::new(raw_path).map_err(|e| e.to_string())?;
+            let icon = args.get("icon").and_then(Value::as_str).map(str::to_owned);
+            let color = args.get("color").and_then(Value::as_str).map(str::to_owned);
+            let summary = vault
+                .create_folder(path, icon, color)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::FoldersChanged);
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "update_folder_meta" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing 'path'")?;
+            let path = FolderPath::new(raw_path).map_err(|e| e.to_string())?;
+            let icon = args.get("icon").and_then(Value::as_str).map(str::to_owned);
+            let color = args.get("color").and_then(Value::as_str).map(str::to_owned);
+            let summary = vault
+                .update_folder_meta(&path, icon, color)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::FoldersChanged);
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "rename_folder" => {
+            let from_raw = args
+                .get("from")
+                .and_then(Value::as_str)
+                .ok_or("missing 'from'")?;
+            let to_raw = args
+                .get("to")
+                .and_then(Value::as_str)
+                .ok_or("missing 'to'")?;
+            let from = FolderPath::new(from_raw).map_err(|e| e.to_string())?;
+            let to = FolderPath::new(to_raw).map_err(|e| e.to_string())?;
+            let update_links = args
+                .get("update_links")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let summary = vault
+                .rename_folder(&from, &to, update_links)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::VaultRescanned);
+            events.push(VaultEvent::FoldersChanged);
+            serde_json::to_value(summary).map_err(|e| e.to_string())
+        }
+        "delete_folder" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing 'path'")?;
+            let path = FolderPath::new(raw_path).map_err(|e| e.to_string())?;
+            let permanent = args
+                .get("permanent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            vault
+                .delete_folder(&path, permanent)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::VaultRescanned);
+            events.push(VaultEvent::FoldersChanged);
+            Ok(json!({ "deleted": path }))
         }
         other => Err(format!("unknown tool: {other}")),
     })();

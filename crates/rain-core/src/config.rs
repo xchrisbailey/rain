@@ -1,5 +1,6 @@
 //! Persisted UI and connection settings stored outside the vault.
 
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,9 @@ pub struct AppSettings {
     /// Last opened vault-relative page path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_open_page: Option<String>,
+    /// Collapsed sidebar folder paths persisted across launches.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub collapsed_folders: BTreeSet<String>,
 }
 
 impl Default for AppSettings {
@@ -76,6 +80,7 @@ impl Default for AppSettings {
             remote_token: None,
             remote_device_id: None,
             last_open_page: None,
+            collapsed_folders: BTreeSet::new(),
         }
     }
 }

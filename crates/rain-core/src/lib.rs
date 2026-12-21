@@ -12,8 +12,8 @@ pub mod watcher;
 
 pub use config::{AppSettings, ConnectionMode, ThemeMode};
 pub use domain::{
-    Backlink, Block, BlockKind, DomainError, Frontmatter, OutgoingLink, Page, PagePath,
-    PageRevision, SearchHit, TodoItem, VaultEvent, Wikilink,
+    Backlink, Block, BlockKind, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
+    OutgoingLink, Page, PagePath, PageRevision, SearchHit, TodoItem, VaultEvent, Wikilink,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{

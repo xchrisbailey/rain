@@ -18,6 +18,14 @@ _Avoid_: Document, note file, entry
 A validated vault-relative forward-slash path ending in `.md` (for example `Inbox.md` or `projects/rain.md`). Rejects traversal (`..`), absolute paths, backslashes, and anything inside `.rain/`.
 _Avoid_: File path, slug, URI
 
+**Folder**:
+A real directory inside the **Vault** (optionally nested, empty folders supported) used to group **Pages**, validated by **FolderPath**. Optional presentation metadata (icon slug and color swatch) lives in `.rain/folders.json` and never modifies `.md` files.
+_Avoid_: Space, notebook, collection
+
+**FolderPath**:
+A validated vault-relative forward-slash directory path (for example `Work` or `Work/Projects`). Rejects traversal (`..`), absolute paths, backslashes, `.rain`, and `.git`.
+_Avoid_: Directory path, category
+
 **Frontmatter**:
 Optional minimal YAML header at the top of a **Page** carrying `id`, `title`, `created`, `updated`, and any unknown `extra` keys preserved verbatim. External frontmatter-free `.md` files remain valid without rewriting.
 _Avoid_: Metadata block, properties

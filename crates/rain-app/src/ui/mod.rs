@@ -2,6 +2,7 @@
 
 pub mod backlinks;
 pub mod editor_view;
+pub mod folder_modal;
 pub mod icons;
 pub mod pair_modal;
 pub mod palette;

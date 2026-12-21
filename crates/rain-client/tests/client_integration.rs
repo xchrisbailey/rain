@@ -101,6 +101,39 @@ async fn client_crud_spaces_conflict_pairing_and_ws() {
     let bl = client.backlinks("inbox.md").await.unwrap();
     assert_eq!(bl.backlinks.len(), 1);
 
+    // Folder lifecycle through typed RainClient.
+    let work = rain_core::FolderPath::new("Work").unwrap();
+    let studio = rain_core::FolderPath::new("Studio").unwrap();
+    let created = client
+        .create_folder(&work, Some("briefcase"), Some("blue"))
+        .await
+        .unwrap();
+    assert_eq!(created.path, work);
+    assert!(
+        client
+            .list_folders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.path == work)
+    );
+    let updated = client
+        .update_folder_meta(&work, Some("sparkles"), Some("amber"))
+        .await
+        .unwrap();
+    assert_eq!(updated.icon.as_deref(), Some("sparkles"));
+    let renamed = client.rename_folder(&work, &studio, true).await.unwrap();
+    assert_eq!(renamed.path, studio);
+    client.delete_folder(&studio, false).await.unwrap();
+    assert!(
+        !client
+            .list_folders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.path == studio)
+    );
+
     // Pair claim via rain://pair URI using the loopback address.
     let start = client.pair_start(Some("127.0.0.1")).await.unwrap();
     let (paired, info) = RainClient::pair_claim(&start.uri, "Second Mac")

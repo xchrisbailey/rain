@@ -137,3 +137,122 @@ pub static MONITOR: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="2" y="2.8" width="12" height="8" rx="1.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M5.6 13.2H10.4M8 10.8V13.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
 };
+
+/// Briefcase icon for Work / project folders.
+pub static BRIEFCASE: Icon = Icon {
+    name: "rain-briefcase",
+    view: 16.0,
+    body: r#"<rect x="2" y="4.5" width="12" height="8.5" rx="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M5.5 4.5V3.4C5.5 2.75 6.05 2.25 6.7 2.25H9.3C9.95 2.25 10.5 2.75 10.5 3.4V4.5M2 8.2H14" stroke="currentColor" stroke-width="1.3" fill="none"/>"#,
+};
+
+/// Open book icon for Reading / Notes / Wiki folders.
+pub static BOOK: Icon = Icon {
+    name: "rain-book",
+    view: 16.0,
+    body: r#"<path d="M8 4.2C6.8 3.2 4.8 2.9 2.25 3.2V12.2C4.8 11.9 6.8 12.2 8 13.2C9.2 12.2 11.2 11.9 13.75 12.2V3.2C11.2 2.9 9.2 3.2 8 4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M8 4.2V13.2" stroke="currentColor" stroke-width="1.3" fill="none"/>"#,
+};
+
+/// Sparkles icon for Ideas / AI / Highlights folders.
+pub static SPARKLES: Icon = Icon {
+    name: "rain-sparkles",
+    view: 16.0,
+    body: r#"<path d="M8 2.1L9.35 6.1L13.35 7.45L9.35 8.8L8 12.8L6.65 8.8L2.65 7.45L6.65 6.1L8 2.1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M12.6 2.2V4.4M11.5 3.3H13.7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Code brackets icon for Engineering / Dev folders.
+pub static CODE: Icon = Icon {
+    name: "rain-code",
+    view: 16.0,
+    body: r#"<path d="M5.6 4.5L2.25 8L5.6 11.5M10.4 4.5L13.75 8L10.4 11.5M8.9 3.1L7.1 12.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Home icon for Personal / Life folders.
+pub static HOME: Icon = Icon {
+    name: "rain-home",
+    view: 16.0,
+    body: r#"<path d="M2.4 7.3L8 2.5L13.6 7.3V12.6C13.6 13.2 13.1 13.7 12.5 13.7H3.5C2.9 13.7 2.4 13.2 2.4 12.6V7.3Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M6.2 13.7V9.4H9.8V13.7" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Star icon for Favorites / Priority folders.
+pub static STAR: Icon = Icon {
+    name: "rain-star",
+    view: 16.0,
+    body: r#"<path d="M8 2.2L9.8 5.9L13.85 6.45L10.9 9.25L11.6 13.3L8 11.35L4.4 13.3L5.1 9.25L2.15 6.45L6.2 5.9L8 2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Heart icon for Health / Journal folders.
+pub static HEART: Icon = Icon {
+    name: "rain-heart",
+    view: 16.0,
+    body: r#"<path d="M8 13.2L3.2 8.4C1.9 7.1 1.9 4.9 3.3 3.6C4.6 2.4 6.6 2.6 8 4.1C9.4 2.6 11.4 2.4 12.7 3.6C14.1 4.9 14.1 7.1 12.8 8.4L8 13.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Bookmark icon for Reference / Saved folders.
+pub static BOOKMARK: Icon = Icon {
+    name: "rain-bookmark",
+    view: 16.0,
+    body: r#"<path d="M4 2.5H12V13.6L8 10.7L4 13.6V2.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Stacked layers icon for Archive / Resources folders.
+pub static LAYERS: Icon = Icon {
+    name: "rain-layers",
+    view: 16.0,
+    body: r#"<path d="M8 2.4L13.6 5.4L8 8.4L2.4 5.4L8 2.4Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M2.4 8L8 11L13.6 8M2.4 10.6L8 13.6L13.6 10.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Compass icon for Travel / Explore folders.
+pub static COMPASS: Icon = Icon {
+    name: "rain-compass",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M10.4 5.6L9.1 9.1L5.6 10.4L6.9 6.9L10.4 5.6Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Terminal prompt icon for Ops / Scripts folders.
+pub static TERMINAL: Icon = Icon {
+    name: "rain-terminal",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.6" width="12" height="10.8" rx="1.8" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M4.6 6.1L6.9 8L4.6 9.9M8.2 10H11.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Move-to-folder icon for page move action.
+pub static MOVE_FOLDER: Icon = Icon {
+    name: "rain-move-folder",
+    view: 16.0,
+    body: r#"<path d="M2.25 4.2C2.25 3.5 2.8 2.95 3.5 2.95H6.3L7.7 4.55H12.5C13.2 4.55 13.75 5.1 13.75 5.8V11.8C13.75 12.5 13.2 13.05 12.5 13.05H3.5C2.8 13.05 2.25 12.5 2.25 11.8V4.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M6.2 8.9H10.4M8.7 7.1L10.5 8.9L8.7 10.7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Sliders / edit icon for folder customization.
+pub static SLIDERS: Icon = Icon {
+    name: "rain-sliders",
+    view: 16.0,
+    body: r#"<path d="M2.5 4.8H6.2M8.8 4.8H13.5M2.5 11.2H7.2M9.8 11.2H13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><circle cx="7.5" cy="4.8" r="1.4" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="8.5" cy="11.2" r="1.4" stroke="currentColor" stroke-width="1.3" fill="none"/>"#,
+};
+
+/// Curated folder icon picker catalog: `(slug, label, icon)`.
+pub const FOLDER_ICONS: &[(&str, &str, &Icon)] = &[
+    ("folder", "Folder", &FOLDER),
+    ("briefcase", "Work", &BRIEFCASE),
+    ("book", "Notes", &BOOK),
+    ("sparkles", "Ideas", &SPARKLES),
+    ("code", "Code", &CODE),
+    ("home", "Personal", &HOME),
+    ("star", "Starred", &STAR),
+    ("heart", "Health", &HEART),
+    ("bookmark", "Saved", &BOOKMARK),
+    ("layers", "Archive", &LAYERS),
+    ("compass", "Explore", &COMPASS),
+    ("terminal", "Terminal", &TERMINAL),
+];
+
+/// Resolves a stored folder icon slug to a [`Icon`], defaulting to [`FOLDER`].
+#[must_use]
+pub fn folder_icon_by_slug(slug: Option<&str>) -> &'static Icon {
+    let Some(s) = slug else {
+        return &FOLDER;
+    };
+    FOLDER_ICONS
+        .iter()
+        .find(|(k, _, _)| *k == s)
+        .map_or(&FOLDER, |(_, _, ic)| *ic)
+}

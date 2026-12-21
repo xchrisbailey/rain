@@ -147,7 +147,48 @@ impl ThemePalette {
             }
         }
     }
+
+    /// Returns `(foreground, soft_background)` OKLCH colors for a folder color swatch slug.
+    #[must_use]
+    pub fn folder_color(&self, slug: Option<&str>) -> (Color, Color) {
+        let key = slug.unwrap_or("default");
+        if self.is_dark {
+            match key {
+                "blue" => (oklch(0.76, 0.13, 245.0), oklcha(0.72, 0.13, 245.0, 0.18)),
+                "teal" => (oklch(0.78, 0.11, 185.0), oklcha(0.74, 0.11, 185.0, 0.18)),
+                "green" => (oklch(0.78, 0.13, 145.0), oklcha(0.74, 0.13, 145.0, 0.18)),
+                "amber" => (oklch(0.82, 0.13, 75.0), oklcha(0.78, 0.13, 75.0, 0.18)),
+                "coral" => (oklch(0.76, 0.14, 32.0), oklcha(0.72, 0.14, 32.0, 0.18)),
+                "violet" => (oklch(0.76, 0.13, 295.0), oklcha(0.72, 0.13, 295.0, 0.18)),
+                "rose" => (oklch(0.77, 0.14, 355.0), oklcha(0.73, 0.14, 355.0, 0.18)),
+                _ => (self.fg_muted, self.well),
+            }
+        } else {
+            match key {
+                "blue" => (oklch(0.49, 0.14, 245.0), oklcha(0.54, 0.14, 245.0, 0.13)),
+                "teal" => (oklch(0.48, 0.11, 185.0), oklcha(0.52, 0.11, 185.0, 0.13)),
+                "green" => (oklch(0.47, 0.14, 145.0), oklcha(0.52, 0.14, 145.0, 0.13)),
+                "amber" => (oklch(0.56, 0.15, 70.0), oklcha(0.66, 0.15, 75.0, 0.16)),
+                "coral" => (oklch(0.53, 0.16, 30.0), oklcha(0.58, 0.16, 32.0, 0.13)),
+                "violet" => (oklch(0.50, 0.15, 295.0), oklcha(0.55, 0.15, 295.0, 0.13)),
+                "rose" => (oklch(0.52, 0.16, 355.0), oklcha(0.56, 0.16, 355.0, 0.13)),
+                _ => (self.fg_muted, self.well),
+            }
+        }
+    }
 }
+
+/// Curated OKLCH folder color swatches: `(slug, label)`.
+pub const FOLDER_COLORS: &[(&str, &str)] = &[
+    ("default", "Neutral"),
+    ("blue", "Blue"),
+    ("teal", "Teal"),
+    ("green", "Green"),
+    ("amber", "Amber"),
+    ("coral", "Coral"),
+    ("violet", "Violet"),
+    ("rose", "Rose"),
+];
 
 /// Maps Rain's [`ThemeMode`] to Rune's native [`ColorScheme`].
 #[must_use]

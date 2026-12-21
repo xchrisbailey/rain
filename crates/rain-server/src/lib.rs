@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use rain_core::{Vault, VaultError, VaultEvent, VaultWatchEvent, VaultWatcher};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -277,6 +277,16 @@ impl RainServer {
                     .put(routes::update_page)
                     .delete(routes::delete_page)
                     .post(routes::post_page_action),
+            )
+            .route(
+                "/v1/folders",
+                get(routes::list_folders).post(routes::create_folder),
+            )
+            .route(
+                "/v1/folders/{*path}",
+                put(routes::update_folder_meta)
+                    .delete(routes::delete_folder)
+                    .post(routes::post_folder_action),
             )
             .route("/v1/todos", get(routes::list_todos).post(routes::add_todo))
             .route("/v1/todos/toggle", post(routes::toggle_todo))

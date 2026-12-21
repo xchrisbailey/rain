@@ -9,7 +9,8 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    Frontmatter, PagePath, PageRevision, TodoFilter, VaultError, VaultEvent, parse_markdown,
+    FolderPath, Frontmatter, PagePath, PageRevision, TodoFilter, VaultError, VaultEvent,
+    parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -19,10 +20,11 @@ use crate::mcp::{JsonRpcRequest, handle_mcp_request};
 use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
     AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, ConflictResponse,
-    CreatePageRequest, DeletePageResponse, DeviceListResponse, ErrorResponse, HealthResponse,
-    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, RenamePageRequest,
-    RevokeDeviceResponse, SearchResponse, TodoListResponse, ToggleTodoRequest, UpdatePageRequest,
-    VaultInfoResponse,
+    CreateFolderRequest, CreatePageRequest, DeleteFolderResponse, DeletePageResponse,
+    DeviceListResponse, ErrorResponse, FolderListResponse, HealthResponse, PageListResponse,
+    PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
+    RevokeDeviceResponse, SearchResponse, TodoListResponse, ToggleTodoRequest,
+    UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
 };
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -47,6 +49,11 @@ fn map_vault_error(err: VaultError) -> Response {
         VaultError::AlreadyExists(path) => {
             json_error(StatusCode::CONFLICT, format!("page already exists: {path}"))
         }
+        VaultError::FolderAlreadyExists(path) => json_error(
+            StatusCode::CONFLICT,
+            format!("folder already exists: {path}"),
+        ),
+        VaultError::InvalidFolderOp(msg) => json_error(StatusCode::BAD_REQUEST, msg),
         VaultError::Domain(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
         VaultError::InvalidBlockIndex { path, block_index } => json_error(
             StatusCode::BAD_REQUEST,
@@ -345,6 +352,98 @@ pub(crate) async fn post_page_action(
     json_error(
         StatusCode::NOT_FOUND,
         format!("unknown page action: {raw_path}"),
+    )
+}
+
+pub(crate) async fn list_folders(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.list_folders() {
+        Ok(folders) => Json(FolderListResponse { folders }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn create_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateFolderRequest>,
+) -> Response {
+    let mut vault = state.vault.lock().await;
+    match vault.create_folder(req.path, req.icon, req.color) {
+        Ok(summary) => {
+            let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            (StatusCode::CREATED, Json(summary)).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn update_folder_meta(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    Json(req): Json<UpdateFolderMetaRequest>,
+) -> Response {
+    let path = match FolderPath::new(&raw_path) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let mut vault = state.vault.lock().await;
+    match vault.update_folder_meta(&path, req.icon, req.color) {
+        Ok(summary) => {
+            let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            Json(summary).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn delete_folder(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> Response {
+    let path = match FolderPath::new(&raw_path) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let mut vault = state.vault.lock().await;
+    match vault.delete_folder(&path, query.permanent.unwrap_or(false)) {
+        Ok(()) => {
+            let _ = state.events_tx.send(VaultEvent::VaultRescanned);
+            let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            Json(DeleteFolderResponse { deleted: path }).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn post_folder_action(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(folder_raw) = raw_path.strip_suffix("/rename") {
+        let req: RenameFolderRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let from = match FolderPath::new(folder_raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let mut vault = state.vault.lock().await;
+        return match vault.rename_folder(&from, &req.to, req.update_links.unwrap_or(true)) {
+            Ok(summary) => {
+                let _ = state.events_tx.send(VaultEvent::VaultRescanned);
+                let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+                Json(summary).into_response()
+            }
+            Err(e) => map_vault_error(e),
+        };
+    }
+
+    json_error(
+        StatusCode::NOT_FOUND,
+        format!("unknown folder action: {raw_path}"),
     )
 }
 

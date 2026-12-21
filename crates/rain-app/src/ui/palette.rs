@@ -31,6 +31,8 @@ impl Default for PaletteState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteAction {
     NewPage,
+    NewFolder,
+    MovePage,
     ViewTodos,
     ToggleSidebar,
     ToggleBacklinks,
@@ -42,6 +44,8 @@ pub enum PaletteAction {
 impl PaletteAction {
     pub const ALL: &'static [Self] = &[
         Self::NewPage,
+        Self::NewFolder,
+        Self::MovePage,
         Self::ViewTodos,
         Self::ToggleSidebar,
         Self::ToggleBacklinks,
@@ -54,6 +58,8 @@ impl PaletteAction {
     pub const fn label(self) -> &'static str {
         match self {
             Self::NewPage => "New Page",
+            Self::NewFolder => "New Folder...",
+            Self::MovePage => "Move Page to Folder...",
             Self::ViewTodos => "View All Todos",
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::ToggleBacklinks => "Toggle Backlinks",
@@ -67,6 +73,8 @@ impl PaletteAction {
     pub const fn hint(self) -> &'static str {
         match self {
             Self::NewPage => "⌘N",
+            Self::NewFolder => "",
+            Self::MovePage => "",
             Self::ViewTodos => "⌘2",
             Self::ToggleSidebar => "⌘\\",
             Self::ToggleBacklinks => "⌘⇧B",
@@ -144,6 +152,12 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
         }
         PaletteEntry::Action(action) => match action {
             PaletteAction::NewPage => app.create_untitled_page(),
+            PaletteAction::NewFolder => app.open_create_folder_modal(None),
+            PaletteAction::MovePage => {
+                if let Some(page) = app.doc.as_ref().map(|d| d.path.clone()) {
+                    app.open_move_page_modal(page);
+                }
+            }
             PaletteAction::ViewTodos => app.open_todos_view(),
             PaletteAction::ToggleSidebar => {
                 app.sidebar_open = !app.sidebar_open;

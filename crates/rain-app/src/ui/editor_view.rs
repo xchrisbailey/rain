@@ -122,14 +122,66 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     } else {
         "Saved"
     };
-    left_group = left_group.child(
-        el().grow(1.0).min_w(0.0).clip_x().child(
-            text(doc.path.as_str())
-                .font(mono_small)
-                .color(palette.fg_subtle)
-                .truncate(),
-        ),
-    );
+    let move_target_page = doc.path.clone();
+    let breadcrumb = if let Some(folder_str) = doc.path.folder() {
+        let meta = state.folders.iter().find(|f| f.path.as_str() == folder_str);
+        let (fg_color, soft_bg) = palette.folder_color(meta.and_then(|m| m.color.as_deref()));
+        let ic = icons::folder_icon_by_slug(meta.and_then(|m| m.icon.as_deref()));
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                row()
+                    .key("editor-breadcrumb-folder")
+                    .role("button")
+                    .label("Move page to folder")
+                    .px(6.0)
+                    .py(2.0)
+                    .gap(5.0)
+                    .radius(5.0)
+                    .fill(soft_bg)
+                    .hover(palette.surface_hover)
+                    .center_y()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.open_move_page_modal(move_target_page.clone());
+                    })
+                    .child(icon(ic, 12.0).color(fg_color))
+                    .child(
+                        text(folder_str)
+                            .font(small_style)
+                            .color(fg_color)
+                            .truncate(),
+                    ),
+            )
+            .child(text("/").font(mono_small).color(palette.fg_subtle))
+            .child(
+                el().grow(1.0).min_w(0.0).clip_x().child(
+                    text(doc.path.file_name())
+                        .font(mono_small)
+                        .color(palette.fg_subtle)
+                        .truncate(),
+                ),
+            )
+    } else {
+        el().key("editor-breadcrumb-root")
+            .role("button")
+            .label("Move page to folder")
+            .grow(1.0)
+            .min_w(0.0)
+            .clip_x()
+            .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                app.open_move_page_modal(move_target_page.clone());
+            })
+            .child(
+                text(doc.path.as_str())
+                    .font(mono_small)
+                    .color(palette.fg_subtle)
+                    .truncate(),
+            )
+    };
+    left_group = left_group.child(breadcrumb);
     let right_group = row()
         .gap(10.0)
         .center_y()

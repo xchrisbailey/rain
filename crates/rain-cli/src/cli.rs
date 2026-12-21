@@ -59,6 +59,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: PageCmd,
     },
+    /// List, create, update icon/color, rename, or delete vault folders.
+    Folder {
+        #[command(subcommand)]
+        cmd: FolderCmd,
+    },
     /// List, add, or toggle todos across the vault.
     Todo {
         #[command(subcommand)]
@@ -170,6 +175,52 @@ pub enum PageCmd {
         /// Rewrite incoming [[wikilinks]] in referencing pages.
         #[arg(long)]
         update_links: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum FolderCmd {
+    /// List all folders (including empty folders) with icon/color metadata.
+    List,
+    /// Create a new folder in the vault.
+    Create {
+        /// Vault-relative folder path (e.g. Work/Projects).
+        path: String,
+        /// Optional icon slug (e.g. briefcase, book, sparkles).
+        #[arg(long)]
+        icon: Option<String>,
+        /// Optional color swatch slug (e.g. blue, teal, amber).
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Update a folder's icon or color metadata.
+    Update {
+        /// Vault-relative folder path.
+        path: String,
+        /// Optional icon slug.
+        #[arg(long)]
+        icon: Option<String>,
+        /// Optional color swatch slug.
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Rename or move a folder.
+    Rename {
+        /// Existing vault-relative folder path.
+        from: String,
+        /// Destination vault-relative folder path.
+        to: String,
+        /// Rewrite incoming [[wikilinks]] for pages inside the folder.
+        #[arg(long)]
+        update_links: bool,
+    },
+    /// Delete a folder (moves contained pages to .rain/trash/ by default).
+    Delete {
+        /// Vault-relative folder path.
+        path: String,
+        /// Permanently delete the folder and its contents instead of moving pages to trash.
+        #[arg(long)]
+        permanent: bool,
     },
 }
 

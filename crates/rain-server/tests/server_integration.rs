@@ -422,7 +422,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .unwrap();
     assert!(init.result.unwrap()["protocolVersion"].is_string());
 
-    // tools/list returns all 10 tools.
+    // tools/list returns all 15 tools.
     let tools_resp: JsonRpcResponse = client
         .post(&mcp_url)
         .bearer_auth(tok)
@@ -443,7 +443,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 15);
     for expected in [
         "list_pages",
         "read_page",
@@ -455,6 +455,11 @@ async fn streamable_http_mcp_tools_and_resources() {
         "add_todo",
         "toggle_todo",
         "get_backlinks",
+        "list_folders",
+        "create_folder",
+        "update_folder_meta",
+        "rename_folder",
+        "delete_folder",
     ] {
         assert!(
             tools.contains(&expected.to_owned()),

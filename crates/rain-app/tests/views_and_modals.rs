@@ -239,3 +239,128 @@ fn pair_modal_renders_qr_claims_and_revokes_device() {
     let _ = fs::metadata(tmp.path().join(".rain/devices.json")).unwrap();
     let _ = ActiveView::Editor;
 }
+
+#[test]
+fn folder_modal_icon_color_picker_move_and_rename() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    // Open Create Folder modal and verify zero overflows & zero traffic-light overlaps.
+    rt.update(|app, _tx| {
+        app.open_create_folder_modal(None);
+        if let Some(m) = app.folder_modal.as_mut() {
+            m.name.replace_text("Work");
+            m.icon = Some("briefcase".into());
+            m.color = Some("blue".into());
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in folder modal: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+        "traffic-light overlaps in folder modal"
+    );
+
+    // Create Work folder with briefcase icon and blue color.
+    let work = rain_core::FolderPath::new("Work").unwrap();
+    rt.update(move |app, _tx| {
+        app.folder_modal = None;
+        app.create_folder(work, Some("briefcase".into()), Some("blue".into()));
+    });
+    pump_until(&mut rt, |app| {
+        app.folders.iter().any(|f| {
+            f.path.as_str() == "Work"
+                && f.icon.as_deref() == Some("briefcase")
+                && f.color.as_deref() == Some("blue")
+        })
+    });
+    assert!(tmp.path().join("Work").is_dir());
+
+    // Move Welcome.md into Work using move_page_to_folder.
+    let work_dest = rain_core::FolderPath::new("Work").unwrap();
+    let welcome = PagePath::new("Welcome.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.move_page_to_folder(welcome, Some(&work_dest));
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|d| d.path.as_str() == "Work/Welcome.md")
+    });
+    assert!(tmp.path().join("Work/Welcome.md").exists());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows with folder breadcrumb: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Open Move Page modal and verify zero overflows.
+    rt.update(|app, _tx| {
+        if let Some(p) = app.doc.as_ref().map(|d| d.path.clone()) {
+            app.open_move_page_modal(p);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in move modal: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Toggle collapse and verify persistence to settings.json.
+    rt.update(|app, _tx| {
+        app.move_modal = None;
+        app.toggle_folder_collapsed("Work");
+    });
+    rt.frame(1.0 / 60.0);
+    let saved = AppSettings::load(&tmp.path().join(".rain/settings.json")).unwrap();
+    assert!(saved.collapsed_folders.contains("Work"));
+
+    // Rename Work -> Studio and verify active page path updates cleanly.
+    let from = rain_core::FolderPath::new("Work").unwrap();
+    let to = rain_core::FolderPath::new("Studio").unwrap();
+    rt.update(move |app, _tx| {
+        app.rename_folder(from, to);
+    });
+    pump_until(&mut rt, |app| {
+        app.folders.iter().any(|f| f.path.as_str() == "Studio")
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Studio/Welcome.md")
+    });
+
+    // Open Create Folder modal targeting Studio as parent and confirm parent picker renders cleanly.
+    let studio = rain_core::FolderPath::new("Studio").unwrap();
+    rt.update(move |app, _tx| {
+        app.open_create_folder_modal(Some(studio));
+        if let Some(m) = app.folder_modal.as_mut() {
+            m.name.replace_text("Sub");
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("folder-modal-parent-list").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows with parent picker: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+        "traffic-light overlaps with parent picker"
+    );
+
+    // Confirm nested folder creation via submit key (Enter).
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    pump_until(&mut rt, |app| {
+        app.folders.iter().any(|f| f.path.as_str() == "Studio/Sub")
+    });
+    assert!(tmp.path().join("Studio/Sub").is_dir());
+}

@@ -353,7 +353,7 @@ fn verify_mcp_stdio_session(args: &[&str]) {
     assert!(responses[0]["result"]["protocolVersion"].is_string());
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        10
+        15
     );
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(

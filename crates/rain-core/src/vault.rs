@@ -1,6 +1,6 @@
 //! Atomic Markdown vault storage with optimistic revision concurrency and advisory locking.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -13,8 +13,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::domain::{
-    Backlink, Block, BlockKind, DomainError, Frontmatter, OutgoingLink, Page, PagePath,
-    PageRevision, SearchHit, TodoItem, VaultEvent,
+    Backlink, Block, BlockKind, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
+    OutgoingLink, Page, PagePath, PageRevision, SearchHit, TodoItem, VaultEvent,
 };
 use crate::index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 use crate::markdown::{parse_frontmatter, parse_markdown, serialize_markdown};
@@ -38,12 +38,18 @@ pub enum VaultError {
     /// JSON serialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    /// Requested page could not be found.
-    #[error("page not found: {0}")]
+    /// Requested page or folder could not be found.
+    #[error("not found: {0}")]
     NotFound(String),
     /// Attempted to create or rename onto an existing page path.
     #[error("page already exists: {0}")]
     AlreadyExists(PagePath),
+    /// Attempted to create or rename onto an existing folder path.
+    #[error("folder already exists: {0}")]
+    FolderAlreadyExists(FolderPath),
+    /// Invalid folder operation (e.g. moving a folder into one of its descendants).
+    #[error("invalid folder operation: {0}")]
+    InvalidFolderOp(String),
     /// Optimistic concurrency check failed because `base_rev` was stale.
     #[error("revision conflict: current revision is {current_rev}")]
     Conflict {
@@ -481,6 +487,309 @@ impl Vault {
         Ok(renamed_page)
     }
 
+    /// Lists all vault folders recursively (including empty folders), merged with
+    /// optional icon/color metadata stored in `.rain/folders.json`.
+    pub fn list_folders(&self) -> Result<Vec<FolderSummary>, VaultError> {
+        let mut found = Vec::new();
+        collect_vault_folders(&self.root, &self.root, &mut found)?;
+        found.sort();
+        found.dedup();
+        let meta = self.load_folder_meta();
+        Ok(found
+            .into_iter()
+            .map(|path| {
+                let entry = meta.get(&path);
+                FolderSummary {
+                    path,
+                    icon: entry.and_then(|m| m.icon.clone()),
+                    color: entry.and_then(|m| m.color.clone()),
+                }
+            })
+            .collect())
+    }
+
+    /// Creates a real directory in the vault and optionally stores its icon/color metadata.
+    pub fn create_folder(
+        &mut self,
+        path: FolderPath,
+        icon: Option<String>,
+        color: Option<String>,
+    ) -> Result<FolderSummary, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let abs = self.root.join(path.to_relative_path());
+        if abs.exists() && !abs.is_dir() {
+            return Err(VaultError::InvalidFolderOp(format!(
+                "path exists and is not a directory: {path}"
+            )));
+        }
+        fs::create_dir_all(&abs)?;
+
+        let clean_icon = normalize_meta_opt(icon);
+        let clean_color = normalize_meta_opt(color);
+        let mut meta = self.load_folder_meta();
+        let fm = FolderMeta {
+            icon: clean_icon.clone(),
+            color: clean_color.clone(),
+        };
+        if fm.is_empty() {
+            meta.remove(&path);
+        } else {
+            meta.insert(path.clone(), fm);
+        }
+        self.save_folder_meta(&meta)?;
+
+        Ok(FolderSummary {
+            path,
+            icon: clean_icon,
+            color: clean_color,
+        })
+    }
+
+    /// Updates optional icon/color metadata for an existing folder in `.rain/folders.json`.
+    pub fn update_folder_meta(
+        &mut self,
+        path: &FolderPath,
+        icon: Option<String>,
+        color: Option<String>,
+    ) -> Result<FolderSummary, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let abs = self.root.join(path.to_relative_path());
+        if !abs.is_dir() {
+            return Err(VaultError::NotFound(path.to_string()));
+        }
+
+        let clean_icon = normalize_meta_opt(icon);
+        let clean_color = normalize_meta_opt(color);
+        let mut meta = self.load_folder_meta();
+        let fm = FolderMeta {
+            icon: clean_icon.clone(),
+            color: clean_color.clone(),
+        };
+        if fm.is_empty() {
+            meta.remove(path);
+        } else {
+            meta.insert(path.clone(), fm);
+        }
+        self.save_folder_meta(&meta)?;
+
+        Ok(FolderSummary {
+            path: path.clone(),
+            icon: clean_icon,
+            color: clean_color,
+        })
+    }
+
+    /// Renames or moves a folder and all nested pages/subfolders, optionally rewriting
+    /// incoming wikilinks across the vault.
+    pub fn rename_folder(
+        &mut self,
+        from: &FolderPath,
+        to: &FolderPath,
+        update_links: bool,
+    ) -> Result<FolderSummary, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let from_abs = self.root.join(from.to_relative_path());
+        let to_abs = self.root.join(to.to_relative_path());
+        if !from_abs.is_dir() {
+            return Err(VaultError::NotFound(from.to_string()));
+        }
+        if from == to {
+            let meta = self.load_folder_meta();
+            let entry = meta.get(from);
+            return Ok(FolderSummary {
+                path: from.clone(),
+                icon: entry.and_then(|m| m.icon.clone()),
+                color: entry.and_then(|m| m.color.clone()),
+            });
+        }
+        let from_prefix = format!("{}/", from.as_str());
+        if to.as_str().starts_with(&from_prefix) {
+            return Err(VaultError::InvalidFolderOp(format!(
+                "cannot move folder '{from}' into its own descendant '{to}'"
+            )));
+        }
+        if to_abs.exists() {
+            return Err(VaultError::FolderAlreadyExists(to.clone()));
+        }
+
+        // Collect all indexed pages living under `from` before moving the directory.
+        let affected_pages: Vec<PagePath> = self
+            .index
+            .list_pages(Some(from.as_str()))?
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        let mut moves: Vec<(PagePath, PagePath, HashSet<PagePath>)> = Vec::new();
+        for old_page in affected_pages {
+            if let Some(rel) = old_page.as_str().strip_prefix(&from_prefix) {
+                let new_page = PagePath::new(format!("{}/{rel}", to.as_str()))?;
+                let sources: HashSet<PagePath> = if update_links {
+                    self.index
+                        .backlinks(&old_page)?
+                        .into_iter()
+                        .map(|b| b.source_path)
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
+                moves.push((old_page, new_page, sources));
+            }
+        }
+
+        if let Some(parent) = to_abs.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(&from_abs, &to_abs)?;
+
+        // Update index entries for moved pages.
+        for (old_page, new_page, _) in &moves {
+            self.record_self_delete(old_page);
+            self.index.remove_page(old_page)?;
+            let _ = self.index.reindex_file(&self.root, new_page, None)?;
+        }
+
+        // Rewrite incoming wikilinks referencing any moved page.
+        if update_links {
+            for (old_page, new_page, sources) in &moves {
+                let new_target = preferred_wikilink_target(new_page);
+                for src in sources {
+                    let actual_src = if let Some(rel) = src.as_str().strip_prefix(&from_prefix) {
+                        PagePath::new(format!("{}/{rel}", to.as_str()))?
+                    } else {
+                        src.clone()
+                    };
+                    let src_abs = self.abs_path(&actual_src);
+                    if !src_abs.exists() {
+                        continue;
+                    }
+                    let content = fs::read_to_string(&src_abs)?;
+                    let rewritten = rewrite_wikilinks_in_markdown(&content, old_page, &new_target);
+                    if rewritten != content {
+                        self.write_atomic(&actual_src, rewritten.as_bytes())?;
+                        let _ = self.index.reindex_file(&self.root, &actual_src, None)?;
+                    }
+                }
+            }
+        }
+
+        // Remap folder metadata for `from` and every nested descendant key.
+        let old_meta = self.load_folder_meta();
+        let mut new_meta = BTreeMap::new();
+        for (k, v) in old_meta {
+            if k == *from {
+                new_meta.insert(to.clone(), v);
+            } else if let Some(rel) = k.as_str().strip_prefix(&from_prefix) {
+                if let Ok(mapped) = FolderPath::new(format!("{}/{rel}", to.as_str())) {
+                    new_meta.insert(mapped, v);
+                }
+            } else {
+                new_meta.insert(k, v);
+            }
+        }
+        self.save_folder_meta(&new_meta)?;
+
+        let entry = new_meta.get(to);
+        Ok(FolderSummary {
+            path: to.clone(),
+            icon: entry.and_then(|m| m.icon.clone()),
+            color: entry.and_then(|m| m.color.clone()),
+        })
+    }
+
+    /// Deletes a folder. By default moves all contained `.md` pages safely into
+    /// `.rain/trash/<timestamp>-<name>.md` and removes the directory tree.
+    pub fn delete_folder(&mut self, path: &FolderPath, permanent: bool) -> Result<(), VaultError> {
+        let _lock = self.acquire_lock()?;
+        let abs = self.root.join(path.to_relative_path());
+        if !abs.is_dir() {
+            return Err(VaultError::NotFound(path.to_string()));
+        }
+
+        let affected_pages: Vec<PagePath> = self
+            .index
+            .list_pages(Some(path.as_str()))?
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+
+        if permanent {
+            for p in &affected_pages {
+                self.record_self_delete(p);
+                let _ = self.index.remove_page(p);
+            }
+            fs::remove_dir_all(&abs)?;
+        } else {
+            let trash_dir = self.root.join(".rain").join("trash");
+            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            for p in &affected_pages {
+                let page_abs = self.abs_path(p);
+                if page_abs.exists() {
+                    fs::create_dir_all(&trash_dir)?;
+                    let flat = p.as_str().replace('/', "__");
+                    let mut dest = trash_dir.join(format!("{stamp}-{flat}"));
+                    let mut n = 1usize;
+                    while dest.exists() {
+                        let stem = flat.strip_suffix(".md").unwrap_or(&flat);
+                        dest = trash_dir.join(format!("{stamp}-{stem}-{n}.md"));
+                        n += 1;
+                    }
+                    self.record_self_delete(p);
+                    fs::rename(&page_abs, &dest)?;
+                }
+                self.index.remove_page(p)?;
+            }
+            // Also move any stray unindexed `.md` files before removing directories.
+            remove_folder_tree_safely(&self.root, &abs)?;
+        }
+
+        let prefix = format!("{}/", path.as_str());
+        let mut meta = self.load_folder_meta();
+        meta.retain(|k, _| k != path && !k.as_str().starts_with(&prefix));
+        self.save_folder_meta(&meta)?;
+
+        Ok(())
+    }
+
+    fn folder_meta_path(&self) -> PathBuf {
+        self.root.join(".rain").join("folders.json")
+    }
+
+    fn load_folder_meta(&self) -> BTreeMap<FolderPath, FolderMeta> {
+        let path = self.folder_meta_path();
+        if !path.exists() {
+            return BTreeMap::new();
+        }
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_folder_meta(&self, meta: &BTreeMap<FolderPath, FolderMeta>) -> Result<(), VaultError> {
+        let path = self.folder_meta_path();
+        let parent = path.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(meta)?;
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".rain-folders-tmp-{}-{seq}", std::process::id()));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&json)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result?;
+        Ok(())
+    }
+
     /// Resolves a wikilink target string to a [`PagePath`].
     pub fn resolve_wikilink(&self, target: &str) -> Result<Option<PagePath>, VaultError> {
         self.index.resolve_target(target)
@@ -644,6 +953,73 @@ impl Vault {
             cache.record_delete(path);
         }
     }
+}
+
+fn normalize_meta_opt(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn collect_vault_folders(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<FolderPath>,
+) -> Result<(), VaultError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let full = entry.path();
+        if let Ok(rel) = full.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if let Ok(fp) = FolderPath::new(rel_str) {
+                out.push(fp);
+            }
+        }
+        collect_vault_folders(root, &full, out)?;
+    }
+    Ok(())
+}
+
+fn remove_folder_tree_safely(root: &Path, dir: &Path) -> Result<(), VaultError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    // Check if any non-directory, non-temp files remain (e.g. attachments).
+    // If empty (or only `.DS_Store`), remove cleanly; otherwise leave non-empty dir intact.
+    let mut entries_to_remove = Vec::new();
+    let mut has_other_files = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            remove_folder_tree_safely(root, &entry.path())?;
+            if entry.path().exists() {
+                has_other_files = true;
+            }
+        } else if name_str == ".DS_Store" || name_str.starts_with(".rain-tmp-") {
+            entries_to_remove.push(entry.path());
+        } else {
+            has_other_files = true;
+        }
+    }
+    if !has_other_files && dir != root {
+        for p in entries_to_remove {
+            let _ = fs::remove_file(p);
+        }
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(())
 }
 
 fn generate_id() -> Result<String, VaultError> {
