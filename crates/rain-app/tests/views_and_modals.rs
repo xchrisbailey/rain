@@ -142,8 +142,9 @@ fn backlinks_panel_navigates_and_creates_unresolved_targets() {
     let tmp = TempDir::new().unwrap();
     let (mut rt, _client) = make_runtime(&tmp);
 
-    // Welcome.md is open by default and linked by Inbox.md and Rain Guide.md.
+    // Welcome.md is loaded by default and linked by Inbox.md and Rain Guide.md.
     rt.update(|app, _tx| {
+        app.active_view = ActiveView::Editor;
         app.toggle_backlinks();
     });
     pump_until(&mut rt, |app| {
@@ -284,6 +285,7 @@ fn folder_modal_icon_color_picker_move_and_rename() {
     let work_dest = rain_core::FolderPath::new("Work").unwrap();
     let welcome = PagePath::new("Welcome.md").unwrap();
     rt.update(move |app, _tx| {
+        app.active_view = ActiveView::Editor;
         app.move_page_to_folder(welcome, Some(&work_dest));
     });
     pump_until(&mut rt, |app| {
@@ -363,4 +365,113 @@ fn folder_modal_icon_color_picker_move_and_rename() {
         app.folders.iter().any(|f| f.path.as_str() == "Studio/Sub")
     });
     assert!(tmp.path().join("Studio/Sub").is_dir());
+}
+
+#[test]
+fn home_dashboard_capture_pins_and_todos() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    assert_eq!(rt.state.active_view, ActiveView::Home);
+    assert!(!rt.state.home.open_todos.is_empty());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows on initial home: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+        "traffic-light overlaps on initial home"
+    );
+
+    // Quick capture a Note to Inbox.
+    rt.update(|app, _tx| {
+        app.home.capture_kind = rain_app::ui::home_view::CaptureKind::Note;
+        app.home.capture_input.replace_text("Captured thought");
+        app.quick_capture_to_inbox();
+    });
+    pump_until(&mut rt, |app| {
+        app.home
+            .capture_feedback
+            .as_deref()
+            .is_some_and(|s| s.contains("note"))
+    });
+    let inbox_md = fs::read_to_string(tmp.path().join("Inbox.md")).unwrap();
+    assert!(inbox_md.contains("Captured thought"), "{inbox_md}");
+
+    // Quick capture a Todo to Inbox.
+    let open_before = rt.state.home.open_todos.len();
+    rt.update(|app, _tx| {
+        app.home.capture_kind = rain_app::ui::home_view::CaptureKind::Todo;
+        app.home.capture_input.replace_text("Follow up tomorrow");
+        app.quick_capture_to_inbox();
+    });
+    pump_until(&mut rt, |app| {
+        app.home
+            .open_todos
+            .iter()
+            .any(|t| t.text == "Follow up tomorrow")
+    });
+    assert_eq!(rt.state.home.open_todos.len(), open_before + 1);
+    let inbox_md = fs::read_to_string(tmp.path().join("Inbox.md")).unwrap();
+    assert!(inbox_md.contains("- [ ] Follow up tomorrow"), "{inbox_md}");
+
+    // Complete that todo directly from Home and verify disk + home list update.
+    let captured_todo = rt
+        .state
+        .home
+        .open_todos
+        .iter()
+        .find(|t| t.text == "Follow up tomorrow")
+        .unwrap()
+        .clone();
+    rt.update(move |app, _tx| {
+        app.toggle_aggregated_todo(captured_todo.page_path, captured_todo.block_index, true);
+    });
+    pump_until(&mut rt, |app| {
+        !app.home
+            .open_todos
+            .iter()
+            .any(|t| t.text == "Follow up tomorrow")
+    });
+    let inbox_md = fs::read_to_string(tmp.path().join("Inbox.md")).unwrap();
+    assert!(inbox_md.contains("- [x] Follow up tomorrow"), "{inbox_md}");
+
+    // Pin Welcome.md and verify persistence to settings.json.
+    let welcome = PagePath::new("Welcome.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.toggle_pin_page(&welcome);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("home-pinned-Welcome.md").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows with pinned card: {:?}",
+        rt.overflow_warnings()
+    );
+    let saved = AppSettings::load(&tmp.path().join(".rain/settings.json")).unwrap();
+    assert_eq!(saved.pinned_pages, vec!["Welcome.md".to_owned()]);
+
+    // Rename pinned page and verify pinned_pages follows it cleanly.
+    let from = PagePath::new("Welcome.md").unwrap();
+    let to = PagePath::new("Start Here.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.rename_page(from, to);
+    });
+    pump_until(&mut rt, |app| {
+        app.pinned_pages.iter().any(|p| p == "Start Here.md")
+            && app.pages.iter().any(|p| p.path.as_str() == "Start Here.md")
+    });
+    let saved = AppSettings::load(&tmp.path().join(".rain/settings.json")).unwrap();
+    assert_eq!(saved.pinned_pages, vec!["Start Here.md".to_owned()]);
+
+    // Unpin Start Here.md.
+    let start_here = PagePath::new("Start Here.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.toggle_pin_page(&start_here);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.pinned_pages.is_empty());
+    let saved = AppSettings::load(&tmp.path().join(".rain/settings.json")).unwrap();
+    assert!(saved.pinned_pages.is_empty());
 }

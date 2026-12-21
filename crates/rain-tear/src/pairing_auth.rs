@@ -340,8 +340,8 @@ impl Host for PairingHost {
         cfg.pairing_ttl = PAIRING_TTL;
         cfg.claim_rate_limit_per_min = 500;
         cfg.fault_injection = FaultInjection {
-            skip_rev_check: false,
             reuse_pairing_code: ctx.bug.as_deref() == Some(BUG),
+            ..FaultInjection::default()
         };
 
         let server = rt

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
     AppSettings, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, ThemeMode, TodoItem, VaultEvent, default_settings_path,
+    PageSummary, SearchHit, ThemeMode, TodoFilter, TodoItem, VaultEvent, default_settings_path,
     resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
@@ -52,6 +52,7 @@ use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
 use crate::ui::backlinks::BacklinksState;
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
+use crate::ui::home_view::{self, CaptureKind, HomeViewState};
 use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
@@ -69,6 +70,7 @@ pub enum DropTarget {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ActiveView {
     #[default]
+    Home,
     Editor,
     Todos,
 }
@@ -112,6 +114,11 @@ pub enum AppMsg {
         hits: Vec<SearchHit>,
     },
     TodosLoaded(Vec<TodoItem>),
+    HomeTodosLoaded(Vec<TodoItem>),
+    InboxCaptured {
+        page: Page,
+        summary: String,
+    },
     TodoMutated(Page),
     BacklinksLoaded {
         path: PagePath,
@@ -148,11 +155,13 @@ pub struct RainApp {
     pub move_modal: Option<MovePageModalState>,
     pub drag_over_target: Option<DropTarget>,
     pub palette: PaletteState,
+    pub home: HomeViewState,
     pub todos: TodosViewState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
     pub pending_focus_block: Option<usize>,
     pub collapsed_folders: BTreeSet<String>,
+    pub pinned_pages: Vec<String>,
     pub renaming_page: Option<(PagePath, TextEdit)>,
     pub status_notice: Option<String>,
     pub msg_tx: mpsc::Sender<AppMsg>,
@@ -251,6 +260,9 @@ impl RainApp {
         let (msg_tx, msg_rx) = mpsc::channel();
         let pages = rt.block_on(client.list_pages(None)).unwrap_or_default();
         let folders = rt.block_on(client.list_folders()).unwrap_or_default();
+        let open_todos = rt
+            .block_on(client.list_todos(TodoFilter::Open, None))
+            .unwrap_or_default();
 
         let initial_target = settings
             .last_open_page
@@ -274,6 +286,16 @@ impl RainApp {
         let sidebar_open = settings.sidebar_open;
         let backlinks_open = settings.backlinks_open;
         let collapsed_folders = settings.collapsed_folders.clone();
+        let mut pinned_pages = Vec::new();
+        for p in &settings.pinned_pages {
+            if !pinned_pages.contains(p) {
+                pinned_pages.push(p.clone());
+            }
+        }
+        let home = HomeViewState {
+            open_todos,
+            ..HomeViewState::default()
+        };
 
         let mut app = Self {
             rt,
@@ -284,7 +306,7 @@ impl RainApp {
             pages,
             folders,
             doc,
-            active_view: ActiveView::Editor,
+            active_view: ActiveView::Home,
             sidebar_open,
             backlinks_open,
             palette_open: false,
@@ -293,11 +315,13 @@ impl RainApp {
             move_modal: None,
             drag_over_target: None,
             palette: PaletteState::default(),
+            home,
             todos: TodosViewState::default(),
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
             pending_focus_block: None,
             collapsed_folders,
+            pinned_pages,
             renaming_page: None,
             status_notice: None,
             msg_tx,
@@ -808,6 +832,138 @@ impl RainApp {
         });
     }
 
+    /// Switches to the Home landing dashboard (`Cmd+0`) and refreshes summaries.
+    pub fn open_home_view(&mut self) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Home;
+        self.refresh_pages();
+        self.refresh_folders();
+        self.refresh_home_todos();
+    }
+
+    /// Fetches open cross-page todos for the Home dashboard card.
+    pub fn refresh_home_todos(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(items) = client.list_todos(TodoFilter::Open, None).await {
+                let _ = tx.send(AppMsg::HomeTodosLoaded(items));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Returns `true` when `path` is pinned to the Home dashboard.
+    #[must_use]
+    pub fn is_page_pinned(&self, path: &PagePath) -> bool {
+        self.pinned_pages.iter().any(|p| p == path.as_str())
+    }
+
+    /// Toggles whether `path` is pinned to the Home dashboard and persists it to settings.
+    pub fn toggle_pin_page(&mut self, path: &PagePath) {
+        let target = path.as_str();
+        if let Some(pos) = self.pinned_pages.iter().position(|p| p == target) {
+            self.pinned_pages.remove(pos);
+        } else {
+            self.pinned_pages.push(target.to_owned());
+        }
+        self.settings.pinned_pages = self.pinned_pages.clone();
+        let _ = self.settings.save(&self.settings_path);
+    }
+
+    /// Opens a folder from the Home dashboard: uncollapses it in the sidebar and opens its most
+    /// recently updated page (or creates a new untitled page inside it when empty).
+    pub fn open_folder_from_home(&mut self, folder: &FolderPath) {
+        self.collapsed_folders.remove(folder.as_str());
+        self.settings.collapsed_folders = self.collapsed_folders.clone();
+        let _ = self.settings.save(&self.settings_path);
+
+        let prefix = format!("{}/", folder.as_str());
+        let target = self
+            .pages
+            .iter()
+            .filter(|p| p.path.as_str().starts_with(&prefix))
+            .max_by(|a, b| {
+                a.updated_at
+                    .as_deref()
+                    .cmp(&b.updated_at.as_deref())
+                    .then_with(|| b.path.cmp(&a.path))
+            })
+            .map(|p| p.path.as_str().to_owned());
+
+        if let Some(page_path) = target {
+            self.open_page(&page_path);
+        } else {
+            self.create_untitled_page_in_folder(Some(folder));
+        }
+    }
+
+    /// Captures a note or todo straight into `Inbox.md` from the Home dashboard.
+    pub fn quick_capture_to_inbox(&mut self) {
+        let text = self.home.capture_input.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let kind = self.home.capture_kind;
+        self.home.capture_input.clear();
+        self.home.capture_feedback = None;
+
+        let inbox_path = self
+            .pages
+            .iter()
+            .find(|p| p.path.as_str().eq_ignore_ascii_case("inbox.md"))
+            .map(|p| p.path.clone())
+            .or_else(|| PagePath::new("Inbox.md").ok());
+
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match kind {
+                CaptureKind::Todo => match client.add_todo(&text, None).await {
+                    Ok(res) => {
+                        let _ = tx.send(AppMsg::InboxCaptured {
+                            page: res.page,
+                            summary: "Added task to Inbox".to_owned(),
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppMsg::Notice(format!("capture failed: {e}")));
+                    }
+                },
+                CaptureKind::Note => {
+                    let Some(path) = inbox_path else {
+                        return;
+                    };
+                    let res = match client.append_markdown(&path, &text, None).await {
+                        Ok(page) => Ok(page),
+                        Err(ClientError::NotFound(_)) => {
+                            client.create_page(&path, Some("Inbox"), Some(&text)).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match res {
+                        Ok(page) => {
+                            let _ = tx.send(AppMsg::InboxCaptured {
+                                page,
+                                summary: "Captured note to Inbox".to_owned(),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppMsg::Notice(format!("capture failed: {e}")));
+                        }
+                    }
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     /// Switches to the Aggregated Todos view (`Cmd+2`) and refreshes todos.
     pub fn open_todos_view(&mut self) {
         self.flush_save_if_dirty();
@@ -1125,10 +1281,28 @@ impl RainApp {
                             }
                         })
                         .collect();
+                    let mut pins_changed = false;
+                    let mut next_pins = Vec::with_capacity(self.pinned_pages.len());
+                    for p in &self.pinned_pages {
+                        let mapped = if let Some(rel) = p.strip_prefix(&prefix) {
+                            pins_changed = true;
+                            format!("{}/{rel}", to.as_str())
+                        } else {
+                            p.clone()
+                        };
+                        if !next_pins.contains(&mapped) {
+                            next_pins.push(mapped);
+                        }
+                    }
+                    if pins_changed {
+                        self.pinned_pages = next_pins;
+                        self.settings.pinned_pages = self.pinned_pages.clone();
+                    }
                     self.settings.collapsed_folders = self.collapsed_folders.clone();
                     let _ = self.settings.save(&self.settings_path);
                     self.refresh_folders();
                     self.refresh_pages();
+                    self.refresh_home_todos();
                 }
                 AppMsg::FolderDeleted(path) => {
                     let prefix = format!("{}/", path.as_str());
@@ -1137,6 +1311,11 @@ impl RainApp {
                     self.pages.retain(|p| !p.path.as_str().starts_with(&prefix));
                     self.collapsed_folders
                         .retain(|k| k != path.as_str() && !k.starts_with(&prefix));
+                    let prev_pin_len = self.pinned_pages.len();
+                    self.pinned_pages.retain(|p| !p.starts_with(&prefix));
+                    if self.pinned_pages.len() != prev_pin_len {
+                        self.settings.pinned_pages = self.pinned_pages.clone();
+                    }
                     self.settings.collapsed_folders = self.collapsed_folders.clone();
                     let _ = self.settings.save(&self.settings_path);
                     if self
@@ -1151,6 +1330,7 @@ impl RainApp {
                     }
                     self.refresh_folders();
                     self.refresh_pages();
+                    self.refresh_home_todos();
                 }
                 AppMsg::PageLoaded(page) => {
                     self.settings.last_open_page = Some(page.path.as_str().to_owned());
@@ -1178,6 +1358,7 @@ impl RainApp {
                     self.doc = Some(EditorDoc::from_page(page));
                     self.active_view = ActiveView::Editor;
                     self.refresh_pages();
+                    self.refresh_home_todos();
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
@@ -1191,6 +1372,7 @@ impl RainApp {
                         doc.conflict = None;
                     }
                     self.refresh_pages();
+                    self.refresh_home_todos();
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
@@ -1212,6 +1394,12 @@ impl RainApp {
                 }
                 AppMsg::PageDeleted(path) => {
                     self.pages.retain(|p| p.path != path);
+                    let prev_pin_len = self.pinned_pages.len();
+                    self.pinned_pages.retain(|p| p != path.as_str());
+                    if self.pinned_pages.len() != prev_pin_len {
+                        self.settings.pinned_pages = self.pinned_pages.clone();
+                        let _ = self.settings.save(&self.settings_path);
+                    }
                     if self.doc.as_ref().is_some_and(|d| d.path == path) {
                         let next = self.pages.first().map(|p| p.path.as_str().to_owned());
                         self.doc = None;
@@ -1219,15 +1407,36 @@ impl RainApp {
                             self.open_page(&target);
                         }
                     }
+                    self.refresh_home_todos();
                 }
                 AppMsg::PageRenamed { from, page } => {
+                    let mut pins_changed = false;
+                    let mut next_pins = Vec::with_capacity(self.pinned_pages.len());
+                    for p in &self.pinned_pages {
+                        let mapped = if p == from.as_str() {
+                            pins_changed = true;
+                            page.path.as_str().to_owned()
+                        } else {
+                            p.clone()
+                        };
+                        if !next_pins.contains(&mapped) {
+                            next_pins.push(mapped);
+                        }
+                    }
+                    if pins_changed {
+                        self.pinned_pages = next_pins;
+                        self.settings.pinned_pages = self.pinned_pages.clone();
+                        let _ = self.settings.save(&self.settings_path);
+                    }
                     if self.doc.as_ref().is_some_and(|d| d.path == from) {
                         self.doc = Some(EditorDoc::from_page(page));
                     }
                     self.refresh_pages();
+                    self.refresh_home_todos();
                 }
                 AppMsg::WsEvent(ev) => {
                     self.refresh_pages();
+                    self.refresh_home_todos();
                     if self.active_view == ActiveView::Todos {
                         self.refresh_todos();
                     }
@@ -1292,6 +1501,23 @@ impl RainApp {
                 AppMsg::TodosLoaded(items) => {
                     self.todos.items = items;
                 }
+                AppMsg::HomeTodosLoaded(items) => {
+                    self.home.open_todos = items;
+                }
+                AppMsg::InboxCaptured { page, summary } => {
+                    if let Some(doc) = self.doc.as_mut()
+                        && doc.path == page.path
+                        && !doc.dirty
+                    {
+                        self.doc = Some(EditorDoc::from_page(page));
+                    }
+                    self.home.capture_feedback = Some(summary);
+                    self.refresh_pages();
+                    self.refresh_home_todos();
+                    if self.active_view == ActiveView::Todos {
+                        self.refresh_todos();
+                    }
+                }
                 AppMsg::TodoMutated(updated) => {
                     if let Some(doc) = self.doc.as_mut()
                         && doc.path == updated.path
@@ -1301,6 +1527,7 @@ impl RainApp {
                     }
                     self.refresh_pages();
                     self.refresh_todos();
+                    self.refresh_home_todos();
                 }
                 AppMsg::BacklinksLoaded { path, bundle } => {
                     if self.doc.as_ref().is_some_and(|d| d.path == path) {
@@ -1342,6 +1569,8 @@ impl RainApp {
                     self.doc = None;
                     self.start_ws_forwarder();
                     self.refresh_pages();
+                    self.refresh_folders();
+                    self.refresh_home_todos();
                 }
                 AppMsg::PairError(msg) => {
                     self.pair_modal.status_msg = Some(msg);
@@ -1411,6 +1640,10 @@ impl RainApp {
             }
             ('b', true) => {
                 self.toggle_backlinks();
+                true
+            }
+            ('0', false) => {
+                self.open_home_view();
                 true
             }
             ('1', false) => {
@@ -1546,6 +1779,7 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     }
 
     let main_pane = match state.active_view {
+        ActiveView::Home => home_view::view(state, &palette, chrome),
         ActiveView::Editor => editor_view::view(state, &palette, chrome),
         ActiveView::Todos => todos_view::view(state, &palette, chrome),
     };

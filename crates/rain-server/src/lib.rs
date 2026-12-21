@@ -32,6 +32,8 @@ pub struct FaultInjection {
     pub skip_rev_check: bool,
     /// When `true`, allows a single-use pairing code to be claimed more than once.
     pub reuse_pairing_code: bool,
+    /// When `true`, disables incoming wikilink rewriting during `POST /v1/folders/{*path}/rename`.
+    pub skip_folder_link_rewrite: bool,
 }
 
 /// Configuration for launching a [`RainServer`].

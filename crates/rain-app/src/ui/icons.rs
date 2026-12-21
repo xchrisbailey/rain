@@ -229,6 +229,20 @@ pub static SLIDERS: Icon = Icon {
     body: r#"<path d="M2.5 4.8H6.2M8.8 4.8H13.5M2.5 11.2H7.2M9.8 11.2H13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><circle cx="7.5" cy="4.8" r="1.4" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="8.5" cy="11.2" r="1.4" stroke="currentColor" stroke-width="1.3" fill="none"/>"#,
 };
 
+/// Monoline thumbtack outline icon for pinning pages.
+pub static PIN: Icon = Icon {
+    name: "rain-pin",
+    view: 16.0,
+    body: r#"<path d="M6.2 2.4H9.8L9.4 6.2L11.8 8.3V9.5H4.2V8.3L6.6 6.2L6.2 2.4Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M8 9.5V13.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Filled thumbtack icon indicating a pinned page.
+pub static PIN_FILLED: Icon = Icon {
+    name: "rain-pin-filled",
+    view: 16.0,
+    body: r#"<path d="M5.7 2.2H10.3L9.8 6.0L12.1 8.1V9.7H8.65V13.7C8.65 14.05 8.36 14.35 8 14.35C7.64 14.35 7.35 14.05 7.35 13.7V9.7H3.9V8.1L6.2 6.0L5.7 2.2Z" fill="currentColor"/>"#,
+};
+
 /// Curated folder icon picker catalog: `(slug, label, icon)`.
 pub const FOLDER_ICONS: &[(&str, &str, &Icon)] = &[
     ("folder", "Folder", &FOLDER),

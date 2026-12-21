@@ -104,6 +104,9 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
             s.toggle_backlinks();
         },
     );
+    app = add_item(app, "view.home", "View", "Home", Some("mod+0"), |s| {
+        s.open_home_view();
+    });
     app = add_item(app, "view.editor", "View", "Editor", Some("mod+1"), |s| {
         s.active_view = ActiveView::Editor;
     });

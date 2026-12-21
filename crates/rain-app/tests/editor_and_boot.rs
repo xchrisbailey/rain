@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use rain_app::app::{ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
 use rain_app::editor::inline::{
     WIKILINK_PILL_PREFIX, apply_inline_shortcut, markdown_to_text_edit, text_edit_to_markdown,
 };
@@ -255,6 +255,7 @@ fn headless_boot_renders_seeded_vault_with_zero_overflows() {
     .unwrap();
     assert_eq!(app_state.pages.len(), 3);
     assert!(app_state.doc.is_some());
+    assert_eq!(app_state.active_view, ActiveView::Home);
 
     let mut rt = App::new(app_spec(|| unreachable!()))
         .with_state(app_state)
@@ -264,15 +265,14 @@ fn headless_boot_renders_seeded_vault_with_zero_overflows() {
     let overflows = rt.overflow_warnings();
     assert!(
         overflows.is_empty(),
-        "unexpected layout overflow warnings: {overflows:?}"
+        "unexpected layout overflow warnings on home: {overflows:?}"
     );
     let overlaps = traffic_light_overlaps(&rt);
     assert!(
         overlaps.is_empty(),
-        "unexpected traffic-light overlaps: {overlaps:?}"
+        "unexpected traffic-light overlaps on home: {overlaps:?}"
     );
 
-    // Editor column starts near the top (below the 38 pt topbar) and centers horizontally.
     let rect_of = |rt: &rune::Runtime<RainApp>, key: &str| {
         rt.elements()
             .into_iter()
@@ -280,6 +280,37 @@ fn headless_boot_renders_seeded_vault_with_zero_overflows() {
             .unwrap_or_else(|| panic!("missing element {key}"))
             .rect
     };
+
+    // Home dashboard starts near the top (below the 38 pt topbar) and centers horizontally.
+    let home_pane = rect_of(&rt, "home-view");
+    let home_col = rect_of(&rt, "home-column");
+    assert!(
+        home_col[1] < 90.0,
+        "expected home-column near top, got y={}",
+        home_col[1]
+    );
+    let home_pane_cx = home_pane[0] + home_pane[2] / 2.0;
+    let home_col_cx = home_col[0] + home_col[2] / 2.0;
+    assert!(
+        (home_pane_cx - home_col_cx).abs() < 1.5,
+        "expected home-column centered horizontally: pane_cx={home_pane_cx}, col_cx={home_col_cx}"
+    );
+
+    // Editor column starts near the top (below the 38 pt topbar) and centers horizontally.
+    rt.update(|app, _tx| {
+        app.active_view = ActiveView::Editor;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "unexpected layout overflow warnings on editor: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        traffic_light_overlaps(&rt).is_empty(),
+        "unexpected traffic-light overlaps on editor: {:?}",
+        traffic_light_overlaps(&rt)
+    );
     let editor_pane = rect_of(&rt, "editor-pane");
     let editor_col = rect_of(&rt, "editor-column");
     assert!(
@@ -373,7 +404,7 @@ fn titlebar_keeps_traffic_lights_clear_across_layouts_and_fullscreen() {
     );
     assert!(rt.find("sidebar-titlebar-drag").is_some());
 
-    // Collapse sidebar in Editor view at minimum width.
+    // Collapse sidebar in Home view at minimum width.
     rt.key(KeyEvent {
         key: Key::Command('\\'),
         mods: Mods {
@@ -386,12 +417,29 @@ fn titlebar_keeps_traffic_lights_clear_across_layouts_and_fullscreen() {
     assert!(rt.find("topbar-sidebar-btn").is_some());
     assert!(
         rt.overflow_warnings().is_empty(),
-        "{:?}",
+        "home collapsed: {:?}",
         rt.overflow_warnings()
     );
     assert!(
         traffic_light_overlaps(&rt).is_empty(),
-        "{:?}",
+        "home collapsed: {:?}",
+        traffic_light_overlaps(&rt)
+    );
+
+    // Switch to Editor view with sidebar collapsed at minimum width.
+    rt.update(|app, _tx| {
+        app.active_view = ActiveView::Editor;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("topbar-sidebar-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "editor collapsed: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        traffic_light_overlaps(&rt).is_empty(),
+        "editor collapsed: {:?}",
         traffic_light_overlaps(&rt)
     );
 

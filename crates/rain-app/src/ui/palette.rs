@@ -30,9 +30,11 @@ impl Default for PaletteState {
 /// Quick actions surfaced in the palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteAction {
+    ViewHome,
     NewPage,
     NewFolder,
     MovePage,
+    TogglePinPage,
     ViewTodos,
     ToggleSidebar,
     ToggleBacklinks,
@@ -43,9 +45,11 @@ pub enum PaletteAction {
 
 impl PaletteAction {
     pub const ALL: &'static [Self] = &[
+        Self::ViewHome,
         Self::NewPage,
         Self::NewFolder,
         Self::MovePage,
+        Self::TogglePinPage,
         Self::ViewTodos,
         Self::ToggleSidebar,
         Self::ToggleBacklinks,
@@ -57,9 +61,11 @@ impl PaletteAction {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::ViewHome => "Go to Home",
             Self::NewPage => "New Page",
             Self::NewFolder => "New Folder...",
             Self::MovePage => "Move Page to Folder...",
+            Self::TogglePinPage => "Pin / Unpin Current Page",
             Self::ViewTodos => "View All Todos",
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::ToggleBacklinks => "Toggle Backlinks",
@@ -72,9 +78,11 @@ impl PaletteAction {
     #[must_use]
     pub const fn hint(self) -> &'static str {
         match self {
+            Self::ViewHome => "⌘0",
             Self::NewPage => "⌘N",
             Self::NewFolder => "",
             Self::MovePage => "",
+            Self::TogglePinPage => "",
             Self::ViewTodos => "⌘2",
             Self::ToggleSidebar => "⌘\\",
             Self::ToggleBacklinks => "⌘⇧B",
@@ -151,11 +159,17 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
             }
         }
         PaletteEntry::Action(action) => match action {
+            PaletteAction::ViewHome => app.open_home_view(),
             PaletteAction::NewPage => app.create_untitled_page(),
             PaletteAction::NewFolder => app.open_create_folder_modal(None),
             PaletteAction::MovePage => {
                 if let Some(page) = app.doc.as_ref().map(|d| d.path.clone()) {
                     app.open_move_page_modal(page);
+                }
+            }
+            PaletteAction::TogglePinPage => {
+                if let Some(page) = app.doc.as_ref().map(|d| d.path.clone()) {
+                    app.toggle_pin_page(&page);
                 }
             }
             PaletteAction::ViewTodos => app.open_todos_view(),

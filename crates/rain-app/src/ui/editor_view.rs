@@ -182,13 +182,62 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             )
     };
     left_group = left_group.child(breadcrumb);
+    let pin_target_page = doc.path.clone();
+    let is_pinned = state.is_page_pinned(&doc.path);
     let right_group = row()
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
         .child(
             text(format!("r{} · {status_label}", doc.rev.value()))
                 .font(small_style)
                 .color(palette.fg_subtle),
+        )
+        .child(
+            el().key("editor-pin-btn")
+                .role("button")
+                .label(if is_pinned { "Unpin Page" } else { "Pin Page" })
+                .px(7.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(if is_pinned {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                })
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.toggle_pin_page(&pin_target_page);
+                })
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(
+                            icon(
+                                if is_pinned {
+                                    &icons::PIN_FILLED
+                                } else {
+                                    &icons::PIN
+                                },
+                                12.0,
+                            )
+                            .color(if is_pinned {
+                                palette.accent
+                            } else {
+                                palette.fg_muted
+                            }),
+                        )
+                        .child(
+                            text(if is_pinned { "Pinned" } else { "Pin" })
+                                .font(small_style)
+                                .color(if is_pinned {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                }),
+                        ),
+                ),
         )
         .child(
             el().key("editor-backlinks-btn")

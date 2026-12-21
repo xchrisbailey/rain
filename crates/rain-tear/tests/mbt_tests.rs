@@ -77,3 +77,13 @@ fn pairing_auth_model_passes() {
 fn pairing_auth_catches_planted_bug_and_replays() {
     assert_catches_bug_and_replays("pairing-auth", 20, "reuse-pairing-code");
 }
+
+#[test]
+fn folder_concurrent_sync_model_passes() {
+    assert_passes("folder-concurrent-sync", 20);
+}
+
+#[test]
+fn folder_concurrent_sync_catches_planted_bug_and_replays() {
+    assert_catches_bug_and_replays("folder-concurrent-sync", 20, "skip-folder-link-rewrite");
+}

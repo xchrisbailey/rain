@@ -548,7 +548,7 @@ impl Host for VaultSyncHost {
         cfg.enable_watcher = true;
         cfg.fault_injection = FaultInjection {
             skip_rev_check: ctx.bug.as_deref() == Some(BUG),
-            reuse_pairing_code: false,
+            ..FaultInjection::default()
         };
 
         let (server, c0, c1, sub0, sub1) = rt

@@ -66,6 +66,9 @@ pub struct AppSettings {
     /// Collapsed sidebar folder paths persisted across launches.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub collapsed_folders: BTreeSet<String>,
+    /// Vault-relative page paths pinned to the Home dashboard.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_pages: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -81,6 +84,7 @@ impl Default for AppSettings {
             remote_device_id: None,
             last_open_page: None,
             collapsed_folders: BTreeSet::new(),
+            pinned_pages: Vec::new(),
         }
     }
 }

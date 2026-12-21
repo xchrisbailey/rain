@@ -356,6 +356,7 @@ fn paths_config_and_seed_behavior() {
         remote_device_id: Some("dev-1".into()),
         last_open_page: Some("Welcome.md".into()),
         collapsed_folders: ["Work".to_owned()].into_iter().collect(),
+        pinned_pages: vec!["Welcome.md".to_owned()],
     };
 
     assert_eq!(

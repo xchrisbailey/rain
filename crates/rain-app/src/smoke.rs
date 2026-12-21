@@ -132,6 +132,12 @@ fn scenario_1_seeded_vault(rt: &Runtime<RainApp>) -> Result<(), String> {
     if !rt.state.sidebar_open {
         return Err("scenario 1: expected sidebar open by default".into());
     }
+    if rt.state.active_view != ActiveView::Home {
+        return Err(format!(
+            "scenario 1: expected ActiveView::Home on boot, got {:?}",
+            rt.state.active_view
+        ));
+    }
     assert_no_overflows(rt, "scenario 1 (seeded vault)")
 }
 

@@ -430,8 +430,13 @@ pub(crate) async fn post_folder_action(
             Ok(p) => p,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
         };
+        let update_links = if state.fault_injection.skip_folder_link_rewrite {
+            false
+        } else {
+            req.update_links.unwrap_or(true)
+        };
         let mut vault = state.vault.lock().await;
-        return match vault.rename_folder(&from, &req.to, req.update_links.unwrap_or(true)) {
+        return match vault.rename_folder(&from, &req.to, update_links) {
             Ok(summary) => {
                 let _ = state.events_tx.send(VaultEvent::VaultRescanned);
                 let _ = state.events_tx.send(VaultEvent::FoldersChanged);

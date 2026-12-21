@@ -104,8 +104,18 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .center_y()
         .child(
             row()
+                .key("sidebar-brand-home-btn")
+                .role("button")
+                .label("Rain Home")
                 .gap(8.0)
+                .px(4.0)
+                .py(2.0)
+                .radius(7.0)
+                .hover(palette.surface_hover)
                 .center_y()
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_home_view();
+                })
                 .child(
                     el().w(26.0)
                         .h(26.0)
@@ -185,7 +195,55 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .child(text("⌘K").font(kbd_style).color(palette.fg_subtle)),
         );
 
-    // Smart navigation: Inbox + Todos
+    // Smart navigation: Home + Inbox + Todos
+    let home_active = state.active_view == ActiveView::Home;
+    let home_row = row()
+        .key("sidebar-home-btn")
+        .role("button")
+        .label("Home")
+        .w_full()
+        .px(9.0)
+        .py(6.0)
+        .radius(7.0)
+        .fill(if home_active {
+            palette.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(if home_active {
+            palette.surface_active
+        } else {
+            palette.surface_hover
+        })
+        .justify_between()
+        .center_y()
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_home_view();
+        })
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::HOME, 14.0).color(if home_active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                }))
+                .child(
+                    text("Home")
+                        .font(if home_active {
+                            active_style
+                        } else {
+                            body_style
+                        })
+                        .color(if home_active {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        }),
+                ),
+        );
+
     let active_path = state.doc.as_ref().map(|d| &d.path);
     let inbox_active = state.active_view == ActiveView::Editor
         && active_path.is_some_and(|p| p.as_str().eq_ignore_ascii_case("inbox.md"));
@@ -448,9 +506,11 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
 
     for page in root_pages {
         let is_active = state.active_view == ActiveView::Editor && active_path == Some(&page.path);
+        let is_pinned = state.is_page_pinned(&page.path);
         tree = tree.child(page_row(
             page,
             is_active,
+            is_pinned,
             palette,
             body_style,
             active_style,
@@ -599,6 +659,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .w_full()
                 .pt(2.0)
                 .gap(2.0)
+                .child(home_row)
                 .child(inbox_row)
                 .child(todos_row),
         );
@@ -845,6 +906,7 @@ fn render_folder_node(
                 el().grow(1.0).min_w(0.0).child(page_row(
                     page,
                     is_active,
+                    state.is_page_pinned(&page.path),
                     palette,
                     body_style,
                     active_style,
@@ -884,15 +946,18 @@ fn tree_guide(is_last: bool, color: Color) -> El {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn page_row(
     page: &PageSummary,
     is_active: bool,
+    is_pinned: bool,
     palette: &ThemePalette,
     body_style: TextStyle,
     active_style: TextStyle,
     count_style: TextStyle,
 ) -> El {
     let path_for_open = page.path.as_str().to_owned();
+    let path_for_pin = page.path.clone();
     let path_for_move = page.path.clone();
     let path_for_rename = page.path.clone();
     let path_for_delete = page.path.clone();
@@ -944,6 +1009,34 @@ fn page_row(
     if is_active {
         r = r
             .child(
+                el().key(format!("sidebar-pin-btn-{}", page.path))
+                    .role("button")
+                    .label(if is_pinned { "Unpin page" } else { "Pin page" })
+                    .w(19.0)
+                    .h(19.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.toggle_pin_page(&path_for_pin);
+                    })
+                    .child(
+                        icon(
+                            if is_pinned {
+                                &icons::PIN_FILLED
+                            } else {
+                                &icons::PIN
+                            },
+                            11.0,
+                        )
+                        .color(if is_pinned {
+                            palette.accent
+                        } else {
+                            palette.fg_muted
+                        }),
+                    ),
+            )
+            .child(
                 el().key(format!("sidebar-move-btn-{}", page.path))
                     .role("button")
                     .label("Move page")
@@ -986,12 +1079,19 @@ fn page_row(
                     })
                     .child(icon(&icons::TRASH, 11.0).color(palette.danger)),
             );
-    } else if page.open_todos > 0 {
-        r = r.child(
-            text(page.open_todos.to_string())
-                .font(count_style)
-                .color(palette.fg_subtle),
-        );
+    } else if is_pinned || page.open_todos > 0 {
+        let mut trail = row().gap(4.0).center_y();
+        if is_pinned {
+            trail = trail.child(icon(&icons::PIN_FILLED, 10.5).color(palette.accent));
+        }
+        if page.open_todos > 0 {
+            trail = trail.child(
+                text(page.open_todos.to_string())
+                    .font(count_style)
+                    .color(palette.fg_subtle),
+            );
+        }
+        r = r.child(trail);
     }
 
     r
@@ -1245,7 +1345,10 @@ fn build_folder_tree<'a>(
     (root_pages, tree)
 }
 
-fn recent_pages(pages: &[PageSummary], limit: usize) -> Vec<(&PageSummary, DateTime<Utc>)> {
+pub(crate) fn recent_pages(
+    pages: &[PageSummary],
+    limit: usize,
+) -> Vec<(&PageSummary, DateTime<Utc>)> {
     let mut items: Vec<(&PageSummary, DateTime<Utc>)> = pages
         .iter()
         .filter_map(|p| {
@@ -1259,7 +1362,7 @@ fn recent_pages(pages: &[PageSummary], limit: usize) -> Vec<(&PageSummary, DateT
     items
 }
 
-fn format_relative_age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
+pub(crate) fn format_relative_age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
     let secs = (now - then).num_seconds().max(0);
     if secs < 60 {
         "now".to_owned()
