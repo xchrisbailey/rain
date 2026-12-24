@@ -243,6 +243,38 @@ pub enum SheetCmd {
         /// Vault-relative path (appends .sheet if omitted).
         target: String,
     },
+    /// Create a new Spreadsheet with one empty Sheet.
+    Create {
+        /// Vault-relative path (appends .sheet if omitted).
+        target: String,
+        /// Name for the initial Sheet (defaults to Sheet1).
+        #[arg(long)]
+        sheet: Option<String>,
+    },
+    /// Set cells in a Sheet (CELL=VALUE pairs) and optionally clear cells.
+    Set {
+        /// Vault-relative path (appends .sheet if omitted).
+        target: String,
+        /// Sheet name.
+        sheet: String,
+        /// CELL=VALUE assignments such as A1=Rent or B2==SUM(B1:B1).
+        #[arg(value_name = "CELL=VALUE")]
+        cells: Vec<String>,
+        /// Cell address to clear (repeatable).
+        #[arg(long = "clear", value_name = "CELL")]
+        clear: Vec<String>,
+        /// Base revision to check (defaults to the current revision).
+        #[arg(long)]
+        base_rev: Option<u64>,
+    },
+    /// Apply an Edit Batch read as JSON from standard input.
+    Edit {
+        /// Vault-relative path (appends .sheet if omitted).
+        target: String,
+        /// Base revision override for the batch read from standard input.
+        #[arg(long)]
+        base_rev: Option<u64>,
+    },
     /// Read cells from a Sheet range (at most 2,000 cells per call).
     Read {
         /// Vault-relative path (appends .sheet if omitted).

@@ -13,10 +13,14 @@ use std::time::{Duration, Instant};
 
 use crate::domain::SpreadsheetPath;
 
+use super::engine::ChangedCell;
 use super::{
-    CellPage, CellRange, CellRef, Engine, EngineError, Sheet, Spreadsheet, SpreadsheetCells,
-    calculated_used_range, read_cells_with_engine, uncalculated_cells,
+    CellPage, CellRange, CellRef, CellValue, ChangedResult, EditBatch, EditSpreadsheetResponse,
+    Engine, EngineError, MAX_CHANGED_RESULTS, NewCellError, Sheet, SheetCellRef, Spreadsheet,
+    SpreadsheetCells, build_sheet_cell, calculated_used_range, compact_changed_ranges,
+    read_cells_with_engine, uncalculated_cells,
 };
+use crate::domain::SpreadsheetRevision;
 
 /// Small fixed number of calculations that may run across the server.
 const MAX_CALC_WORKERS: usize = 3;
@@ -31,8 +35,18 @@ const TIMEOUT_REASON: &str = "Spreadsheet took too long to calculate";
 /// Reported when every worker slot is occupied.
 const BUSY_REASON: &str = "Too many Spreadsheets are calculating; try again";
 
-type Digest = [u8; 32];
-type Validator = Arc<dyn Fn() -> Option<Digest> + Send + Sync>;
+pub(crate) type Digest = [u8; 32];
+pub(crate) type Validator = Arc<dyn Fn() -> Option<Digest> + Send + Sync>;
+
+pub(crate) fn file_validator(path: std::path::PathBuf) -> Validator {
+    Arc::new(move || {
+        std::fs::read(&path)
+            .ok()
+            .map(|bytes| Sha256::digest(&bytes).into())
+    })
+}
+
+use sha2::{Digest as _, Sha256};
 
 struct Inner {
     state: Mutex<PoolState>,
@@ -53,6 +67,7 @@ struct PoolState {
 struct CachedEntry {
     last_used: u64,
     state: CalcState,
+    edit_changes: Vec<ChangedCell>,
 }
 
 enum CalcState {
@@ -229,6 +244,7 @@ impl SpreadsheetCalculations {
                         CachedEntry {
                             last_used: tick,
                             state: CalcState::Running { job },
+                            edit_changes: Vec::new(),
                         },
                     );
                     #[cfg(test)]
@@ -311,6 +327,7 @@ impl SpreadsheetCalculations {
                             CachedEntry {
                                 last_used: tick,
                                 state: CalcState::Running { job },
+                                edit_changes: Vec::new(),
                             },
                         );
                         #[cfg(test)]
@@ -410,7 +427,7 @@ impl SpreadsheetCalculations {
                     }
                     Err(_) => Some(CalcState::Stale),
                 };
-                complete_job(&worker_inner, digest, job, next);
+                complete_job(&worker_inner, digest, job, next, None);
             });
         if spawned.is_err() {
             complete_job(
@@ -420,6 +437,7 @@ impl SpreadsheetCalculations {
                 Some(CalcState::Failed(
                     "Could not start Spreadsheet calculation worker".to_owned(),
                 )),
+                None,
             );
         }
     }
@@ -455,7 +473,7 @@ impl SpreadsheetCalculations {
                     }
                     Err(_) => Some(CalcState::Stale),
                 };
-                complete_job(&worker_inner, digest, job, next);
+                complete_job(&worker_inner, digest, job, next, None);
             });
         if spawned.is_err() {
             complete_job(
@@ -465,12 +483,436 @@ impl SpreadsheetCalculations {
                 Some(CalcState::Failed(
                     "Could not start Spreadsheet calculation worker".to_owned(),
                 )),
+                None,
             );
         }
     }
 }
 
-fn complete_job(inner: &Arc<Inner>, digest: Digest, job: u64, next_state: Option<CalcState>) {
+/// A Spreadsheet edit that has already been written atomically to disk.
+///
+/// `calculate` runs off the vault lock and returns the edit reply, including
+/// changed results and a failure reason when calculation times out.
+pub struct CommittedSpreadsheetEdit {
+    pub(crate) path: SpreadsheetPath,
+    pub(crate) rev: SpreadsheetRevision,
+    pub(crate) reverse: EditBatch,
+    calculations: Arc<SpreadsheetCalculations>,
+    request: EditCalculationRequest,
+}
+
+impl CommittedSpreadsheetEdit {
+    pub(crate) fn new(
+        path: SpreadsheetPath,
+        rev: SpreadsheetRevision,
+        reverse: EditBatch,
+        calculations: Arc<SpreadsheetCalculations>,
+        request: EditCalculationRequest,
+    ) -> Self {
+        Self {
+            path,
+            rev,
+            reverse,
+            calculations,
+            request,
+        }
+    }
+
+    /// Calculates results with the configured time limit and builds the reply.
+    #[must_use]
+    pub fn calculate(self) -> EditSpreadsheetResponse {
+        let outcome = self.calculations.calculate_edit(self.request);
+        let changed_ranges = compact_changed_ranges(&outcome.changed_coords);
+        EditSpreadsheetResponse {
+            path: self.path,
+            rev: self.rev,
+            calculated: outcome.calculated,
+            calculation_problem: outcome.problem,
+            changed: outcome.changed,
+            changed_total: outcome.changed_total,
+            new_errors: outcome.new_errors,
+            reverse: self.reverse,
+            changed_ranges,
+        }
+    }
+}
+
+/// One resolved cell change applied to the calculation engine.
+pub(crate) struct EditCellChange {
+    pub(crate) sheet: String,
+    pub(crate) cell: CellRef,
+    pub(crate) value: Option<CellValue>,
+}
+
+/// Input for calculating an edit and listing changed results.
+pub(crate) struct EditCalculationRequest {
+    pub(crate) old_digest: Digest,
+    pub(crate) new_digest: Digest,
+    pub(crate) old_spreadsheet: Arc<Spreadsheet>,
+    pub(crate) new_spreadsheet: Arc<Spreadsheet>,
+    pub(crate) touched: Vec<SheetCellRef>,
+    pub(crate) changes: Vec<EditCellChange>,
+    pub(crate) validator: Validator,
+}
+
+/// Calculated outcome of an edit (or why results are unavailable).
+pub(crate) struct EditCalculationOutcome {
+    pub(crate) calculated: bool,
+    pub(crate) problem: Option<String>,
+    pub(crate) changed: Vec<ChangedResult>,
+    pub(crate) changed_total: usize,
+    pub(crate) new_errors: Vec<NewCellError>,
+    pub(crate) changed_coords: Vec<SheetCellRef>,
+}
+
+fn edit_failure(touched: Vec<SheetCellRef>, reason: String) -> EditCalculationOutcome {
+    EditCalculationOutcome {
+        calculated: false,
+        problem: Some(reason),
+        changed: Vec::new(),
+        changed_total: 0,
+        new_errors: Vec::new(),
+        changed_coords: touched,
+    }
+}
+
+fn collect_edit_outcome(
+    spreadsheet: &Spreadsheet,
+    engine: &Engine,
+    touched: &[SheetCellRef],
+    engine_changes: &[ChangedCell],
+) -> EditCalculationOutcome {
+    let mut coords: std::collections::BTreeSet<(usize, CellRef)> =
+        std::collections::BTreeSet::new();
+    let mut errors: HashMap<(usize, CellRef), String> = HashMap::new();
+    for item in touched {
+        if let Some(index) = spreadsheet
+            .sheets
+            .iter()
+            .position(|sheet| sheet.name == item.sheet)
+        {
+            coords.insert((index, item.cell));
+        }
+    }
+    for change in engine_changes {
+        let Some(index) = spreadsheet
+            .sheets
+            .iter()
+            .position(|sheet| sheet.name == change.sheet)
+        else {
+            continue;
+        };
+        coords.insert((index, change.cell));
+        if let Some(error) = &change.result.error {
+            errors.insert((index, change.cell), error.clone());
+        }
+    }
+    let mut changed = Vec::new();
+    let mut new_errors = Vec::new();
+    let mut changed_coords = Vec::with_capacity(coords.len());
+    for (index, cell) in coords {
+        let Some(sheet) = spreadsheet.sheets.get(index) else {
+            continue;
+        };
+        changed_coords.push(SheetCellRef {
+            sheet: sheet.name.clone(),
+            cell,
+        });
+        if changed.len() < MAX_CHANGED_RESULTS {
+            let Ok(sheet_cell) = build_sheet_cell(sheet, engine, index as u32, cell) else {
+                continue;
+            };
+            if let Some(error) = &sheet_cell.error
+                && new_errors.len() < MAX_CHANGED_RESULTS
+            {
+                new_errors.push(NewCellError {
+                    sheet: sheet.name.clone(),
+                    cell,
+                    error: error.clone(),
+                });
+            }
+            changed.push(ChangedResult {
+                sheet: sheet.name.clone(),
+                cell,
+                contents: sheet_cell.contents,
+                displayed: sheet_cell.displayed,
+                value_type: sheet_cell.value_type,
+                error: sheet_cell.error,
+                live: sheet_cell.live,
+                calculated: sheet_cell.calculated,
+                spilled: sheet_cell.spilled,
+            });
+        } else if new_errors.len() < MAX_CHANGED_RESULTS
+            && let Some(error) = errors.get(&(index, cell))
+        {
+            new_errors.push(NewCellError {
+                sheet: sheet.name.clone(),
+                cell,
+                error: error.clone(),
+            });
+        }
+    }
+    EditCalculationOutcome {
+        calculated: true,
+        problem: None,
+        changed_total: changed_coords.len(),
+        changed,
+        new_errors,
+        changed_coords,
+    }
+}
+
+impl SpreadsheetCalculations {
+    /// Applies resolved cell changes to the cached engine (or builds one when
+    /// none is loaded) and recalculates off the caller's lock with a time limit.
+    pub(crate) fn calculate_edit(&self, request: EditCalculationRequest) -> EditCalculationOutcome {
+        let EditCalculationRequest {
+            old_digest,
+            new_digest,
+            old_spreadsheet,
+            new_spreadsheet,
+            touched,
+            changes,
+            validator,
+        } = request;
+        if validator().as_ref() != Some(&new_digest) {
+            return edit_failure(
+                touched,
+                "Spreadsheet changed before it could be calculated".to_owned(),
+            );
+        }
+        let timeout = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout;
+        let deadline = Instant::now() + timeout;
+        let baseline_budget = (timeout >= Duration::from_millis(200))
+            .then(|| (timeout / 2).min(Duration::from_millis(250)));
+        let (job, old_engine, timezone, baseline_budget) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.running_workers >= MAX_CALC_WORKERS {
+                drop(state);
+                return edit_failure(touched, BUSY_REASON.to_owned());
+            }
+            let old_entry = state.entries.remove(&old_digest);
+            let (old_engine, old_unusable) = match old_entry {
+                Some(CachedEntry {
+                    state: CalcState::Ready(engine),
+                    ..
+                }) => (Some(engine), false),
+                Some(_) => (None, true),
+                None => (None, false),
+            };
+            let baseline_budget = if old_unusable { None } else { baseline_budget };
+            if old_digest != new_digest {
+                state.entries.remove(&new_digest);
+            }
+            let job = state.next_job;
+            state.next_job = state.next_job.wrapping_add(1);
+            state.running_workers += 1;
+            let tick = state.tick.wrapping_add(1);
+            state.tick = tick;
+            let timezone = state.timezone.clone();
+            state.entries.insert(
+                new_digest,
+                CachedEntry {
+                    last_used: tick,
+                    state: CalcState::Running { job },
+                    edit_changes: Vec::new(),
+                },
+            );
+            #[cfg(test)]
+            {
+                state.spawned_workers += 1;
+            }
+            (job, old_engine, timezone, baseline_budget)
+        };
+        Self::spawn_edit_worker(
+            Arc::clone(&self.inner),
+            new_digest,
+            job,
+            old_engine,
+            old_spreadsheet,
+            Arc::clone(&new_spreadsheet),
+            changes,
+            timezone,
+            baseline_budget,
+            Arc::clone(&validator),
+        );
+        loop {
+            if validator().as_ref() != Some(&new_digest) {
+                return edit_failure(
+                    touched,
+                    "Spreadsheet changed while calculating results".to_owned(),
+                );
+            }
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let status = match state.entries.get(&new_digest) {
+                Some(entry) => match &entry.state {
+                    CalcState::Running { job: running } if *running == job => 0u8,
+                    CalcState::Running { .. } => 3,
+                    CalcState::Failed(reason) => {
+                        let reason = reason.clone();
+                        drop(state);
+                        return edit_failure(touched, reason);
+                    }
+                    CalcState::Ready(_) => 1,
+                    CalcState::Stale => 4,
+                },
+                None => 4,
+            };
+            match status {
+                1 => {
+                    let entry = state
+                        .entries
+                        .get_mut(&new_digest)
+                        .expect("ready entry present");
+                    let engine_changes = std::mem::take(&mut entry.edit_changes);
+                    let outcome = match &entry.state {
+                        CalcState::Ready(engine) => collect_edit_outcome(
+                            &new_spreadsheet,
+                            engine,
+                            &touched,
+                            &engine_changes,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    drop(state);
+                    return outcome;
+                }
+                0 => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        drop(state);
+                        return edit_failure(touched, TIMEOUT_REASON.to_owned());
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let slice = remaining.min(Duration::from_millis(50));
+                    let (guard, _wait) = self
+                        .inner
+                        .ready
+                        .wait_timeout(state, slice)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    drop(guard);
+                }
+                _ => {
+                    drop(state);
+                    return edit_failure(
+                        touched,
+                        "Spreadsheet calculation result is no longer available".to_owned(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_edit_worker(
+        inner: Arc<Inner>,
+        digest: Digest,
+        job: u64,
+        old_engine: Option<Box<Engine>>,
+        old_spreadsheet: Arc<Spreadsheet>,
+        new_spreadsheet: Arc<Spreadsheet>,
+        changes: Vec<EditCellChange>,
+        timezone: String,
+        baseline_budget: Option<Duration>,
+        validator: Validator,
+    ) {
+        let worker_inner = Arc::clone(&inner);
+        let spawned = std::thread::Builder::new()
+            .name("rain-sheet-calc".to_owned())
+            .stack_size(CALC_STACK_BYTES)
+            .spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    if let Some(mut engine) = old_engine {
+                        for change in &changes {
+                            match &change.value {
+                                Some(value) => {
+                                    engine.set_cell(&change.sheet, change.cell, value)?
+                                }
+                                None => engine.clear_cell(&change.sheet, change.cell)?,
+                            }
+                        }
+                        let changed = engine.recalculate()?;
+                        return Ok((engine, changed));
+                    }
+                    if let Some(budget) = baseline_budget {
+                        // No engine was loaded for the previous revision; try to
+                        // build its baseline briefly so formula results that
+                        // changed can be reported without risking a slow repair.
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let old_for_thread = Arc::clone(&old_spreadsheet);
+                        let timezone_for_thread = timezone.clone();
+                        if std::thread::Builder::new()
+                            .name("rain-sheet-calc".to_owned())
+                            .stack_size(CALC_STACK_BYTES)
+                            .spawn(move || {
+                                let _ = tx.send(Engine::new(old_for_thread, &timezone_for_thread));
+                            })
+                            .is_ok()
+                            && let Ok(Ok(mut engine)) = rx.recv_timeout(budget)
+                        {
+                            for change in &changes {
+                                match &change.value {
+                                    Some(value) => {
+                                        engine.set_cell(&change.sheet, change.cell, value)?
+                                    }
+                                    None => engine.clear_cell(&change.sheet, change.cell)?,
+                                }
+                            }
+                            let changed = engine.recalculate()?;
+                            return Ok((Box::new(engine), changed));
+                        }
+                    }
+                    let engine = Engine::new(Arc::clone(&new_spreadsheet), &timezone)?;
+                    Ok((Box::new(engine), Vec::new()))
+                }))
+                .unwrap_or_else(|payload| Err(EngineError::Panicked(panic_message(&*payload))));
+                let current = validator();
+                let (next, edit_changes) = match outcome {
+                    Ok((engine, changed)) if current.as_ref() == Some(&digest) => {
+                        (Some(CalcState::Ready(engine)), Some(changed))
+                    }
+                    Ok(_) => (Some(CalcState::Stale), None),
+                    Err(error) if current.as_ref() == Some(&digest) => {
+                        (Some(CalcState::Failed(error.message())), None)
+                    }
+                    Err(_) => (Some(CalcState::Stale), None),
+                };
+                complete_job(&worker_inner, digest, job, next, edit_changes);
+            });
+        if spawned.is_err() {
+            complete_job(
+                &inner,
+                digest,
+                job,
+                Some(CalcState::Failed(
+                    "Could not start Spreadsheet calculation worker".to_owned(),
+                )),
+                None,
+            );
+        }
+    }
+}
+
+fn complete_job(
+    inner: &Arc<Inner>,
+    digest: Digest,
+    job: u64,
+    next_state: Option<CalcState>,
+    edit_changes: Option<Vec<ChangedCell>>,
+) {
     let mut state = inner
         .state
         .lock()
@@ -482,6 +924,7 @@ fn complete_job(inner: &Arc<Inner>, digest: Digest, job: u64, next_state: Option
     {
         entry.state = next_state.unwrap_or(CalcState::Stale);
         entry.last_used = tick;
+        entry.edit_changes = edit_changes.unwrap_or_default();
     }
     state.running_workers = state.running_workers.saturating_sub(1);
     while state.entries.len() > MAX_CACHED_CALCULATIONS {
@@ -904,5 +1347,35 @@ mod tests {
             CalcReadOutcome::FileChanged
         ));
         assert_eq!(calculations.spawned_workers(), 0);
+    }
+
+    #[test]
+    fn compact_changed_ranges_groups_100_000_cells_into_few_ranges() {
+        use crate::spreadsheet::{SheetCellRef, compact_changed_ranges};
+        let coords: Vec<SheetCellRef> = (1..=100_000u32)
+            .map(|row| SheetCellRef {
+                sheet: "Big".into(),
+                cell: CellRef::new(row, 1),
+            })
+            .collect();
+        let ranges = compact_changed_ranges(&coords);
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].range.to_string(), "A1:A100000");
+
+        // A checkerboard collapses to bounded compact ranges instead of one entry per cell.
+        let mut scattered = Vec::new();
+        for row in 1..=90u32 {
+            for column in 1..=90u32 {
+                if (row + column) % 2 == 0 {
+                    scattered.push(SheetCellRef {
+                        sheet: "Big".into(),
+                        cell: CellRef::new(row, column),
+                    });
+                }
+            }
+        }
+        let ranges = compact_changed_ranges(&scattered);
+        assert!(ranges.len() <= 256, "too many ranges: {}", ranges.len());
+        assert!(!ranges.is_empty());
     }
 }

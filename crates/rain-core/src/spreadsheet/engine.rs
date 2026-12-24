@@ -13,7 +13,7 @@ use chrono::Timelike;
 use ironcalc_base::Model;
 use ironcalc_base::cell::CellValue as IronValue;
 use ironcalc_base::expressions::parser::{Node, Parser, new_parser_english};
-use ironcalc_base::expressions::token::OpSum;
+use ironcalc_base::expressions::token::{OpSum, OpUnary};
 use ironcalc_base::expressions::types::{Area, CellReferenceRC};
 use ironcalc_base::formatter::dates::{date_to_serial, serial_to_ymd};
 use ironcalc_base::language::get_default_language;
@@ -53,6 +53,10 @@ const SAFE_RANGE_FUNCTIONS: &[&str] = &[
     "Xmatch",
     "Match",
     "Lookup",
+];
+/// Control functions that choose or wrap values without visiting every cell of a range.
+const NON_ITERATING_FUNCTIONS: &[&str] = &[
+    "If", "Iferror", "Ifna", "Ifs", "Choose", "Switch", "Let", "Lambda",
 ];
 /// Date-producing functions; results are shown as ISO when no format is saved.
 const DATE_FUNCTIONS: &[&str] = &[
@@ -656,11 +660,17 @@ impl FormulaPolicy {
             return true;
         }
         let _ = &self.sheet_names;
-        !range_violates(&node, context.row, context.column, false)
+        !range_violates(&node, context.row, context.column, false, false)
     }
 }
 
-fn range_violates(node: &Node, ctx_row: i32, ctx_col: i32, safe_context: bool) -> bool {
+fn range_violates(
+    node: &Node,
+    ctx_row: i32,
+    ctx_col: i32,
+    safe_context: bool,
+    iterating: bool,
+) -> bool {
     match node {
         Node::RangeKind {
             absolute_row1,
@@ -703,15 +713,27 @@ fn range_violates(node: &Node, ctx_row: i32, ctx_col: i32, safe_context: bool) -
         Node::FunctionKind { kind, args } => {
             let name = format!("{kind:?}");
             let function_safe = SAFE_RANGE_FUNCTIONS.contains(&name.as_str());
-            if name == "Indirect"
-                && !safe_context
-                && let Some(Node::StringKind(text)) = args.first()
-                && literal_range_area(text).is_some_and(|area| area > MAX_ITERATED_RANGE_CELLS)
-            {
+            if name == "Indirect" {
+                let area = args
+                    .first()
+                    .and_then(constant_string)
+                    .and_then(|text| literal_range_area(&text));
+                if iterating {
+                    // An iterating function must see a written-out, bounded target.
+                    if area.is_none_or(|area| area > MAX_ITERATED_RANGE_CELLS) {
+                        return true;
+                    }
+                } else if area.is_some_and(|area| area > MAX_ITERATED_RANGE_CELLS) {
+                    return true;
+                }
+            }
+            if name == "Offset" && iterating && !offset_written_out(args, ctx_row, ctx_col) {
                 return true;
             }
+            let child_iterating =
+                iterating || (!function_safe && !NON_ITERATING_FUNCTIONS.contains(&name.as_str()));
             args.iter()
-                .any(|arg| range_violates(arg, ctx_row, ctx_col, function_safe))
+                .any(|arg| range_violates(arg, ctx_row, ctx_col, function_safe, child_iterating))
         }
         Node::OpRangeKind { left, right }
         | Node::OpIntersectKind { left, right }
@@ -720,29 +742,142 @@ fn range_violates(node: &Node, ctx_row: i32, ctx_col: i32, safe_context: bool) -
         | Node::OpProductKind { left, right, .. }
         | Node::OpPowerKind { left, right }
         | Node::CompareKind { left, right, .. } => {
-            range_violates(left, ctx_row, ctx_col, safe_context)
-                || range_violates(right, ctx_row, ctx_col, safe_context)
+            range_violates(left, ctx_row, ctx_col, safe_context, iterating)
+                || range_violates(right, ctx_row, ctx_col, safe_context, iterating)
         }
         Node::OpUnionKind(areas) => areas
             .iter()
-            .any(|area| range_violates(area, ctx_row, ctx_col, safe_context)),
+            .any(|area| range_violates(area, ctx_row, ctx_col, safe_context, iterating)),
         Node::UnaryKind { right, .. }
         | Node::ImplicitIntersection { child: right, .. }
         | Node::SpillRangeOperator { child: right, .. } => {
-            range_violates(right, ctx_row, ctx_col, safe_context)
+            range_violates(right, ctx_row, ctx_col, safe_context, iterating)
         }
-        Node::LambdaDefKind { body, .. } => range_violates(body, ctx_row, ctx_col, safe_context),
+        Node::LambdaDefKind { body, .. } => {
+            range_violates(body, ctx_row, ctx_col, safe_context, iterating)
+        }
         Node::LambdaCallKind { lambda, args } => {
-            range_violates(lambda, ctx_row, ctx_col, safe_context)
+            range_violates(lambda, ctx_row, ctx_col, safe_context, iterating)
                 || args
                     .iter()
-                    .any(|arg| range_violates(arg, ctx_row, ctx_col, safe_context))
+                    .any(|arg| range_violates(arg, ctx_row, ctx_col, safe_context, iterating))
         }
         Node::NamedFunctionKind { args, .. } => args
             .iter()
-            .any(|arg| range_violates(arg, ctx_row, ctx_col, safe_context)),
+            .any(|arg| range_violates(arg, ctx_row, ctx_col, safe_context, true)),
         _ => false,
     }
+}
+
+fn constant_string(node: &Node) -> Option<String> {
+    match node {
+        Node::StringKind(text) => Some(text.clone()),
+        Node::NumberKind(number) => Some(format!("{number}")),
+        Node::BooleanKind(value) => Some(if *value { "TRUE" } else { "FALSE" }.to_owned()),
+        Node::OpConcatenateKind { left, right } => Some(format!(
+            "{}{}",
+            constant_string(left)?,
+            constant_string(right)?
+        )),
+        _ => None,
+    }
+}
+
+fn constant_number(node: &Node) -> Option<f64> {
+    match node {
+        Node::NumberKind(number) => Some(*number),
+        Node::UnaryKind {
+            kind: OpUnary::Minus,
+            right,
+        } => constant_number(right).map(|value| -value),
+        _ => None,
+    }
+}
+
+fn offset_written_out(args: &[Node], ctx_row: i32, ctx_col: i32) -> bool {
+    if !(3..=5).contains(&args.len()) {
+        return false;
+    }
+    let (base_rows, base_cols) = match &args[0] {
+        Node::ReferenceKind {
+            absolute_row,
+            absolute_column,
+            row,
+            column,
+            ..
+        } => {
+            let row = if *absolute_row { *row } else { *row + ctx_row };
+            let column = if *absolute_column {
+                *column
+            } else {
+                *column + ctx_col
+            };
+            (
+                if row >= 1 { 1u128 } else { 0 },
+                if column >= 1 { 1u128 } else { 0 },
+            )
+        }
+        Node::RangeKind {
+            absolute_row1,
+            absolute_column1,
+            row1,
+            column1,
+            absolute_row2,
+            absolute_column2,
+            row2,
+            column2,
+            ..
+        } => {
+            let r1 = if *absolute_row1 {
+                *row1
+            } else {
+                *row1 + ctx_row
+            };
+            let r2 = if *absolute_row2 {
+                *row2
+            } else {
+                *row2 + ctx_row
+            };
+            let c1 = if *absolute_column1 {
+                *column1
+            } else {
+                *column1 + ctx_col
+            };
+            let c2 = if *absolute_column2 {
+                *column2
+            } else {
+                *column2 + ctx_col
+            };
+            (
+                u128::from((r2 - r1).unsigned_abs()) + 1,
+                u128::from((c2 - c1).unsigned_abs()) + 1,
+            )
+        }
+        _ => return false,
+    };
+    let Some(_rows_offset) = constant_number(&args[1]) else {
+        return false;
+    };
+    let Some(_cols_offset) = constant_number(&args[2]) else {
+        return false;
+    };
+    let height = match args.get(3) {
+        Some(node) => match constant_number(node) {
+            Some(value) if value >= 1.0 => value.floor() as u128,
+            _ => return false,
+        },
+        None => base_rows,
+    };
+    let width = match args.get(4) {
+        Some(node) => match constant_number(node) {
+            Some(value) if value >= 1.0 => value.floor() as u128,
+            _ => return false,
+        },
+        None => base_cols,
+    };
+    height
+        .checked_mul(width)
+        .is_some_and(|area| area <= MAX_ITERATED_RANGE_CELLS)
 }
 
 fn literal_range_area(raw: &str) -> Option<u128> {

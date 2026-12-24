@@ -3,15 +3,16 @@
 use std::sync::Arc;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, FolderPath, Frontmatter, MAX_READ_CELLS, PagePath, PageRevision,
-    PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter, VaultError, VaultEvent,
-    parse_markdown,
+    CellRange, CellRef, EditBatch, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS,
+    PagePath, PageRevision, PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter,
+    VaultError, VaultEvent, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -22,12 +23,12 @@ use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
     AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, CalendarEventsResponse,
     CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest,
-    CreateFolderRequest, CreatePageRequest, DeleteFolderResponse, DeletePageResponse,
-    DeviceListResponse, ErrorResponse, FolderListResponse, HealthResponse, PageListResponse,
-    PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
-    RevokeDeviceResponse, SearchResponse, SpreadsheetListResponse, TodoListResponse,
-    ToggleTodoRequest, UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest,
-    UpdatePageRequest, VaultInfoResponse,
+    CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DeleteFolderResponse,
+    DeletePageResponse, DeviceListResponse, ErrorResponse, FolderListResponse, HealthResponse,
+    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest,
+    RenamePageRequest, RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse,
+    SpreadsheetListResponse, TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest,
+    UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
 };
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -52,6 +53,28 @@ fn map_vault_error(err: VaultError) -> Response {
         VaultError::AlreadyExists(path) => {
             json_error(StatusCode::CONFLICT, format!("page already exists: {path}"))
         }
+        VaultError::SpreadsheetAlreadyExists(path) => json_error(
+            StatusCode::CONFLICT,
+            format!("spreadsheet already exists: {path}"),
+        ),
+        VaultError::SpreadsheetConflict {
+            path: _,
+            current_rev,
+            cells,
+        } => (
+            StatusCode::CONFLICT,
+            Json(SpreadsheetConflictResponse {
+                error: format!("revision conflict: current revision is {current_rev}"),
+                current_rev,
+                cells,
+            }),
+        )
+            .into_response(),
+        VaultError::SpreadsheetDamaged { path, message } => json_error(
+            StatusCode::BAD_REQUEST,
+            format!("spreadsheet {path} is damaged: {message}"),
+        ),
+        VaultError::InvalidEdit(message) => json_error(StatusCode::BAD_REQUEST, message),
         VaultError::FolderAlreadyExists(path) => json_error(
             StatusCode::CONFLICT,
             format!("folder already exists: {path}"),
@@ -263,6 +286,89 @@ pub(crate) async fn get_spreadsheet(
     match vault.read_spreadsheet_overview(&path) {
         Ok(overview) => Json(overview).into_response(),
         Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn create_spreadsheet(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateSpreadsheetRequest>,
+) -> Response {
+    let mut vault = state.vault.lock().await;
+    match vault.create_spreadsheet(&req.path, req.sheet_name.as_deref()) {
+        Ok(created) => {
+            let _ = state.events_tx.send(VaultEvent::SpreadsheetCreated {
+                path: created.path.clone(),
+                rev: created.rev,
+            });
+            (StatusCode::CREATED, Json(created)).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Bytes) -> Response {
+    let path_str = raw_path.strip_suffix("/edit").unwrap_or(raw_path);
+    let path = match SpreadsheetPath::new(path_str) {
+        Ok(path) => path,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    if body.len() > MAX_EDIT_BODY_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "edit batch body is {} bytes; maximum is {MAX_EDIT_BODY_BYTES}",
+                body.len()
+            ),
+        );
+    }
+    let batch: EditBatch = match serde_json::from_slice(&body) {
+        Ok(batch) => batch,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid edit batch: {e}")),
+    };
+    let committed = {
+        let mut vault = state.vault.lock().await;
+        match vault.commit_spreadsheet_edit(&path, &batch) {
+            Ok(committed) => committed,
+            Err(e) => return map_vault_error(e),
+        }
+    };
+    let outcome = match tokio::task::spawn_blocking(move || committed.calculate()).await {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Spreadsheet calculation task failed",
+            );
+        }
+    };
+    let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
+        path: outcome.path.clone(),
+        rev: outcome.rev,
+        changed_ranges: outcome.changed_ranges.clone(),
+    });
+    Json(outcome).into_response()
+}
+
+pub(crate) async fn edit_spreadsheet(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    body: Bytes,
+) -> Response {
+    apply_spreadsheet_edit(state, &raw_path, body).await
+}
+
+pub(crate) async fn post_spreadsheet_action(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    body: Bytes,
+) -> Response {
+    if raw_path.ends_with("/edit") {
+        apply_spreadsheet_edit(state, &raw_path, body).await
+    } else {
+        json_error(
+            StatusCode::NOT_FOUND,
+            format!("unknown Spreadsheet action: {raw_path}"),
+        )
     }
 }
 

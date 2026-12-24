@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, SpreadsheetSummary, TodoItem,
+    PageSummary, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary,
+    TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +49,27 @@ pub struct PageListResponse {
 pub struct SpreadsheetListResponse {
     /// Spreadsheet file summaries.
     pub spreadsheets: Vec<SpreadsheetSummary>,
+}
+
+/// Request body for `POST /v1/spreadsheets`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSpreadsheetRequest {
+    /// Target vault-relative spreadsheet path.
+    pub path: SpreadsheetPath,
+    /// Optional name for the initial Sheet (defaults to `Sheet1`).
+    #[serde(default, alias = "sheet")]
+    pub sheet_name: Option<String>,
+}
+
+/// Conflict response for applying an Edit Batch (`409 Conflict`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpreadsheetConflictResponse {
+    /// Human-readable conflict message.
+    pub error: String,
+    /// Current Spreadsheet revision.
+    pub current_rev: SpreadsheetRevision,
+    /// Cells in the batch that changed since `base_rev`.
+    pub cells: Vec<SheetCellRef>,
 }
 
 /// Request body for `POST /v1/pages`.

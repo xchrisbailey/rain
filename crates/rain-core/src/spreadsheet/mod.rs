@@ -54,10 +54,18 @@
 
 mod calc;
 mod codec;
+mod edit;
 mod engine;
 
-pub(crate) use calc::SpreadsheetCalculations;
-pub use calc::{PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome};
+pub use calc::{CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome};
+pub(crate) use calc::{
+    Digest as CalcDigest, EditCalculationRequest, EditCellChange, SpreadsheetCalculations,
+    file_validator,
+};
+pub use edit::{
+    AppliedEdit, CellAssignment, CellAssignments, ClearCell, ClearTargets, EditBatch, EditError,
+    EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
+};
 pub(crate) use engine::{Engine, EngineError, EngineResult};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,8 +85,23 @@ pub const MAX_ROWS: u32 = 1_048_576;
 pub const MAX_COLUMNS: u32 = 16_384;
 /// Maximum cells returned by one range read.
 pub const MAX_READ_CELLS: usize = 2_000;
+/// Maximum JSON body size accepted for one Edit Batch.
+pub const MAX_EDIT_BODY_BYTES: usize = 1_000_000;
 /// Current on-disk format version.
 pub const FILE_VERSION: u32 = 1;
+/// Maximum characters allowed in one cell value.
+pub const CELL_TEXT_LIMIT: usize = 32_767;
+/// Maximum changed results and new errors returned by one edit reply.
+pub const MAX_CHANGED_RESULTS: usize = 200;
+
+/// A compact range of cells whose contents or results changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedRange {
+    /// Sheet name.
+    pub sheet: String,
+    /// Inclusive cell range.
+    pub range: CellRange,
+}
 
 /// A 1-based cell address (`A1` is row 1, column 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -888,9 +911,14 @@ impl Spreadsheet {
 
     /// Builds the overview returned by `rain sheet info`.
     #[must_use]
-    pub fn overview(&self, path: SpreadsheetPath) -> SpreadsheetOverview {
+    pub fn overview(
+        &self,
+        path: SpreadsheetPath,
+        rev: crate::domain::SpreadsheetRevision,
+    ) -> SpreadsheetOverview {
         SpreadsheetOverview {
             path,
+            rev,
             sheets: self.sheets.iter().map(Sheet::overview).collect(),
             problem: None,
             text: None,
@@ -909,6 +937,8 @@ impl fmt::Display for Spreadsheet {
 pub struct SpreadsheetSummary {
     /// Vault-relative path ending in `.sheet`.
     pub path: SpreadsheetPath,
+    /// Current Spreadsheet revision.
+    pub rev: crate::domain::SpreadsheetRevision,
     /// Sheet names when the file parsed.
     #[serde(default)]
     pub sheets: Vec<String>,
@@ -943,6 +973,8 @@ pub struct SheetOverview {
 pub struct SpreadsheetOverview {
     /// Vault-relative path ending in `.sheet`.
     pub path: SpreadsheetPath,
+    /// Current Spreadsheet revision.
+    pub rev: crate::domain::SpreadsheetRevision,
     /// Per-Sheet summaries (empty for an invalid file).
     #[serde(default)]
     pub sheets: Vec<SheetOverview>,
@@ -979,6 +1011,76 @@ pub struct SpreadsheetCells {
     pub calculation_problem: Option<String>,
 }
 
+/// One changed cell result included in an edit reply.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChangedResult {
+    /// Sheet name.
+    pub sheet: String,
+    /// Cell address.
+    pub cell: CellRef,
+    /// Cell contents after the edit.
+    pub contents: CellValue,
+    /// Displayed value after applying the cell's saved number format.
+    pub displayed: String,
+    /// Type of the displayed result.
+    #[serde(rename = "type")]
+    pub value_type: CellValueType,
+    /// Error code shown by the cell, when it is an error.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// True for a live result; false for a Kept Value or failed calculation.
+    pub live: bool,
+    /// True when this cell's result was calculated.
+    pub calculated: bool,
+    /// True for a spilled result that has no stored contents of its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spilled: bool,
+}
+
+/// One new formula error introduced by an edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewCellError {
+    /// Sheet name.
+    pub sheet: String,
+    /// Cell address.
+    pub cell: CellRef,
+    /// Displayed error code.
+    pub error: String,
+}
+
+/// Reply to applying an Edit Batch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditSpreadsheetResponse {
+    /// Spreadsheet path.
+    pub path: SpreadsheetPath,
+    /// New revision after the edit.
+    pub rev: crate::domain::SpreadsheetRevision,
+    /// True when results were recalculated; false when calculation failed or timed out.
+    pub calculated: bool,
+    /// Reason results were not calculated, when `calculated` is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calculation_problem: Option<String>,
+    /// Up to 200 changed results, sorted by Sheet and cell.
+    pub changed: Vec<ChangedResult>,
+    /// Total number of changed results before capping.
+    pub changed_total: usize,
+    /// Up to 200 new formula errors.
+    pub new_errors: Vec<NewCellError>,
+    /// Batch that restores the previous cell contents when applied next.
+    pub reverse: EditBatch,
+    /// Compact ranges covering edited cells and results that changed.
+    pub changed_ranges: Vec<ChangedRange>,
+}
+
+/// Reply to creating a Spreadsheet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSpreadsheetResponse {
+    /// Created Spreadsheet path.
+    pub path: SpreadsheetPath,
+    /// Initial revision.
+    pub rev: crate::domain::SpreadsheetRevision,
+}
+
 /// Bounding range used by a default range read, including spilled results.
 pub(crate) fn calculated_used_range(
     sheet: &Sheet,
@@ -989,6 +1091,84 @@ pub(crate) fn calculated_used_range(
         let engine_range = engine.used_range(sheet_index)?;
         Ok(merge_ranges(sheet.used_range(), engine_range))
     })
+}
+
+const MAX_CHANGED_RANGES_PER_SHEET: usize = 256;
+
+/// Groups changed cells into compact rectangular ranges per Sheet.
+pub(crate) fn compact_changed_ranges(coords: &[SheetCellRef]) -> Vec<ChangedRange> {
+    let mut by_sheet: BTreeMap<String, BTreeSet<CellRef>> = BTreeMap::new();
+    for item in coords {
+        by_sheet
+            .entry(item.sheet.clone())
+            .or_default()
+            .insert(item.cell);
+    }
+    let mut out = Vec::new();
+    for (sheet, cells) in by_sheet {
+        if cells.is_empty() {
+            continue;
+        }
+        let mut rows: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
+        for cell in &cells {
+            let segments = rows.entry(cell.row).or_default();
+            match segments.last_mut() {
+                Some((_, end)) if *end + 1 == cell.column => *end = cell.column,
+                _ => segments.push((cell.column, cell.column)),
+            }
+        }
+        let mut active: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+        let mut done: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (row, segments) in &rows {
+            let mut next_active = BTreeMap::new();
+            for &(start_col, end_col) in segments {
+                match active.remove(&(start_col, end_col)) {
+                    Some((start_row, last_row)) if last_row + 1 == *row => {
+                        next_active.insert((start_col, end_col), (start_row, *row));
+                    }
+                    Some((start_row, last_row)) => {
+                        done.push((start_row, last_row, start_col, end_col));
+                        next_active.insert((start_col, end_col), (*row, *row));
+                    }
+                    None => {
+                        next_active.insert((start_col, end_col), (*row, *row));
+                    }
+                }
+            }
+            for ((start_col, end_col), (start_row, last_row)) in active {
+                done.push((start_row, last_row, start_col, end_col));
+            }
+            active = next_active;
+        }
+        for ((start_col, end_col), (start_row, last_row)) in active {
+            done.push((start_row, last_row, start_col, end_col));
+        }
+        let ranges: Vec<ChangedRange> = if done.len() > MAX_CHANGED_RANGES_PER_SHEET {
+            let min_row = cells.iter().map(|c| c.row).min().unwrap_or(1);
+            let max_row = cells.iter().map(|c| c.row).max().unwrap_or(min_row);
+            let min_col = cells.iter().map(|c| c.column).min().unwrap_or(1);
+            let max_col = cells.iter().map(|c| c.column).max().unwrap_or(min_col);
+            vec![ChangedRange {
+                sheet: sheet.clone(),
+                range: CellRange {
+                    start: CellRef::new(min_row, min_col),
+                    end: CellRef::new(max_row, max_col),
+                },
+            }]
+        } else {
+            done.into_iter()
+                .map(|(r1, r2, c1, c2)| ChangedRange {
+                    sheet: sheet.clone(),
+                    range: CellRange {
+                        start: CellRef::new(r1, c1),
+                        end: CellRef::new(r2, c2),
+                    },
+                })
+                .collect()
+        };
+        out.extend(ranges);
+    }
+    out
 }
 
 fn merge_ranges(first: Option<CellRange>, second: Option<CellRange>) -> Option<CellRange> {

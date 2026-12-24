@@ -1835,6 +1835,9 @@ impl RainApp {
                         VaultEvent::CalendarChanged => {
                             self.refresh_calendar();
                         }
+                        VaultEvent::SpreadsheetCreated { .. }
+                        | VaultEvent::SpreadsheetUpdated { .. }
+                        | VaultEvent::SpreadsheetDeleted { .. } => {}
                     }
                 }
                 AppMsg::WsStatus(connected) => {

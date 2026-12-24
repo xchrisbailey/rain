@@ -1,6 +1,6 @@
 //! Errors returned by [`crate::RainClient`].
 
-use rain_core::{Page, PageRevision};
+use rain_core::{Page, PageRevision, SheetCellRef, SpreadsheetRevision};
 use thiserror::Error;
 
 /// Client-side error covering network, auth, conflict, and protocol failures.
@@ -31,6 +31,14 @@ pub enum ClientError {
         current_rev: PageRevision,
         /// Latest page payload returned by the server.
         current_page: Box<Page>,
+    },
+    /// Spreadsheet revision conflict on one or more cells (`409 Conflict`).
+    #[error("revision conflict: current revision is {current_rev}")]
+    SpreadsheetConflict {
+        /// Latest revision persisted on the server.
+        current_rev: SpreadsheetRevision,
+        /// Cells in the batch that changed since `base_rev`.
+        cells: Vec<SheetCellRef>,
     },
     /// Invalid request (`400 Bad Request`).
     #[error("bad request: {0}")]

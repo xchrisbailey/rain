@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::domain::PagePath;
+use crate::domain::{PagePath, SpreadsheetPath};
 use crate::vault::{SelfWriteCache, VaultError};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(100);
@@ -20,6 +20,8 @@ const POLL_SLICE: Duration = Duration::from_millis(25);
 pub enum VaultWatchEvent {
     /// One or more `.md` pages changed, were created, or were deleted externally.
     PagesChanged(Vec<PagePath>),
+    /// One or more `.sheet` Spreadsheets changed, were created, or were deleted externally.
+    SpreadsheetsChanged(Vec<SpreadsheetPath>),
     /// Watcher requested a full incremental rescan (for example after a rescan flag).
     FullRescan,
 }
@@ -106,6 +108,7 @@ fn run_debounce_loop(
     self_writes: Arc<Mutex<SelfWriteCache>>,
 ) {
     let mut pending_paths: BTreeSet<PagePath> = BTreeSet::new();
+    let mut pending_sheets: BTreeSet<SpreadsheetPath> = BTreeSet::new();
     let mut pending_rescan = false;
     let mut deadline: Option<Instant> = None;
 
@@ -127,6 +130,9 @@ fn run_debounce_loop(
                     if let Some(page_path) = filter_to_page_path(&vault_root, &raw) {
                         pending_paths.insert(page_path);
                         added = true;
+                    } else if let Some(sheet_path) = filter_to_spreadsheet_path(&vault_root, &raw) {
+                        pending_sheets.insert(sheet_path);
+                        added = true;
                     }
                 }
                 if added {
@@ -143,6 +149,7 @@ fn run_debounce_loop(
             if pending_rescan {
                 pending_rescan = false;
                 pending_paths.clear();
+                pending_sheets.clear();
                 if out_tx.send(VaultWatchEvent::FullRescan).is_err() {
                     break;
                 }
@@ -167,11 +174,32 @@ fn run_debounce_loop(
                     break;
                 }
             }
+
+            if !pending_sheets.is_empty() {
+                let drained: Vec<SpreadsheetPath> = std::mem::take(&mut pending_sheets)
+                    .into_iter()
+                    .filter(|p| {
+                        let is_self = self_writes
+                            .lock()
+                            .map(|mut cache| cache.matches_spreadsheet_file(&vault_root, p))
+                            .unwrap_or(false);
+                        !is_self
+                    })
+                    .collect();
+
+                if !drained.is_empty()
+                    && out_tx
+                        .send(VaultWatchEvent::SpreadsheetsChanged(drained))
+                        .is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 }
 
-fn filter_to_page_path(vault_root: &Path, raw: &Path) -> Option<PagePath> {
+fn relative_components(vault_root: &Path, raw: &Path) -> Option<String> {
     let normalized = canonicalize_best_effort(raw);
     let rel = normalized
         .strip_prefix(vault_root)
@@ -186,12 +214,23 @@ fn filter_to_page_path(vault_root: &Path, raw: &Path) -> Option<PagePath> {
         }
         components.push(s.into_owned());
     }
+    Some(components.join("/"))
+}
 
-    let joined = components.join("/");
+fn filter_to_page_path(vault_root: &Path, raw: &Path) -> Option<PagePath> {
+    let joined = relative_components(vault_root, raw)?;
     if !joined.ends_with(".md") {
         return None;
     }
     PagePath::new(joined).ok()
+}
+
+fn filter_to_spreadsheet_path(vault_root: &Path, raw: &Path) -> Option<SpreadsheetPath> {
+    let joined = relative_components(vault_root, raw)?;
+    if !joined.ends_with(".sheet") {
+        return None;
+    }
+    SpreadsheetPath::new(joined).ok()
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {

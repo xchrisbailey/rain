@@ -325,9 +325,15 @@ impl RainServer {
                             VaultWatchEvent::PagesChanged(paths) => {
                                 vault.resync_paths(&paths).unwrap_or_default()
                             }
+                            VaultWatchEvent::SpreadsheetsChanged(paths) => {
+                                vault.resync_spreadsheets(&paths).unwrap_or_default()
+                            }
                             VaultWatchEvent::FullRescan => {
                                 let _ = vault.resync_all();
-                                vec![VaultEvent::VaultRescanned]
+                                let mut events =
+                                    vault.resync_all_spreadsheets().unwrap_or_default();
+                                events.push(VaultEvent::VaultRescanned);
+                                events
                             }
                         }
                     };
@@ -354,8 +360,16 @@ impl RainServer {
                     .delete(routes::delete_page)
                     .post(routes::post_page_action),
             )
-            .route("/v1/spreadsheets", get(routes::list_spreadsheets))
-            .route("/v1/spreadsheets/{*path}", get(routes::get_spreadsheet))
+            .route(
+                "/v1/spreadsheets",
+                get(routes::list_spreadsheets).post(routes::create_spreadsheet),
+            )
+            .route(
+                "/v1/spreadsheets/{*path}",
+                get(routes::get_spreadsheet)
+                    .put(routes::edit_spreadsheet)
+                    .post(routes::post_spreadsheet_action),
+            )
             .route(
                 "/v1/folders",
                 get(routes::list_folders).post(routes::create_folder),

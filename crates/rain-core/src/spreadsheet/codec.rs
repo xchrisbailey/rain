@@ -568,6 +568,14 @@ fn parse_cell(raw: &str, line_no: usize) -> Result<CellValue, SpreadsheetParseEr
     Ok(CellValue::Text(decoded))
 }
 
+pub(super) fn parse_typed_cell(raw: &str) -> Result<CellValue, String> {
+    parse_cell(raw, 1).map_err(|error| error.message)
+}
+
+pub(super) fn encode_typed_cell(value: &CellValue) -> String {
+    encode_cell(value, true)
+}
+
 fn unescape_cell(raw: &str, line_no: usize) -> Result<String, SpreadsheetParseError> {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
