@@ -6,7 +6,7 @@
 //! `#REF!`. Reversing operations carry the deleted state they restore so undo
 //! returns the exact earlier bytes, including formulas that became `#REF!`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use super::edit::{
     EditError, EditOp, validate_cell_ref, validate_cell_text, validate_kept, validate_sheet_name,
 };
-use super::engine::{ReferenceMove, check_structural_results, verify_formula_references};
+use super::engine::{
+    ReferenceMove, RestoredCheck, check_structural_results, verify_formula_references,
+};
 use super::formula::{ReferenceEdit, rewrite_formula};
 use super::{
     CellRef, CellValue, Engine, ExtraAnchor, FormatRange, FormatRule, FrozenPanes, MAX_COLUMNS,
@@ -130,6 +132,21 @@ pub struct FormulaOverride {
     /// Exact earlier Kept Value formula text, when it must be restored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+}
+
+fn restored_formula_keys(
+    formulas: &BTreeMap<SheetCellRef, FormulaOverride>,
+) -> BTreeSet<(String, CellRef, bool)> {
+    let mut keys = BTreeSet::new();
+    for (key, entry) in formulas {
+        if entry.cell.is_some() {
+            keys.insert((key.sheet.clone(), key.cell, false));
+        }
+        if entry.kept.is_some() {
+            keys.insert((key.sheet.clone(), key.cell, true));
+        }
+    }
+    keys
 }
 
 fn add_formula_override(
@@ -278,6 +295,8 @@ pub(crate) struct StructuralCheck {
     pub(crate) before: Spreadsheet,
     pub(crate) after: Spreadsheet,
     pub(crate) rewrites: Vec<RewriteRecord>,
+    pub(crate) restored_formulas: BTreeSet<(String, CellRef, bool)>,
+    pub(crate) restored_cells: BTreeSet<(String, CellRef)>,
     pub(crate) reuse_loaded_engine: bool,
     pub(crate) is_final: bool,
 }
@@ -338,7 +357,8 @@ pub(crate) struct StructuralOutcome {
     pub(crate) structure: StructureChange,
     pub(crate) rewrites: Vec<RewriteRecord>,
     pub(crate) structure_cells: Vec<SheetCellRef>,
-    pub(crate) skip_verification: bool,
+    pub(crate) restored_formulas: BTreeSet<(String, CellRef, bool)>,
+    pub(crate) restored_cells: BTreeSet<(String, CellRef)>,
 }
 
 /// True for operations that change Sheet structure rather than only cells.
@@ -1039,6 +1059,17 @@ fn apply_axis(
 
     let mut deleted_cells = BTreeMap::new();
     let mut deleted_kept = BTreeMap::new();
+    let mut before_formula_texts: BTreeMap<(String, CellRef, bool), String> = BTreeMap::new();
+    for sheet in &spreadsheet.sheets {
+        for (cell, value) in &sheet.cells {
+            if let CellValue::Formula(text) = value {
+                before_formula_texts.insert((sheet.name.clone(), *cell, false), text.clone());
+            }
+        }
+        for (cell, text) in &sheet.kept_values {
+            before_formula_texts.insert((sheet.name.clone(), *cell, true), text.clone());
+        }
+    }
     let old_formats;
     let old_frozen;
     let old_preserved;
@@ -1250,13 +1281,6 @@ fn apply_axis(
 
     let reverse_edit = movement.reverse().reference_edit(&target_name);
     let mut formula_restore = BTreeMap::new();
-    let mut old_texts: BTreeMap<(String, CellRef, bool), String> = BTreeMap::new();
-    for record in &rewrites {
-        old_texts.insert(
-            (record.new_sheet.clone(), record.new_cell, record.kept),
-            record.old_text.clone(),
-        );
-    }
     for sheet in &spreadsheet.sheets {
         let sheet_name = sheet.name.clone();
         for (cell, value) in &sheet.cells {
@@ -1266,10 +1290,12 @@ fn apply_axis(
             let Some(old_cell) = movement.inverse_cell(&target_name, &sheet_name, *cell) else {
                 continue;
             };
-            let old_text = old_texts
-                .get(&(sheet_name.clone(), *cell, false))
+            let Some(old_text) = before_formula_texts
+                .get(&(sheet_name.clone(), old_cell, false))
                 .cloned()
-                .unwrap_or_else(|| text.clone());
+            else {
+                continue;
+            };
             let predicted = rewrite_formula(text, &sheet_name, &reverse_edit);
             if predicted.text != old_text {
                 add_formula_override(
@@ -1287,10 +1313,12 @@ fn apply_axis(
             let Some(old_cell) = movement.inverse_cell(&target_name, &sheet_name, *cell) else {
                 continue;
             };
-            let old_text = old_texts
-                .get(&(sheet_name.clone(), *cell, true))
+            let Some(old_text) = before_formula_texts
+                .get(&(sheet_name.clone(), old_cell, true))
                 .cloned()
-                .unwrap_or_else(|| text.clone());
+            else {
+                continue;
+            };
             let predicted = rewrite_formula(text, &sheet_name, &reverse_edit);
             if predicted.text != old_text {
                 add_formula_override(
@@ -1367,10 +1395,15 @@ fn apply_axis(
             cell: record.new_cell,
         })
         .collect();
+    let mut restored_formulas = BTreeSet::new();
+    let mut restored_cells = BTreeSet::new();
     if let Some(restore) = &restore {
         structure_cells.extend(restore.formulas().keys().cloned());
+        restored_formulas.extend(restored_formula_keys(restore.formulas()));
+        for cell in restore.cells().keys().chain(restore.kept().keys()) {
+            restored_cells.insert((target_name.clone(), *cell));
+        }
     }
-    let skip_verification = restore.is_some();
     Ok(StructuralOutcome {
         reverse: vec![reverse_op],
         structure: StructureChange {
@@ -1379,7 +1412,8 @@ fn apply_axis(
         },
         rewrites,
         structure_cells,
-        skip_verification,
+        restored_formulas,
+        restored_cells,
     })
 }
 
@@ -1637,11 +1671,13 @@ fn apply_add_sheet(
     };
     spreadsheet.sheets.insert(insertion_index, new_sheet);
     let mut structure_cells = Vec::new();
+    let mut restored_formulas = BTreeSet::new();
     if let Some(restore) = restore {
         apply_formula_restore(spreadsheet, &restore.formulas)?;
         for key in restore.formulas.keys() {
             structure_cells.push(key.clone());
         }
+        restored_formulas.extend(restored_formula_keys(&restore.formulas));
     }
     let reverse_restore = if formulas_to_restore.is_empty() {
         None
@@ -1661,7 +1697,8 @@ fn apply_add_sheet(
         },
         rewrites: Vec::new(),
         structure_cells,
-        skip_verification: restore.is_some(),
+        restored_formulas,
+        restored_cells: BTreeSet::new(),
     })
 }
 
@@ -1679,6 +1716,12 @@ fn apply_rename_sheet(
         .ok_or_else(|| EditError(format!("sheet '{sheet_name}' not found")))?;
     let old_name = spreadsheet.sheets[target_index].name.clone();
     if old_name == new_name {
+        let restored_formulas = restore
+            .map(|restore| restored_formula_keys(&restore.formulas))
+            .unwrap_or_default();
+        if let Some(restore) = restore {
+            apply_formula_restore(spreadsheet, &restore.formulas)?;
+        }
         return Ok(StructuralOutcome {
             reverse: vec![EditOp::RenameSheet {
                 sheet: old_name.clone(),
@@ -1691,7 +1734,8 @@ fn apply_rename_sheet(
             },
             rewrites: Vec::new(),
             structure_cells: Vec::new(),
-            skip_verification: restore.is_some(),
+            restored_formulas,
+            restored_cells: BTreeSet::new(),
         });
     }
     let reference_edit = ReferenceEdit::RenameSheet {
@@ -1751,8 +1795,10 @@ fn apply_rename_sheet(
         }
     }
     spreadsheet.sheets[target_index].name = new_name.clone();
+    let mut restored_formulas = BTreeSet::new();
     if let Some(restore) = restore {
         apply_formula_restore(spreadsheet, &restore.formulas)?;
+        restored_formulas.extend(restored_formula_keys(&restore.formulas));
     }
     let reverse_edit = ReferenceEdit::RenameSheet {
         old_name: new_name.clone(),
@@ -1799,7 +1845,8 @@ fn apply_rename_sheet(
         },
         rewrites,
         structure_cells,
-        skip_verification: restore.is_some(),
+        restored_formulas,
+        restored_cells: BTreeSet::new(),
     })
 }
 
@@ -1827,7 +1874,8 @@ fn apply_move_sheet(
         },
         rewrites: Vec::new(),
         structure_cells: Vec::new(),
-        skip_verification: false,
+        restored_formulas: BTreeSet::new(),
+        restored_cells: BTreeSet::new(),
     })
 }
 
@@ -1901,8 +1949,10 @@ fn apply_delete_sheet(
             }
         }
     }
+    let mut restored_formulas = BTreeSet::new();
     if let Some(restore) = restore {
         apply_formula_restore(spreadsheet, &restore.formulas)?;
+        restored_formulas.extend(restored_formula_keys(&restore.formulas));
     }
     let structure_cells: Vec<SheetCellRef> = rewrites
         .iter()
@@ -1947,15 +1997,21 @@ fn apply_delete_sheet(
         },
         rewrites,
         structure_cells,
-        skip_verification: restore.is_some(),
+        restored_formulas,
+        restored_cells: BTreeSet::new(),
     })
 }
 
 /// Runs both checks synchronously for in-memory callers such as tests.
 pub(crate) fn verify_structural_checks_sync(checks: &[StructuralCheck]) -> Result<(), EditError> {
     for check in checks {
-        verify_formula_references(&check.before, &check.after, &check.movement)
-            .map_err(EditError)?;
+        verify_formula_references(
+            &check.before,
+            &check.after,
+            &check.movement,
+            &check.restored_formulas,
+        )
+        .map_err(EditError)?;
         let old_engine = Engine::new(Arc::new(check.before.clone()), "UTC")
             .map_err(|error| EditError(format!("could not check results: {}", error.message())))?;
         let new_engine = Engine::new(Arc::new(check.after.clone()), "UTC")
@@ -1967,6 +2023,10 @@ pub(crate) fn verify_structural_checks_sync(checks: &[StructuralCheck]) -> Resul
             &check.after,
             &check.movement,
             &check.rewrites,
+            RestoredCheck {
+                formulas: &check.restored_formulas,
+                cells: &check.restored_cells,
+            },
         )
         .map_err(|failure| EditError(failure.message))?;
     }
@@ -1999,7 +2059,8 @@ mod tests {
             index: None,
             restore: None,
         });
-        let error = verify_formula_references(&before, &after, &movement).unwrap_err();
+        let error =
+            verify_formula_references(&before, &after, &movement, &BTreeSet::new()).unwrap_err();
         assert!(error.contains("Sheet1!B1"), "{error}");
         assert!(error.contains("instead of"), "{error}");
     }
@@ -2046,6 +2107,10 @@ mod tests {
             &after,
             &movement,
             &[record],
+            RestoredCheck {
+                formulas: &BTreeSet::new(),
+                cells: &BTreeSet::new(),
+            },
         )
         .unwrap();
         before.sheets[0]
@@ -2057,9 +2122,19 @@ mod tests {
             .insert(CellRef::new(1, 4), CellValue::Formula("=3".into()));
         let old_engine = Engine::new(Arc::new(before.clone()), "UTC").unwrap();
         let new_engine = Engine::new(Arc::new(after.clone()), "UTC").unwrap();
-        let error =
-            check_structural_results(&old_engine, &new_engine, &before, &after, &movement, &[])
-                .unwrap_err();
+        let error = check_structural_results(
+            &old_engine,
+            &new_engine,
+            &before,
+            &after,
+            &movement,
+            &[],
+            RestoredCheck {
+                formulas: &BTreeSet::new(),
+                cells: &BTreeSet::new(),
+            },
+        )
+        .unwrap_err();
         assert!(error.message.contains("Sheet1!D1"), "{}", error.message);
     }
 }

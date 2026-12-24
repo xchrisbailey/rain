@@ -2266,6 +2266,7 @@ pub(crate) fn verify_formula_references(
     old: &Spreadsheet,
     new: &Spreadsheet,
     movement: &ReferenceMove,
+    restored_formulas: &BTreeSet<(String, CellRef, bool)>,
 ) -> Result<(), String> {
     let old_names: Vec<String> = old.sheets.iter().map(|s| s.name.clone()).collect();
     let new_names: Vec<String> = new.sheets.iter().map(|s| s.name.clone()).collect();
@@ -2287,6 +2288,9 @@ pub(crate) fn verify_formula_references(
             else {
                 continue;
             };
+            if restored_formulas.contains(&(new_sheet_name.clone(), new_cell, kept)) {
+                continue;
+            }
             let Some(new_sheet) = new.sheet(&new_sheet_name) else {
                 return Err(format!(
                     "reference check failed for {}!{}: Sheet '{new_sheet_name}' is missing",
@@ -2593,6 +2597,11 @@ fn result_change_reason(text: &str) -> String {
 
 /// Check (b): compares old and new results for a structural operation and
 /// refuses only a changed cell that no legitimate cause explains.
+pub(crate) struct RestoredCheck<'a> {
+    pub(crate) formulas: &'a BTreeSet<(String, CellRef, bool)>,
+    pub(crate) cells: &'a BTreeSet<(String, CellRef)>,
+}
+
 pub(crate) fn check_structural_results(
     old_engine: &Engine,
     new_engine: &Engine,
@@ -2600,6 +2609,7 @@ pub(crate) fn check_structural_results(
     new_spreadsheet: &Spreadsheet,
     movement: &ReferenceMove,
     rewrites: &[RewriteRecord],
+    restored: RestoredCheck<'_>,
 ) -> Result<(), ResultCheckFailure> {
     if matches!(movement, ReferenceMove::None) {
         return Ok(());
@@ -2611,6 +2621,12 @@ pub(crate) fn check_structural_results(
         .map(|(index, name)| (name.as_str(), index))
         .collect();
     let mut changed: HashMap<String, BTreeSet<CellRef>> = HashMap::new();
+    for (sheet, cell) in restored.cells {
+        changed
+            .entry(sheet.to_lowercase())
+            .or_default()
+            .insert(*cell);
+    }
     for (&(sheet_index, row, column), old_result) in &old_engine.baseline {
         let Some(old_sheet) = old_engine.sheet_names.get(sheet_index as usize) else {
             continue;
@@ -2695,6 +2711,12 @@ pub(crate) fn check_structural_results(
                         total: 0,
                     })?;
             if old_result == new_result {
+                continue;
+            }
+            if restored
+                .formulas
+                .contains(&(new_sheet_name.clone(), new_cell, false))
+            {
                 continue;
             }
             let new_text = new_spreadsheet

@@ -2071,9 +2071,9 @@ async fn benchmarks_structural_edits_through_server() {
     eprintln!("server delete 1,000,000 rows: {delete_elapsed:?}");
     handle.shutdown().await;
 
-    // Insert one row above 100,000 formulas.
+    // Insert and then delete one row above 100,000 formulas.
     let tmp = TempDir::new().unwrap();
-    let rows = 100_000u32;
+    let rows = 100_001u32;
     let mut sheet = Sheet::new("Bench");
     sheet
         .cells
@@ -2122,6 +2122,27 @@ async fn benchmarks_structural_edits_through_server() {
     let insert_elapsed = started.elapsed();
     assert!(inserted.calculated, "{:?}", inserted.calculation_problem);
     eprintln!("server insert one row above 100,000 formulas: {insert_elapsed:?}");
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let started = std::time::Instant::now();
+    let deleted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Bench".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let delete_elapsed = started.elapsed();
+    assert!(deleted.calculated, "{:?}", deleted.calculation_problem);
+    eprintln!("server delete one row above 100,000 formulas: {delete_elapsed:?}");
     handle.shutdown().await;
 }
 
@@ -2157,11 +2178,31 @@ async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sh
         .unwrap();
     assert!(deleted.calculated, "{:?}", deleted.calculation_problem);
     assert!(deleted.results_compared, "{:?}", deleted.comparison_problem);
+    let after_delete = std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap();
     let reversed = client
         .edit_spreadsheet(&path, &deleted.reverse)
         .await
         .unwrap();
     assert!(reversed.calculated, "{:?}", reversed.calculation_problem);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap(),
+        text
+    );
+    let redo = client
+        .edit_spreadsheet(&path, &reversed.reverse)
+        .await
+        .unwrap();
+    assert!(redo.calculated, "{:?}", redo.calculation_problem);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap(),
+        after_delete
+    );
+    let undone_again = client.edit_spreadsheet(&path, &redo.reverse).await.unwrap();
+    assert!(
+        undone_again.calculated,
+        "{:?}",
+        undone_again.calculation_problem
+    );
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap(),
         text

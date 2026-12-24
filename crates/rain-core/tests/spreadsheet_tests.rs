@@ -3452,6 +3452,11 @@ fn structural_benchmarks_deleting_a_million_rows_and_inserting_above_100k_formul
     let insert_elapsed = started.elapsed();
     assert!(!applied.reverse_ops.is_empty());
     eprintln!("insert one row above 100,000 formulas: {insert_elapsed:?}");
+    let started = Instant::now();
+    let applied = many.apply_edit(&[delete_rows_op("Bench", 1, 1)]).unwrap();
+    let delete_elapsed = started.elapsed();
+    assert!(!applied.reverse_ops.is_empty());
+    eprintln!("delete one row above 100,000 formulas: {delete_elapsed:?}");
 }
 
 #[test]
@@ -3784,4 +3789,76 @@ fn undo_restores_ranges_ending_at_the_last_row_or_column_after_inserts() {
     let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
     ss.apply_edit(&reverse.ops).unwrap();
     assert_eq!(ss.to_text(), before);
+}
+
+#[test]
+fn delete_rows_and_columns_undo_and_redo_cycle_restores_each_state_exactly() {
+    let mut fixture = String::from("# rain-spreadsheet 1\n\n@sheet S\n");
+    for row in 1..=12u32 {
+        fixture.push_str(&format!("@rows {row}\n"));
+        fixture.push_str(&format!(
+            "{row}\t{}\t=A{row}+$B$4\t\t=SUM(A1:B{})\n",
+            row * 10,
+            row + 2
+        ));
+    }
+
+    // Deleting row 4 turns C1 into =A1+#REF! and shrinks E2 to =SUM(A1:B3).
+    // Undo restores the original formulas, and redo must delete them again
+    // rather than restoring the moved formulas from the undo's restore payload.
+    let mut ss = parse_sheet_fixture(&fixture);
+    let before = ss.to_text();
+    let applied = ss.apply_edit(&[delete_rows_op("S", 4, 1)]).unwrap();
+    let after_edit = ss.to_text();
+    let formula = |ss: &Spreadsheet, a1: &str| match ss
+        .sheet("S")
+        .unwrap()
+        .cells
+        .get(&CellRef::parse_a1(a1).unwrap())
+    {
+        Some(CellValue::Formula(text)) => text.clone(),
+        other => panic!("expected formula at {a1}, got {other:?}"),
+    };
+    assert_eq!(formula(&ss, "C1"), "=A1+#REF!");
+    assert_eq!(formula(&ss, "E2"), "=SUM(A1:B3)");
+    let undo = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    let undo_applied = ss.apply_edit(&undo.ops).unwrap();
+    assert_eq!(ss.to_text(), before, "undo delete row");
+    assert_eq!(formula(&ss, "C1"), "=A1+$B$4");
+    assert_eq!(formula(&ss, "E2"), "=SUM(A1:B4)");
+    let redo = undo_applied.reverse_batch(rain_core::SpreadsheetRevision::new(3));
+    let redo_applied = ss.apply_edit(&redo.ops).unwrap();
+    assert_eq!(ss.to_text(), after_edit, "redo delete row");
+    assert_eq!(formula(&ss, "C1"), "=A1+#REF!");
+    assert_eq!(formula(&ss, "E2"), "=SUM(A1:B3)");
+    let undo2 = redo_applied.reverse_batch(rain_core::SpreadsheetRevision::new(4));
+    let undo2_applied = ss.apply_edit(&undo2.ops).unwrap();
+    assert_eq!(ss.to_text(), before, "undo2 delete row");
+    let redo2 = undo2_applied.reverse_batch(rain_core::SpreadsheetRevision::new(5));
+    ss.apply_edit(&redo2.ops).unwrap();
+    assert_eq!(ss.to_text(), after_edit, "redo2 delete row");
+
+    let mut ss = parse_sheet_fixture(&fixture);
+    let before = ss.to_text();
+    let applied = ss.apply_edit(&[delete_columns_op("S", 2, 1)]).unwrap();
+    let after_edit = ss.to_text();
+    assert_eq!(
+        ss.sheet("S")
+            .unwrap()
+            .cells
+            .get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&CellValue::Formula("=A1+#REF!".into()))
+    );
+    let undo = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    let undo_applied = ss.apply_edit(&undo.ops).unwrap();
+    assert_eq!(ss.to_text(), before, "undo delete column");
+    let redo = undo_applied.reverse_batch(rain_core::SpreadsheetRevision::new(3));
+    let redo_applied = ss.apply_edit(&redo.ops).unwrap();
+    assert_eq!(ss.to_text(), after_edit, "redo delete column");
+    let undo2 = redo_applied.reverse_batch(rain_core::SpreadsheetRevision::new(4));
+    let undo2_applied = ss.apply_edit(&undo2.ops).unwrap();
+    assert_eq!(ss.to_text(), before, "undo2 delete column");
+    let redo2 = undo2_applied.reverse_batch(rain_core::SpreadsheetRevision::new(5));
+    ss.apply_edit(&redo2.ops).unwrap();
+    assert_eq!(ss.to_text(), after_edit, "redo2 delete column");
 }

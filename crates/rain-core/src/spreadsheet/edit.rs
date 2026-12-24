@@ -519,17 +519,17 @@ impl EditOp {
             let mut working = spreadsheet.clone();
             let movement = reference_move_for_op(self);
             let outcome = apply_structural(self, &mut working)?;
-            if !outcome.skip_verification {
-                let check = StructuralCheck {
-                    movement,
-                    before,
-                    after: working.clone(),
-                    rewrites: outcome.rewrites,
-                    reuse_loaded_engine: false,
-                    is_final: true,
-                };
-                verify_structural_checks_sync(&[check])?;
-            }
+            let check = StructuralCheck {
+                movement,
+                before,
+                after: working.clone(),
+                rewrites: outcome.rewrites,
+                restored_formulas: outcome.restored_formulas,
+                restored_cells: outcome.restored_cells,
+                reuse_loaded_engine: false,
+                is_final: true,
+            };
+            verify_structural_checks_sync(&[check])?;
             *spreadsheet = working;
             return Ok(outcome.reverse);
         }
@@ -738,35 +738,20 @@ impl Spreadsheet {
             op.validate(self)?;
             let touched_here = op.touched_cells();
             if is_structural(op) {
-                let has_restore = match op {
-                    EditOp::InsertRows { restore, .. } => restore.is_some(),
-                    EditOp::DeleteRows { restore, .. } => restore.is_some(),
-                    EditOp::InsertColumns { restore, .. } => restore.is_some(),
-                    EditOp::DeleteColumns { restore, .. } => restore.is_some(),
-                    EditOp::AddSheet { restore, .. } => restore.is_some(),
-                    EditOp::RenameSheet { restore, .. } => restore.is_some(),
-                    EditOp::DeleteSheet { restore, .. } => restore.is_some(),
-                    _ => false,
-                };
-                let before = if has_restore {
-                    None
-                } else {
-                    Some(self.clone())
-                };
+                let before = self.clone();
                 let movement = reference_move_for_op(op);
                 let outcome = apply_structural(op, self)?;
-                if !outcome.skip_verification {
-                    let before = before.expect("check snapshot present");
-                    let check = StructuralCheck {
-                        movement,
-                        before,
-                        after: self.clone(),
-                        rewrites: outcome.rewrites,
-                        reuse_loaded_engine: op_index == 0,
-                        is_final: op_index == ops.len() - 1,
-                    };
-                    structural_checks.push(check);
-                }
+                let check = StructuralCheck {
+                    movement,
+                    before,
+                    after: self.clone(),
+                    rewrites: outcome.rewrites,
+                    restored_formulas: outcome.restored_formulas,
+                    restored_cells: outcome.restored_cells,
+                    reuse_loaded_engine: op_index == 0,
+                    is_final: op_index == ops.len() - 1,
+                };
+                structural_checks.push(check);
                 if let Some(current) = &mut structure {
                     match op {
                         EditOp::RenameSheet { sheet, name, .. } => {

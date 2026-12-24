@@ -638,9 +638,34 @@ impl PreparedEditSnapshot {
                 MAX_EDIT_BODY_BYTES / (1024 * 1024)
             )));
         }
+        // The server builds reversals; make sure applying one would restore the
+        // earlier Spreadsheet exactly before replying or saving.
+        if applied.reverse_ops.is_empty() {
+            if updated != *self.old_spreadsheet {
+                return Err(VaultError::InvalidEdit(
+                    "edit refused: its reversing batch would not restore the earlier contents exactly"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            let mut restored = updated.clone();
+            let reversed = restored.apply_edit_in_place(&applied.reverse_ops).is_ok()
+                && restored == *self.old_spreadsheet;
+            if !reversed {
+                return Err(VaultError::InvalidEdit(
+                    "edit refused: its reversing batch would not restore the earlier contents exactly"
+                        .to_owned(),
+                ));
+            }
+        }
         for check in &applied.structural_checks {
-            verify_formula_references(&check.before, &check.after, &check.movement)
-                .map_err(VaultError::InvalidEdit)?;
+            verify_formula_references(
+                &check.before,
+                &check.after,
+                &check.movement,
+                &check.restored_formulas,
+            )
+            .map_err(VaultError::InvalidEdit)?;
         }
         let checks = std::mem::take(&mut applied.structural_checks);
         let mut results_compared = true;
@@ -660,6 +685,8 @@ impl PreparedEditSnapshot {
                 Arc::new(check.after),
                 check.movement,
                 check.rewrites,
+                check.restored_formulas,
+                check.restored_cells,
             );
             if let Some(refusal) = outcome.refusal {
                 if batch.allow_changed_results {

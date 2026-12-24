@@ -706,17 +706,27 @@ fn edit_spec_gen() -> Gen<Vec<EditSpecOp>> {
         .map(str::to_owned),
     );
     let cell = pbt_gen::tuple((row_gen(), column_gen(), pbt_gen::constant_from(raw_tokens)));
-    pbt_gen::vec(
-        pbt_gen::tuple((
-            pbt_gen::usize_range(0..=9),
-            pbt_gen::usize_range(0..=99),
-            pbt_gen::usize_range(0..=99),
-            pbt_gen::u32_range(1..=20),
-            pbt_gen::u32_range(1..=3),
-            pbt_gen::vec(cell, 1..=4),
-        )),
-        2..=5,
-    )
+    let other_op = pbt_gen::tuple((
+        pbt_gen::usize_range(0..=9),
+        pbt_gen::usize_range(0..=99),
+        pbt_gen::usize_range(0..=99),
+        pbt_gen::u32_range(1..=20),
+        pbt_gen::u32_range(1..=3),
+        pbt_gen::vec(cell.clone(), 1..=4),
+    ));
+    pbt_gen::tuple((
+        pbt_gen::usize_range(0..=99),
+        pbt_gen::usize_range(0..=99),
+        pbt_gen::u32_range(1..=20),
+        pbt_gen::u32_range(1..=3),
+        pbt_gen::vec(cell, 1..=4),
+        pbt_gen::vec(other_op, 2..=4),
+    ))
+    .map(|(sheet_idx, aux, row, count, cells, other)| {
+        let mut ops = vec![(0, sheet_idx, aux, row, count, cells)];
+        ops.extend(other);
+        ops
+    })
 }
 
 fn insert_extras(text: &str, extras: &[String]) -> String {
@@ -927,13 +937,57 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                     return;
                 }
             };
-            let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(1));
-            let serialized = serde_json::to_string(&reverse).expect("reverse serializes");
+            let after_text = before.to_text();
+            let undo = applied.reverse_batch(rain_core::SpreadsheetRevision::new(1));
+            let serialized = serde_json::to_string(&undo).expect("reverse serializes");
             let parsed: rain_core::EditBatch =
                 serde_json::from_str(&serialized).expect("reverse deserializes");
-            let restored = before.apply_edit(&parsed.ops);
-            prop_assert!(restored.is_ok(), "reverse rejected: {:?}", restored.err());
+            let undo_applied = before.apply_edit(&parsed.ops);
+            prop_assert!(
+                undo_applied.is_ok(),
+                "undo rejected: {:?}",
+                undo_applied.err()
+            );
             prop_assert_eq!(&before.to_text(), &canonical_before);
+            let undo_applied = undo_applied.unwrap_or_else(|_| unreachable!());
+
+            let redo = undo_applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+            let serialized = serde_json::to_string(&redo).expect("redo serializes");
+            let redo_batch: rain_core::EditBatch =
+                serde_json::from_str(&serialized).expect("redo deserializes");
+            let redo_applied = before.apply_edit(&redo_batch.ops);
+            prop_assert!(
+                redo_applied.is_ok(),
+                "redo rejected: {:?}",
+                redo_applied.err()
+            );
+            prop_assert_eq!(&before.to_text(), &after_text);
+            let redo_applied = redo_applied.unwrap_or_else(|_| unreachable!());
+
+            let undo2 = redo_applied.reverse_batch(rain_core::SpreadsheetRevision::new(3));
+            let undo2_batch: rain_core::EditBatch =
+                serde_json::from_str(&serde_json::to_string(&undo2).expect("undo2 serializes"))
+                    .expect("undo2 deserializes");
+            let undo2_applied = before.apply_edit(&undo2_batch.ops);
+            prop_assert!(
+                undo2_applied.is_ok(),
+                "undo2 rejected: {:?}",
+                undo2_applied.err()
+            );
+            prop_assert_eq!(&before.to_text(), &canonical_before);
+            let undo2_applied = undo2_applied.unwrap_or_else(|_| unreachable!());
+
+            let redo2 = undo2_applied.reverse_batch(rain_core::SpreadsheetRevision::new(4));
+            let redo2_batch: rain_core::EditBatch =
+                serde_json::from_str(&serde_json::to_string(&redo2).expect("redo2 serializes"))
+                    .expect("redo2 deserializes");
+            let redo2_applied = before.apply_edit(&redo2_batch.ops);
+            prop_assert!(
+                redo2_applied.is_ok(),
+                "redo2 rejected: {:?}",
+                redo2_applied.err()
+            );
+            prop_assert_eq!(&before.to_text(), &after_text);
             cx.collect(if parsed.ops.is_empty() {
                 "empty-reverse"
             } else {
@@ -944,6 +998,8 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
             }
         },
     )
+    .total_generation_timeout_ms(None)
+    .slow_case_ms(None)
     .check();
 }
 

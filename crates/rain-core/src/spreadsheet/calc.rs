@@ -6,7 +6,7 @@
 //! never start a second worker.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use crate::domain::SpreadsheetPath;
 
 use super::engine::{
-    ChangedCell, ReferenceMove, ResultCheckFailure, check_structural_results, diff_engines,
+    ChangedCell, ReferenceMove, RestoredCheck, ResultCheckFailure, check_structural_results,
+    diff_engines,
 };
 use super::structure::RewriteRecord;
 use super::{
@@ -820,6 +821,8 @@ impl SpreadsheetCalculations {
         new_spreadsheet: Arc<Spreadsheet>,
         movement: ReferenceMove,
         rewrites: Vec<RewriteRecord>,
+        restored_formulas: BTreeSet<(String, CellRef, bool)>,
+        restored_cells: BTreeSet<(String, CellRef)>,
     ) -> StructuralCheckOutcome {
         let (old_engine, timezone, timeout) = {
             let mut state = self
@@ -879,6 +882,10 @@ impl SpreadsheetCalculations {
                         &new_spreadsheet,
                         &movement,
                         &rewrites,
+                        RestoredCheck {
+                            formulas: &restored_formulas,
+                            cells: &restored_cells,
+                        },
                     ) {
                         Ok(()) => Ok((new_engine, changed)),
                         Err(failure) => Err(CheckWorkerError::Refuse(failure)),
