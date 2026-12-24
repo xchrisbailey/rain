@@ -1137,7 +1137,6 @@ pub(crate) fn apply_fill_with_skipped_rows(
         }
     }
 
-    // Formatting: clear the target, then repeat the source's clipped rules.
     let mut rules = original_formats.clone();
     rules.push(FormatRule {
         target: rect_format(target),

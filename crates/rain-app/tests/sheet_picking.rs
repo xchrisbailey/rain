@@ -787,7 +787,7 @@ fn brackets_in_quotes_stay_and_unrepairable_formulas_save_as_typed() {
             .contains("=SUM(A1]")
     );
 
-    // Clicking the toolbar while writing a formula keeps the text (from #34).
+    // Clicking the toolbar while writing a formula keeps the text.
     select(&mut rt, 3, 1);
     random_focus_grid(&mut rt);
     rt.key(KeyEvent {

@@ -1937,7 +1937,6 @@ impl<S: 'static> Grid<S> {
                 };
                 Some(step(base, dr, dc))
             };
-            // Editing (#34) will intercept Enter/F2/typing here before grid navigation.
             let select_all = ev.is_command('a')
                 || (cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("a")));
             let next = if select_all {

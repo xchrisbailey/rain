@@ -27,37 +27,24 @@ const FOLDER_DROP_ERROR: &str = "rain:dropped-folder";
 /// Interactive state while importing a file, before anything is saved.
 #[derive(Clone, Debug)]
 pub struct ImportModalState {
-    /// Local source path; only read, never written.
     pub source_path: PathBuf,
-    /// Source file name shown in the dialog and used for the default target name.
     pub source_name: String,
-    /// CSV option chosen in the report.
     pub csv_all_text: bool,
-    /// The plan for the chosen options, once planning has finished.
     pub plan: Option<Arc<ImportPlan>>,
-    /// Cached one-line Sheet/cell/formula summary for the current plan.
     pub summary: String,
-    /// True while a planning task is running.
     pub planning: bool,
-    /// Task id of the in-flight planning request.
     pub planning_task: Option<TaskId>,
-    /// True while saving the imported Spreadsheet on the server.
     pub saving: bool,
-    /// Task id of the in-flight import save.
     pub saving_task: Option<TaskId>,
     /// True once the name/folder fields have been initialized from the first plan.
     pub fields_ready: bool,
-    /// Editable target Spreadsheet stem.
     pub name: TextEdit,
     /// True while the name still follows the source/folder default.
     pub name_auto: bool,
     /// Destination Folder, or vault root when None.
     pub folder: Option<FolderPath>,
-    /// Whether the inline Folder picker is open.
     pub folder_menu_open: bool,
-    /// Save failure or validation message shown in the dialog.
     pub error: Option<String>,
-    /// Report groups whose details are open.
     pub expanded: BTreeSet<String>,
 }
 
@@ -101,22 +88,16 @@ impl ImportModalState {
 /// A short message dialog for refused files and task errors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileMessageModal {
-    /// Heading.
     pub title: String,
-    /// Why it failed or was refused.
     pub reason: String,
-    /// What the person can do next.
     pub advice: String,
-    /// Whether Choose Another File... applies.
     pub can_choose_file: bool,
 }
 
 /// Summary shown after an export finishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportDoneModal {
-    /// File written on this Mac.
     pub dest: PathBuf,
-    /// One-line summary.
     pub summary: String,
     /// Notices that matter, short enough for the message dialog.
     pub lines: Vec<String>,
@@ -125,20 +106,17 @@ pub struct ExportDoneModal {
 /// The one file-transfer dialog that may be open.
 #[derive(Clone, Debug)]
 pub enum FileModal {
-    /// Import planning/report/saving dialog.
     Import(Box<ImportModalState>),
-    /// Refusal or error message.
     Message(FileMessageModal),
-    /// Export completed message with Show in Finder.
     ExportDone(ExportDoneModal),
 }
 
 /// A native file picker request waiting for the next frame handler.
 #[derive(Clone, Debug)]
 pub enum PendingFileAction {
-    /// Open an import source picker, optionally dropping into a Folder.
-    PickImport { folder: Option<FolderPath> },
-    /// Open a save picker for an open Spreadsheet.
+    PickImport {
+        folder: Option<FolderPath>,
+    },
     PickExport {
         path: SpreadsheetPath,
         sheet: String,
@@ -149,7 +127,6 @@ pub enum PendingFileAction {
 /// State waiting for pending Spreadsheet typing to save before exporting.
 #[derive(Clone, Debug)]
 pub struct ExportWait {
-    /// Spreadsheet being exported.
     pub path: SpreadsheetPath,
     /// When the wait started, so an unreachable server does not hang forever.
     pub started: Instant,
@@ -158,19 +135,12 @@ pub struct ExportWait {
 /// All app-side import/export state.
 #[derive(Clone, Debug)]
 pub struct FileTransferState {
-    /// The open dialog, if any.
     pub modal: Option<FileModal>,
-    /// A native dialog to request on the next frame.
     pub pending_action: Option<PendingFileAction>,
-    /// Spreadsheet waiting for its typing to save before the save dialog.
     pub export_wait: Option<ExportWait>,
-    /// Task id of the in-flight export request.
     pub export_task: Option<TaskId>,
-    /// External file drag currently over the sidebar root or a Folder.
     pub file_drop_target: Option<DropTarget>,
-    /// Last export-menu applicability pushed to the native menu.
     pub menu_export_enabled: Option<bool>,
-    /// Focus target to apply once its element is shown.
     pub pending_focus: Option<String>,
     next_task: TaskId,
 }

@@ -1012,7 +1012,6 @@ impl RainApp {
             }
         }
 
-        // Queued edits.
         let old_queue = std::mem::take(&mut self.spreadsheet.edit.queue);
         for item in old_queue {
             match item {
@@ -1088,7 +1087,6 @@ impl RainApp {
             }
         }
 
-        // Failed edits.
         if let Some(entries) = self.spreadsheet.edit.failed_edits.remove(path) {
             let mut kept_entries = Vec::new();
             for mut entry in entries {
@@ -4110,7 +4108,6 @@ mod tests {
                 }
             }
         }
-        // Random values keep the same round trip property across every region.
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = || {
             state = state

@@ -787,7 +787,6 @@ pub(crate) fn apply_paste(
     let mut final_cells: BTreeMap<(String, CellRef), (Option<CellValue>, Option<String>)> =
         BTreeMap::new();
 
-    // Existing cells in the pasted area are cleared unless a block cell replaces them.
     {
         let target_sheet = spreadsheet
             .sheets
@@ -850,7 +849,6 @@ pub(crate) fn apply_paste(
         }
     }
 
-    // Place block cells for each tile.
     for tile_row in 0..tiles_rows {
         for tile_col in 0..tiles_cols {
             let tile_row_off = tile_row * block.rows;
@@ -882,7 +880,6 @@ pub(crate) fn apply_paste(
         }
     }
 
-    // Capture before state for every changed cell.
     for (sheet, cell) in final_cells.keys() {
         let source = spreadsheet
             .sheets
@@ -898,7 +895,6 @@ pub(crate) fn apply_paste(
         );
     }
 
-    // Join before map into the final restore layout before mutating.
     let mut restore_cells: BTreeMap<String, Vec<CellRestoreEntry>> = BTreeMap::new();
     for ((sheet, cell), (value, kept)) in &before_cells {
         restore_cells
@@ -911,7 +907,6 @@ pub(crate) fn apply_paste(
             });
     }
 
-    // Formatting: capture affected sheets before applying rules.
     let mut formats_before: BTreeMap<String, FormatsRestore> = BTreeMap::new();
     let mut format_sheets: Vec<String> = Vec::new();
     if block.carries_formats {
@@ -994,7 +989,6 @@ pub(crate) fn apply_paste(
         }
     }
 
-    // Apply cell changes.
     for ((sheet_name, cell), (value, kept)) in final_cells {
         let sheet = spreadsheet
             .sheets

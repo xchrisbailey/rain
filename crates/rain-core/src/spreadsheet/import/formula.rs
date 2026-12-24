@@ -203,7 +203,6 @@ fn match_shifted_reference(
     if !(first == '$' || first.is_ascii_alphabetic() || first.is_ascii_digit()) {
         return None;
     }
-    // Cell reference: [$]COL[$]ROW
     if first == '$' || first.is_ascii_alphabetic() {
         let mut index = start;
         let abs_col = chars[index] == '$';
@@ -247,7 +246,6 @@ fn match_shifted_reference(
             }
         }
     }
-    // Whole column range: [$]A:[$]B
     if first == '$' || first.is_ascii_alphabetic() {
         let mut index = start;
         let abs_left = chars[index] == '$';
@@ -295,7 +293,6 @@ fn match_shifted_reference(
             }
         }
     }
-    // Whole row range: [$]1:[$]2
     if first == '$' || first.is_ascii_digit() {
         let mut index = start;
         let abs_top = chars[index] == '$';

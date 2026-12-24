@@ -1088,7 +1088,6 @@ fn more_panel(
         .w_full()
         .min_w(0.0)
         .flex_wrap();
-    // Text styles
     let mut style_row = row().gap(1.0).center_y();
     style_row = style_row
         .child(ui.button(

@@ -597,7 +597,6 @@ pub(crate) fn apply_sort(
         row_map: &plan.row_map,
     };
 
-    // Move stored cells and Kept Values inside the data part of the range.
     let mut cells = working.cells.clone();
     let mut kept_values = working.kept_values.clone();
     for cell in cells_in_range(&working, data_range) {
@@ -844,7 +843,6 @@ fn move_preserved_through_sort(
     } else {
         range.start.row
     };
-    // For each old rule, find the last new rule emitted for it by walking both lists together.
     let mut end_index: Vec<Option<usize>> = vec![None; old_formats.len()];
     let mut new_cursor = 0usize;
     for (old_index, old_rule) in old_formats.iter().enumerate() {

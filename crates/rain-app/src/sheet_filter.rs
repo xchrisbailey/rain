@@ -371,7 +371,6 @@ impl SheetFilter {
         }
         let max_display = total_rows.saturating_sub(self.effective_hidden.len());
         let display_row = display_row.min(max_display.saturating_sub(1));
-        // Find the smallest Sheet row whose visible rank (1-based) reaches display_row + 1.
         let target = display_row + 1;
         let mut low = 0usize;
         let mut high = total_rows.saturating_sub(1);
@@ -1076,7 +1075,6 @@ impl FilterState {
                     if let Some(panel) = &mut self.panel
                         && panel.sheet == *sheet
                     {
-                        // Deleting a filtered column closes its panel.
                         let col1 = panel.column + 1;
                         if col1 >= *column && col1 < column.saturating_add(*count) {
                             self.panel = None;

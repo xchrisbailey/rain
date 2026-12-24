@@ -1116,7 +1116,6 @@ fn build_fallback_layout(
         }
     }
 
-    // Column styles.
     for (c, base) in col_base.iter().enumerate() {
         let spec = StyleSpec::from_resolved(base);
         if !spec.is_visible() {
@@ -1136,7 +1135,6 @@ fn build_fallback_layout(
         }
     }
 
-    // Row override styles.
     for (r, overrides) in row_override.iter().enumerate() {
         let spec = StyleSpec::from_resolved(overrides);
         if !spec.is_visible() {

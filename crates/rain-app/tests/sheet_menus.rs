@@ -3451,7 +3451,6 @@ fn other_writer_action(
         }
         _ => {
             let sequence = *sequence;
-            let _ = sequence;
             let to = SpreadsheetPath::new(format!("Moved-{sequence}.sheet"))
                 .unwrap_or_else(|_| path.clone());
             if to != *path {
@@ -3798,7 +3797,6 @@ fn run_second_writer_round(seed: u64) {
             );
         }
     }
-    let _ = app_tokens;
     let name = path.as_str();
     assert!(tmp.path().join(name).is_file());
 }

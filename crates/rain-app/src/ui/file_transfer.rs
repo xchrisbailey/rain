@@ -102,7 +102,6 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
         .padding(16.0)
         .gap(10.0);
 
-    // Planning or saving: progress sign, with Cancel while planning.
     if modal.saving || modal.planning || modal.plan.is_none() {
         let saving = modal.saving;
         let label = if saving {
@@ -161,7 +160,6 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
             );
         }
     } else {
-        // Report stage.
         let Some(plan) = modal.plan.as_ref() else {
             return el();
         };
@@ -175,7 +173,6 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
 
         dialog = dialog.child(header_row(title, palette, "import-close", "Cancel import"));
 
-        // One-line summary first: Sheets, cells, formulas.
         dialog = dialog.child(
             text(modal.summary.clone())
                 .key("import-summary")
@@ -184,7 +181,6 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
                 .truncate(),
         );
 
-        // Name and Folder can be changed before importing.
         let name_invalid = validation_error.is_some();
         let name_border = if name_invalid {
             palette.danger
@@ -383,7 +379,6 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
             );
         }
 
-        // CSV choice: keep every cell as text and update the report.
         if report.format == ImportFormat::Csv {
             let checked = modal.csv_all_text;
             dialog = dialog.child(
@@ -432,7 +427,6 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
             );
         }
 
-        // Report groups in a scrollable body.
         let mut body = col()
             .key("import-report-scroll")
             .w_full()
@@ -484,7 +478,6 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
         }
         dialog = dialog.child(body);
 
-        // Import / Cancel footer. Enter imports, Escape cancels.
         let button_label = if modal.error.is_some() {
             "Try Again"
         } else {
