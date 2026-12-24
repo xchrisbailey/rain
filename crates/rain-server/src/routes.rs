@@ -594,6 +594,9 @@ pub(crate) async fn create_spreadsheet(
     let mut vault = state.vault.lock().await;
     match vault.create_spreadsheet(&req.path, req.sheet_name.as_deref()) {
         Ok(created) => {
+            state
+                .spreadsheet_indexer
+                .schedule_full(created.path.clone());
             let _ = state.events_tx.send(VaultEvent::SpreadsheetCreated {
                 path: created.path.clone(),
                 rev: created.rev,
@@ -698,6 +701,9 @@ pub(crate) async fn post_spreadsheet_action(
         let mut vault = state.vault.lock().await;
         return match vault.import_spreadsheet(&path, &req.text) {
             Ok(created) => {
+                state
+                    .spreadsheet_indexer
+                    .schedule_full(created.path.clone());
                 let _ = state.events_tx.send(VaultEvent::SpreadsheetCreated {
                     path: created.path.clone(),
                     rev: created.rev,
@@ -1279,6 +1285,9 @@ pub(crate) async fn mcp_http(
 ) -> Response {
     let (resp, events) = crate::mcp::handle_mcp_request_with_state(Arc::clone(&state), req).await;
     for ev in events {
+        if let VaultEvent::SpreadsheetCreated { path, .. } = &ev {
+            state.spreadsheet_indexer.schedule_full(path.clone());
+        }
         let _ = state.events_tx.send(ev);
     }
     match resp {

@@ -3604,3 +3604,69 @@ async fn server_restart_reindexes_sheet_when_index_is_stale() {
     );
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_imported_and_dropped_spreadsheets_are_indexed_for_search() {
+    use rain_core::{SearchHit, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("Page.md"), "# Page\n\nhello\n").unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let imported = SpreadsheetPath::new("Imported.sheet").unwrap();
+    client
+        .import_spreadsheet(
+            &imported,
+            "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nItem\nWidgetxyz\n",
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let results = client.search_results("Widgetxyz", 10).await.unwrap();
+        let found = results.hits.iter().any(|hit| {
+            matches!(hit, SearchHit::Spreadsheet(hit) if hit.path == imported && hit.cell == "A2")
+        });
+        if found && !results.indexing {
+            break;
+        }
+        assert!(
+            results.indexing,
+            "imported Spreadsheet cells missing while indexing is false: {:?}",
+            results.hits
+        );
+        assert!(std::time::Instant::now() < deadline, "imported cells never indexed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let settled = search_settled(&client, "Widgetxyz", 10).await;
+    assert!(settled.iter().any(
+        |hit| matches!(hit, SearchHit::Spreadsheet(hit) if hit.path == imported && hit.cell == "A2")
+    ));
+
+    // A file dropped into the vault folder becomes searchable soon after.
+    std::fs::write(
+        tmp.path().join("Dropped.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nDroppedcell\n",
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let results = client.search_results("Droppedcell", 10).await.unwrap();
+        let found = results.hits.iter().any(|hit| {
+            matches!(hit, SearchHit::Spreadsheet(hit) if hit.path.as_str() == "Dropped.sheet")
+        });
+        if found && !results.indexing {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dropped Spreadsheet was never indexed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let settled = search_settled(&client, "Droppedcell", 10).await;
+    assert!(settled.iter().any(|hit| {
+        matches!(hit, SearchHit::Spreadsheet(hit) if hit.path.as_str() == "Dropped.sheet")
+    }));
+    handle.shutdown().await;
+}

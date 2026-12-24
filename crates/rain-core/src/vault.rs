@@ -1662,7 +1662,6 @@ impl Vault {
                 size_bytes,
             },
             &sheet_names,
-            true,
         )?;
         let rev = {
             let mut store = self

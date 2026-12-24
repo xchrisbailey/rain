@@ -698,3 +698,32 @@ fn spreadsheet_name_and_cell_hits_show_one_entry_per_sheet_and_cell() {
         matching[0].row
     );
 }
+
+#[test]
+fn imported_spreadsheet_cells_are_indexed_when_the_vault_is_opened_again() {
+    let tmp = TempDir::new().unwrap();
+    {
+        let mut vault = Vault::open(tmp.path()).unwrap();
+        vault.set_read_only_revisions(false);
+        let path = SpreadsheetPath::new("Imported.sheet").unwrap();
+        vault
+            .import_spreadsheet(
+                &path,
+                "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nItem\nWidgetxyz\n",
+            )
+            .unwrap();
+        assert!(
+            vault.spreadsheet_needs_full_index(&path).unwrap(),
+            "a freshly imported Spreadsheet must owe its full index"
+        );
+    }
+    let vault = Vault::open(tmp.path()).unwrap();
+    let hits = vault.search("Widgetxyz", 10).unwrap();
+    assert!(
+        hits.iter().any(|hit| matches!(
+            hit,
+            SearchHit::Spreadsheet(hit) if hit.path.as_str() == "Imported.sheet" && hit.cell == "A2"
+        )),
+        "{hits:?}"
+    );
+}
