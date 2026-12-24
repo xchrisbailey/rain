@@ -707,7 +707,7 @@ fn edit_spec_gen() -> Gen<Vec<EditSpecOp>> {
     );
     let cell = pbt_gen::tuple((row_gen(), column_gen(), pbt_gen::constant_from(raw_tokens)));
     let other_op = pbt_gen::tuple((
-        pbt_gen::usize_range(0..=9),
+        pbt_gen::usize_range(0..=12),
         pbt_gen::usize_range(0..=99),
         pbt_gen::usize_range(0..=99),
         pbt_gen::u32_range(1..=20),
@@ -923,7 +923,7 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                             index: to as u32,
                         });
                     }
-                    _ => {
+                    9 => {
                         if shadow.len() <= 1 {
                             continue;
                         }
@@ -931,6 +931,96 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                         ops.push(rain_core::EditOp::DeleteSheet {
                             sheet: name,
                             restore: None,
+                        });
+                    }
+                    10 => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let sheet = shadow[sheet_index].clone();
+                        let range = match aux % 4 {
+                            0 => rain_core::whole_sheet_target(),
+                            1 => {
+                                let r1 = *row_or_col;
+                                let r2 = (r1 + (*count % 3)).min(50);
+                                let c1 = (aux % 5) as u32 + 1;
+                                let c2 = c1 + (*count % 3);
+                                FormatRange::Cells(
+                                    CellRange::new(
+                                        CellRef::new(r1, c1),
+                                        CellRef::new(r2, c2),
+                                    )
+                                    .expect("format range"),
+                                )
+                            }
+                            2 => FormatRange::Columns {
+                                from: (aux % 6) as u32 + 1,
+                                to: (aux % 6) as u32 + 1 + (*count % 2),
+                            },
+                            _ => FormatRange::Rows {
+                                from: *row_or_col,
+                                to: *row_or_col + (*count % 2),
+                            },
+                        };
+                        let mut format = rain_core::CellFormat::default();
+                        match aux % 8 {
+                            0 => format.bold = Some(true),
+                            1 => format.bold = Some(false),
+                            2 => {
+                                format.fill = Some(rain_core::ColorChoice::Named(
+                                    rain_core::NamedColor::Blue,
+                                ));
+                            }
+                            3 => format.fill = Some(rain_core::ColorChoice::Auto),
+                            4 => format.align = Some(rain_core::Alignment::Center),
+                            5 => format.number_format = Some("$#,##0.00".to_owned()),
+                            6 => format.number_format = Some(String::new()),
+                            _ => {
+                                format.italic = Some(true);
+                                format.text = Some(rain_core::ColorChoice::Named(
+                                    rain_core::NamedColor::Rose,
+                                ));
+                            }
+                        }
+                        ops.push(rain_core::EditOp::Format {
+                            sheet,
+                            range,
+                            format,
+                            restore: None,
+                        });
+                    }
+                    11 => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let sheet = shadow[sheet_index].clone();
+                        let column = *row_or_col;
+                        ops.push(rain_core::EditOp::SetColumnWidths {
+                            sheet,
+                            widths: vec![
+                                rain_core::ColumnWidth {
+                                    column,
+                                    width: Some(24 + *count * 20),
+                                },
+                                rain_core::ColumnWidth {
+                                    column: column + 1,
+                                    width: (*count % 2 == 0).then_some(90),
+                                },
+                            ],
+                            restore: None,
+                        });
+                    }
+                    _ => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let sheet = shadow[sheet_index].clone();
+                        ops.push(rain_core::EditOp::SetFrozen {
+                            sheet,
+                            frozen: rain_core::FrozenPanes {
+                                rows: *count % 4,
+                                columns: (aux % 3) as u32,
+                            },
                         });
                     }
                 }
@@ -1601,4 +1691,154 @@ fn typed_text_is_shortest_and_does_not_over_quote() {
             "number {number} shown {shown}"
         );
     }
+}
+
+fn small_format_target_gen() -> Gen<FormatRange> {
+    pbt_gen::tuple((
+        pbt_gen::tuple((
+            pbt_gen::u32_range(1..=20),
+            pbt_gen::u32_range(1..=8),
+            pbt_gen::u32_range(1..=20),
+            pbt_gen::u32_range(1..=8),
+        )),
+        pbt_gen::tuple((
+            pbt_gen::u32_range(0..=3),
+            pbt_gen::u32_range(1..=8),
+            pbt_gen::u32_range(1..=8),
+        )),
+        pbt_gen::tuple((pbt_gen::u32_range(1..=20), pbt_gen::u32_range(1..=20))),
+    ))
+    .map(|((r1, c1, r2, c2), (kind, c3, c4), (r3, r4))| match kind {
+        0 => {
+            let start = CellRef::new(r1.min(r2), c1.min(c2));
+            let end = CellRef::new(r1.max(r2), c1.max(c2));
+            FormatRange::Cells(CellRange::new(start, end).expect("valid range"))
+        }
+        1 => FormatRange::Columns {
+            from: c1.min(c3),
+            to: c4.max(c1),
+        },
+        2 => FormatRange::Rows {
+            from: r1.min(r3),
+            to: r4.max(r1),
+        },
+        _ => rain_core::whole_sheet_target(),
+    })
+}
+
+fn apply_format_to_model(
+    model: &mut [rain_core::ResolvedCellFormat],
+    rows: usize,
+    cols: usize,
+    target: &FormatRange,
+    format: &CellFormat,
+) {
+    for row in 1..=rows as u32 {
+        for col in 1..=cols as u32 {
+            let cell = CellRef::new(row, col);
+            let hit = match target {
+                FormatRange::Cells(range) => range.contains(cell),
+                FormatRange::Columns { from, to } => col >= *from && col <= *to,
+                FormatRange::Rows { from, to } => row >= *from && row <= *to,
+            };
+            if !hit {
+                continue;
+            }
+            let entry = &mut model[(row as usize - 1) * cols + (col as usize - 1)];
+            if let Some(value) = format.bold {
+                entry.bold = value;
+            }
+            if let Some(value) = format.italic {
+                entry.italic = value;
+            }
+            if let Some(value) = format.underline {
+                entry.underline = value;
+            }
+            if let Some(value) = format.strike {
+                entry.strike = value;
+            }
+            if let Some(value) = format.align {
+                entry.align = value;
+            }
+            if let Some(choice) = format.text {
+                entry.text = match choice {
+                    ColorChoice::Auto => None,
+                    ColorChoice::Named(color) => Some(color),
+                };
+            }
+            if let Some(choice) = format.fill {
+                entry.fill = match choice {
+                    ColorChoice::Auto => None,
+                    ColorChoice::Named(color) => Some(color),
+                };
+            }
+            if let Some(number_format) = &format.number_format {
+                entry.number_format = if number_format.is_empty() {
+                    None
+                } else {
+                    Some(number_format.clone())
+                };
+            }
+        }
+    }
+}
+
+#[tear_pbt::test(runs = 80)]
+fn random_format_sequences_match_a_per_cell_model_and_stay_tidy() {
+    property(
+        pbt_gen::vec(
+            pbt_gen::tuple((small_format_target_gen(), cell_format_gen())),
+            20..=60,
+        ),
+        |cx, ops| {
+            let rows = 20usize;
+            let cols = 8usize;
+            let mut spreadsheet = Spreadsheet::new(vec![Sheet::new("S")]);
+            let mut model = vec![rain_core::ResolvedCellFormat::default(); rows * cols];
+            for (target, format) in &ops {
+                let before_lines = spreadsheet.sheets[0].formats.len();
+                let applied = spreadsheet
+                    .apply_edit(&[rain_core::EditOp::Format {
+                        sheet: "S".to_owned(),
+                        range: target.clone(),
+                        format: format.clone(),
+                        restore: None,
+                    }])
+                    .expect("format applies");
+                apply_format_to_model(&mut model, rows, cols, target, format);
+                let sheet = &spreadsheet.sheets[0];
+                let simplified = rain_core::simplify_format_rules(&sheet.formats);
+                prop_assert_eq!(&simplified, &sheet.formats);
+                prop_assert!(
+                    sheet.formats.len() <= before_lines + 2,
+                    "canonical rules jumped from {before_lines} to {}",
+                    sheet.formats.len()
+                );
+                for row in 1..=rows as u32 {
+                    for col in 1..=cols as u32 {
+                        let cell = CellRef::new(row, col);
+                        let expected = model[(row as usize - 1) * cols + (col as usize - 1)].clone();
+                        let actual = sheet.cell_format(cell);
+                        prop_assert_eq!(
+                            &actual,
+                            &expected,
+                            "cell {cell} after {:?} {:?}",
+                            target,
+                            format
+                        );
+                    }
+                }
+                let text = spreadsheet.to_text();
+                let reparsed = Spreadsheet::parse(&text).expect("canonical text parses");
+                prop_assert_eq!(&reparsed.to_text(), &text);
+                let mut undo_target = spreadsheet.clone();
+                undo_target
+                    .apply_edit(&applied.reverse_ops)
+                    .expect("format reverses");
+                cx.collect("steps");
+            }
+        },
+    )
+    .total_generation_timeout_ms(None)
+    .slow_case_ms(None);
 }

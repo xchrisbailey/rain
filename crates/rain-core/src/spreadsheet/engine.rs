@@ -349,6 +349,83 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// Updates IronCalc number-format styles for stored cells inside `ranges`.
+    pub(super) fn apply_format_styles(
+        &mut self,
+        spreadsheet: &Spreadsheet,
+        ranges: &[super::ChangedRange],
+    ) -> Result<(), EngineError> {
+        guarded(|| {
+            for change in ranges {
+                let sheet_index = self.sheet_index(&change.sheet)?;
+                let Some(sheet) = spreadsheet
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.name.eq_ignore_ascii_case(&change.sheet))
+                else {
+                    continue;
+                };
+                let mut coords: Vec<CellRef> = sheet
+                    .cells
+                    .keys()
+                    .chain(sheet.kept_values.keys())
+                    .copied()
+                    .filter(|cell| change.range.contains(*cell))
+                    .collect();
+                coords.sort();
+                coords.dedup();
+                for cell in coords {
+                    let row = i32::try_from(cell.row).map_err(|_| "invalid cell row".to_owned())?;
+                    let column = i32::try_from(cell.column)
+                        .map_err(|_| "invalid cell column".to_owned())?;
+                    let exists = self
+                        .model
+                        .workbook
+                        .worksheet(sheet_index)?
+                        .cell(row, column)
+                        .is_some();
+                    if !exists {
+                        continue;
+                    }
+                    let resolved = sheet.cell_format(cell);
+                    let target = resolved
+                        .number_format
+                        .unwrap_or_else(|| "general".to_owned());
+                    let mut style: IronStyle =
+                        self.model.get_style_for_cell(sheet_index, row, column)?;
+                    if style.num_fmt != target {
+                        style.num_fmt = target;
+                        self.model.set_cell_style(sheet_index, row, column, &style)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores one cell's current displayed result in the baseline used by later edits.
+    pub(super) fn refresh_baseline_at(
+        &mut self,
+        sheet: &str,
+        cell: CellRef,
+    ) -> Result<(), EngineError> {
+        guarded(|| {
+            let index = self.sheet_index(sheet)?;
+            let key = (index, cell.row as i32, cell.column as i32);
+            match read_engine_cell(&self.model, index, key.1, key.2)? {
+                Some(result) => {
+                    self.baseline.insert(key, result);
+                }
+                None => {
+                    self.baseline.remove(&key);
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 /// Lists results that differ between an old and a new calculation.
 pub(super) fn diff_engines(old: &Engine, new: &Engine) -> Result<Vec<ChangedCell>, String> {
     let old_indices: HashMap<&str, u32> = old

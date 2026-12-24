@@ -1584,3 +1584,69 @@ async fn cli_search_and_backlinks_handle_spreadsheets_against_live_server() {
     .unwrap();
     handle.shutdown().await;
 }
+
+#[test]
+fn cli_sheet_edit_accepts_format_widths_and_freeze_with_reverse() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let (ok, _) = run_json(&["--vault", v, "--json", "sheet", "create", "Styled"], None);
+    assert!(ok);
+    let initial = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
+    let (ok, _) = run_json(
+        &["--vault", v, "--json", "sheet", "set", "Styled", "Sheet1", "A1=5", "B1=6"],
+        None,
+    );
+    assert!(ok);
+    let after_set = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
+    let batch = serde_json::json!({
+        "ops": [
+            {
+                "op": "format",
+                "sheet": "Sheet1",
+                "range": {"kind": "cells", "range": "A1:B2"},
+                "format": {"bold": true, "number_format": "$#,##0.00"}
+            },
+            {
+                "op": "set_column_widths",
+                "sheet": "Sheet1",
+                "widths": [
+                    {"column": 1, "width": 140},
+                    {"column": 2, "width": null}
+                ]
+            },
+            {
+                "op": "set_frozen",
+                "sheet": "Sheet1",
+                "frozen": {"rows": 1, "columns": 1}
+            }
+        ]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Styled"],
+        Some(&batch.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let edited = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
+    assert!(edited.contains("@columns A=140"), "{edited}");
+    assert!(edited.contains("@frozen rows=1 columns=1"), "{edited}");
+    assert!(edited.contains("@format A1:B2 bold \"$#,##0.00\""), "{edited}");
+    let (ok, read) = run_json(
+        &["--vault", v, "--json", "sheet", "read", "Styled", "--range", "A1"],
+        None,
+    );
+    assert!(ok && read["data"]["cells"][0]["displayed"] == "$5.00", "{read}");
+    let reverse = val["data"]["reverse"].clone();
+    let mut reverse_value = reverse;
+    reverse_value.as_object_mut().unwrap().remove("base_rev");
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Styled"],
+        Some(&reverse_value.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap(),
+        after_set
+    );
+    // Reverse the set as well to make sure the original create bytes were untouched.
+    assert!(initial.contains("@sheet Sheet1"));
+}

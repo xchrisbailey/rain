@@ -3994,3 +3994,292 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
         .unwrap_err();
     assert!(matches!(conflict, VaultError::SpreadsheetConflict { .. }));
 }
+
+#[test]
+fn formatting_thousand_neighbouring_cells_stays_tidy_and_touches_only_named_properties() {
+    let mut sheet = Sheet::new("S");
+    sheet.formats.push(FormatRule {
+        target: FormatRange::Columns { from: 1, to: 1 },
+        format: CellFormat {
+            fill: Some(ColorChoice::Named(NamedColor::Blue)),
+            ..CellFormat::default()
+        },
+    });
+    let mut spreadsheet = Spreadsheet::new(vec![sheet]);
+    for row in 1..=1_000 {
+        spreadsheet
+            .apply_edit(&[rain_core::EditOp::Format {
+                sheet: "S".to_owned(),
+                range: FormatRange::Cells(CellRange::single(CellRef::new(row, 1))),
+                format: CellFormat {
+                    bold: Some(true),
+                    ..CellFormat::default()
+                },
+                restore: None,
+            }])
+            .unwrap();
+    }
+    let text = spreadsheet.to_text();
+    let format_lines = text.lines().filter(|line| line.starts_with("@format ")).count();
+    assert!(format_lines <= 4, "format lines: {format_lines}\n{text}");
+    let sheet = &spreadsheet.sheets[0];
+    // Bold did not disturb the existing column fill.
+    let a1 = sheet.cell_format(CellRef::parse_a1("A1").unwrap());
+    assert!(a1.bold);
+    assert_eq!(a1.fill, Some(NamedColor::Blue));
+    let b2 = sheet.cell_format(CellRef::parse_a1("B2").unwrap());
+    assert!(!b2.bold);
+    assert_eq!(b2.fill, None);
+    // Clearing bold removes it only where asked.
+    spreadsheet
+        .apply_edit(&[rain_core::EditOp::Format {
+            sheet: "S".to_owned(),
+            range: FormatRange::Rows { from: 500, to: 600 },
+            format: CellFormat {
+                bold: Some(false),
+                ..CellFormat::default()
+            },
+            restore: None,
+        }])
+        .unwrap();
+    let sheet = &spreadsheet.sheets[0];
+    assert!(sheet.cell_format(CellRef::parse_a1("A499").unwrap()).bold);
+    assert!(!sheet.cell_format(CellRef::parse_a1("A550").unwrap()).bold);
+    assert!(sheet.cell_format(CellRef::parse_a1("A601").unwrap()).bold);
+}
+
+#[test]
+fn format_width_and_freeze_operations_reverse_exactly_and_preserve_unknown_lines() {
+    let fixture = "# rain-spreadsheet 1\n\n@sheet S\n@format A1:A2 bold\n@format A1 fill=rose\n# keep me\n@future line\n@rows 1\n1\t2\n3\t4\n";
+    let mut spreadsheet = Spreadsheet::parse(fixture).unwrap();
+    let canonical = spreadsheet.to_text();
+    assert_eq!(canonical, fixture);
+    let batch = vec![
+        rain_core::EditOp::Format {
+            sheet: "S".to_owned(),
+            range: FormatRange::Cells(CellRange::parse_a1("A1:B2").unwrap()),
+            format: CellFormat {
+                bold: Some(true),
+                number_format: Some("$#,##0.00".to_owned()),
+                ..CellFormat::default()
+            },
+            restore: None,
+        },
+        rain_core::EditOp::SetColumnWidths {
+            sheet: "S".to_owned(),
+            widths: vec![
+                rain_core::ColumnWidth {
+                    column: 1,
+                    width: Some(140),
+                },
+                rain_core::ColumnWidth {
+                    column: 2,
+                    width: None,
+                },
+            ],
+            restore: None,
+        },
+        rain_core::EditOp::SetFrozen {
+            sheet: "S".to_owned(),
+            frozen: FrozenPanes {
+                rows: 1,
+                columns: 2,
+            },
+        },
+    ];
+    let applied = spreadsheet.apply_edit(&batch).unwrap();
+    let text = spreadsheet.to_text();
+    assert!(text.contains("@columns A=140\n"));
+    assert!(text.contains("@frozen rows=1 columns=2\n"));
+    assert!(text.contains("# keep me\n"));
+    assert!(text.contains("@future line\n"));
+    assert_eq!(
+        spreadsheet.sheets[0]
+            .cell_format(CellRef::parse_a1("B2").unwrap())
+            .number_format
+            .as_deref(),
+        Some("$#,##0.00")
+    );
+    // Other attributes were not named and stay untouched.
+    assert_eq!(
+        spreadsheet.sheets[0]
+            .cell_format(CellRef::parse_a1("B2").unwrap())
+            .fill,
+        None
+    );
+    spreadsheet.apply_edit(&applied.reverse_ops).unwrap();
+    assert_eq!(spreadsheet.to_text(), canonical);
+}
+
+#[test]
+fn width_operation_enforces_minimum_but_restores_old_values() {
+    let mut spreadsheet = Spreadsheet::parse(
+        "# rain-spreadsheet 1\n\n@sheet S\n@columns A=1 B=130\n@rows 1\nx\n",
+    )
+    .unwrap();
+    let too_small = rain_core::EditOp::SetColumnWidths {
+        sheet: "S".to_owned(),
+        widths: vec![rain_core::ColumnWidth {
+            column: 1,
+            width: Some(5),
+        }],
+        restore: None,
+    };
+    assert!(spreadsheet.apply_edit(&[too_small]).is_err());
+    let applied = spreadsheet
+        .apply_edit(&[rain_core::EditOp::SetColumnWidths {
+            sheet: "S".to_owned(),
+            widths: vec![rain_core::ColumnWidth {
+                column: 2,
+                width: None,
+            }],
+            restore: None,
+        }])
+        .unwrap();
+    assert_eq!(spreadsheet.sheets[0].column_widths.get(&2), None);
+    spreadsheet.apply_edit(&applied.reverse_ops).unwrap();
+    assert_eq!(spreadsheet.sheets[0].column_widths.get(&2), Some(&130));
+}
+
+#[test]
+fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let path = SpreadsheetPath::new("Book.sheet").unwrap();
+    let created = vault.create_spreadsheet(&path, None).unwrap();
+    let set = |sheet: &str, cells: &[(&str, &str)]| rain_core::EditOp::SetCells {
+        sheet: sheet.to_owned(),
+        cells: rain_core::CellAssignments(
+            cells
+                .iter()
+                .map(|(a1, value)| rain_core::CellAssignment {
+                    cell: CellRef::parse_a1(a1).unwrap(),
+                    value: (*value).into(),
+                    kept: None,
+                })
+                .collect(),
+        ),
+    };
+    let format = |target: FormatRange, format: CellFormat| rain_core::EditOp::Format {
+        sheet: "Sheet1".to_owned(),
+        range: target,
+        format,
+        restore: None,
+    };
+    let first = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![set("Sheet1", &[("A1", "5")])],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+    // Load the calculation engine at revision 1, then format with a stale base_rev.
+    let before = vault
+        .read_spreadsheet_cells(&path, Some("Sheet1"), None, None, 2000)
+        .unwrap();
+    assert_eq!(
+        before.cells.iter().find(|cell| cell.cell.to_a1() == "A1").unwrap().displayed,
+        "5"
+    );
+    let typed_elsewhere = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: first.rev,
+                ops: vec![set("Sheet1", &[("B1", "x")])],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+    // Typing after a format with the revision from before the format is accepted.
+    let formatted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: first.rev,
+                ops: vec![format(
+                    FormatRange::Cells(CellRange::single(CellRef::parse_a1("A1").unwrap())),
+                    CellFormat {
+                        bold: Some(true),
+                        number_format: Some("0.0%".to_owned()),
+                        ..CellFormat::default()
+                    },
+                )],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(formatted.calculated, "{:?}", formatted.calculation_problem);
+    let a1 = formatted
+        .changed
+        .iter()
+        .find(|change| change.cell.to_a1() == "A1")
+        .expect("formatted cell result reported");
+    assert_eq!(a1.displayed, "500.0%");
+    let after = vault
+        .read_spreadsheet_cells(&path, Some("Sheet1"), None, None, 2000)
+        .unwrap();
+    assert_eq!(
+        after.cells.iter().find(|cell| cell.cell.to_a1() == "A1").unwrap().displayed,
+        "500.0%"
+    );
+    let second_type = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: typed_elsewhere.rev,
+                ops: vec![set("Sheet1", &[("C1", "7")])],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(second_type.calculated);
+    // A structural move by someone else refuses stale formatting instead of landing on new cells.
+    let moved = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: second_type.rev,
+                ops: vec![rain_core::EditOp::InsertRows {
+                    sheet: "Sheet1".to_owned(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: true,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+    let refused = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: second_type.rev,
+                ops: vec![format(
+                    FormatRange::Rows { from: 1, to: 1 },
+                    CellFormat {
+                        italic: Some(true),
+                        ..CellFormat::default()
+                    },
+                )],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap_err();
+    match refused {
+        VaultError::SpreadsheetConflict { current_rev, reason, .. } => {
+            assert_eq!(current_rev, moved.rev);
+            assert!(reason.contains("rows or columns moved"), "{reason}");
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+}

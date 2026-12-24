@@ -60,6 +60,7 @@ struct SpreadsheetStore {
 enum Touched {
     All,
     Cells(Vec<SheetCellRef>),
+    Formatting,
     Structure(String),
 }
 
@@ -115,6 +116,10 @@ impl RevisionRecord {
                 continue;
             }
             match touched {
+                Touched::Formatting => {
+                    // Formatting, widths and frozen panes never conflict with cell edits.
+                    continue;
+                }
                 Touched::All => {
                     return Err(ConflictInfo {
                         cells: cells.to_vec(),
@@ -1457,6 +1462,7 @@ impl Vault {
             let tick = store.next_tick();
             let history_entry = match &checked.applied.structure {
                 Some(structure) => Touched::Structure(structure_reason(structure)),
+                None if checked.applied.style_only => Touched::Formatting,
                 None => Touched::Cells(checked.applied.touched.clone()),
             };
             if let Some(record) = store.revisions.get_mut(&checked.path) {
@@ -1530,6 +1536,8 @@ impl Vault {
             structural: checked.applied.structure.is_some(),
             precomputed: checked.precomputed,
             skip_calculation_reason: checked.skip_calculation_reason,
+            style_only: checked.applied.style_only,
+            number_format_ranges: checked.applied.number_format_ranges.clone(),
         };
         Ok(Some(CommittedSpreadsheetEdit::new(
             checked.path,

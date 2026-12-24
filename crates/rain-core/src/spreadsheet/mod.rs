@@ -56,6 +56,7 @@ mod calc;
 mod codec;
 mod edit;
 mod engine;
+mod format;
 mod formula;
 mod structure;
 
@@ -69,10 +70,11 @@ pub(crate) use calc::{
     SpreadsheetCalculations, file_validator,
 };
 pub use edit::{
-    AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, EditBatch,
-    EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
-    typed_cell_text,
+    AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
+    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, MAX_EDIT_CELLS, SheetCellRef,
+    encode_typed_cell, parse_typed_cell, typed_cell_text,
 };
+pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use structure::{
     ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
@@ -105,6 +107,10 @@ pub const FILE_VERSION: u32 = 1;
 pub const CELL_TEXT_LIMIT: usize = 32_767;
 /// Maximum changed results and new errors returned by one edit reply.
 pub const MAX_CHANGED_RESULTS: usize = 200;
+/// Narrowest column width that can be saved, so a column can always be found again.
+pub const MIN_COLUMN_WIDTH: u32 = 24;
+/// Widest column width that can be saved.
+pub const MAX_COLUMN_WIDTH: u32 = 2048;
 
 /// A compact range of cells whose contents or results changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

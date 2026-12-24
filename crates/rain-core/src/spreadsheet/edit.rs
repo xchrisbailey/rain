@@ -21,15 +21,46 @@ use thiserror::Error;
 
 use crate::domain::SpreadsheetRevision;
 
-use super::structure::{StructuralCheck, reference_move_for_op, verify_structural_checks_sync};
+use super::structure::{
+    StructuralCheck, reference_move_for_op, validate_formats, validate_preserved,
+    verify_structural_checks_sync,
+};
 use super::{
-    CELL_TEXT_LIMIT, CellRef, CellValue, ColumnsRestore, FormulaRestore, MAX_COLUMNS, MAX_ROWS,
-    RowsRestore, Sheet, SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange,
-    apply_structural, format_number, is_structural, parse_number, validate_structural,
+    CELL_TEXT_LIMIT, CellFormat, ChangedRange, CellRef, CellValue, ColumnsRestore, FormatRange, FormatRule,
+    FormulaRestore, FrozenPanes, MAX_COLUMNS, MAX_COLUMN_WIDTH, MAX_ROWS, MIN_COLUMN_WIDTH,
+    PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange,
+    apply_format_rule, apply_structural, format_number, is_structural, parse_number,
+    validate_structural,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
 pub const MAX_EDIT_CELLS: usize = 10_000;
+
+/// Exact earlier formatting restored by a reversing Format operation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FormatsRestore {
+    /// Earlier ordered format rules.
+    pub formats: Vec<FormatRule>,
+    /// Earlier preserved lines and anchors when the operation moved them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preserved: Option<Vec<PreservedLine>>,
+}
+
+/// One column width change in an Edit Batch; `width: None` restores the default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnWidth {
+    /// 1-based column number.
+    pub column: u32,
+    /// New width in points, or `None` for the default width.
+    pub width: Option<u32>,
+}
+
+/// Exact earlier column widths restored by a reversing SetColumnWidths operation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnWidthsRestore {
+    /// Earlier widths, including `None` for columns that had the default width.
+    pub widths: Vec<ColumnWidth>,
+}
 
 /// A cell address qualified by Sheet name, used in conflicts and touched records.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -457,6 +488,35 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore: Option<Box<FormulaRestore>>,
     },
+    /// Format a cell range, whole rows, whole columns or a whole Sheet.
+    Format {
+        /// Sheet name.
+        sheet: String,
+        /// Cells/rows/columns the format applies to.
+        range: FormatRange,
+        /// Attributes to set; unset fields leave earlier values alone.
+        format: CellFormat,
+        /// Exact earlier rules restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<FormatsRestore>>,
+    },
+    /// Set or clear column widths without touching cell contents.
+    SetColumnWidths {
+        /// Sheet name.
+        sheet: String,
+        /// Column width changes.
+        widths: Vec<ColumnWidth>,
+        /// Exact earlier widths restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<ColumnWidthsRestore>>,
+    },
+    /// Set the frozen row and column counts of one Sheet.
+    SetFrozen {
+        /// Sheet name.
+        sheet: String,
+        /// Frozen panes.
+        frozen: FrozenPanes,
+    },
 }
 
 impl EditOp {
@@ -476,7 +536,11 @@ impl EditOp {
             return validate_structural(self, spreadsheet);
         }
         let sheet_name = match self {
-            Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet,
+            Self::SetCells { sheet, .. }
+            | Self::ClearCells { sheet, .. }
+            | Self::Format { sheet, .. }
+            | Self::SetColumnWidths { sheet, .. }
+            | Self::SetFrozen { sheet, .. } => sheet,
             _ => unreachable!("structural handled above"),
         };
         validate_sheet_name(sheet_name)?;
@@ -503,6 +567,50 @@ impl EditOp {
                     if let Some(kept) = &target.kept {
                         validate_kept(kept)?;
                     }
+                }
+            }
+            Self::Format { range, restore, .. } => {
+                validate_format_range(range)?;
+                if let Some(restore) = restore.as_deref() {
+                    validate_formats(&restore.formats)?;
+                    if let Some(preserved) = &restore.preserved {
+                        validate_preserved(preserved)?;
+                    }
+                }
+            }
+            Self::SetColumnWidths {
+                widths, restore, ..
+            } => {
+                let restoring = restore.is_some();
+                let list = restore
+                    .as_deref()
+                    .map_or(widths.as_slice(), |restore| restore.widths.as_slice());
+                for change in list {
+                    if change.column == 0 || change.column > MAX_COLUMNS {
+                        return Err(EditError(format!(
+                            "column {} out of range",
+                            change.column
+                        )));
+                    }
+                    if let Some(width) = change.width {
+                        let allowed = if restoring {
+                            width <= MAX_COLUMN_WIDTH
+                        } else {
+                            (MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width)
+                        };
+                        if !allowed {
+                            return Err(EditError(format!(
+                                "column width {width} must be between {MIN_COLUMN_WIDTH} and {MAX_COLUMN_WIDTH}"
+                            )));
+                        }
+                    }
+                }
+            }
+            Self::SetFrozen { frozen, .. } => {
+                if frozen.rows > MAX_ROWS || frozen.columns > MAX_COLUMNS {
+                    return Err(EditError(
+                        "frozen panes are outside spreadsheet limits".to_owned(),
+                    ));
                 }
             }
             _ => {}
@@ -538,7 +646,11 @@ impl EditOp {
 
     fn apply_cells_only(&self, spreadsheet: &mut Spreadsheet) -> Result<Vec<EditOp>, EditError> {
         let sheet_name = match self {
-            Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet.clone(),
+            Self::SetCells { sheet, .. }
+            | Self::ClearCells { sheet, .. }
+            | Self::Format { sheet, .. }
+            | Self::SetColumnWidths { sheet, .. }
+            | Self::SetFrozen { sheet, .. } => sheet.clone(),
             _ => return Err(EditError("not a cell operation".to_owned())),
         };
         let sheet_index = spreadsheet
@@ -546,6 +658,74 @@ impl EditOp {
             .iter()
             .position(|sheet| sheet.name == sheet_name)
             .expect("validated sheet");
+        if let Self::Format {
+            range,
+            format,
+            restore,
+            ..
+        } = self
+        {
+            let sheet = &mut spreadsheet.sheets[sheet_index];
+            let before_formats = sheet.formats.clone();
+            let before_preserved = sheet.preserved.clone();
+            if let Some(restore) = restore.as_deref() {
+                sheet.formats = restore.formats.clone();
+                if let Some(preserved) = &restore.preserved {
+                    sheet.preserved = preserved.clone();
+                }
+            } else {
+                sheet.formats = apply_format_rule(&sheet.formats, range, format);
+            }
+            return Ok(vec![EditOp::Format {
+                sheet: sheet_name,
+                range: range.clone(),
+                format: format.clone(),
+                restore: Some(Box::new(FormatsRestore {
+                    formats: before_formats,
+                    preserved: Some(before_preserved),
+                })),
+            }]);
+        }
+        if let Self::SetColumnWidths {
+            widths, restore, ..
+        } = self
+        {
+            let sheet = &mut spreadsheet.sheets[sheet_index];
+            let changes = restore
+                .as_deref()
+                .map_or(widths.as_slice(), |restore| restore.widths.as_slice());
+            let mut before: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+            for change in changes {
+                let old = sheet.column_widths.get(&change.column).copied();
+                before.entry(change.column).or_insert(old);
+                match change.width {
+                    Some(width) => {
+                        sheet.column_widths.insert(change.column, width);
+                    }
+                    None => {
+                        sheet.column_widths.remove(&change.column);
+                    }
+                }
+            }
+            let reverse = before
+                .into_iter()
+                .map(|(column, width)| ColumnWidth { column, width })
+                .collect();
+            return Ok(vec![EditOp::SetColumnWidths {
+                sheet: sheet_name,
+                widths: Vec::new(),
+                restore: Some(Box::new(ColumnWidthsRestore { widths: reverse })),
+            }]);
+        }
+        if let Self::SetFrozen { frozen, .. } = self {
+            let sheet = &mut spreadsheet.sheets[sheet_index];
+            let before = sheet.frozen;
+            sheet.frozen = *frozen;
+            return Ok(vec![EditOp::SetFrozen {
+                sheet: sheet_name,
+                frozen: before,
+            }]);
+        }
         let mut resolved: Vec<(CellRef, Option<CellValue>, Option<String>)> = Vec::new();
         match self {
             Self::SetCells { cells, .. } => {
@@ -668,9 +848,16 @@ impl EditBatch {
     /// to apply incrementally; such edits trigger a full background re-index.
     #[must_use]
     pub fn requires_full_reindex(&self) -> bool {
-        self.ops
-            .iter()
-            .any(|op| !matches!(op, EditOp::SetCells { .. } | EditOp::ClearCells { .. }))
+        self.ops.iter().any(|op| {
+            !matches!(
+                op,
+                EditOp::SetCells { .. }
+                    | EditOp::ClearCells { .. }
+                    | EditOp::Format { .. }
+                    | EditOp::SetColumnWidths { .. }
+                    | EditOp::SetFrozen { .. }
+            )
+        })
     }
 
     /// Unique cells this batch touches, sorted by Sheet name and cell address.
@@ -699,6 +886,10 @@ pub struct AppliedEdit {
     pub(crate) structure_cells: Vec<SheetCellRef>,
     /// Checks owed for structural operations (run outside the vault lock on the server).
     pub(crate) structural_checks: Vec<StructuralCheck>,
+    /// True when the batch only changed formatting, widths or frozen panes.
+    pub(crate) style_only: bool,
+    /// Ranges whose number format may have changed, needing displayed-value updates.
+    pub(crate) number_format_ranges: Vec<ChangedRange>,
 }
 
 impl AppliedEdit {
@@ -760,7 +951,30 @@ impl Spreadsheet {
         let mut structure: Option<StructureChange> = None;
         let mut structure_cells = Vec::new();
         let mut structural_checks = Vec::new();
+        let mut number_format_ranges = Vec::new();
         for (op_index, op) in ops.iter().enumerate() {
+            if let EditOp::Format {
+                sheet,
+                range,
+                format,
+                restore,
+            } = op
+            {
+                let range = if restore.is_some() {
+                    Some(super::whole_sheet_target())
+                } else if format.number_format.is_some() {
+                    Some(range.clone())
+                } else {
+                    None
+                };
+                if let Some(range) = range {
+                    let rect = format_range_cell_range(&range);
+                    number_format_ranges.push(ChangedRange {
+                        sheet: sheet.clone(),
+                        range: rect,
+                    });
+                }
+            }
             op.validate(self)?;
             let touched_here = op.touched_cells();
             if is_structural(op) {
@@ -812,7 +1026,63 @@ impl Spreadsheet {
             structure,
             structure_cells,
             structural_checks,
+            style_only: ops.iter().all(|op| {
+                matches!(
+                    op,
+                    EditOp::Format { .. }
+                        | EditOp::SetColumnWidths { .. }
+                        | EditOp::SetFrozen { .. }
+                )
+            }),
+            number_format_ranges,
         })
+    }
+}
+
+fn validate_format_range(range: &FormatRange) -> Result<(), EditError> {
+    match range {
+        FormatRange::Cells(range) => {
+            if range.start.row == 0
+                || range.end.row > MAX_ROWS
+                || range.start.column == 0
+                || range.end.column > MAX_COLUMNS
+                || range.start.row > range.end.row
+                || range.start.column > range.end.column
+            {
+                return Err(EditError(
+                    "format range is outside spreadsheet limits".to_owned(),
+                ));
+            }
+        }
+        FormatRange::Columns { from, to } => {
+            if *from == 0 || *to > MAX_COLUMNS || from > to {
+                return Err(EditError(
+                    "format columns are outside spreadsheet limits".to_owned(),
+                ));
+            }
+        }
+        FormatRange::Rows { from, to } => {
+            if *from == 0 || *to > MAX_ROWS || from > to {
+                return Err(EditError(
+                    "format rows are outside spreadsheet limits".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_range_cell_range(range: &FormatRange) -> super::CellRange {
+    match range {
+        FormatRange::Cells(range) => *range,
+        FormatRange::Columns { from, to } => super::CellRange {
+            start: CellRef::new(1, *from),
+            end: CellRef::new(MAX_ROWS, *to),
+        },
+        FormatRange::Rows { from, to } => super::CellRange {
+            start: CellRef::new(*from, 1),
+            end: CellRef::new(*to, MAX_COLUMNS),
+        },
     }
 }
 

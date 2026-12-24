@@ -690,7 +690,7 @@ fn validate_cell_value(value: &CellValue) -> Result<(), EditError> {
     }
 }
 
-fn validate_formats(formats: &[FormatRule]) -> Result<(), EditError> {
+pub(crate) fn validate_formats(formats: &[FormatRule]) -> Result<(), EditError> {
     for rule in formats {
         match &rule.target {
             FormatRange::Cells(range) => {
@@ -734,7 +734,7 @@ fn validate_frozen(frozen: FrozenPanes) -> Result<(), EditError> {
     Ok(())
 }
 
-fn validate_preserved(preserved: &[PreservedLine]) -> Result<(), EditError> {
+pub(crate) fn validate_preserved(preserved: &[PreservedLine]) -> Result<(), EditError> {
     for line in preserved {
         match &line.anchor {
             ExtraAnchor::BeforeRow(row) if *row == 0 || *row > MAX_ROWS => {
