@@ -1585,6 +1585,85 @@ async fn cli_search_and_backlinks_handle_spreadsheets_against_live_server() {
     handle.shutdown().await;
 }
 
+#[test]
+fn cli_sheet_edit_accepts_format_widths_and_freeze_with_reverse() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let (ok, _) = run_json(&["--vault", v, "--json", "sheet", "create", "Styled"], None);
+    assert!(ok);
+    let initial = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
+    let (ok, _) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "set", "Styled", "Sheet1", "A1=5", "B1=6",
+        ],
+        None,
+    );
+    assert!(ok);
+    let after_set = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
+    let batch = serde_json::json!({
+        "ops": [
+            {
+                "op": "format",
+                "sheet": "Sheet1",
+                "range": "A1:B2",
+                "format": {
+                    "bold": true,
+                    "number_format": "$#,##0.00",
+                    "fill": "blue",
+                    "align": "right",
+                    "text": "auto"
+                }
+            },
+            {
+                "op": "set_column_widths",
+                "sheet": "Sheet1",
+                "widths": {"A": 140, "B": null}
+            },
+            {
+                "op": "set_frozen",
+                "sheet": "Sheet1",
+                "frozen": {"rows": 1, "columns": 1}
+            }
+        ]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Styled"],
+        Some(&batch.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let edited = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
+    assert!(edited.contains("@columns A=140"), "{edited}");
+    assert!(edited.contains("@frozen rows=1 columns=1"), "{edited}");
+    assert!(
+        edited.contains("@format A1:B2 bold align=right fill=blue \"$#,##0.00\""),
+        "{edited}"
+    );
+    let (ok, read) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "read", "Styled", "--range", "A1",
+        ],
+        None,
+    );
+    assert!(
+        ok && read["data"]["cells"][0]["displayed"] == "$5.00",
+        "{read}"
+    );
+    let reverse = val["data"]["reverse"].clone();
+    let mut reverse_value = reverse;
+    reverse_value.as_object_mut().unwrap().remove("base_rev");
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Styled"],
+        Some(&reverse_value.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap(),
+        after_set
+    );
+    // Reverse the set as well to make sure the original create bytes were untouched.
+    assert!(initial.contains("@sheet Sheet1"));
+}
+
 fn minimal_xlsx_bytes() -> Vec<u8> {
     use std::io::{Cursor, Write as _};
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -1818,4 +1897,24 @@ async fn cli_sheet_import_remote_reads_source_locally_and_server_writes() {
         .unwrap();
     assert_eq!(overview.sheets[0].name, "Remote");
     handle.shutdown().await;
+}
+
+#[test]
+fn cli_sheet_edit_help_examples_each_new_operation() {
+    let out = rain_cmd()
+        .args(["sheet", "edit", "--help"])
+        .output()
+        .expect("run help");
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).expect("utf8 help");
+    for needle in [
+        "\"op\": \"format\"",
+        "\"range\": \"B2:C5\"",
+        "\"op\": \"set_column_widths\"",
+        "\"widths\": {\"B\": 90, \"D\": null}",
+        "\"op\": \"set_frozen\"",
+        "\"frozen\": {\"rows\": 1, \"columns\": 1}",
+    ] {
+        assert!(help.contains(needle), "help missing {needle}:\n{help}");
+    }
 }

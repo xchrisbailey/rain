@@ -78,7 +78,7 @@ pub fn run_edit_bench() -> Result<(), String> {
     };
     let app_state = RainApp::from_existing_client(
         Arc::clone(&tokio_rt),
-        client,
+        client.clone(),
         conn,
         AppSettings::default(),
         tmp.path().join(".rain/settings.json"),
@@ -178,6 +178,65 @@ pub fn run_edit_bench() -> Result<(), String> {
         "[rain-sheet-bench] 100,000 filled cells (99,000 formulas), open {:.1} ms; edit key-press to results shown: median {:.1} ms, p95 {:.1} ms, worst {:.1} ms ({SAMPLES} edits after {WARMUPS} warmups)",
         loaded_ms, median, p95, worst
     );
+    // Formatting must not recalculate formulas: time bold on a whole column and a 100,000-cell range.
+    let overview = tokio_rt
+        .block_on(client.read_spreadsheet(&path))
+        .map_err(|e| format!("bench overview: {e}"))?;
+    let mut rev = overview.rev;
+    let ranges = [
+        (
+            "bold whole column A",
+            rain_core::FormatRange::Columns { from: 1, to: 1 },
+        ),
+        (
+            "bold 100,000-cell range A1:CV1011",
+            rain_core::FormatRange::Cells(
+                rain_core::CellRange::parse_a1("A1:CV1011").map_err(|e| e.to_string())?,
+            ),
+        ),
+    ];
+    for (label, range) in ranges {
+        let mut samples = Vec::new();
+        for step in 0..4 {
+            let bold = step % 2 == 0;
+            let batch = rain_core::EditBatch {
+                base_rev: rev,
+                ops: vec![rain_core::EditOp::Format {
+                    sheet: "Big".to_owned(),
+                    range: range.clone(),
+                    format: rain_core::CellFormat {
+                        bold: Some(bold),
+                        ..rain_core::CellFormat::default()
+                    },
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            };
+            let start = Instant::now();
+            let response = tokio_rt
+                .block_on(client.edit_spreadsheet(&path, &batch))
+                .map_err(|e| format!("bench {label}: {e}"))?;
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            if !response.calculated {
+                return Err(format!(
+                    "bench {label}: calculation problem {:?}",
+                    response.calculation_problem
+                ));
+            }
+            rev = response.rev;
+            if step > 0 {
+                samples.push(ms);
+            }
+        }
+        let mut sorted = samples;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "[rain-sheet-bench] {label}: median {:.1} ms, worst {:.1} ms (3 server round trips after warmup)",
+            percentile(&sorted, 0.5),
+            sorted.last().copied().unwrap_or(0.0)
+        );
+    }
     if let Some(task) = rt.state.ws_task.take() {
         task.abort();
     }
