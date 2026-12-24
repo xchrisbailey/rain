@@ -1978,3 +1978,232 @@ fn filter_100k_rows_frame_times_and_time_to_apply() {
     assert!(apply_worst < 500.0, "apply worst frame {apply_worst}ms");
     stop(rt, &tokio_rt);
 }
+
+fn hide_small_rows_for_hidden_tests(rt: &mut Runtime<RainApp>) {
+    filter_open_and_load(rt, 1);
+    click_key(rt, "sheet-filter-tab-conditions");
+    click_key(rt, "sheet-filter-cond-more");
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .filters
+            .panel
+            .as_mut()
+            .unwrap()
+            .condition_a
+            .replace_text("15".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+    filter_apply_panel(rt, "amount more");
+}
+
+fn external_spreadsheet_set(
+    client: &RainClient,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    path: &SpreadsheetPath,
+    sheet: &str,
+    a1: &str,
+    value: &str,
+) {
+    use rain_core::{
+        CellAssignment, CellAssignments, EditBatch, EditOp,
+    };
+    let overview = tokio_rt.block_on(client.read_spreadsheet(path)).unwrap();
+    tokio_rt
+        .block_on(client.edit_spreadsheet(
+            path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: sheet.to_owned(),
+                    cells: CellAssignments(vec![CellAssignment {
+                        cell: CellRef::parse_a1(a1).unwrap(),
+                        value: value.to_owned().into(),
+                        kept: None,
+                    }]),
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        ))
+        .unwrap();
+}
+
+fn select_a2_to_a4(rt: &mut Runtime<RainApp>) {
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::cells(
+                rain_app::ui::grid::GridCellPos::new(1, 0),
+                rain_app::ui::grid::GridCellPos::new(3, 0),
+            ));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn hidden_clear_confirmation_keeps_its_range_after_the_selection_moves() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tNote\nA\t10\tkeep2\nB\t20\tkeep3\nC\t30\tkeep4\nD\t40\tkeep5\nE\t50\tkeep6\nF\t60\tkeep7\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    hide_small_rows_for_hidden_tests(&mut rt);
+    select_a2_to_a4(&mut rt);
+    send_key(&mut rt, Key::Delete, Mods::default());
+    assert!(rt.state.spreadsheet.filters.pending_hidden.is_some());
+    // Move the selection to C7 before confirming: the asked-for range is still A2:A4.
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(6, 2));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-hidden-confirm");
+    wait_idle(&mut rt, "clear stored range");
+    let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(!text.contains("A\t10") && !text.contains("B\t20"), "{text}");
+    assert!(text.contains("E\t50"), "{text}");
+    assert!(text.contains("keep7"), "{text}");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn hidden_confirmation_uses_the_revision_it_was_asked_at() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\nD\t40\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    hide_small_rows_for_hidden_tests(&mut rt);
+    select_a2_to_a4(&mut rt);
+    send_key(&mut rt, Key::Delete, Mods::default());
+    let pending_base = rt
+        .state
+        .spreadsheet
+        .filters
+        .pending_hidden
+        .as_ref()
+        .unwrap()
+        .base_rev;
+    assert!(pending_base.is_some());
+    // Another writer changes one of the target cells while the question is open.
+    external_spreadsheet_set(&client, &tokio_rt, &path, "Data", "A3", "other");
+    pump_until(&mut rt, "outside edit arrived", |app| {
+        app.spreadsheet.edit.seen_revs.get(&path).is_some_and(|seen| {
+            app.spreadsheet.rev.is_some_and(|rev| *seen >= rev)
+        })
+    });
+    rt.click("sheet-hidden-confirm");
+    pump_until(&mut rt, "hidden clear conflict", |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.pending_conflict_check.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    let text = fs::read_to_string(_tmp.path().join("S.sheet")).unwrap();
+    assert!(text.contains("other"), "{text}");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn hidden_confirmation_closes_with_a_message_on_sheet_switch_or_structure_change() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n\n@sheet Other\n@rows 1\nx\n";
+    let (tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    hide_small_rows_for_hidden_tests(&mut rt);
+    select_a2_to_a4(&mut rt);
+    send_key(&mut rt, Key::Delete, Mods::default());
+    assert!(rt.state.spreadsheet.filters.pending_hidden.is_some());
+    // Switching Sheet closes the question with a message, leaving the file alone.
+    rt.update(|app, _tx| app.switch_sheet(1));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.filters.pending_hidden.is_none());
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("not applied")),
+        "{:?}",
+        rt.state.spreadsheet.edit.notice
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    // Ask again on Data, then a structure reply while open closes it with a message.
+    rt.update(|app, _tx| app.switch_sheet(0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| app.spreadsheet.edit.notice = None);
+    select_a2_to_a4(&mut rt);
+    send_key(&mut rt, Key::Delete, Mods::default());
+    assert!(rt.state.spreadsheet.filters.pending_hidden.is_some());
+    let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
+    let inserted = tokio_rt
+        .block_on(client.edit_spreadsheet(
+            &path,
+            &rain_core::EditBatch {
+                base_rev: overview.rev,
+                ops: vec![rain_core::EditOp::InsertRows {
+                    sheet: "Data".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        ))
+        .unwrap();
+    pump_until(&mut rt, "structure closes hidden warning", |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev >= inserted.rev)
+            && app.spreadsheet.filters.pending_hidden.is_none()
+    });
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("not applied")),
+        "{:?}",
+        rt.state.spreadsheet.edit.notice
+    );
+    let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(text.contains("A\t10"), "{text}");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn hidden_warning_path_follows_a_rename_of_its_spreadsheet() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    let renamed = SpreadsheetPath::new("Moved.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    hide_small_rows_for_hidden_tests(&mut rt);
+    select_a2_to_a4(&mut rt);
+    send_key(&mut rt, Key::Delete, Mods::default());
+    assert!(rt.state.spreadsheet.filters.pending_hidden.is_some());
+    let to = renamed.clone();
+    let from = path.clone();
+    rt.update(move |app, _tx| app.rename_spreadsheet(from, to));
+    pump_until(&mut rt, "renamed with warning", |app| {
+        app.spreadsheet.path.as_ref() == Some(&renamed)
+            && app.spreadsheet.overview.is_some()
+            && app
+                .spreadsheet
+                .filters
+                .pending_hidden
+                .as_ref()
+                .is_some_and(|pending| pending.path == renamed)
+    });
+    rt.click("sheet-hidden-confirm");
+    wait_idle(&mut rt, "clear after rename");
+    let text = fs::read_to_string(tmp.path().join("Moved.sheet")).unwrap();
+    assert!(!text.contains("A\t10") && !text.contains("B\t20"), "{text}");
+    stop(rt, &tokio_rt);
+}

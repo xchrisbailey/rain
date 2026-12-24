@@ -878,7 +878,7 @@ impl FilterPanelState {
 /// A change that would also touch hidden rows and needs confirmation.
 #[derive(Clone, Debug)]
 pub enum HiddenEditAction {
-    ClearSelection,
+    ClearSelection { range: rain_core::CellRange },
     EnqueueOps(Vec<rain_core::EditOp>),
     PasteOps(Vec<rain_core::EditOp>),
 }
@@ -890,6 +890,8 @@ pub struct PendingHiddenEdit {
     pub hidden_rows: Vec<u32>,
     pub message: String,
     pub action: HiddenEditAction,
+    /// Revision the person saw when the question was asked.
+    pub base_rev: Option<rain_core::SpreadsheetRevision>,
 }
 
 #[derive(Default)]
@@ -1810,18 +1812,44 @@ impl RainApp {
         let Some(pending) = self.spreadsheet.filters.pending_hidden.take() else {
             return;
         };
-        if self.spreadsheet.path.as_ref() != Some(&pending.path) {
+        let still_same_sheet = self.spreadsheet.path.as_ref() == Some(&pending.path)
+            && self.spreadsheet.active_sheet_name() == Some(pending.sheet.as_str());
+        if !still_same_sheet {
+            self.spreadsheet.edit.notice = Some(
+                "The Sheet or file changed, so the hidden-row change was not applied.".to_owned(),
+            );
+            self.focus_sheet_surface(tx);
             return;
         }
+        let Some(base_rev) = pending.base_rev else {
+            self.spreadsheet.edit.notice = Some(
+                "The Spreadsheet changed, so the hidden-row change was not applied.".to_owned(),
+            );
+            self.focus_sheet_surface(tx);
+            return;
+        };
         match pending.action {
-            HiddenEditAction::ClearSelection => {
-                self.clear_sheet_selection_inner(true);
+            HiddenEditAction::ClearSelection { range } => {
+                let top = range.start.row.saturating_sub(1) as usize;
+                let bottom = range.end.row.saturating_sub(1) as usize;
+                let left = range.start.column.saturating_sub(1) as usize;
+                let right = range.end.column.saturating_sub(1) as usize;
+                self.clear_sheet_range(
+                    pending.path,
+                    pending.sheet,
+                    top,
+                    bottom,
+                    left,
+                    right,
+                    true,
+                    Some(base_rev),
+                );
             }
             HiddenEditAction::EnqueueOps(ops) => {
-                self.enqueue_sheet_ops_path_checked(pending.path, ops, true);
+                self.enqueue_sheet_ops_with_base(pending.path, ops, base_rev);
             }
             HiddenEditAction::PasteOps(ops) => {
-                self.enqueue_clipboard_ops_checked(pending.path, ops, true);
+                self.enqueue_clipboard_ops_with_base(pending.path, ops, base_rev);
             }
         }
         self.focus_sheet_surface(tx);

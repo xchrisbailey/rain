@@ -2857,6 +2857,29 @@ impl RainApp {
             .spreadsheet
             .selection
             .bounds(MAX_ROWS as usize, MAX_COLUMNS as usize);
+        let base_rev = self
+            .spreadsheet
+            .edit
+            .edit_base_rev
+            .take()
+            .or_else(|| self.sheet_base_rev(&path));
+        self.clear_sheet_range(
+            path, sheet, top, bottom, left, right, allow_hidden, base_rev,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn clear_sheet_range(
+        &mut self,
+        path: SpreadsheetPath,
+        sheet: String,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        allow_hidden: bool,
+        base_rev: Option<SpreadsheetRevision>,
+    ) {
         if !allow_hidden {
             let hidden_rows = self.hidden_rows_in_span(&sheet, top as u32, bottom as u32);
             if !hidden_rows.is_empty() {
@@ -2871,7 +2894,19 @@ impl RainApp {
                             "This selection includes {count} hidden {noun}. Clearing will also clear {}.",
                             if count == 1 { "it" } else { "them" }
                         ),
-                        action: crate::sheet_filter::HiddenEditAction::ClearSelection,
+                        action: crate::sheet_filter::HiddenEditAction::ClearSelection {
+                            range: CellRange {
+                                start: CellRef::new(
+                                    top as u32 + 1,
+                                    left as u32 + 1,
+                                ),
+                                end: CellRef::new(
+                                    bottom as u32 + 1,
+                                    right as u32 + 1,
+                                ),
+                            },
+                        },
+                        base_rev,
                     },
                 );
                 return;
@@ -2918,11 +2953,6 @@ impl RainApp {
                 .find(|c| self.spreadsheet.is_kept(c.cell))
                 .map(|c| c.cell)
                 .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
-            let base_rev = self
-                .spreadsheet
-                .edit
-                .edit_base_rev
-                .or_else(|| self.sheet_base_rev(&path));
             self.spreadsheet.edit.kept_warning = Some(KeptWarning {
                 path,
                 sheet,
@@ -2934,12 +2964,6 @@ impl RainApp {
             });
             return;
         }
-        let base_rev = self
-            .spreadsheet
-            .edit
-            .edit_base_rev
-            .take()
-            .or_else(|| self.sheet_base_rev(&path));
         self.enqueue_clear_cells(path, cells, base_rev);
     }
 
@@ -2998,6 +3022,9 @@ impl RainApp {
         if ops.is_empty() || !self.sheet_can_edit() {
             return;
         }
+        let Some(base_rev) = self.sheet_base_rev(&path) else {
+            return;
+        };
         if !allow_hidden && self.spreadsheet.path.as_ref() == Some(&path) {
             let selection = self.spreadsheet.selection;
             if let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) {
@@ -3048,15 +3075,26 @@ impl RainApp {
                                 if count == 1 { "it" } else { "them" }
                             ),
                             action: crate::sheet_filter::HiddenEditAction::EnqueueOps(ops),
+                            base_rev: Some(base_rev),
                         },
                     );
                     return;
                 }
             }
         }
-        let Some(base_rev) = self.sheet_base_rev(&path) else {
+        self.enqueue_sheet_ops_with_base(path, ops, base_rev);
+    }
+
+    /// Queues operations with an already chosen revision (for a confirmation).
+    pub(crate) fn enqueue_sheet_ops_with_base(
+        &mut self,
+        path: SpreadsheetPath,
+        ops: Vec<EditOp>,
+        base_rev: SpreadsheetRevision,
+    ) {
+        if ops.is_empty() {
             return;
-        };
+        }
         if self.spreadsheet.path.as_ref() == Some(&path) {
             self.spreadsheet.apply_optimistic_ops(&ops);
         }
