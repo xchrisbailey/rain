@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -327,7 +328,22 @@ pub(crate) async fn create_spreadsheet(
     }
 }
 
-async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Bytes) -> Response {
+async fn apply_spreadsheet_edit(
+    state: Arc<AppState>,
+    raw_path: &str,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "edit batch body exceeds maximum of {MAX_EDIT_BODY_BYTES} bytes: {rejection}"
+                ),
+            );
+        }
+    };
     let path_str = raw_path.strip_suffix("/edit").unwrap_or(raw_path);
     let path = match SpreadsheetPath::new(path_str) {
         Ok(path) => path,
@@ -449,11 +465,20 @@ pub(crate) async fn delete_spreadsheet(
 pub(crate) async fn post_spreadsheet_action(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if raw_path.ends_with("/edit") {
         return apply_spreadsheet_edit(state, &raw_path, body).await;
     }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("request body exceeds maximum of {MAX_EDIT_BODY_BYTES} bytes: {rejection}"),
+            );
+        }
+    };
     if let Some(sheet_raw) = raw_path.strip_suffix("/rename") {
         let req: RenameSpreadsheetRequest = match serde_json::from_slice(&body) {
             Ok(req) => req,
