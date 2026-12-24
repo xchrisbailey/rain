@@ -214,7 +214,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .on_focus_change(|app: &mut RainApp, focused: bool, tx: &mut Tx| {
             app.handle_sheet_editor_focus(focused, EditOrigin::FormulaBar, tx)
         });
-    let formula_row = row()
+    let (grid_width, _) = state.spreadsheet.grid.viewport_size();
+    let narrow = grid_width > 0.0 && grid_width < 900.0;
+    let mut formula_row = row()
         .key("sheet-formula-bar")
         .w_full()
         .h(32.0)
@@ -255,33 +257,58 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .clip_x()
                 .child(formula_input),
         );
-    let reason_row = reason.map(|reason| {
-        let color = if state
-            .spreadsheet
-            .selected_cell()
-            .is_some_and(|cell| cell.error.is_some())
-        {
-            palette.danger
-        } else {
-            palette.fg_muted
-        };
-        el().key("sheet-formula-reason-row")
-            .w_full()
-            .px(10.0)
-            .py(4.0)
-            .fill(palette.surface)
-            .border(1.0, palette.border)
-            .radius(6.0)
-            .child(
-                text(reason.clone())
-                    .key("sheet-formula-reason")
-                    .w_full()
-                    .font(palette.ui_font(12.0, 500.0))
-                    .color(color)
-                    .wrap()
-                    .help(reason),
-            )
-    });
+    let reason_color = if state
+        .spreadsheet
+        .selected_cell()
+        .is_some_and(|cell| cell.error.is_some())
+    {
+        palette.danger
+    } else {
+        palette.fg_muted
+    };
+    if let Some(reason) = reason.as_ref()
+        && !narrow
+    {
+        formula_row = formula_row.child(
+            el().key("sheet-reason-wrap")
+                .shrink()
+                .px(10.0)
+                .center_y()
+                .clip_x()
+                .child(
+                    text(reason.clone())
+                        .key("sheet-formula-reason")
+                        .font(palette.ui_font(12.0, 500.0))
+                        .color(reason_color)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0)
+                        .help(reason.clone()),
+                ),
+        );
+    }
+    let reason_row = if narrow {
+        reason.map(|reason| {
+            el().key("sheet-formula-reason-row")
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .radius(6.0)
+                .child(
+                    text(reason.clone())
+                        .key("sheet-formula-reason")
+                        .w_full()
+                        .font(palette.ui_font(12.0, 500.0))
+                        .color(reason_color)
+                        .wrap()
+                        .help(reason),
+                )
+        })
+    } else {
+        None
+    };
     // Keep the formula bar full width on its own row under the title.
     let mut formula_area = col()
         .key("sheet-formula-area")
