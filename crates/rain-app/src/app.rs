@@ -72,6 +72,7 @@ use crate::editor::inline::WIKILINK_PILL_PREFIX;
 use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
 use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
+use crate::spreadsheet_edit::SheetRegion;
 use crate::ui::backlinks::BacklinksState;
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::home_view::{self, CaptureKind, HomeViewState};
@@ -161,6 +162,11 @@ pub enum AppMsg {
         request: crate::spreadsheet::EdgeRequest,
         result: Result<rain_core::SpreadsheetEdge, ClientError>,
     },
+    SpreadsheetEditReply {
+        path: SpreadsheetPath,
+        id: u64,
+        result: Result<rain_core::EditSpreadsheetResponse, ClientError>,
+    },
     FoldersLoaded(Vec<FolderSummary>),
     FolderMutated(FolderSummary),
     FolderRenamed {
@@ -241,6 +247,7 @@ pub struct RainApp {
     pub home: HomeViewState,
     pub todos: TodosViewState,
     pub spreadsheet: SpreadsheetState,
+    pub sheet_region: SheetRegion,
     pub calendar: CalendarAppState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
@@ -431,6 +438,7 @@ impl RainApp {
             home,
             todos: TodosViewState::default(),
             spreadsheet: SpreadsheetState::default(),
+            sheet_region: SheetRegion::from_system(),
             calendar,
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
@@ -1637,6 +1645,9 @@ impl RainApp {
                 AppMsg::SpreadsheetEdge { request, result } => {
                     self.apply_spreadsheet_edge(request, result);
                 }
+                AppMsg::SpreadsheetEditReply { path, id, result } => {
+                    self.apply_sheet_edit_reply(path, id, result);
+                }
                 AppMsg::FoldersLoaded(folders) => {
                     self.folders = folders;
                 }
@@ -2054,6 +2065,9 @@ impl RainApp {
                 true
             }
             ('z', false) => {
+                if self.active_view == ActiveView::Spreadsheet {
+                    return true;
+                }
                 if let Some(doc) = self.doc.as_mut() {
                     undo_doc(doc)
                 } else {
@@ -2061,6 +2075,9 @@ impl RainApp {
                 }
             }
             ('z', true) => {
+                if self.active_view == ActiveView::Spreadsheet {
+                    return true;
+                }
                 if let Some(doc) = self.doc.as_mut() {
                     redo_doc(doc)
                 } else {
@@ -2170,6 +2187,7 @@ fn setup(app: &mut RainApp, waker: Waker) {
 
 fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
     let mut changed = app.drain_messages();
+    app.pump_sheet_edits();
     if app.tick_spreadsheet(tx) {
         changed = true;
     }
