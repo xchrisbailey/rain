@@ -565,6 +565,14 @@ impl RainApp {
         if let Ok(mut sub) = client.subscribe_events() {
             let task = self.rt.spawn(async move {
                 let mut last_connected = false;
+                // Report the initial connection even before the first event arrives.
+                if sub.wait_connected(Duration::from_secs(5)).await {
+                    last_connected = true;
+                    let _ = tx.send(AppMsg::WsStatus(true));
+                    if let Some(ref w) = waker {
+                        w();
+                    }
+                }
                 while let Some(ev) = sub.recv().await {
                     let now_connected = sub.is_connected();
                     if now_connected != last_connected {
