@@ -171,6 +171,15 @@ impl SpreadsheetCalculations {
         state.entries.clear();
     }
 
+    pub(crate) fn export_settings(&self) -> (Duration, String) {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.timeout, state.timezone.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn spawned_workers(&self) -> usize {
         self.inner
@@ -375,6 +384,7 @@ impl SpreadsheetCalculations {
                             digest,
                             job,
                             engine,
+                            Arc::clone(&spreadsheet),
                             Arc::clone(&validator),
                         );
                         continue;
@@ -526,6 +536,7 @@ impl SpreadsheetCalculations {
         digest: Digest,
         job: u64,
         engine: Box<Engine>,
+        spreadsheet: Arc<Spreadsheet>,
         validator: Validator,
     ) {
         let worker_inner = Arc::clone(&inner);
@@ -535,7 +546,7 @@ impl SpreadsheetCalculations {
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let mut engine = engine;
-                    match engine.recalculate() {
+                    match engine.recalculate(&spreadsheet) {
                         Ok(_) => Ok(engine),
                         Err(error) => Err(error),
                     }
@@ -722,6 +733,13 @@ impl CommittedSpreadsheetEdit {
             comparison_problem: self.comparison_problem,
         }
     }
+}
+
+fn effective_spill_number_format(sheet: &Sheet, cell: CellRef, anchor: CellRef) -> Option<String> {
+    sheet
+        .cell_format(cell)
+        .number_format
+        .or_else(|| sheet.cell_format(anchor).number_format)
 }
 
 fn affected_number_format_cells(
@@ -1284,51 +1302,7 @@ impl SpreadsheetCalculations {
         new_spreadsheet: &Arc<Spreadsheet>,
         ranges: &[ChangedRange],
     ) -> EditCalculationOutcome {
-        let affected = affected_number_format_cells(old_spreadsheet, new_spreadsheet, ranges);
-        if affected.is_empty() {
-            let mut state = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if old_digest != new_digest {
-                let old = state.entries.remove(&old_digest);
-                state.entries.remove(&new_digest);
-                if let Some(CachedEntry {
-                    state: CalcState::Ready(engine),
-                    ..
-                }) = old
-                {
-                    let tick = state.tick.wrapping_add(1);
-                    state.tick = tick;
-                    state.entries.insert(
-                        new_digest,
-                        CachedEntry {
-                            last_used: tick,
-                            state: CalcState::Ready(engine),
-                            edit_changes: Vec::new(),
-                            edit_results_known: true,
-                        },
-                    );
-                }
-            }
-            return EditCalculationOutcome {
-                calculated: true,
-                changed_results_known: true,
-                problem: None,
-                changed: Vec::new(),
-                changed_total: 0,
-                new_errors: Vec::new(),
-                changed_coords: Vec::new(),
-            };
-        }
-        let touched: Vec<SheetCellRef> = affected
-            .iter()
-            .map(|(sheet, cell)| SheetCellRef {
-                sheet: sheet.clone(),
-                cell: *cell,
-            })
-            .collect();
+        let mut affected = affected_number_format_cells(old_spreadsheet, new_spreadsheet, ranges);
         let old_engine = {
             let mut state = self
                 .inner
@@ -1347,6 +1321,70 @@ impl SpreadsheetCalculations {
                 _ => None,
             }
         };
+        if let Some(engine) = &old_engine
+            && let Ok(spilled) = engine.spilled_cells()
+        {
+            for (sheet_index, cell, anchor) in spilled {
+                let Some(sheet_name) = engine.sheet_name(sheet_index) else {
+                    continue;
+                };
+                let old_sheet = old_spreadsheet
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.name.eq_ignore_ascii_case(sheet_name));
+                let new_sheet = new_spreadsheet
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.name.eq_ignore_ascii_case(sheet_name));
+                let old_format =
+                    old_sheet.and_then(|sheet| effective_spill_number_format(sheet, cell, anchor));
+                let new_format =
+                    new_sheet.and_then(|sheet| effective_spill_number_format(sheet, cell, anchor));
+                if old_format != new_format {
+                    affected.push((sheet_name.to_owned(), cell));
+                }
+            }
+        }
+        affected.sort_by(|a, b| {
+            (a.0.as_str(), a.1.row, a.1.column).cmp(&(b.0.as_str(), b.1.row, b.1.column))
+        });
+        affected.dedup();
+        if affected.is_empty() {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(engine) = old_engine {
+                let tick = state.tick.wrapping_add(1);
+                state.tick = tick;
+                state.entries.insert(
+                    new_digest,
+                    CachedEntry {
+                        last_used: tick,
+                        state: CalcState::Ready(engine),
+                        edit_changes: Vec::new(),
+                        edit_results_known: true,
+                    },
+                );
+            }
+            return EditCalculationOutcome {
+                calculated: true,
+                changed_results_known: true,
+                problem: None,
+                changed: Vec::new(),
+                changed_total: 0,
+                new_errors: Vec::new(),
+                changed_coords: Vec::new(),
+            };
+        }
+        let touched: Vec<SheetCellRef> = affected
+            .iter()
+            .map(|(sheet, cell)| SheetCellRef {
+                sheet: sheet.clone(),
+                cell: *cell,
+            })
+            .collect();
         let Some(mut engine) = old_engine else {
             return EditCalculationOutcome {
                 calculated: true,
@@ -1360,6 +1398,9 @@ impl SpreadsheetCalculations {
         };
         if let Err(error) = engine.apply_format_styles(new_spreadsheet, ranges) {
             return edit_failure(touched, error.message());
+        }
+        if let Err(error) = engine.sync_spill_formats(new_spreadsheet) {
+            return edit_failure(touched, EngineError::Failed(error).message());
         }
         for (sheet, cell) in &affected {
             if let Err(error) = engine.refresh_baseline_at(sheet, *cell) {
@@ -1555,7 +1596,7 @@ impl SpreadsheetCalculations {
                             };
                             engine.apply_format_styles(&new_spreadsheet, &[style])?;
                         }
-                        let changed = engine.recalculate()?;
+                        let changed = engine.recalculate(&new_spreadsheet)?;
                         return Ok((engine, changed, true));
                     }
                     if let Some(budget) = baseline_budget {
@@ -1594,7 +1635,7 @@ impl SpreadsheetCalculations {
                                 };
                                 engine.apply_format_styles(&new_spreadsheet, &[style])?;
                             }
-                            let changed = engine.recalculate()?;
+                            let changed = engine.recalculate(&new_spreadsheet)?;
                             return Ok((Box::new(engine), changed, true));
                         }
                     }

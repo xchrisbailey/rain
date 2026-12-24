@@ -5,9 +5,9 @@
 //! that changed, was dropped, was kept as a Kept Value, or was not understood.
 
 mod csv;
-mod formula;
+pub(crate) mod formula;
 mod package;
-mod xlsx;
+pub(crate) mod xlsx;
 mod xml;
 
 use std::fmt;

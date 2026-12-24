@@ -778,3 +778,137 @@ async fn calendar_rest_mcp_and_idempotent_meeting_notes() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn spreadsheet_spill_formats_update_through_server_and_csv_export() {
+    use rain_core::{CellFormat, CellRange, CellRef, EditBatch, FormatRange, SpreadsheetRevision};
+    let tmp = TempDir::new().unwrap();
+    let path = "SpillFormats.sheet";
+    fs::write(
+        tmp.path().join(path),
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n=SEQUENCE(2,3)*1000\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+    let overview: serde_json::Value = client
+        .get(format!("{base}/v1/spreadsheets/{path}"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev = SpreadsheetRevision::new(overview["rev"].as_u64().unwrap());
+    let format_op = |a1: &str, number_format: &str| rain_core::EditOp::Format {
+        sheet: "S".into(),
+        range: FormatRange::Cells(CellRange::single(CellRef::parse_a1(a1).unwrap())),
+        format: CellFormat {
+            number_format: Some(number_format.into()),
+            ..CellFormat::default()
+        },
+        restore: None,
+    };
+    let edited: serde_json::Value = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&EditBatch {
+            base_rev: rev,
+            ops: vec![format_op("A1", "$#,##0.00"), format_op("B1", "0.0%")],
+            allow_changed_results: false,
+            own_revs: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edited["calculated"], true, "{edited}");
+    let cells: rain_core::spreadsheet::SpreadsheetCells = client
+        .get(format!(
+            "{base}/v1/spreadsheets/{path}/read?sheet=S&range=A1:C2"
+        ))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let displayed = |a1: &str| {
+        cells
+            .cells
+            .iter()
+            .find(|cell| cell.cell == CellRef::parse_a1(a1).unwrap())
+            .unwrap_or_else(|| panic!("missing {a1}: {:?}", cells.cells))
+            .displayed
+            .clone()
+    };
+    assert_eq!(displayed("A1"), "$1,000.00");
+    assert_eq!(displayed("B1"), "200000.0%");
+    assert_eq!(displayed("C1"), "$3,000.00");
+    assert_eq!(displayed("A2"), "$4,000.00");
+    assert_eq!(displayed("B2"), "$5,000.00");
+    assert_eq!(displayed("C2"), "$6,000.00");
+    let csv = client
+        .get(format!(
+            "{base}/v1/spreadsheets/{path}/export?format=csv&sheet=S"
+        ))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        csv,
+        "\"$1,000.00\",200000.0%,\"$3,000.00\"\r\n\"$4,000.00\",\"$5,000.00\",\"$6,000.00\"\r\n"
+    );
+
+    let rev2 = SpreadsheetRevision::new(edited["rev"].as_u64().unwrap());
+    let reformatted: serde_json::Value = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&EditBatch {
+            base_rev: rev2,
+            ops: vec![format_op("A1", "#,##0")],
+            allow_changed_results: false,
+            own_revs: Vec::new(),
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reformatted["calculated"], true, "{reformatted}");
+    assert_eq!(reformatted["changed_results_known"], true);
+    assert!(
+        reformatted["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|change| change["cell"] == "C1" && change["displayed"] == "3,000"),
+        "{reformatted}"
+    );
+    let csv = client
+        .get(format!(
+            "{base}/v1/spreadsheets/{path}/export?format=csv&sheet=S"
+        ))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        csv,
+        "\"1,000\",200000.0%,\"3,000\"\r\n\"4,000\",\"5,000\",\"6,000\"\r\n"
+    );
+}

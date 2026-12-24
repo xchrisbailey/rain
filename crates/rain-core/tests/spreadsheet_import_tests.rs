@@ -1144,7 +1144,7 @@ fn xlsx_tables_combined_sections_totals_and_escaped_names() {
 fn xlsx_colors_black_white_and_format_defaults_merge() {
     let styles = r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
 <fonts count="5"><font><sz val="11"/><name val="Calibri"/></font><font><color rgb="FF000000"/></font><font><color rgb="FF202020"/></font><font><color rgb="FF333333"/></font><font><color rgb="FF00B050"/></font></fonts>
-<fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF5F5F5"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF0000FF"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"/></patternFill></fill></fills>
+<fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFAFAFA"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF0000FF"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"/></patternFill></fill></fills>
 <borders count="1"><border/></borders>
 <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
 <cellXfs count="9"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0"/><xf numFmtId="0" fontId="3" fillId="0" borderId="0"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0"/><xf numFmtId="0" fontId="0" fillId="4" borderId="0"/><xf numFmtId="0" fontId="4" fillId="0" borderId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0"/></cellXfs>
@@ -1214,4 +1214,60 @@ fn xlsx_colors_black_white_and_format_defaults_merge() {
         .collect();
     assert_eq!(blue_rules.len(), 1);
     assert_eq!(blue_rules[0].target.to_string(), "C3:D3");
+}
+
+#[test]
+fn xlsx_present_cells_without_style_are_default_and_do_not_inherit_row_or_column_styles() {
+    let styles = r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="1"><numFmt numFmtId="164" formatCode="$#,##0.00"/></numFmts>
+<fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><i/><sz val="11"/><name val="Calibri"/></font></fonts>
+<fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF0000FF"/></patternFill></fill></fills>
+<borders count="1"><border/></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0"/><xf numFmtId="164" fontId="2" fillId="0" borderId="0" xfId="0"/></cellXfs>
+</styleSheet>"#;
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<cols><col min="2" max="2" style="1"/></cols>
+<sheetData>
+<row r="1"><c r="B1"><v>1</v></c></row>
+<row r="2" s="2" customFormat="1"><c r="A2"><v>2</v></c><c r="B2"><v>3</v></c><c r="C2" s="1"><v>4</v></c></row>
+<row r="3"><c r="B3" s="2"><v>5</v></c></row>
+<row r="6"><c r="B6" s="0"><v>6</v></c></row>
+</sheetData></worksheet>"#;
+    let bytes = minimal_xlsx("S", sheet, Some(styles), Some("<sst/>"), &[], "", None);
+    let plan = plan_import_bytes("present-default.xlsx", &bytes).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    let format = |a1: &str| sheet.cell_format(CellRef::parse_a1(a1).unwrap());
+
+    for a1 in ["A1", "B1", "A2", "B2", "B6"] {
+        let format = format(a1);
+        assert!(!format.bold, "{a1}");
+        assert!(!format.italic, "{a1}");
+        assert_eq!(format.fill, None, "{a1}");
+        assert_eq!(format.number_format, None, "{a1}");
+    }
+
+    let c2 = format("C2");
+    assert!(c2.bold);
+    assert!(!c2.italic);
+    assert_eq!(c2.fill, Some(rain_core::NamedColor::Blue));
+    assert_eq!(c2.number_format, None);
+
+    let b3 = format("B3");
+    assert!(!b3.bold);
+    assert!(b3.italic);
+    assert_eq!(b3.fill, None);
+    assert_eq!(b3.number_format.as_deref(), Some("$#,##0.00"));
+
+    let b5 = format("B5");
+    assert!(b5.bold);
+    assert!(!b5.italic);
+    assert_eq!(b5.fill, Some(rain_core::NamedColor::Blue));
+    assert_eq!(b5.number_format, None);
+
+    let d2 = format("D2");
+    assert!(!d2.bold);
+    assert!(d2.italic);
+    assert_eq!(d2.fill, None);
+    assert_eq!(d2.number_format.as_deref(), Some("$#,##0.00"));
 }

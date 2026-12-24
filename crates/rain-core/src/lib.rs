@@ -30,6 +30,10 @@ pub use paths::{
     resolve_vault_path_from_env,
 };
 pub use seed::seed_starter_vault;
+pub use spreadsheet::export::{
+    ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
+    ExportResults, ExportedSpreadsheet, export_csv, export_csv_with_options, export_xlsx,
+};
 pub use spreadsheet::import::{
     ImportError, ImportFormat, ImportNotice, ImportOptions, ImportPlan, ImportReport,
     KeptValueInfo, NoticeKind, ResultDifference, SheetRename, free_import_target,
@@ -51,5 +55,8 @@ pub use spreadsheet::{
     encode_typed_cell, move_decimal_point, parse_typed_cell, resolve_format, simplify_format_rules,
     typed_cell_text, whole_sheet_target,
 };
-pub use vault::{SelfWriteCache, SpreadsheetEditReport, Vault, VaultError};
+pub use vault::{
+    PreparedSpreadsheetExport, PreparedSpreadsheetExportOutcome, SelfWriteCache,
+    SpreadsheetEditReport, Vault, VaultError,
+};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

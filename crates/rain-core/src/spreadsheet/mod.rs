@@ -56,9 +56,14 @@ mod calc;
 mod codec;
 mod edit;
 mod engine;
+pub mod export;
 mod format;
 mod formula;
 pub mod import;
+pub use export::{
+    ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
+    ExportResults, ExportedSpreadsheet, export_csv, export_csv_with_options, export_xlsx,
+};
 mod structure;
 
 pub(crate) use calc::{CalcQuery, PrecomputedStructural};
@@ -68,7 +73,7 @@ pub use calc::{
 };
 pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, IndexCalcMode, IndexCalcOutcome,
-    SpreadsheetCalculations, file_validator,
+    SpreadsheetCalculations, Validator, file_validator,
 };
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
