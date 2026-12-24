@@ -7,6 +7,7 @@ pub mod index;
 pub mod markdown;
 pub mod paths;
 pub mod seed;
+pub mod sheet_index;
 pub mod spreadsheet;
 pub mod vault;
 pub mod watcher;
@@ -16,7 +17,8 @@ pub use domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarPermission,
     CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus, DomainError,
     FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent, Wikilink,
+    PageSearchHit, SearchHit, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit, TodoItem,
+    VaultEvent, VaultItemPath, Wikilink,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{
@@ -36,8 +38,8 @@ pub use spreadsheet::{
     MAX_CHANGED_RESULTS, MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS,
     MAX_ROWS, NamedColor, NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
     ResolvedCellFormat, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
-    SpreadsheetCells, SpreadsheetDate, SpreadsheetOverview, SpreadsheetParseError,
-    SpreadsheetSummary, encode_typed_cell, parse_typed_cell,
+    SpreadsheetCells, SpreadsheetDate, SpreadsheetDisplaySnapshot, SpreadsheetOverview,
+    SpreadsheetParseError, SpreadsheetSummary, encode_typed_cell, parse_typed_cell,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

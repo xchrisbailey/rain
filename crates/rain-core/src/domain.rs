@@ -658,6 +658,50 @@ pub struct Wikilink {
     pub alias: Option<String>,
 }
 
+/// A resolved vault item target for a wikilink (a Page or a Spreadsheet).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VaultItemPath {
+    /// A Markdown Page.
+    Page(PagePath),
+    /// A Spreadsheet file.
+    Spreadsheet(SpreadsheetPath),
+}
+
+impl VaultItemPath {
+    /// Returns the vault-relative path string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Page(path) => path.as_str(),
+            Self::Spreadsheet(path) => path.as_str(),
+        }
+    }
+
+    /// Returns the Page path when this target is a Page.
+    #[must_use]
+    pub fn as_page(&self) -> Option<&PagePath> {
+        match self {
+            Self::Page(path) => Some(path),
+            Self::Spreadsheet(_) => None,
+        }
+    }
+
+    /// Returns the Spreadsheet path when this target is a Spreadsheet.
+    #[must_use]
+    pub fn as_spreadsheet(&self) -> Option<&SpreadsheetPath> {
+        match self {
+            Self::Page(_) => None,
+            Self::Spreadsheet(path) => Some(path),
+        }
+    }
+}
+
+impl fmt::Display for VaultItemPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// An outgoing wikilink extracted from a page block, with optional resolution.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutgoingLink {
@@ -669,6 +713,9 @@ pub struct OutgoingLink {
     /// Resolved vault page path, if a matching target page exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_path: Option<PagePath>,
+    /// Resolved Spreadsheet path, if the link targets a Spreadsheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_spreadsheet_path: Option<SpreadsheetPath>,
     /// Zero-based index of the block containing this link.
     pub block_index: usize,
 }
@@ -691,8 +738,21 @@ pub struct TodoItem {
 }
 
 /// Full-text search match returned from the derived FTS5 index.
+///
+/// Serializes untagged so Page hits keep their original JSON shape exactly and
+/// Spreadsheet hits carry a distinct `kind` plus Sheet/cell/row details.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SearchHit {
+#[serde(untagged)]
+pub enum SearchHit {
+    /// A matching Page.
+    Page(PageSearchHit),
+    /// A matching Spreadsheet.
+    Spreadsheet(SpreadsheetSearchHit),
+}
+
+/// Full-text search match for a Page (unchanged wire shape).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageSearchHit {
     /// Matching page path.
     pub path: PagePath,
     /// Matching page title.
@@ -701,6 +761,71 @@ pub struct SearchHit {
     pub snippet: String,
     /// Relevance score (higher is more relevant).
     pub score: f64,
+}
+
+/// Full-text search match for a Spreadsheet row, Sheet name or file name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpreadsheetSearchHit {
+    /// Discriminator marking this hit as a Spreadsheet.
+    pub kind: String,
+    /// Matching Spreadsheet path.
+    pub path: SpreadsheetPath,
+    /// Matching Spreadsheet title (file stem).
+    pub title: String,
+    /// Sheet containing the hit.
+    pub sheet: String,
+    /// Cell address (`A1` style) where the match was found or the start cell.
+    pub cell: String,
+    /// Displayed cells of the matching row, cut to a readable length.
+    pub row: String,
+    /// Contextual match snippet.
+    pub snippet: String,
+    /// Relevance score (higher is more relevant).
+    pub score: f64,
+}
+
+impl SearchHit {
+    /// Returns the matching Path string for either kind.
+    #[must_use]
+    pub fn path_str(&self) -> &str {
+        match self {
+            Self::Page(hit) => hit.path.as_str(),
+            Self::Spreadsheet(hit) => hit.path.as_str(),
+        }
+    }
+
+    /// Returns the matching title for either kind.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Page(hit) => &hit.title,
+            Self::Spreadsheet(hit) => &hit.title,
+        }
+    }
+
+    /// Returns the contextual snippet for either kind.
+    #[must_use]
+    pub fn snippet(&self) -> &str {
+        match self {
+            Self::Page(hit) => &hit.snippet,
+            Self::Spreadsheet(hit) => &hit.snippet,
+        }
+    }
+
+    /// Returns the relevance score for either kind.
+    #[must_use]
+    pub fn score(&self) -> f64 {
+        match self {
+            Self::Page(hit) => hit.score,
+            Self::Spreadsheet(hit) => hit.score,
+        }
+    }
+
+    /// Returns true for a Spreadsheet hit.
+    #[must_use]
+    pub fn is_spreadsheet(&self) -> bool {
+        matches!(self, Self::Spreadsheet(_))
+    }
 }
 
 /// An incoming backlink pointing to a page.

@@ -83,7 +83,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         for (i, link) in state.backlinks.outgoing.iter().enumerate() {
             let target_raw = link.target_raw.clone();
             let resolved = link.resolved_path.clone();
-            let is_resolved = resolved.is_some();
+            let resolved_sheet = link.resolved_spreadsheet_path.clone();
+            let is_resolved = resolved.is_some() || resolved_sheet.is_some();
+            let sheet_notice = resolved_sheet.as_ref().map(|path| {
+                format!(
+                    "{} is a Spreadsheet (opening Spreadsheets comes later)",
+                    path.as_str()
+                )
+            });
             outgoing_col = outgoing_col.child(
                 palette
                     .style_well(
@@ -100,6 +107,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                         if let Some(ref p) = resolved {
                             app.open_page(p.as_str());
+                        } else if let Some(notice) = sheet_notice.clone() {
+                            app.status_notice = Some(notice);
                         } else {
                             app.open_or_create_wikilink(&target_raw);
                         }

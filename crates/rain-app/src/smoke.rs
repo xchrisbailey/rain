@@ -392,10 +392,9 @@ fn scenario_5_quick_switcher(rt: &mut Runtime<RainApp>) -> Result<(), String> {
         app.refresh_palette_search();
     });
     pump_until(rt, "scenario 5: FTS5 hit found", |app| {
-        app.palette
-            .hits
-            .iter()
-            .any(|h| h.path.as_str() == "Untitled 1.md")
+        app.palette.hits.iter().any(
+            |h| matches!(h, rain_core::SearchHit::Page(h) if h.path.as_str() == "Untitled 1.md"),
+        )
     })?;
     assert_no_overflows(rt, "scenario 5 (palette open)")?;
 
@@ -405,7 +404,8 @@ fn scenario_5_quick_switcher(rt: &mut Runtime<RainApp>) -> Result<(), String> {
             .position(|e| {
                 matches!(
                     e,
-                    palette::PaletteEntry::Hit(h) if h.path.as_str() == "Untitled 1.md"
+                    palette::PaletteEntry::Hit(rain_core::SearchHit::Page(h))
+                        if h.path.as_str() == "Untitled 1.md"
                 )
             })
             .unwrap_or(0);

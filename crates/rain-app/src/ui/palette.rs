@@ -177,9 +177,17 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
     app.palette.query.clear();
     app.palette.selected = 0;
     match entry {
-        PaletteEntry::Hit(hit) => {
-            app.open_page(hit.path.as_str());
-        }
+        PaletteEntry::Hit(hit) => match hit {
+            SearchHit::Page(hit) => {
+                app.open_page(hit.path.as_str());
+            }
+            SearchHit::Spreadsheet(hit) => {
+                app.status_notice = Some(format!(
+                    "{}!{} is in Spreadsheet {} (opening Spreadsheets comes later)",
+                    hit.sheet, hit.cell, hit.path
+                ));
+            }
+        },
         PaletteEntry::CreatePage(title) => {
             if let Ok(path) = PagePath::normalize_with_extension(&title) {
                 app.create_page(path, Some(title), None);
@@ -321,26 +329,36 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
 
             match entry {
                 PaletteEntry::Hit(hit) => {
+                    let (title, snippet, location) = match &hit {
+                        SearchHit::Page(hit) => (
+                            hit.title.clone(),
+                            hit.snippet.clone(),
+                            hit.path.as_str().to_owned(),
+                        ),
+                        SearchHit::Spreadsheet(hit) => (
+                            format!("Spreadsheet · {}", hit.title),
+                            hit.row.clone(),
+                            format!("{}!{}", hit.sheet, hit.cell),
+                        ),
+                    };
                     let mut left = col().grow(1.0).min_w(0.0).gap(1.0).child(
-                        text(hit.title)
+                        text(title)
                             .font(if is_sel { title_style } else { body_style })
                             .color(palette.fg),
                     );
-                    if !hit.snippet.is_empty() {
+                    if !snippet.is_empty() {
                         left = left.child(
                             el().w_full().clip_x().child(
-                                text(hit.snippet)
+                                text(snippet)
                                     .font(snippet_style)
                                     .color(palette.fg_subtle)
                                     .truncate(),
                             ),
                         );
                     }
-                    item_row = item_row.child(left).child(
-                        text(hit.path.as_str())
-                            .font(kbd_style)
-                            .color(palette.fg_subtle),
-                    );
+                    item_row = item_row
+                        .child(left)
+                        .child(text(location).font(kbd_style).color(palette.fg_subtle));
                 }
                 PaletteEntry::CreatePage(name) => {
                     item_row = item_row.child(

@@ -10,9 +10,9 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, EditBatch, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS,
-    PagePath, PageRevision, PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter,
-    VaultError, VaultEvent, parse_markdown,
+    CellRange, CellRef, EditBatch, FolderPath, Frontmatter, MAX_CHANGED_RESULTS,
+    MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision, PreparedSpreadsheetReadOutcome,
+    SpreadsheetPath, TodoFilter, VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -31,6 +31,7 @@ use crate::protocol::{
     TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest,
     UpdatePageRequest, VaultInfoResponse,
 };
+use rain_core::sheet_index::EditDisplayUpdate;
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorResponse { error: msg.into() })).into_response()
@@ -344,19 +345,21 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
         Ok(batch) => batch,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid edit batch: {e}")),
     };
-    let committed = {
+    let (committed, snapshot, touched) = {
         let mut vault = state.vault.lock().await;
         let committed = match vault.commit_spreadsheet_edit(&path, &batch) {
             Ok(committed) => committed,
             Err(e) => return map_vault_error(e),
         };
+        let snapshot = committed.display_index_snapshot();
+        let touched = committed.touched_cells().to_vec();
         // Publish the edited cells immediately, under the lock, in commit order.
         let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
             path: committed.path().clone(),
             rev: committed.rev(),
             changed_ranges: committed.touched_ranges(),
         });
-        committed
+        (committed, snapshot, touched)
     };
     let state_for_task = Arc::clone(&state);
     let task = tokio::spawn(async move {
@@ -365,7 +368,8 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
             Err(_) => return None,
         };
         let vault = state_for_task.vault.lock().await;
-        if vault.spreadsheet_rev_is_current(&outcome.path, outcome.rev) {
+        let is_current = vault.spreadsheet_rev_is_current(&outcome.path, outcome.rev);
+        if is_current {
             let _ = state_for_task
                 .events_tx
                 .send(VaultEvent::SpreadsheetUpdated {
@@ -375,10 +379,24 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
                 });
         }
         drop(vault);
-        Some(outcome)
+        Some((outcome, is_current))
     });
     match task.await {
-        Ok(Some(outcome)) => Json(outcome).into_response(),
+        Ok(Some((outcome, is_current))) => {
+            if is_current {
+                let display = if !outcome.calculated {
+                    EditDisplayUpdate::None
+                } else if outcome.changed_total <= MAX_CHANGED_RESULTS {
+                    EditDisplayUpdate::Direct(outcome.changed.clone())
+                } else {
+                    EditDisplayUpdate::Ranges(outcome.changed_ranges.clone())
+                };
+                state
+                    .spreadsheet_indexer
+                    .schedule_edit_update(snapshot, touched, display);
+            }
+            Json(outcome).into_response()
+        }
         _ => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Spreadsheet calculation task failed",
@@ -810,6 +828,11 @@ pub(crate) async fn search(
     Query(query): Query<SearchQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    // Let background Spreadsheet indexing/calculation catch up; this never
+    // holds the vault lock and only delays this search, not Page requests.
+    let _ = state
+        .spreadsheet_indexer
+        .wait_idle(std::time::Duration::from_secs(5));
     let vault = state.vault.lock().await;
     match vault.search(&query.q, limit) {
         Ok(hits) => Json(SearchResponse { hits }).into_response(),
@@ -822,20 +845,23 @@ pub(crate) async fn backlinks(
     Path(raw_path): Path<String>,
 ) -> Response {
     let vault = state.vault.lock().await;
-    let resolved = match vault.resolve_wikilink(&raw_path) {
-        Ok(Some(p)) => p,
+    let resolved = match vault.resolve_link(&raw_path) {
+        Ok(Some(target)) => target,
         Ok(None) => {
             return json_error(StatusCode::NOT_FOUND, format!("page not found: {raw_path}"));
         }
         Err(e) => return map_vault_error(e),
     };
-    let backlinks = match vault.backlinks(&resolved) {
+    let backlinks = match vault.backlinks_to(&resolved) {
         Ok(b) => b,
         Err(e) => return map_vault_error(e),
     };
-    let outgoing = match vault.outgoing_links(&resolved) {
-        Ok(o) => o,
-        Err(e) => return map_vault_error(e),
+    let outgoing = match &resolved {
+        VaultItemPath::Page(page) => match vault.outgoing_links(page) {
+            Ok(o) => o,
+            Err(e) => return map_vault_error(e),
+        },
+        VaultItemPath::Spreadsheet(_) => Vec::new(),
     };
     Json(BacklinksResponse {
         backlinks,

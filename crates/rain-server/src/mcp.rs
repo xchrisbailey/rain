@@ -564,12 +564,17 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or("missing 'target'")?;
-            let path = vault
-                .resolve_wikilink(target)
+            let resolved = vault
+                .resolve_link(target)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("page not found: {target}"))?;
-            let backlinks = vault.backlinks(&path).map_err(|e| e.to_string())?;
-            let outgoing = vault.outgoing_links(&path).map_err(|e| e.to_string())?;
+            let backlinks = vault.backlinks_to(&resolved).map_err(|e| e.to_string())?;
+            let outgoing = match &resolved {
+                rain_core::VaultItemPath::Page(path) => {
+                    vault.outgoing_links(path).map_err(|e| e.to_string())?
+                }
+                rain_core::VaultItemPath::Spreadsheet(_) => Vec::new(),
+            };
             Ok(json!({ "backlinks": backlinks, "outgoing": outgoing }))
         }
         "list_folders" => {

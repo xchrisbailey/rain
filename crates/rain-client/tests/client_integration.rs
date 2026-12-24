@@ -96,7 +96,10 @@ async fn client_crud_spaces_conflict_pairing_and_ws() {
 
     let hits = client.search("nebula", 10).await.unwrap();
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].path, guide_path);
+    assert!(matches!(
+        &hits[0],
+        rain_core::SearchHit::Page(hit) if hit.path == guide_path
+    ));
 
     let bl = client.backlinks("inbox.md").await.unwrap();
     assert_eq!(bl.backlinks.len(), 1);
@@ -1689,5 +1692,301 @@ async fn client_reports_outside_sheet_rename_as_deleted_old_and_created_new() {
     let listed = client.list_spreadsheets().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, new);
+    handle.shutdown().await;
+}
+#[tokio::test]
+async fn client_links_rename_and_search_spreadsheets_against_server() {
+    use rain_core::{PagePath, SearchHit, SpreadsheetPath, VaultEvent};
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let page = PagePath::new("Budget.md").unwrap();
+    client
+        .create_page(&page, Some("Budget"), Some("Page about 2000"))
+        .await
+        .unwrap();
+    let sheet = SpreadsheetPath::new("Household/Budget.sheet").unwrap();
+    client
+        .create_spreadsheet(&sheet, Some("Spending"))
+        .await
+        .unwrap();
+    let overview = client.read_spreadsheet(&sheet).await.unwrap();
+    let edited = client
+        .edit_spreadsheet(
+            &sheet,
+            &rain_core::EditBatch {
+                base_rev: overview.rev,
+                ops: vec![sheet_set(
+                    "Spending",
+                    &[("A1", "Groceries"), ("B1", "1000"), ("C1", "=B1*2")],
+                )],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(edited.calculated, "{:?}", edited.calculation_problem);
+
+    let referrer = PagePath::new("Referrer.md").unwrap();
+    client
+        .create_page(
+            &referrer,
+            Some("Referrer"),
+            Some(
+                "---\nid: ref-1\ncustom: keep-me\n---\nSee [[Budget]] and [[Budget.sheet|this month]].\n\n`[[Budget.sheet]]`\n\n```md\n[[Budget.sheet]]\n```\n",
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Backlinks resolve plain links to the Page and .sheet links to the Spreadsheet.
+    let page_bl = client.backlinks("Budget").await.unwrap();
+    assert_eq!(page_bl.backlinks.len(), 1);
+    assert!(
+        page_bl.backlinks[0]
+            .target_raw
+            .eq_ignore_ascii_case("Budget")
+    );
+    let sheet_bl = client.backlinks("Budget.sheet").await.unwrap();
+    assert_eq!(sheet_bl.backlinks.len(), 1);
+    assert_eq!(sheet_bl.backlinks[0].target_raw, "Budget.sheet");
+    assert_eq!(sheet_bl.backlinks[0].source_path, referrer);
+
+    // Search returns both kinds with distinct shapes and detailed Spreadsheet hits.
+    let hits = client.search("2000", 10).await.unwrap();
+    let page_hit = hits
+        .iter()
+        .find(|hit| matches!(hit, SearchHit::Page(h) if h.path == page))
+        .expect("page hit");
+    let page_json = serde_json::to_value(page_hit).unwrap();
+    let mut keys: Vec<&str> = page_json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["path", "score", "snippet", "title"]);
+    let sheet_hit = hits
+        .iter()
+        .find_map(|hit| match hit {
+            SearchHit::Spreadsheet(h) if h.path == sheet => Some(h),
+            _ => None,
+        })
+        .expect("spreadsheet hit");
+    assert_eq!(sheet_hit.kind, "spreadsheet");
+    assert_eq!(sheet_hit.sheet, "Spending");
+    assert_eq!(sheet_hit.cell, "C1");
+    assert!(sheet_hit.row.contains("Groceries"), "{}", sheet_hit.row);
+    assert!(sheet_hit.row.contains("2000"), "{}", sheet_hit.row);
+    let hit_json = serde_json::to_value(SearchHit::Spreadsheet(sheet_hit.clone())).unwrap();
+    assert_eq!(hit_json["kind"], "spreadsheet");
+    assert_eq!(hit_json["path"], "Household/Budget.sheet");
+
+    // Results that change after an edit are searchable by the new displayed value.
+    let overview = client.read_spreadsheet(&sheet).await.unwrap();
+    let edited = client
+        .edit_spreadsheet(
+            &sheet,
+            &rain_core::EditBatch {
+                base_rev: overview.rev,
+                ops: vec![sheet_set("Spending", &[("B1", "1500")])],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(edited.calculated);
+    let updated = client.search("3000", 10).await.unwrap();
+    assert!(
+        updated.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == sheet && h.cell == "C1")
+        )
+    );
+    let old = client.search("2000", 10).await.unwrap();
+    assert!(
+        !old.iter()
+            .any(|hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == sheet))
+    );
+
+    // Renaming updates the Spreadsheet's links but leaves Page links, code and frontmatter alone.
+    let renamed = SpreadsheetPath::new("Finances.sheet").unwrap();
+    client
+        .rename_spreadsheet(&sheet, &renamed, None)
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(tmp.path().join("Referrer.md")).unwrap();
+    assert!(text.contains("[[Budget]]"), "{text}");
+    assert!(text.contains("[[Finances.sheet|this month]]"), "{text}");
+    assert!(text.contains("custom: keep-me"), "{text}");
+    assert!(text.contains("`[[Budget.sheet]]`"), "{text}");
+    assert!(text.contains("```md\n[[Budget.sheet]]\n```"), "{text}");
+    assert_eq!(
+        client
+            .backlinks("Finances.sheet")
+            .await
+            .unwrap()
+            .backlinks
+            .len(),
+        1
+    );
+    assert!(
+        !client
+            .backlinks("Budget.sheet")
+            .await
+            .unwrap_err()
+            .to_string()
+            .is_empty()
+    );
+
+    // Outside changes are indexed and searchable.
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    let outside = SpreadsheetPath::new("Outside.sheet").unwrap();
+    std::fs::write(
+        tmp.path().join("Outside.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Notes\n@rows 1\nExternal Marker\n",
+    )
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut created = false;
+    while tokio::time::Instant::now() < deadline && !created {
+        match tokio::time::timeout(Duration::from_millis(300), sub.recv()).await {
+            Ok(Some(VaultEvent::SpreadsheetCreated { path, .. })) if path == outside => {
+                created = true;
+            }
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => panic!("event stream ended"),
+        }
+    }
+    assert!(created, "outside sheet creation event");
+    let outside_hits = client.search("External Marker", 10).await.unwrap();
+    assert!(
+        outside_hits
+            .iter()
+            .any(|hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == outside))
+    );
+    sub.close().await;
+
+    // Deleting the index and restarting finds everything again.
+    handle.shutdown().await;
+    for suffix in ["index.db", "index.db-wal", "index.db-shm"] {
+        let _ = std::fs::remove_file(tmp.path().join(".rain").join(suffix));
+    }
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let rebuilt = client.search("3000", 10).await.unwrap();
+    assert!(rebuilt.iter().any(
+        |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == renamed && h.sheet == "Spending")
+    ));
+    let page_again = client.read_page("Budget").await.unwrap();
+    assert_eq!(page_again.path, page);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_search_finds_failed_calculation_by_stored_contents() {
+    use rain_core::{SearchHit, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Slow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\nQuarterly Report\t=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let hits = client.search("Quarterly", 10).await.unwrap();
+    assert!(hits.iter().any(
+        |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == SpreadsheetPath::new("Slow.sheet").unwrap())
+    ));
+    let formula = client.search("SUMPRODUCT", 10).await.unwrap();
+    assert!(formula.iter().any(
+        |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == SpreadsheetPath::new("Slow.sheet").unwrap())
+    ));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "timing benchmark; run with --release --ignored --nocapture"]
+async fn benchmarks_first_index_of_100_000_cells() {
+    use rain_core::{CellRef, CellValue, Sheet, Spreadsheet, SpreadsheetPath, Vault};
+    let tmp = TempDir::new().unwrap();
+    let rows = 100_000u32;
+    let mut sheet = Sheet::new("Bench");
+    sheet
+        .cells
+        .insert(CellRef::new(1, 1), CellValue::Number(1.0));
+    for row in 2..=rows {
+        sheet.cells.insert(
+            CellRef::new(row, 1),
+            CellValue::Formula(format!("=A{}+1", row - 1)),
+        );
+    }
+    let spreadsheet = Spreadsheet::new(vec![sheet]);
+    let path = SpreadsheetPath::new("Bench.sheet").unwrap();
+    let file_text = spreadsheet.to_text();
+    std::fs::write(tmp.path().join("Bench.sheet"), &file_text).unwrap();
+
+    let started = std::time::Instant::now();
+    let vault = Vault::open(tmp.path()).unwrap();
+    let elapsed = started.elapsed();
+    let hits = vault.search("100000", 10).unwrap();
+    let displayed_indexed = hits.iter().any(|hit| {
+        matches!(hit, rain_core::SearchHit::Spreadsheet(h) if h.path == path && h.cell == "A100000")
+    });
+    drop(vault);
+    let mut index_bytes = 0u64;
+    for suffix in ["index.db", "index.db-wal", "index.db-shm"] {
+        if let Ok(meta) = std::fs::metadata(tmp.path().join(".rain").join(suffix)) {
+            index_bytes += meta.len();
+        }
+    }
+    eprintln!(
+        "first index of 100,000 cells: {elapsed:?}, source {} bytes, index {} bytes, displayed_indexed={displayed_indexed}",
+        file_text.len(),
+        index_bytes
+    );
+}
+
+#[tokio::test]
+#[ignore = "timing benchmark; run with --release --ignored --nocapture"]
+async fn benchmarks_server_start_pages_open_with_large_sheets() {
+    use rain_core::{CellRef, CellValue, PagePath, Sheet, Spreadsheet};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("Page.md"), "# Page\n\nhello\n").unwrap();
+    for index in 0..3u32 {
+        let rows = 100_000u32;
+        let mut sheet = Sheet::new("Bench");
+        sheet
+            .cells
+            .insert(CellRef::new(1, 1), CellValue::Number(1.0));
+        for row in 2..=rows {
+            sheet.cells.insert(
+                CellRef::new(row, 1),
+                CellValue::Formula(format!("=A{}+1", row - 1)),
+            );
+        }
+        let spreadsheet = Spreadsheet::new(vec![sheet]);
+        std::fs::write(
+            tmp.path().join(format!("Big{index}.sheet")),
+            spreadsheet.to_text(),
+        )
+        .unwrap();
+    }
+    let started = std::time::Instant::now();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let start_elapsed = started.elapsed();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let page_started = std::time::Instant::now();
+    let page = client
+        .read_page(PagePath::new("Page.md").unwrap().as_str())
+        .await
+        .unwrap();
+    let page_elapsed = page_started.elapsed();
+    assert_eq!(page.title, "Page");
+    eprintln!(
+        "server start with three 100,000-cell sheets: {start_elapsed:?}; first Page open: {page_elapsed:?}"
+    );
     handle.shutdown().await;
 }

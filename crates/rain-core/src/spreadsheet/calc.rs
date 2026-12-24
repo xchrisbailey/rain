@@ -6,7 +6,7 @@
 //! never start a second worker.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use super::{
     unknown_changed_ranges,
 };
 use crate::domain::SpreadsheetRevision;
+use crate::index::IndexedDisplayUpdate;
 
 /// Small fixed number of calculations that may run across the server.
 const MAX_CALC_WORKERS: usize = 3;
@@ -112,6 +113,16 @@ impl SpreadsheetCalculations {
                 ready: Condvar::new(),
             }),
         }
+    }
+
+    /// Creates an independent pool with the same timeout and timezone for background indexing.
+    pub(crate) fn fork(&self) -> Self {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::new(state.timeout, state.timezone.clone())
     }
 
     pub(crate) fn set_timeout(&self, timeout: Duration) {
@@ -493,6 +504,33 @@ impl SpreadsheetCalculations {
     }
 }
 
+/// Immutable Spreadsheet snapshot used by the background indexer to read displayed results.
+#[derive(Clone)]
+pub struct SpreadsheetDisplaySnapshot {
+    pub(crate) path: SpreadsheetPath,
+    pub(crate) digest: Digest,
+    pub(crate) spreadsheet: Arc<Spreadsheet>,
+    pub(crate) validator: Validator,
+}
+
+/// Which cells the background indexer should calculate displayed values for.
+pub(crate) enum IndexCalcMode {
+    /// Every stored, kept or spilled cell in every Sheet.
+    All,
+    /// Only cells inside these changed ranges.
+    Ranges(Vec<ChangedRange>),
+}
+
+/// Outcome of calculating displayed values for indexing.
+pub(crate) enum IndexCalcOutcome {
+    /// Displayed updates ready to apply to the index.
+    Cells(Vec<IndexedDisplayUpdate>),
+    /// The file changed before/during calculation; everything is dropped.
+    FileChanged,
+    /// Calculation failed, timed out or was busy; stored contents stay indexed.
+    Failed,
+}
+
 /// A Spreadsheet edit that has already been written atomically to disk.
 ///
 /// `calculate` runs off the vault lock and returns the edit reply, including
@@ -544,6 +582,23 @@ impl CommittedSpreadsheetEdit {
     #[must_use]
     pub fn touched_ranges(&self) -> Vec<ChangedRange> {
         compact_changed_ranges(&self.touched)
+    }
+
+    /// Cells whose stored contents were touched by this commit.
+    #[must_use]
+    pub fn touched_cells(&self) -> &[SheetCellRef] {
+        &self.touched
+    }
+
+    /// Snapshot of the committed Spreadsheet for the background displayed-result indexer.
+    #[must_use]
+    pub fn display_index_snapshot(&self) -> SpreadsheetDisplaySnapshot {
+        SpreadsheetDisplaySnapshot {
+            path: self.path.clone(),
+            digest: self.request.new_digest,
+            spreadsheet: Arc::clone(&self.request.new_spreadsheet),
+            validator: Arc::clone(&self.request.validator),
+        }
     }
 
     /// Calculates results with the configured time limit and builds the reply.
@@ -856,6 +911,123 @@ impl SpreadsheetCalculations {
         }
     }
 
+    /// Calculates displayed values for the background search index without
+    /// triggering volatile recalculation or blocking on the vault lock.
+    pub(crate) fn calculate_index_cells(
+        &self,
+        snapshot: &SpreadsheetDisplaySnapshot,
+        mode: &IndexCalcMode,
+    ) -> IndexCalcOutcome {
+        self.calculate_index_cells_with_limit(snapshot, mode, None)
+    }
+
+    /// Same as [`Self::calculate_index_cells`] with an optional smaller wait budget.
+    pub(crate) fn calculate_index_cells_with_limit(
+        &self,
+        snapshot: &SpreadsheetDisplaySnapshot,
+        mode: &IndexCalcMode,
+        limit: Option<Duration>,
+    ) -> IndexCalcOutcome {
+        let digest = snapshot.digest;
+        let validator = &snapshot.validator;
+        if validator().as_ref() != Some(&digest) {
+            return IndexCalcOutcome::FileChanged;
+        }
+        let configured = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout;
+        let timeout = limit.map_or(configured, |limit| limit.min(configured));
+        let deadline = Instant::now() + timeout;
+        loop {
+            if validator().as_ref() != Some(&digest) {
+                return IndexCalcOutcome::FileChanged;
+            }
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tick = state.tick.wrapping_add(1);
+            state.tick = tick;
+            if let Some(entry) = state.entries.get_mut(&digest) {
+                entry.last_used = tick;
+            }
+            let current = state.entries.get(&digest).map(|entry| &entry.state);
+            match current {
+                None => {
+                    if state.running_workers >= MAX_CALC_WORKERS {
+                        return IndexCalcOutcome::Failed;
+                    }
+                    let job = state.next_job;
+                    state.next_job = state.next_job.wrapping_add(1);
+                    state.running_workers += 1;
+                    state.tick = state.tick.wrapping_add(1);
+                    let tick = state.tick;
+                    let timezone = state.timezone.clone();
+                    state.entries.insert(
+                        digest,
+                        CachedEntry {
+                            last_used: tick,
+                            state: CalcState::Running { job },
+                            edit_changes: Vec::new(),
+                            edit_results_known: false,
+                        },
+                    );
+                    #[cfg(test)]
+                    {
+                        state.spawned_workers += 1;
+                    }
+                    drop(state);
+                    Self::spawn_build_worker(
+                        Arc::clone(&self.inner),
+                        digest,
+                        job,
+                        Arc::clone(&snapshot.spreadsheet),
+                        timezone,
+                        Arc::clone(&snapshot.validator),
+                    );
+                    continue;
+                }
+                Some(CalcState::Stale) => {
+                    state.entries.remove(&digest);
+                    continue;
+                }
+                Some(CalcState::Failed(_reason)) => {
+                    return IndexCalcOutcome::Failed;
+                }
+                Some(CalcState::Running { .. }) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return IndexCalcOutcome::Failed;
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let slice = remaining.min(Duration::from_millis(50));
+                    let (guard, _wait) = self
+                        .inner
+                        .ready
+                        .wait_timeout(state, slice)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    drop(guard);
+                    continue;
+                }
+                Some(CalcState::Ready(engine)) => {
+                    let collected = collect_index_updates(&snapshot.spreadsheet, engine, mode);
+                    if validator().as_ref() != Some(&digest) {
+                        return IndexCalcOutcome::FileChanged;
+                    }
+                    drop(state);
+                    return match collected {
+                        Ok(updates) => IndexCalcOutcome::Cells(updates),
+                        Err(_error) => IndexCalcOutcome::Failed,
+                    };
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn spawn_edit_worker(
         inner: Arc<Inner>,
@@ -944,6 +1116,69 @@ impl SpreadsheetCalculations {
             );
         }
     }
+}
+
+fn collect_index_updates(
+    spreadsheet: &Spreadsheet,
+    engine: &Engine,
+    mode: &IndexCalcMode,
+) -> Result<Vec<IndexedDisplayUpdate>, EngineError> {
+    let mut updates = Vec::new();
+    match mode {
+        IndexCalcMode::All => {
+            for (index, sheet) in spreadsheet.sheets.iter().enumerate() {
+                let mut coords: BTreeSet<CellRef> = sheet.cells.keys().copied().collect();
+                coords.extend(sheet.kept_values.keys().copied());
+                let occupied = engine
+                    .all_occupied_cells(index as u32)
+                    .map_err(EngineError::Failed)?;
+                coords.extend(occupied);
+                for cell in coords {
+                    let built = build_sheet_cell(sheet, engine, index as u32, cell)
+                        .map_err(EngineError::Failed)?;
+                    updates.push(IndexedDisplayUpdate {
+                        sheet: sheet.name.clone(),
+                        cell,
+                        displayed: built.displayed,
+                    });
+                }
+            }
+        }
+        IndexCalcMode::Ranges(ranges) => {
+            for (index, sheet) in spreadsheet.sheets.iter().enumerate() {
+                let sheet_ranges: Vec<CellRange> = ranges
+                    .iter()
+                    .filter(|range| range.sheet == sheet.name)
+                    .map(|range| range.range)
+                    .collect();
+                if sheet_ranges.is_empty() {
+                    continue;
+                }
+                let mut coords: BTreeSet<CellRef> = BTreeSet::new();
+                for cell in sheet.cells.keys().chain(sheet.kept_values.keys()) {
+                    if sheet_ranges.iter().any(|range| range.contains(*cell)) {
+                        coords.insert(*cell);
+                    }
+                }
+                for range in &sheet_ranges {
+                    let occupied = engine
+                        .occupied_cells(index as u32, *range)
+                        .map_err(EngineError::Failed)?;
+                    coords.extend(occupied);
+                }
+                for cell in coords {
+                    let built = build_sheet_cell(sheet, engine, index as u32, cell)
+                        .map_err(EngineError::Failed)?;
+                    updates.push(IndexedDisplayUpdate {
+                        sheet: sheet.name.clone(),
+                        cell,
+                        displayed: built.displayed,
+                    });
+                }
+            }
+        }
+    }
+    Ok(updates)
 }
 
 fn complete_job(
