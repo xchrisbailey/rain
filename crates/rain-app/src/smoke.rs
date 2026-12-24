@@ -1035,6 +1035,7 @@ fn scenario_8_spreadsheet(
                 kept: None,
             }]),
         }],
+        allow_changed_results: false,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&budget, &batch))
@@ -1072,6 +1073,7 @@ fn scenario_8_spreadsheet(
                         kept: None,
                     }]),
                 }],
+                allow_changed_results: false,
             };
             let response = second
                 .edit_spreadsheet(&budget_for_task, &batch)
@@ -1127,6 +1129,197 @@ fn scenario_8_spreadsheet(
     }
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 8 (rapid edits)")?;
+
+    // Structural changes from another client keep the open Spreadsheet right:
+    // contents, widths, frozen panes, Sheet tabs and the active Sheet.
+    fs::write(vault.join("Structure.sheet"), BUDGET_SHEET)
+        .map_err(|e| format!("scenario 8: write Structure.sheet: {e}"))?;
+    let structure = SpreadsheetPath::new("Structure.sheet").map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| {
+        app.open_spreadsheet(structure.clone());
+    });
+    pump_until(rt, "scenario 8: open Structure.sheet", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Budget")
+            && app
+                .spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A1").unwrap())
+    })?;
+    let current_rev = tokio_rt
+        .block_on(client.read_spreadsheet(&structure))
+        .map_err(|e| format!("scenario 8: read rev before structural edit: {e}"))?
+        .rev;
+    tokio_rt
+        .block_on(client.edit_spreadsheet(
+            &structure,
+            &EditBatch {
+                base_rev: current_rev,
+                ops: vec![EditOp::InsertColumns {
+                    sheet: "Budget".into(),
+                    column: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        ))
+        .map_err(|e| format!("scenario 8: insert column failed: {e}"))?;
+    pump_until(rt, "scenario 8: inserted column applied", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Budget")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B1").unwrap())
+                .is_some_and(|cell| cell.displayed == "Category")
+            && app
+                .spreadsheet
+                .active_sheet_overview()
+                .is_some_and(|sheet| {
+                    sheet.frozen.columns == 2
+                        && sheet.frozen.rows == 1
+                        && sheet.column_widths.get(&2) == Some(&130)
+                        && sheet.column_widths.get(&3) == Some(&96)
+                })
+    })?;
+    if (rt.state.spreadsheet.column_width(1) - 130.0).abs() > 0.1
+        || (rt.state.spreadsheet.column_width(2) - 96.0).abs() > 0.1
+    {
+        return Err(format!(
+            "scenario 8: widths did not move with inserted column: {} {}",
+            rt.state.spreadsheet.column_width(1),
+            rt.state.spreadsheet.column_width(2)
+        ));
+    }
+    let rev_after_columns = tokio_rt
+        .block_on(client.read_spreadsheet(&structure))
+        .map_err(|e| format!("scenario 8: read rev after insert column: {e}"))?
+        .rev;
+    tokio_rt
+        .block_on(client.edit_spreadsheet(
+            &structure,
+            &EditBatch {
+                base_rev: rev_after_columns,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Budget".into(),
+                    row: 2,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        ))
+        .map_err(|e| format!("scenario 8: insert row failed: {e}"))?;
+    pump_until(rt, "scenario 8: inserted row applied", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Budget")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B3").unwrap())
+                .is_some_and(|cell| cell.displayed == "Rent")
+            && app
+                .spreadsheet
+                .active_sheet_overview()
+                .is_some_and(|sheet| sheet.frozen.columns == 2 && sheet.frozen.rows == 1)
+    })?;
+    let rev_after_rows = tokio_rt
+        .block_on(client.read_spreadsheet(&structure))
+        .map_err(|e| format!("scenario 8: read rev after insert row: {e}"))?
+        .rev;
+    tokio_rt
+        .block_on(client.edit_spreadsheet(
+            &structure,
+            &EditBatch {
+                base_rev: rev_after_rows,
+                ops: vec![EditOp::RenameSheet {
+                    sheet: "Budget".into(),
+                    name: "Plan".into(),
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        ))
+        .map_err(|e| format!("scenario 8: rename sheet failed: {e}"))?;
+    pump_until(rt, "scenario 8: active Sheet renamed and reloaded", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Plan")
+            && app.spreadsheet.overview.as_ref().is_some_and(|overview| {
+                overview
+                    .sheets
+                    .iter()
+                    .map(|sheet| sheet.name.as_str())
+                    .collect::<Vec<_>>()
+                    == vec!["Plan", "Summary"]
+            })
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B1").unwrap())
+                .is_some_and(|cell| cell.displayed == "Category")
+            && app
+                .spreadsheet
+                .active_sheet_overview()
+                .is_some_and(|sheet| {
+                    sheet.frozen.columns == 2
+                        && sheet.frozen.rows == 1
+                        && sheet.column_widths.get(&2) == Some(&130)
+                })
+    })?;
+    rt.frame(1.0 / 60.0);
+    let tabs_ok = rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("sheet-tab-0") && e.label.as_deref() == Some("Plan"))
+        && rt.elements().iter().any(|e| {
+            e.key.as_deref() == Some("sheet-tab-1") && e.label.as_deref() == Some("Summary")
+        });
+    if !tabs_ok {
+        return Err("scenario 8: Sheet tabs did not update after rename".into());
+    }
+    let rev_after_rename = tokio_rt
+        .block_on(client.read_spreadsheet(&structure))
+        .map_err(|e| format!("scenario 8: read rev after rename: {e}"))?
+        .rev;
+    tokio_rt
+        .block_on(client.edit_spreadsheet(
+            &structure,
+            &EditBatch {
+                base_rev: rev_after_rename,
+                ops: vec![EditOp::DeleteSheet {
+                    sheet: "Plan".into(),
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        ))
+        .map_err(|e| format!("scenario 8: delete sheet failed: {e}"))?;
+    pump_until(rt, "scenario 8: active Sheet deleted falls back", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Summary")
+            && app.spreadsheet.overview.as_ref().is_some_and(|overview| {
+                overview
+                    .sheets
+                    .iter()
+                    .map(|sheet| sheet.name.as_str())
+                    .collect::<Vec<_>>()
+                    == vec!["Summary"]
+            })
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .is_some_and(|cell| cell.displayed == "Spent")
+            && app
+                .spreadsheet
+                .active_sheet_overview()
+                .is_some_and(|sheet| sheet.frozen.columns == 0 && sheet.frozen.rows == 0)
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("sheet-tab-1"))
+    {
+        return Err("scenario 8: stale Sheet tab after delete".into());
+    }
+    assert_no_overflows(rt, "scenario 8 (structural sheet changes)")?;
 
     // Large sheet loads only blocks around the visible part.
     let large = SpreadsheetPath::new("Large.sheet").map_err(|e| e.to_string())?;

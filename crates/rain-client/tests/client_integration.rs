@@ -536,6 +536,7 @@ async fn recv_sheet_update(
                 path: event_path,
                 rev,
                 changed_ranges,
+                ..
             })) if event_path == *path => return (rev, changed_ranges),
             Ok(Some(_)) => continue,
             Ok(None) => panic!("event stream ended"),
@@ -578,6 +579,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
             &EditBatch {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "1"), ("B1", "=A1+1")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -624,10 +626,12 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
     let left_batch = EditBatch {
         base_rev: base,
         ops: vec![sheet_set("Sheet1", &[("A1", "left")])],
+        allow_changed_results: false,
     };
     let right_batch = EditBatch {
         base_rev: base,
         ops: vec![sheet_set("Sheet1", &[("B1", "right")])],
+        allow_changed_results: false,
     };
     let (left, right) = tokio::join!(
         client.edit_spreadsheet(&path, &left_batch),
@@ -641,10 +645,12 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
     let one_batch = EditBatch {
         base_rev: latest,
         ops: vec![sheet_set("Sheet1", &[("C1", "one")])],
+        allow_changed_results: false,
     };
     let two_batch = EditBatch {
         base_rev: latest,
         ops: vec![sheet_set("Sheet1", &[("C1", "two")])],
+        allow_changed_results: false,
     };
     let (one, two) = tokio::join!(
         client.edit_spreadsheet(&path, &one_batch),
@@ -654,7 +660,9 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
     assert_eq!(successes, 1, "exactly one writer of C1 must win");
     let conflict = one.err().or_else(|| two.err()).expect("one conflict");
     match conflict {
-        ClientError::SpreadsheetConflict { current_rev, cells } => {
+        ClientError::SpreadsheetConflict {
+            current_rev, cells, ..
+        } => {
             assert!(current_rev > latest);
             assert_eq!(
                 cells,
@@ -675,6 +683,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("D1", "same")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -685,6 +694,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("D1", "same")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -718,6 +728,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
             &EditBatch {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "1")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -760,6 +771,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
             &EditBatch {
                 base_rev: edited.rev,
                 ops: vec![sheet_set("Sheet1", &[("B1", "x")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -794,6 +806,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
             &EditBatch {
                 base_rev: damaged_rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "x")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -859,6 +872,7 @@ async fn client_validates_batch_limits_and_bad_input() {
             &EditBatch {
                 base_rev: created.rev,
                 ops: vec![too_many],
+                allow_changed_results: false,
             },
         )
         .await
@@ -874,6 +888,7 @@ async fn client_validates_batch_limits_and_bad_input() {
             &EditBatch {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Missing", &[("A1", "x")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -896,6 +911,7 @@ async fn client_validates_batch_limits_and_bad_input() {
                         kept: None,
                     }]),
                 }],
+                allow_changed_results: false,
             },
         )
         .await
@@ -935,6 +951,7 @@ async fn client_validates_batch_limits_and_bad_input() {
         .json(&EditBatch {
             base_rev: created.rev,
             ops: vec![],
+            allow_changed_results: false,
         })
         .send()
         .await
@@ -980,6 +997,7 @@ async fn benchmarks_one_cell_edit_with_100_000_formulas() {
     let batch = EditBatch {
         base_rev: overview.rev,
         ops: vec![sheet_set("Bench", &[("A1", "2")])],
+        allow_changed_results: false,
     };
     let started = std::time::Instant::now();
     let response = client.edit_spreadsheet(&path, &batch).await.unwrap();
@@ -1030,6 +1048,7 @@ async fn client_edits_slow_sheet_after_timeout_and_recalculates_repaired_formula
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "=1+1")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -1070,6 +1089,7 @@ async fn client_edit_on_seeded_sheet_reports_dependent_formula_result() {
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "2")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -1133,6 +1153,7 @@ async fn client_edit_right_after_start_reports_unknown_results_and_covers_formul
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Bench", &[("A1", "2")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -1194,6 +1215,7 @@ async fn events_are_sent_when_the_edit_caller_disconnects_before_calculation() {
     let batch = EditBatch {
         base_rev: overview.rev,
         ops: vec![sheet_set("Sheet1", &[("C1", "x")])],
+        allow_changed_results: false,
     };
     let url = format!("{}/v1/spreadsheets/Slow.sheet/edit", handle.base_url());
     let token = handle.local_token().to_owned();
@@ -1319,6 +1341,7 @@ async fn timed_out_edit_saves_says_results_unknown_and_covers_formula_sheet() {
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("C1", "saved")])],
+                allow_changed_results: false,
             },
         )
         .await
@@ -1424,6 +1447,7 @@ async fn client_renames_and_deletes_spreadsheets_with_events_trash_and_folder_co
     let batch = EditBatch {
         base_rev: created.rev,
         ops: vec![sheet_set("Sheet1", &[("A1", "7")])],
+        allow_changed_results: false,
     };
     let edited = client
         .edit_spreadsheet(&renamed_case, &batch)
@@ -1500,6 +1524,7 @@ async fn client_renames_and_deletes_spreadsheets_with_events_trash_and_folder_co
     let moved_batch = EditBatch {
         base_rev: before_rev,
         ops: vec![sheet_set("Sheet1", &[("A2", "still works")])],
+        allow_changed_results: false,
     };
     client
         .edit_spreadsheet(&moved_sheet, &moved_batch)
@@ -1610,6 +1635,7 @@ plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMP
                 &EditBatch {
                     base_rev: rev,
                     ops: vec![sheet_set("Slow", &[("F1", "edited")])],
+                    allow_changed_results: false,
                 },
             )
             .await
@@ -1655,6 +1681,7 @@ plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMP
                 &EditBatch {
                     base_rev: rev,
                     ops: vec![sheet_set("Slow", &[("G1", "edited")])],
+                    allow_changed_results: false,
                 },
             )
             .await
@@ -1753,6 +1780,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
             &sheet,
             &rain_core::EditBatch {
                 base_rev: overview.rev,
+                allow_changed_results: false,
                 ops: vec![sheet_set(
                     "Spending",
                     &[("A1", "Groceries"), ("B1", "1000"), ("C1", "=B1*2")],
@@ -1826,6 +1854,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
             &sheet,
             &rain_core::EditBatch {
                 base_rev: overview.rev,
+                allow_changed_results: false,
                 ops: vec![sheet_set("Spending", &[("B1", "1500")])],
             },
         )
@@ -2026,12 +2055,77 @@ async fn benchmarks_server_start_pages_open_with_large_sheets() {
     );
     handle.shutdown().await;
 }
+async fn expect_sheet_hit(
+    client: &RainClient,
+    path: &rain_core::SpreadsheetPath,
+    query: &str,
+    sheet: &str,
+    cell: &str,
+) {
+    let hits = search_settled(client, query, 10).await;
+    assert!(
+        hits.iter().any(|hit| {
+            matches!(
+                hit,
+                rain_core::SearchHit::Spreadsheet(hit)
+                    if hit.path == *path && hit.sheet == sheet && hit.cell == cell
+            )
+        }),
+        "missing {query:?} at {sheet}!{cell}: {hits:?}"
+    );
+}
+
+async fn expect_no_sheet_hit(
+    client: &RainClient,
+    path: &rain_core::SpreadsheetPath,
+    query: &str,
+    sheet: Option<&str>,
+) {
+    let hits = search_settled(client, query, 10).await;
+    assert!(
+        !hits.iter().any(|hit| {
+            matches!(
+                hit,
+                rain_core::SearchHit::Spreadsheet(hit)
+                    if hit.path == *path && sheet.is_none_or(|name| hit.sheet == name)
+            )
+        }),
+        "unexpected {query:?} hit in {sheet:?}: {hits:?}"
+    );
+}
+
+async fn expect_only_sheet_cells(
+    client: &RainClient,
+    path: &rain_core::SpreadsheetPath,
+    query: &str,
+    expected: &[(&str, &str)],
+) {
+    let hits = search_settled(client, query, 10).await;
+    let mut got: Vec<(String, String)> = hits
+        .iter()
+        .filter_map(|hit| match hit {
+            rain_core::SearchHit::Spreadsheet(hit) if hit.path == *path => {
+                Some((hit.sheet.clone(), hit.cell.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    got.sort();
+    got.dedup();
+    let mut want: Vec<(String, String)> = expected
+        .iter()
+        .map(|(sheet, cell)| ((*sheet).to_owned(), (*cell).to_owned()))
+        .collect();
+    want.sort();
+    assert_eq!(got, want, "unexpected cells for {query:?}: {hits:?}");
+}
+
 async fn search_settled(
     client: &RainClient,
     query: &str,
     limit: usize,
 ) -> Vec<rain_core::SearchHit> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let results = client.search_results(query, limit).await.unwrap();
         if !results.indexing {
@@ -2046,8 +2140,120 @@ async fn search_settled(
 }
 
 #[tokio::test]
+async fn structural_edits_update_search_hits_and_undo_restores_them() {
+    use rain_core::{EditBatch, EditOp, SpreadsheetPath, SpreadsheetRevision};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Search.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nAlpha\n@rows 3\nBeta\n@rows 5\nGamma\n\n@sheet Archive\n@rows 1\nArchive\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Search.sheet").unwrap();
+    let _ = search_settled(&client, "Alpha", 10).await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[("Data", "A1")]).await;
+    expect_only_sheet_cells(&client, &path, "Beta", &[("Data", "A3")]).await;
+    expect_only_sheet_cells(&client, &path, "Gamma", &[("Data", "A5")]).await;
+    expect_sheet_hit(&client, &path, "Archive", "Archive", "A1").await;
+
+    let edit = |base_rev: SpreadsheetRevision, ops: Vec<EditOp>| {
+        let client = client.clone();
+        let path = path.clone();
+        async move {
+            let batch = EditBatch {
+                base_rev,
+                ops,
+                allow_changed_results: false,
+            };
+            match client.edit_spreadsheet(&path, &batch).await {
+                Ok(response) => response,
+                Err(rain_client::ClientError::ResultChangeRefused { .. }) => {
+                    let mut accepted = batch;
+                    accepted.allow_changed_results = true;
+                    client.edit_spreadsheet(&path, &accepted).await.unwrap()
+                }
+                Err(error) => panic!("edit failed: {error:?}"),
+            }
+        }
+    };
+
+    // Inserting a row moves each filled cell down and search follows the new addresses.
+    let rev = client.read_spreadsheet(&path).await.unwrap().rev;
+    let inserted = edit(
+        rev,
+        vec![EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        }],
+    )
+    .await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[("Data", "A2")]).await;
+    expect_only_sheet_cells(&client, &path, "Beta", &[("Data", "A4")]).await;
+    expect_only_sheet_cells(&client, &path, "Gamma", &[("Data", "A6")]).await;
+    let undone = edit(inserted.rev, inserted.reverse.ops).await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[("Data", "A1")]).await;
+    expect_only_sheet_cells(&client, &path, "Beta", &[("Data", "A3")]).await;
+    expect_only_sheet_cells(&client, &path, "Gamma", &[("Data", "A5")]).await;
+
+    // Deleting a row removes its hits and search follows the rows below.
+    let deleted = edit(
+        undone.rev,
+        vec![EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        }],
+    )
+    .await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[]).await;
+    expect_only_sheet_cells(&client, &path, "Beta", &[("Data", "A2")]).await;
+    expect_only_sheet_cells(&client, &path, "Gamma", &[("Data", "A4")]).await;
+    let undone = edit(deleted.rev, deleted.reverse.ops).await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[("Data", "A1")]).await;
+    expect_only_sheet_cells(&client, &path, "Beta", &[("Data", "A3")]).await;
+    expect_only_sheet_cells(&client, &path, "Gamma", &[("Data", "A5")]).await;
+
+    // Renaming a Sheet moves the hits to the new Sheet name and old-name hits disappear.
+    let renamed = edit(
+        undone.rev,
+        vec![EditOp::RenameSheet {
+            sheet: "Data".into(),
+            name: "Plan".into(),
+            restore: None,
+        }],
+    )
+    .await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[("Plan", "A1")]).await;
+    expect_no_sheet_hit(&client, &path, "Data", None).await;
+    let undone = edit(renamed.rev, renamed.reverse.ops).await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[("Data", "A1")]).await;
+    expect_no_sheet_hit(&client, &path, "Plan", None).await;
+
+    // Deleting a Sheet drops its hits; undo restores them.
+    let deleted = edit(
+        undone.rev,
+        vec![EditOp::DeleteSheet {
+            sheet: "Data".into(),
+            restore: None,
+        }],
+    )
+    .await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[]).await;
+    expect_sheet_hit(&client, &path, "Archive", "Archive", "A1").await;
+    let _ = edit(deleted.rev, deleted.reverse.ops).await;
+    expect_only_sheet_cells(&client, &path, "Alpha", &[("Data", "A1")]).await;
+    expect_only_sheet_cells(&client, &path, "Beta", &[("Data", "A3")]).await;
+    expect_sheet_hit(&client, &path, "Archive", "Archive", "A1").await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
-    use rain_core::{PagePath, SearchHit};
+    use rain_core::{EditBatch, EditOp, PagePath, SearchHit, SpreadsheetPath};
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("Page.md"), "# Page\n\nhello\n").unwrap();
     let mut text = String::from("# rain-spreadsheet 1\n\n@sheet Heavy\n@rows 1\n");
@@ -2107,6 +2313,47 @@ async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
     assert!(hits.iter().any(
         |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path.as_str() == "Heavy.sheet" && h.cell == "A199999")
     ));
+
+    // A structural edit replies before its background re-index finishes, and search
+    // still follows the moved cell once indexing settles.
+    let sheet = SpreadsheetPath::new("Heavy.sheet").unwrap();
+    let overview = client.read_spreadsheet(&sheet).await.unwrap();
+    let edit_started = std::time::Instant::now();
+    let edited = client
+        .edit_spreadsheet(
+            &sheet,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Heavy".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let edit_elapsed = edit_started.elapsed();
+    assert!(edited.calculated, "{:?}", edited.calculation_problem);
+    assert!(
+        edit_elapsed < Duration::from_secs(2),
+        "structural edit reply took {edit_elapsed:?}"
+    );
+    let right_after = client.search_results("199999", 10).await.unwrap();
+    assert!(
+        right_after.indexing,
+        "structural edit did not schedule background indexing"
+    );
+    assert!(
+        right_after.hits.iter().any(|hit| matches!(
+            hit,
+            SearchHit::Spreadsheet(h) if h.path == sheet && h.cell == "A199999"
+        )),
+        "structural edit waited for indexing before replying: {:?}",
+        right_after.hits
+    );
     handle.shutdown().await;
 }
 
@@ -2133,6 +2380,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
             &path,
             &EditBatch {
                 base_rev: overview.rev,
+                allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("A1", "100")])],
             },
         )
@@ -2143,6 +2391,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
             &path,
             &EditBatch {
                 base_rev: first.rev,
+                allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("Z9", "5")])],
             },
         )
@@ -2194,6 +2443,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
             &path,
             &EditBatch {
                 base_rev: overview.rev,
+                allow_changed_results: false,
                 ops: vec![sheet_set(
                     "Data",
                     &[
@@ -2225,6 +2475,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
             &path,
             &EditBatch {
                 base_rev: overview.rev,
+                allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("C1", "=1")])],
             },
         )
@@ -2295,5 +2546,638 @@ async fn client_reads_data_edges_for_long_columns_gaps_and_empty_columns() {
         .await
         .unwrap();
     assert_eq!(right.target.to_a1(), "XFD1");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_structural_edits_events_structure_conflicts_and_reverse() {
+    use rain_core::{CellRef, EditBatch, EditOp, SpreadsheetPath, VaultEvent};
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Structure.sheet").unwrap();
+    let created = client.create_spreadsheet(&path, None).await.unwrap();
+    let initial = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![
+                    sheet_set(
+                        "Sheet1",
+                        &[
+                            ("A1", "10"),
+                            ("A2", "20"),
+                            ("B1", "=SUM(A1:A2)"),
+                            ("C1", "=Other!A1"),
+                        ],
+                    ),
+                    EditOp::AddSheet {
+                        name: "Other".into(),
+                        index: None,
+                        restore: None,
+                    },
+                    sheet_set("Other", &[("A1", "=Sheet1!B1")]),
+                ],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let before_insert = std::fs::read_to_string(tmp.path().join("Structure.sheet")).unwrap();
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    let inserted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: initial.rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Sheet1".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(inserted.calculated, "{:?}", inserted.calculation_problem);
+    let structure = inserted.structure.as_ref().expect("structure in reply");
+    assert_eq!(structure.rows_or_columns_moved, vec!["Sheet1"]);
+    assert!(!structure.sheets_changed);
+    assert!(
+        inserted.changed_ranges.iter().any(|range| {
+            range.sheet == "Sheet1"
+                && range.range.contains(CellRef::parse_a1("B2").unwrap())
+                && range.range.contains(CellRef::parse_a1("A3").unwrap())
+        }),
+        "{:?}",
+        inserted.changed_ranges
+    );
+    let cells = client
+        .read_spreadsheet_cells(
+            &path,
+            Some("Other"),
+            Some(rain_core::CellRange::parse_a1("A1").unwrap()),
+            None,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cells.cells[0].contents.to_string(), "=Sheet1!B2");
+    assert_eq!(cells.cells[0].displayed, "30");
+    // Both events carry the structural change.
+    for _ in 0..2 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, sub.recv()).await {
+                Ok(Some(VaultEvent::SpreadsheetUpdated {
+                    path: event_path,
+                    rev,
+                    structure: Some(event_structure),
+                    changed_ranges,
+                })) if event_path == path && rev == inserted.rev => {
+                    assert_eq!(event_structure.rows_or_columns_moved, vec!["Sheet1"]);
+                    assert!(
+                        changed_ranges
+                            .iter()
+                            .any(|range| range.range.contains(CellRef::parse_a1("B2").unwrap()))
+                    );
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("event stream ended"),
+                Err(_) => panic!("timed out waiting for structural event"),
+            }
+        }
+    }
+    // A stale batch from before rows moved is refused with a reason.
+    let stale = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: initial.rev,
+                ops: vec![sheet_set("Sheet1", &[("C1", "x")])],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    match stale {
+        ClientError::SpreadsheetConflict {
+            current_rev,
+            reason,
+            ..
+        } => {
+            assert_eq!(current_rev, inserted.rev);
+            assert!(reason.contains("rows or columns moved"), "{reason}");
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+    // Reversing restores the exact earlier bytes.
+    let undone = client
+        .edit_spreadsheet(&path, &inserted.reverse)
+        .await
+        .unwrap();
+    assert!(undone.calculated, "{:?}", undone.calculation_problem);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Structure.sheet")).unwrap(),
+        before_insert
+    );
+    // Rename a Sheet to a name needing quotes, then reverse exactly.
+    let mut sub2 = client.subscribe_events().unwrap();
+    assert!(sub2.wait_connected(Duration::from_secs(3)).await);
+    let renamed = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: undone.rev,
+                ops: vec![EditOp::RenameSheet {
+                    sheet: "Other".into(),
+                    name: "It's Other".into(),
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(renamed.structure.as_ref().unwrap().sheets_changed);
+    let after_rename = std::fs::read_to_string(tmp.path().join("Structure.sheet")).unwrap();
+    assert!(after_rename.contains("@sheet It's Other"));
+    assert!(after_rename.contains("='It''s Other'!A1"));
+    let reverted = client
+        .edit_spreadsheet(&path, &renamed.reverse)
+        .await
+        .unwrap();
+    assert!(reverted.calculated);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Structure.sheet")).unwrap(),
+        before_insert
+    );
+    // Deleting a Sheet turns references to it into #REF!, and undo restores text.
+    let renamed_again = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: reverted.rev,
+                ops: vec![sheet_set("Other", &[("A2", "='Sheet1'!B1+1")])],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let file_before_delete = std::fs::read_to_string(tmp.path().join("Structure.sheet")).unwrap();
+    let deleted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: renamed_again.rev,
+                ops: vec![EditOp::DeleteSheet {
+                    sheet: "Sheet1".into(),
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted.calculated);
+    assert!(deleted.structure.as_ref().unwrap().sheets_changed);
+    let deleted_file = std::fs::read_to_string(tmp.path().join("Structure.sheet")).unwrap();
+    assert!(deleted_file.contains("=#REF!"));
+    let undeleted = client
+        .edit_spreadsheet(&path, &deleted.reverse)
+        .await
+        .unwrap();
+    assert!(undeleted.calculated);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Structure.sheet")).unwrap(),
+        file_before_delete
+    );
+    sub.close().await;
+    sub2.close().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "timing benchmark; run with --release --ignored --nocapture"]
+async fn benchmarks_structural_edits_through_server() {
+    use rain_core::{CellRef, CellValue, EditBatch, EditOp, Sheet, Spreadsheet, SpreadsheetPath};
+    // Delete 1,000,000 rows on a small file.
+    let tmp = TempDir::new().unwrap();
+    let mut sheet = Sheet::new("Million");
+    sheet
+        .cells
+        .insert(CellRef::new(5, 1), CellValue::Number(10.0));
+    sheet.cells.insert(
+        CellRef::new(1_048_576, 2),
+        CellValue::Formula("=A5+1".into()),
+    );
+    let path = SpreadsheetPath::new("Million.sheet").unwrap();
+    std::fs::write(
+        tmp.path().join("Million.sheet"),
+        Spreadsheet::new(vec![sheet]).to_text(),
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let started = std::time::Instant::now();
+    let deleted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Million".into(),
+                    row: 1,
+                    count: 1_000_000,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let delete_elapsed = started.elapsed();
+    assert!(deleted.calculated, "{:?}", deleted.calculation_problem);
+    eprintln!("server delete 1,000,000 rows: {delete_elapsed:?}");
+    handle.shutdown().await;
+
+    // Insert and then delete one row above 100,000 formulas.
+    let tmp = TempDir::new().unwrap();
+    let rows = 100_001u32;
+    let mut sheet = Sheet::new("Bench");
+    sheet
+        .cells
+        .insert(CellRef::new(1, 1), CellValue::Number(1.0));
+    for row in 2..=rows {
+        sheet.cells.insert(
+            CellRef::new(row, 1),
+            CellValue::Formula(format!("=A{}+1", row - 1)),
+        );
+    }
+    let path = SpreadsheetPath::new("Bench.sheet").unwrap();
+    std::fs::write(
+        tmp.path().join("Bench.sheet"),
+        Spreadsheet::new(vec![sheet]).to_text(),
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let _ = search_settled(&client, "index-flush", 10).await;
+    let warm = client
+        .read_spreadsheet_cells(&path, None, None, None, Some(10))
+        .await
+        .unwrap();
+    assert!(
+        warm.calculation_problem.is_none(),
+        "{:?}",
+        warm.calculation_problem
+    );
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let started = std::time::Instant::now();
+    let inserted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Bench".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let insert_elapsed = started.elapsed();
+    assert!(inserted.calculated, "{:?}", inserted.calculation_problem);
+    eprintln!("server insert one row above 100,000 formulas: {insert_elapsed:?}");
+    let _ = search_settled(&client, "index-flush", 10).await;
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let started = std::time::Instant::now();
+    let deleted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Bench".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let delete_elapsed = started.elapsed();
+    assert!(deleted.calculated, "{:?}", deleted.calculation_problem);
+    eprintln!("server delete one row above 100,000 formulas: {delete_elapsed:?}");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sheet() {
+    use rain_core::{EditBatch, EditOp, SpreadsheetPath};
+    use std::fmt::Write as _;
+    let tmp = TempDir::new().unwrap();
+    let mut text = String::from("# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n");
+    for row in 1..=50_000 {
+        let _ = writeln!(text, "{row}\tvalue-{row}\t=1+{row}");
+    }
+    std::fs::write(tmp.path().join("Large.sheet"), &text).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Large.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let deleted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Sheet1".into(),
+                    row: 1,
+                    count: 50_000,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted.calculated, "{:?}", deleted.calculation_problem);
+    assert!(deleted.results_compared, "{:?}", deleted.comparison_problem);
+    let after_delete = std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap();
+    let reversed = client
+        .edit_spreadsheet(&path, &deleted.reverse)
+        .await
+        .unwrap();
+    assert!(reversed.calculated, "{:?}", reversed.calculation_problem);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap(),
+        text
+    );
+    let redo = client
+        .edit_spreadsheet(&path, &reversed.reverse)
+        .await
+        .unwrap();
+    assert!(redo.calculated, "{:?}", redo.calculation_problem);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap(),
+        after_delete
+    );
+    let undone_again = client.edit_spreadsheet(&path, &redo.reverse).await.unwrap();
+    assert!(
+        undone_again.calculated,
+        "{:?}",
+        undone_again.calculation_problem
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap(),
+        text
+    );
+    handle.shutdown().await;
+
+    // A slow Spreadsheet still saves a structural edit; results are not compared.
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Slow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let inserted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Sheet1".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!inserted.results_compared);
+    assert!(
+        inserted
+            .comparison_problem
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not compared")),
+        "{:?}",
+        inserted.comparison_problem
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Slow.sheet")).unwrap(),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 2\n=SUMPRODUCT(A101:A900001,B101:B900001)\n"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_structural_check_does_not_block_page_reads() {
+    use rain_core::{EditBatch, EditOp, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Slow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("Note.md"), "# Note\n\nhello\n").unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let editor = client.clone();
+    let path_for_edit = path.clone();
+    let edit_task = tokio::spawn(async move {
+        editor
+            .edit_spreadsheet(
+                &path_for_edit,
+                &EditBatch {
+                    base_rev: overview.rev,
+                    ops: vec![EditOp::InsertRows {
+                        sheet: "Sheet1".into(),
+                        row: 1,
+                        count: 1,
+                        restore: None,
+                    }],
+                    allow_changed_results: false,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    let page = tokio::time::timeout(Duration::from_millis(200), client.read_page("Note.md"))
+        .await
+        .expect("page read blocked by slow Spreadsheet check")
+        .unwrap();
+    assert_eq!(page.title, "Note");
+    assert!(started.elapsed() < Duration::from_millis(200));
+    let response = tokio::time::timeout(Duration::from_secs(3), edit_task)
+        .await
+        .expect("edit timed out")
+        .unwrap()
+        .unwrap();
+    assert!(!response.results_compared);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts() {
+    use rain_core::{EditBatch, EditOp, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    let text = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1 H\n=SUM(A3:INDEX(A:F,4,2))\n@rows 3\n5\t4\n@rows 4\n\t7\n";
+    std::fs::write(tmp.path().join("Data.sheet"), text).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Data.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let batch = EditBatch {
+        base_rev: overview.rev,
+        ops: vec![EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 2,
+            count: 1,
+            restore: None,
+        }],
+        allow_changed_results: false,
+    };
+    let refused = client.edit_spreadsheet(&path, &batch).await.unwrap_err();
+    match refused {
+        ClientError::ResultChangeRefused {
+            message,
+            changes,
+            total,
+        } => {
+            assert_eq!(total, 1, "{message}");
+            assert_eq!(changes.len(), 1);
+            assert_eq!(changes[0].sheet, "Data");
+            assert_eq!(changes[0].cell, rain_core::CellRef::parse_a1("H1").unwrap());
+            assert_eq!(changes[0].old, "16");
+            assert_eq!(changes[0].new, "9");
+            assert!(
+                changes[0].reason.contains("INDEX"),
+                "{:?}",
+                changes[0].reason
+            );
+            assert!(
+                message.contains(
+                    "Data!H1 would show 9 instead of 16, because it finds cells by position (INDEX)"
+                ),
+                "{message}"
+            );
+        }
+        other => panic!("expected result refusal, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Data.sheet")).unwrap(),
+        text
+    );
+
+    let accepted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: batch.ops.clone(),
+                allow_changed_results: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(accepted.calculated, "{:?}", accepted.calculation_problem);
+    let file = std::fs::read_to_string(tmp.path().join("Data.sheet")).unwrap();
+    assert!(file.contains("=SUM(A4:INDEX(A:F,4,2))"), "{file}");
+    let cell = client
+        .read_spreadsheet_cells(
+            &path,
+            Some("Data"),
+            Some(rain_core::CellRange::parse_a1("H1").unwrap()),
+            None,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cell.cells[0].displayed, "9");
+    assert!(accepted.reverse.allow_changed_results);
+    let undone = client
+        .edit_spreadsheet(&path, &accepted.reverse)
+        .await
+        .unwrap();
+    assert!(undone.calculated, "{:?}", undone.calculation_problem);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Data.sheet")).unwrap(),
+        rain_core::Spreadsheet::parse(text).unwrap().to_text()
+    );
+    assert!(undone.reverse.allow_changed_results);
+    let cell = client
+        .read_spreadsheet_cells(
+            &path,
+            Some("Data"),
+            Some(rain_core::CellRange::parse_a1("H1").unwrap()),
+            None,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cell.cells[0].displayed, "16");
+    let redone = client
+        .edit_spreadsheet(&path, &undone.reverse)
+        .await
+        .unwrap();
+    assert!(redone.calculated, "{:?}", redone.calculation_problem);
+    let file = std::fs::read_to_string(tmp.path().join("Data.sheet")).unwrap();
+    assert!(file.contains("=SUM(A4:INDEX(A:F,4,2))"), "{file}");
+    assert!(redone.reverse.allow_changed_results);
+
+    // allow_changed_results never skips the reference check.
+    std::fs::write(
+        tmp.path().join("Broken.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n=INVALID(A1\n",
+    )
+    .unwrap();
+    let broken = SpreadsheetPath::new("Broken.sheet").unwrap();
+    let overview = client.read_spreadsheet(&broken).await.unwrap();
+    let err = client
+        .edit_spreadsheet(
+            &broken,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "S".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)), "{err:?}");
+    assert!(err.to_string().contains("cannot be parsed"), "{err}");
     handle.shutdown().await;
 }

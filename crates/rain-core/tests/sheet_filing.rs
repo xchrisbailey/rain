@@ -22,6 +22,7 @@ fn set_cell(sheet: &str, cell: &str, value: &str) -> EditBatch {
                 kept: None,
             }]),
         }],
+        allow_changed_results: false,
     }
 }
 
@@ -97,6 +98,7 @@ fn sheet_rename_carries_revisions_and_refuses_stale_or_existing_targets() {
             current_rev,
             path,
             cells,
+            ..
         } => {
             assert_eq!(path, upper);
             assert_eq!(current_rev, current);

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{delete, get, post, put};
 use rain_core::sheet_index::SpreadsheetIndexer;
@@ -419,6 +420,7 @@ impl RainServer {
             .route("/v1/health", get(routes::health))
             .route("/v1/pair/claim", post(routes::pair_claim))
             .merge(protected)
+            .layer(DefaultBodyLimit::max(rain_core::MAX_EDIT_BODY_BYTES))
             .with_state(state);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

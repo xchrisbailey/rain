@@ -10,6 +10,7 @@ use tempfile::TempDir;
 fn set_cell(sheet: &str, cell: &str, value: &str) -> EditBatch {
     EditBatch {
         base_rev: SpreadsheetRevision::new(0),
+        allow_changed_results: false,
         ops: vec![EditOp::SetCells {
             sheet: sheet.to_owned(),
             cells: CellAssignments(vec![CellAssignment {
@@ -24,6 +25,7 @@ fn set_cell(sheet: &str, cell: &str, value: &str) -> EditBatch {
 fn set_cells(sheet: &str, values: &[(&str, &str)]) -> EditBatch {
     EditBatch {
         base_rev: SpreadsheetRevision::new(0),
+        allow_changed_results: false,
         ops: vec![EditOp::SetCells {
             sheet: sheet.to_owned(),
             cells: CellAssignments(

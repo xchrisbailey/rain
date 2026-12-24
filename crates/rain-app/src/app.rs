@@ -2093,8 +2093,9 @@ impl RainApp {
                             path,
                             rev,
                             changed_ranges,
+                            structure,
                         } => {
-                            self.handle_spreadsheet_updated(path, rev, changed_ranges);
+                            self.handle_spreadsheet_updated(path, rev, changed_ranges, structure);
                             if self.palette_open && !self.palette.query.text.trim().is_empty() {
                                 self.refresh_palette_search();
                             }

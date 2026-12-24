@@ -429,10 +429,18 @@ async fn handle_sheet_cmd(
                     cells: ClearTargets(clears),
                 });
             }
-            let batch = EditBatch { base_rev, ops };
+            let batch = EditBatch {
+                base_rev,
+                ops,
+                allow_changed_results: false,
+            };
             emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
         }
-        SheetCmd::Edit { target, base_rev } => {
+        SheetCmd::Edit {
+            target,
+            base_rev,
+            allow_changed_results,
+        } => {
             if let Backend::Local(vault) = backend {
                 vault.set_read_only_revisions(false);
             }
@@ -453,6 +461,9 @@ async fn handle_sheet_cmd(
                 || value
                     .as_object()
                     .is_some_and(|object| object.contains_key("base_rev"));
+            if allow_changed_results && let Some(object) = value.as_object_mut() {
+                object.insert("allow_changed_results".to_owned(), json!(true));
+            }
             if let Some(rev) = base_rev
                 && let Some(object) = value.as_object_mut()
             {
@@ -742,6 +753,9 @@ async fn emit_sheet_edit(
         }
         if let Some(reason) = &response.calculation_problem {
             println!("Results not calculated: {reason}");
+        }
+        if let Some(reason) = &response.comparison_problem {
+            println!("{reason}");
         }
     }
     Ok(())

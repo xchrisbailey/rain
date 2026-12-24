@@ -37,10 +37,10 @@ pub use spreadsheet::{
     EditBatch, EditError, EditOp, EditSpreadsheetResponse, FormatRange, FormatRule, FrozenPanes,
     MAX_CHANGED_RESULTS, MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS,
     MAX_ROWS, NamedColor, NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
-    ResolvedCellFormat, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
+    ResolvedCellFormat, ResultChange, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
     SpreadsheetCells, SpreadsheetDate, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
     SpreadsheetOverview, SpreadsheetParseError, SpreadsheetStats, SpreadsheetSummary,
-    encode_typed_cell, parse_typed_cell, resolve_format, typed_cell_text,
+    StructureChange, encode_typed_cell, parse_typed_cell, resolve_format, typed_cell_text,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

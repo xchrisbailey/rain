@@ -9,7 +9,7 @@ use rain_core::{
     Alignment, CellRange, CellRef, CellValue, CellValueType, ChangedRange, EdgeDirection,
     FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, SheetCell, SheetOverview, SpreadsheetCells,
     SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetStats, typed_cell_text,
+    SpreadsheetRevision, SpreadsheetStats, StructureChange, typed_cell_text,
 };
 use rune::{Color, Tx};
 
@@ -898,18 +898,34 @@ impl SpreadsheetState {
         self.stats_retry_at = None;
     }
 
-    fn apply_updated_event(&mut self, rev: SpreadsheetRevision, changed_ranges: &[ChangedRange]) {
+    fn apply_updated_event(
+        &mut self,
+        rev: SpreadsheetRevision,
+        changed_ranges: &[ChangedRange],
+        structure: Option<&StructureChange>,
+    ) {
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         if self.rev.is_none_or(|current| rev >= current) {
             self.rev = Some(rev);
         }
         let active_sheet = self.active_sheet_name().map(str::to_owned);
+        let active_moved = structure.is_some_and(|change| {
+            active_sheet.as_ref().is_some_and(|name| {
+                change
+                    .rows_or_columns_moved
+                    .iter()
+                    .any(|moved| moved.eq_ignore_ascii_case(name))
+            })
+        });
         let ranges: Vec<CellRange> = changed_ranges
             .iter()
             .filter(|change| active_sheet.as_deref() == Some(change.sheet.as_str()))
             .map(|change| change.range)
             .collect();
-        let mark_all = changed_ranges.is_empty();
+        let mark_all = changed_ranges.is_empty() || active_moved;
+        if active_moved {
+            self.cells.clear();
+        }
         let block_keys: Vec<BlockKey> = self.blocks.keys().copied().collect();
         for key in block_keys {
             let intersects = mark_all || ranges.iter().any(|range| key.intersects(*range));
@@ -923,7 +939,11 @@ impl SpreadsheetState {
         }
         self.reset_stats_schedule();
         self.missing_notice = None;
-        self.schedule_overview_refresh(OVERVIEW_DEBOUNCE);
+        if structure.is_some() {
+            self.schedule_overview_refresh(Duration::ZERO);
+        } else {
+            self.schedule_overview_refresh(OVERVIEW_DEBOUNCE);
+        }
     }
 
     fn mark_reload(&mut self) {
@@ -1164,15 +1184,30 @@ impl SpreadsheetState {
                 let sheet_missing = previous_sheet
                     .as_deref()
                     .is_some_and(|name| !overview.sheets.iter().any(|sheet| sheet.name == name));
+                let new_active = previous_sheet
+                    .as_deref()
+                    .and_then(|name| overview.sheets.iter().position(|sheet| sheet.name == name))
+                    .unwrap_or_else(|| {
+                        self.active_sheet
+                            .min(overview.sheets.len().saturating_sub(1))
+                    });
+                let active_changed =
+                    previous_sheet.is_none() || sheet_missing || new_active != self.active_sheet;
                 self.overview = Some(overview);
-                if previous_sheet.is_none() || sheet_missing {
-                    self.active_sheet = 0;
+                if active_changed {
+                    self.active_sheet = new_active;
                     self.cells.clear();
                     self.blocks.clear();
                     self.lru.clear();
                     self.selection = GridSelection::single(0, 0);
+                    self.stats = None;
+                    self.stats_inflight = None;
+                    self.stats_pending_since = Some(Instant::now());
+                    self.calculation_problem = None;
                     self.reset_scroll = true;
                     self.focus_pending = true;
+                    self.pending_edge = None;
+                    self.reveal_pending = false;
                     self.reset_stats_schedule();
                 }
                 self.rebuild_col_offsets();
@@ -1396,11 +1431,13 @@ impl RainApp {
         path: SpreadsheetPath,
         rev: SpreadsheetRevision,
         changed_ranges: Vec<ChangedRange>,
+        structure: Option<StructureChange>,
     ) {
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
-        self.spreadsheet.apply_updated_event(rev, &changed_ranges);
+        self.spreadsheet
+            .apply_updated_event(rev, &changed_ranges, structure.as_ref());
     }
 
     pub(crate) fn handle_spreadsheet_created(
@@ -1738,7 +1775,7 @@ mod tests {
         // An event keeps cells visible; an in-flight reply at or newer than
         // what is shown is still applied, and the block stays marked for refresh.
         let old_gen = state.fetch_gen;
-        state.apply_updated_event(SpreadsheetRevision::new(6), &[]);
+        state.apply_updated_event(SpreadsheetRevision::new(6), &[], None);
         assert!(state.cells.contains_key(&CellRef::parse_a1("A1").unwrap()));
         assert!(state.blocks[&block].needs_refresh);
         state.blocks.get_mut(&block).unwrap().in_flight = Some((2, old_gen));
@@ -1829,6 +1866,7 @@ mod tests {
                 sheet: "Budget".to_owned(),
                 range: CellRange::parse_a1("A1").unwrap(),
             }],
+            None,
         );
         // Old cell stays shown while the block waits for its refreshed reply.
         assert!(state.cells.contains_key(&CellRef::parse_a1("A1").unwrap()));
@@ -2324,6 +2362,7 @@ mod tests {
                     sheet: "Budget".to_owned(),
                     range: CellRange::parse_a1("B2").unwrap(),
                 }],
+                None,
             );
         }
         assert!(state.overview_dirty);
