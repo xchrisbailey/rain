@@ -5,8 +5,8 @@ use rune::{El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, tex
 
 use crate::app::RainApp;
 use crate::sheet_files::{
-    ExportDoneModal, FileMessageModal, FileModal, ImportModalState, import_summary_line,
-    kept_groups, notice_groups, rename_group, result_groups,
+    ExportDoneModal, FileMessageModal, FileModal, ImportModalState, kept_groups, notice_groups,
+    rename_group, result_groups,
 };
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
@@ -179,7 +179,7 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
 
         // One-line summary first: Sheets, cells, formulas.
         dialog = dialog.child(
-            text(import_summary_line(plan))
+            text(modal.summary.clone())
                 .key("import-summary")
                 .font(palette.ui_font(13.5, 560.0))
                 .color(palette.fg)

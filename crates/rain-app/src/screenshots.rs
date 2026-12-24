@@ -309,7 +309,7 @@ fn capture(
             })?;
         }
         Shot::ImportReport => {
-            let source = incoming.path().join("import_groups.xlsx");
+            let source = incoming.path().join("report_groups.xlsx");
             fs::write(
                 &source,
                 include_bytes!("../tests/fixtures/report_groups.xlsx"),

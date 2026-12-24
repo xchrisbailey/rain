@@ -135,14 +135,29 @@ pub fn run_import_bench() -> Result<(), String> {
     let baseline_overflows = rt.overflow_warnings().len();
 
     let mut planning_frames: Vec<f64> = Vec::new();
+    let mut save_frames: Vec<f64> = Vec::new();
     let mut total_frames: Vec<f64> = Vec::new();
-    let frame = |rt: &mut rune::Runtime<RainApp>, samples: &mut Vec<f64>, all: &mut Vec<f64>| {
+    let mut log: Vec<(f64, &'static str, usize, String)> = Vec::new();
+    let frame = |rt: &mut rune::Runtime<RainApp>,
+                 samples: &mut Vec<f64>,
+                 all: &mut Vec<f64>,
+                 log: &mut Vec<(f64, &'static str, usize, String)>,
+                 stage: &'static str| {
+        let index = all.len() + 1;
         let t0 = Instant::now();
         rt.frame(DT);
         let elapsed = t0.elapsed();
         let ms = elapsed.as_secs_f64() * 1000.0;
         samples.push(ms);
         all.push(ms);
+        let state = format!(
+            "{:?} ov={} cells={} saving={}",
+            rt.state.active_view,
+            rt.state.spreadsheet.overview.is_some(),
+            rt.state.spreadsheet.cells.len(),
+            rt.state.import_modal().is_some_and(|modal| modal.saving)
+        );
+        log.push((ms, stage, index, state));
         let target = t0 + Duration::from_secs_f64(DT);
         if let Some(wait) = target.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait);
@@ -159,11 +174,18 @@ pub fn run_import_bench() -> Result<(), String> {
     let mut saw_progress = false;
     let plan_start = Instant::now();
     loop {
-        frame(&mut rt, &mut planning_frames, &mut total_frames);
-        if rt
-            .elements()
-            .iter()
-            .any(|e| e.key.as_deref() == Some("import-progress-bar"))
+        frame(
+            &mut rt,
+            &mut planning_frames,
+            &mut total_frames,
+            &mut log,
+            "planning",
+        );
+        if !saw_progress
+            && rt
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("import-progress-bar"))
         {
             saw_progress = true;
         }
@@ -196,7 +218,13 @@ pub fn run_import_bench() -> Result<(), String> {
     let save_start = Instant::now();
     rt.update(|app, _tx| app.confirm_import());
     loop {
-        frame(&mut rt, &mut planning_frames, &mut total_frames);
+        frame(
+            &mut rt,
+            &mut save_frames,
+            &mut total_frames,
+            &mut log,
+            "save+open",
+        );
         if rt.state.active_view == ActiveView::Spreadsheet
             && rt
                 .state
@@ -230,7 +258,13 @@ pub fn run_import_bench() -> Result<(), String> {
     drop(rt);
     server.shutdown(&tokio_rt);
 
+    let slowest = log
+        .iter()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .cloned()
+        .unwrap_or((0.0, "none", 0, String::new()));
     planning_frames.sort_by(|a, b| a.total_cmp(b));
+    save_frames.sort_by(|a, b| a.total_cmp(b));
     total_frames.sort_by(|a, b| a.total_cmp(b));
     let saved_meta = fs::metadata(app_vault.path().join("bench-100k.sheet"))
         .map_err(|e| format!("stat saved sheet: {e}"))?;
@@ -260,7 +294,17 @@ pub fn run_import_bench() -> Result<(), String> {
         );
     };
     print_stats("planning-phase frames", &planning_frames);
+    print_stats("save+open frames", &save_frames);
     print_stats("all import frames", &total_frames);
+    println!(
+        "[rain-import-bench] slowest frame: {:.2} ms (#{}, {}): {}",
+        slowest.0, slowest.2, slowest.1, slowest.3
+    );
+    for (ms, stage, index, state) in &log {
+        if *ms > 10.0 {
+            println!("[rain-import-bench]   frame #{index} ({stage}) {ms:.2} ms: {state}");
+        }
+    }
     println!(
         "[rain-import-bench] overflow warnings: baseline {baseline_overflows}, after import {overflows}; frames include UI build/layout only (headless Runtime::frame, no GPU draw/raster)"
     );

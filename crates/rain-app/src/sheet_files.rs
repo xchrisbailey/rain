@@ -36,6 +36,8 @@ pub struct ImportModalState {
     pub csv_all_text: bool,
     /// The plan for the chosen options, once planning has finished.
     pub plan: Option<Arc<ImportPlan>>,
+    /// Cached one-line Sheet/cell/formula summary for the current plan.
+    pub summary: String,
     /// True while a planning task is running.
     pub planning: bool,
     /// Task id of the in-flight planning request.
@@ -67,6 +69,7 @@ impl ImportModalState {
             source_name,
             csv_all_text: false,
             plan: None,
+            summary: String::new(),
             planning: true,
             planning_task: None,
             saving: false,
@@ -997,6 +1000,7 @@ impl RainApp {
         }
         match result {
             Ok(plan) => {
+                let summary = import_summary_line(&plan);
                 let was_ready = matches!(
                     self.file_transfer.modal.as_ref(),
                     Some(FileModal::Import(modal)) if modal.fields_ready
@@ -1013,6 +1017,7 @@ impl RainApp {
                     .map(|_| default_name_for(&self.spreadsheets, folder.as_ref(), &source_name));
                 if let Some(FileModal::Import(modal)) = self.file_transfer.modal.as_mut() {
                     modal.plan = Some(plan_arc);
+                    modal.summary = summary;
                     modal.planning = false;
                     modal.planning_task = None;
                     modal.saving = false;

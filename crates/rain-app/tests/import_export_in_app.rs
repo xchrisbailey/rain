@@ -1382,11 +1382,13 @@ fn import_report_with_hundreds_of_lines_scrolls_and_opens_details_fast() {
         report,
         spreadsheet: Spreadsheet::new(vec![]),
     });
+    let summary = import_summary_line(&plan);
     let modal = ImportModalState {
         source_path: h.root.path().join("Huge.xlsx"),
         source_name: "Huge.xlsx".to_owned(),
         csv_all_text: false,
         plan: Some(plan),
+        summary,
         planning: false,
         planning_task: None,
         saving: false,
@@ -1454,5 +1456,43 @@ fn import_report_with_hundreds_of_lines_scrolls_and_opens_details_fast() {
         "long detail list should say how many more lines there are"
     );
     no_overflows(&h.rt, "huge import report expanded");
+    h.stop();
+}
+
+#[test]
+fn return_in_name_field_imports_and_escape_cancels() {
+    let mut h = Harness::start(&[], &[], false, AppSettings::default());
+    let source = h.incoming_file("keys.csv", b"Name,Amount\nRent,1450\n");
+    h.rt.update(|app, _tx| app.begin_import_path(source.clone(), None));
+    let _ = wait_import_report(&mut h.rt);
+    h.rt.frame(1.0 / 60.0);
+    let focused =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .map(|e| e.key.unwrap_or_default())
+            .unwrap_or_default();
+    assert_eq!(
+        focused, "import-name-input",
+        "report should focus the Name field"
+    );
+    // Escape cancels without saving.
+    send_key(&mut h.rt, Key::Escape, Mods::default());
+    pump_until(&mut h.rt, "escape cancelled report", |app| {
+        app.file_transfer.modal.is_none()
+    });
+    assert!(!h.vault.join("keys.sheet").exists());
+
+    // Return in the Name field imports.
+    h.rt.update(|app, _tx| app.begin_import_path(source.clone(), None));
+    let _ = wait_import_report(&mut h.rt);
+    h.rt.frame(1.0 / 60.0);
+    send_key(&mut h.rt, Key::Enter, Mods::default());
+    pump_until(&mut h.rt, "return imported sheet", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref().map(SpreadsheetPath::as_str) == Some("keys.sheet")
+            && app.spreadsheet.overview.is_some()
+    });
+    assert!(h.vault.join("keys.sheet").is_file());
     h.stop();
 }

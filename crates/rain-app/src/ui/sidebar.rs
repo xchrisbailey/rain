@@ -1030,60 +1030,63 @@ fn render_folder_node(
                 );
             }
             left
-        })
-        .child(
-            row()
-                .gap(2.0)
-                .center_y()
-                .child(
-                    text(node.total_items().to_string())
-                        .key(format!("sidebar-folder-count-{}", node.path))
-                        .font(count_style)
-                        .color(palette.fg_subtle),
-                )
-                .child(
-                    el().key(format!("sidebar-folder-add-page-{}", node.path))
-                        .role("button")
-                        .label(format!("New page in {}", node.path.name()))
-                        .w(18.0)
-                        .h(18.0)
-                        .radius(4.0)
-                        .hover(palette.surface)
-                        .center()
-                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                            app.create_untitled_page_in_folder(Some(&add_page_folder));
-                        })
-                        .child(icon(&icons::PLUS, 10.5).color(palette.fg_subtle)),
-                )
-                .child(
-                    el().key(format!("sidebar-folder-add-sheet-{}", node.path))
-                        .role("button")
-                        .label(format!("New spreadsheet in {}", node.path.name()))
-                        .w(18.0)
-                        .h(18.0)
-                        .radius(4.0)
-                        .hover(palette.surface)
-                        .center()
-                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                            app.create_untitled_spreadsheet_in_folder(Some(&add_sheet_folder));
-                        })
-                        .child(icon(&icons::SHEET, 10.5).color(palette.fg_subtle)),
-                )
-                .child(
-                    el().key(format!("sidebar-folder-edit-{}", node.path))
-                        .role("button")
-                        .label(format!("Edit folder {}", node.path.name()))
-                        .w(18.0)
-                        .h(18.0)
-                        .radius(4.0)
-                        .hover(palette.surface)
-                        .center()
-                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                            app.open_edit_folder_modal(&edit_summary);
-                        })
-                        .child(icon(&icons::SLIDERS, 10.5).color(palette.fg_subtle)),
-                ),
-        );
+        });
+    let trailing = if file_drop_here {
+        row()
+    } else {
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(
+                text(node.total_items().to_string())
+                    .key(format!("sidebar-folder-count-{}", node.path))
+                    .font(count_style)
+                    .color(palette.fg_subtle),
+            )
+            .child(
+                el().key(format!("sidebar-folder-add-page-{}", node.path))
+                    .role("button")
+                    .label(format!("New page in {}", node.path.name()))
+                    .w(18.0)
+                    .h(18.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.create_untitled_page_in_folder(Some(&add_page_folder));
+                    })
+                    .child(icon(&icons::PLUS, 10.5).color(palette.fg_subtle)),
+            )
+            .child(
+                el().key(format!("sidebar-folder-add-sheet-{}", node.path))
+                    .role("button")
+                    .label(format!("New spreadsheet in {}", node.path.name()))
+                    .w(18.0)
+                    .h(18.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.create_untitled_spreadsheet_in_folder(Some(&add_sheet_folder));
+                    })
+                    .child(icon(&icons::SHEET, 10.5).color(palette.fg_subtle)),
+            )
+            .child(
+                el().key(format!("sidebar-folder-edit-{}", node.path))
+                    .role("button")
+                    .label(format!("Edit folder {}", node.path.name()))
+                    .w(18.0)
+                    .h(18.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.open_edit_folder_modal(&edit_summary);
+                    })
+                    .child(icon(&icons::SLIDERS, 10.5).color(palette.fg_subtle)),
+            )
+    };
+    folder_row = folder_row.child(trailing);
 
     // Prepend ancestor guide stems if nested inside a parent folder.
     if !ancestor_continues.is_empty() {
