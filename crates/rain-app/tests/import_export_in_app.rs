@@ -18,6 +18,8 @@ use tempfile::TempDir;
 use tokio::runtime::Builder;
 
 const GROUPS_XLSX: &[u8] = include_bytes!("fixtures/import_groups.xlsx");
+const REPORT_GROUPS_XLSX: &[u8] = include_bytes!("fixtures/report_groups.xlsx");
+const EXPENSES_CSV: &str = "Date;Description;Amount;Balance;Code\n2024-01-05;Rent;\"-1.450,00\";\"2.540,00\";00412\n2024-02-05;Groceries;\"-512,40\";\"2.027,60\";00413\n";
 
 struct Harness {
     root: TempDir,
@@ -300,12 +302,11 @@ fn import_report_has_all_groups_and_cancel_leaves_vault_and_source_unchanged() {
         "summary wrong: {summary_text:?}"
     );
     for key in [
-        "import-section-kept",
         "import-section-results",
-        "import-section-renames",
+        "import-section-kept",
         "import-section-changed",
-        "import-section-dropped",
-        "import-section-unknown",
+        "import-section-left-out",
+        "import-section-not-recognised",
         "import-name-input",
         "import-folder-button",
         "import-confirm",
@@ -318,24 +319,25 @@ fn import_report_has_all_groups_and_cancel_leaves_vault_and_source_unchanged() {
             "missing report element {key}"
         );
     }
-    // Details open on clicking a group row.
-    assert!(h.rt.elements().iter().any(|e| {
-        e.key
-            .as_deref()
-            .is_some_and(|k| k.starts_with("import-group-changed-"))
-    }));
-    let group_key =
+    // Details open on clicking a group row; technical notes stay out of the dialog.
+    assert!(
         h.rt.elements()
-            .into_iter()
-            .find_map(|e| e.key.filter(|k| k.starts_with("import-group-changed-")))
-            .unwrap();
-    h.rt.click(&group_key);
+            .iter()
+            .all(|e| e.key.as_deref() != Some("import-section-notes"))
+    );
+    let group_key = "import-group-changed-0";
+    assert!(
+        h.rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(group_key))
+    );
+    h.rt.click(group_key);
     h.rt.frame(1.0 / 60.0);
     assert!(
         h.rt.elements().iter().any(|e| e
             .key
             .as_deref()
-            .is_some_and(|k| k.starts_with("import-detail-changed-"))),
+            .is_some_and(|k| k.starts_with("import-detail-changed-0-"))),
         "group details did not open"
     );
 
@@ -461,27 +463,44 @@ fn import_success_opens_spreadsheet_and_shows_its_folder_with_name_conflict_hand
 
 #[test]
 fn csv_import_notes_and_all_text_option_updates_report() {
-    let csv = "Date,Description,Amount,Balance\n2024-01-05,Rent,-1450.00,2540.00\n2024-02-05,Groceries,-512.40,2027.60\n";
     let mut h = Harness::start(&[], &[], false, AppSettings::default());
-    let source = h.incoming_file("expenses.csv", csv.as_bytes());
+    let source = h.incoming_file("expenses.csv", EXPENSES_CSV.as_bytes());
     h.rt.update(|app, _tx| app.begin_import_path(source.clone(), None));
     let modal = wait_import_report(&mut h.rt);
     let plan = modal.plan.as_ref().unwrap().clone();
     assert_eq!(plan.report.format, rain_core::ImportFormat::Csv);
-    assert!(
-        plan.report
-            .notes
-            .iter()
-            .any(|note| note.to_lowercase().contains("date")
-                || note.to_lowercase().contains("amount")),
-        "expected converted column notes: {:?}",
-        plan.report.notes
-    );
+    assert_eq!(modal.summary, "1 Sheet · 15 cells · 0 formulas");
+    let expected_lines = [
+        "Column A, Date, was read as dates.",
+        "Column C, Amount, was read as numbers with a decimal comma.",
+        "Column D, Balance, was read as numbers with a decimal comma.",
+        "Column E, Code, was kept as text: its heading looks like an ID, so numbers with leading zeros stay as written.",
+    ];
+    for (index, expected) in expected_lines.iter().enumerate() {
+        assert_eq!(
+            element_text(&h.rt, &format!("import-csv-line-{index}")),
+            *expected,
+            "csv line {index}"
+        );
+    }
     assert!(
         h.rt.elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("import-csv-all-text")),
-        "CSV all-text choice missing"
+            .all(|e| e.key.as_deref() != Some("import-note-0")),
+        "technical notes should not be in the dialog"
+    );
+    let checkbox =
+        h.rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("import-csv-all-text"))
+            .unwrap();
+    assert_eq!(checkbox.label.as_deref(), Some("Keep everything as text"));
+    assert!(
+        h.rt.elements()
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .all(|text| !text.contains("boolean") && !text.contains("CSV encoding")),
+        "technical wording leaked into the dialog"
     );
     let first_date = rain_core::CellRef::parse_a1("A2").unwrap();
     assert!(matches!(
@@ -500,23 +519,19 @@ fn csv_import_notes_and_all_text_option_updates_report() {
                 && modal.plan.as_ref() != Some(&plan)
         })
     });
+    h.rt.frame(1.0 / 60.0);
     let after = h.rt.state.import_modal().unwrap().clone();
     assert!(after.csv_all_text);
+    assert_eq!(
+        element_text(&h.rt, "import-csv-line-0"),
+        "All cells were kept as text."
+    );
     let after_plan = after.plan.as_ref().unwrap();
     assert!(matches!(
         after_plan.spreadsheet.sheets[0].cells.get(&first_date),
         Some(rain_core::CellValue::Text(text)) if text == "2024-01-05"
     ));
-    assert!(
-        after_plan
-            .report
-            .notes
-            .iter()
-            .any(|note| note.to_lowercase().contains("kept as text")),
-        "all-text note missing: {:?}",
-        after_plan.report.notes
-    );
-    // Toggle back restores converted values.
+    // Toggle back restores converted values and the conversion lines.
     h.rt.click("import-csv-all-text");
     pump_until(&mut h.rt, "all-text reverted", |app| {
         app.import_modal().is_some_and(|modal| {
@@ -530,6 +545,154 @@ fn csv_import_notes_and_all_text_option_updates_report() {
                 })
         })
     });
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&h.rt, "import-csv-line-0"),
+        "Column A, Date, was read as dates."
+    );
+    h.stop();
+}
+
+#[test]
+fn report_dialog_uses_plain_wording_for_report_groups() {
+    let mut h = Harness::start(&[], &[], false, AppSettings::default());
+    let source = h.incoming_file("report_groups.xlsx", REPORT_GROUPS_XLSX);
+    h.rt.update(|app, _tx| app.begin_import_path(source, None));
+    let _ = wait_import_report(&mut h.rt);
+    h.rt.frame(1.0 / 60.0);
+    let sections = [
+        ("import-section-results", "Results that differ"),
+        ("import-section-kept", "Formulas kept as results"),
+        ("import-section-changed", "Changed"),
+        ("import-section-left-out", "Left out"),
+        ("import-section-not-recognised", "Not recognised"),
+    ];
+    for (key, title) in sections {
+        assert_eq!(element_text(&h.rt, key), title, "section {key}");
+    }
+    let labels: Vec<String> = [
+        "import-group-results-0",
+        "import-group-kept-0",
+        "import-group-changed-0",
+        "import-group-changed-1",
+        "import-group-changed-2",
+        "import-group-left-out-0",
+        "import-group-left-out-1",
+        "import-group-not-recognised-0",
+    ]
+    .into_iter()
+    .map(|key| element_label(&h.rt, key))
+    .collect();
+    assert_eq!(
+        labels,
+        vec![
+            "1 result differs from Excel's. Rain calculates it as 2, Excel had 999 (Data!D1).",
+            "1 formula uses FOOBAR, which Rain can't calculate. Its last result from Excel is kept (Data!C1).",
+            "Sheet \" Good \" is now named \"Good\" because Sheet names can't start or end with a space.",
+            "Merged cells were split: Data!A1:B1.",
+            "1 hidden row is now visible in Data.",
+            "1 chart was left out.",
+            "1 comment was left out.",
+            "1 part of the file was not recognised.",
+        ]
+    );
+    let visible_words: Vec<String> =
+        h.rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text.or(e.label))
+            .collect();
+    for text in &visible_words {
+        for banned in [
+            "xl/",
+            "chart1",
+            "engine",
+            "boolean",
+            "delimiter",
+            "encoding",
+        ] {
+            assert!(!text.contains(banned), "{banned} appeared in {text:?}");
+        }
+    }
+    // Opening a line reveals its technical detail.
+    h.rt.click("import-group-left-out-0");
+    h.rt.frame(1.0 / 60.0);
+    let detail = element_text(&h.rt, "import-detail-left-out-0-0");
+    assert!(
+        detail.contains("xl/charts/chart1.xml"),
+        "detail should keep bug-report location: {detail:?}"
+    );
+    no_overflows(&h.rt, "report groups dialog");
+    h.stop();
+}
+
+#[test]
+fn import_fields_match_with_border_focus_ring_and_taken_name_error() {
+    let existing = "# rain-spreadsheet 1
+
+@sheet Data
+@rows 1
+old
+";
+    let mut h = Harness::start(
+        &[("report_groups.sheet", existing)],
+        &["Work"],
+        false,
+        AppSettings::default(),
+    );
+    let source = h.incoming_file("report_groups.xlsx", REPORT_GROUPS_XLSX);
+    h.rt.update(|app, _tx| app.begin_import_path(source, None));
+    let _ = wait_import_report(&mut h.rt);
+    h.rt.frame(1.0 / 60.0);
+    let palette = rain_app::ui::theme::ThemePalette::for_theme(
+        h.rt.state.settings.theme_preset,
+        h.rt.state.settings.theme,
+        true,
+    );
+    let elements = h.rt.elements();
+    let name = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("import-name-input"))
+        .unwrap();
+    let folder = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("import-folder-button"))
+        .unwrap();
+    assert_eq!(name.effective_fill, Some(palette.surface), "Name fill");
+    assert_eq!(folder.effective_fill, Some(palette.surface), "Folder fill");
+    assert_eq!(name.border_color, Some(palette.border), "Name border");
+    assert_eq!(folder.border_color, Some(palette.border), "Folder border");
+    assert!(name.focused, "Name field should be focused on open");
+
+    // Taken name shows the error state and gives the Name field a danger border.
+    h.rt.update(|app, _tx| {
+        let modal = app.import_modal_mut();
+        modal.name.replace_text("report_groups".to_owned());
+        modal.name_auto = false;
+    });
+    h.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&h.rt, "import-error"),
+        "A Spreadsheet named \"report_groups.sheet\" already exists. Choose another name."
+    );
+    let elements = h.rt.elements();
+    let name = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("import-name-input"))
+        .unwrap();
+    let folder = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("import-folder-button"))
+        .unwrap();
+    assert_eq!(name.border_color, Some(palette.danger), "Name error border");
+    assert_eq!(name.effective_fill, folder.effective_fill);
+    assert_eq!(name.effective_fill, Some(palette.surface));
+    assert!(
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("import-confirm"))
+            .is_some_and(|e| e.disabled)
+    );
+    no_overflows(&h.rt, "taken name error state");
     h.stop();
 }
 
@@ -623,6 +786,14 @@ fn element_text(rt: &Runtime<RainApp>, key: &str) -> String {
         .unwrap_or_default()
 }
 
+fn element_label(rt: &Runtime<RainApp>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .and_then(|e| e.label.or(e.text))
+        .unwrap_or_default()
+}
+
 fn element_rect(rt: &Runtime<RainApp>, key: &str) -> [f32; 4] {
     rt.elements()
         .into_iter()
@@ -664,6 +835,18 @@ fn dropped_file_imports_into_folder_or_root_with_visible_target_and_clear_refusa
             .iter()
             .any(|e| e.key.as_deref() == Some("sidebar-folder-file-drop-Work")),
         "folder drop target is not visible"
+    );
+    assert!(
+        h.rt.elements().iter().filter(|e| !e.exiting).all(|e| {
+            !matches!(
+                e.key.as_deref(),
+                Some("sidebar-folder-count-Work")
+                    | Some("sidebar-folder-add-page-Work")
+                    | Some("sidebar-folder-add-sheet-Work")
+                    | Some("sidebar-folder-edit-Work")
+            )
+        }),
+        "folder count and buttons should be hidden while a file is over the row"
     );
     no_overflows(&h.rt, "folder file-drop target");
 
@@ -1065,7 +1248,11 @@ fn export_dialog_choices_disabled_menu_messages_and_reimport_equality() {
         "xlsx output is not a zip workbook"
     );
     let done = h.rt.state.export_done_modal().unwrap().clone();
-    assert!(done.summary.contains("Exported Budget"), "{}", done.summary);
+    assert_eq!(
+        done.summary, "Saved Budget.xlsx in exports (5 KB)",
+        "{}",
+        done.summary
+    );
     assert!(!done.lines.is_empty());
     for key in [
         "export-done-modal",
@@ -1126,7 +1313,13 @@ fn export_dialog_choices_disabled_menu_messages_and_reimport_equality() {
     });
     let done = h.rt.state.export_done_modal().unwrap().clone();
     assert!(
-        done.summary.contains("Exported Sheet Summary"),
+        done.summary
+            .starts_with("Saved Sheet Summary as Budget.csv in exports ("),
+        "{}",
+        done.summary
+    );
+    assert!(
+        done.summary.ends_with(" KB)") || done.summary.ends_with(" bytes)"),
         "{}",
         done.summary
     );
@@ -1161,7 +1354,8 @@ fn export_dialog_choices_disabled_menu_messages_and_reimport_equality() {
     let done = h.rt.state.export_done_modal().unwrap().clone();
     let line_text = done.lines.join(" ");
     assert!(
-        line_text.contains("run as formulas") || line_text.contains("formula"),
+        line_text
+            .contains("1 text cell looks like a formula to other apps and was written as shown."),
         "formula-like notice missing: {line_text:?}"
     );
     let csv = fs::read_to_string(&dest_formula).unwrap();
@@ -1361,6 +1555,8 @@ fn import_report_with_hundreds_of_lines_scrolls_and_opens_details_fast() {
         result_differences: Vec::new(),
         notes: Vec::new(),
         truncated: false,
+        csv_columns: Vec::new(),
+        csv_all_text: false,
     };
     for index in 0..600u32 {
         let cell = rain_core::CellRef::new((index % 5000) + 1, (index % 20) + 1);
@@ -1370,7 +1566,7 @@ fn import_report_with_hundreds_of_lines_scrolls_and_opens_details_fast() {
             formula: format!("=A{} + 1", index + 1),
             saved: format!("{}", index + 1000),
             calculated: format!("{}", index),
-            reason: Some("engine result differs from Excel".to_owned()),
+            reason: None,
         });
         report.changed.push(rain_core::ImportNotice {
             kind: NoticeKind::MergedCells,
@@ -1423,8 +1619,17 @@ fn import_report_with_hundreds_of_lines_scrolls_and_opens_details_fast() {
         scroll_axes[1],
         "report body should scroll vertically; axes={scroll_axes:?}"
     );
-    assert!(element_text(&h.rt, "import-section-results").contains("600"));
-    assert!(element_text(&h.rt, "import-section-changed").contains("600"));
+    assert_eq!(
+        element_text(&h.rt, "import-section-results"),
+        "Results that differ"
+    );
+    assert_eq!(element_text(&h.rt, "import-section-changed"), "Changed");
+    assert!(
+        element_label(&h.rt, "import-group-results-0")
+            .starts_with("600 results differ from Excel's."),
+        "{}",
+        element_label(&h.rt, "import-group-results-0")
+    );
 
     // Opening a group with hundreds of lines stays responsive and caps long detail lists.
     let start = Instant::now();
@@ -1450,12 +1655,59 @@ fn import_report_with_hundreds_of_lines_scrolls_and_opens_details_fast() {
     );
     let texts: Vec<String> = h.rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(
-        texts
-            .iter()
-            .any(|text| text.contains("and 350 more") || text.contains("more")),
+        texts.iter().any(|text| text.contains("350 more")),
         "long detail list should say how many more lines there are"
     );
     no_overflows(&h.rt, "huge import report expanded");
+    h.stop();
+}
+
+#[test]
+fn export_done_message_uses_plain_size_folder_and_recalculation_words() {
+    let sheet = "# rain-spreadsheet 1\n\n@sheet Data\n@kept C2 =WEBSERVICE(\"https://example.test\")\n@rows 1\nName\tValue\nA\t2\n";
+    let mut h = Harness::start(
+        &[("WithKept.sheet", sheet)],
+        &[],
+        false,
+        AppSettings::default(),
+    );
+    open_spreadsheet(&mut h, "WithKept.sheet");
+    let dest_dir = h.root.path().join("exports");
+    fs::create_dir_all(&dest_dir).unwrap();
+    let dest = dest_dir.join("WithKept.xlsx");
+    h.rt.update(|app, _tx| {
+        assert!(app.request_export());
+    });
+    wait_dialog(&mut h.rt, FileDialogKind::Save);
+    h.rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: dest,
+        filter_index: Some(0),
+    }))
+    .unwrap();
+    pump_until(&mut h.rt, "kept export done", |app| {
+        app.export_done_modal().is_some()
+    });
+    let done = h.rt.state.export_done_modal().unwrap().clone();
+    assert!(
+        done.summary.starts_with("Saved WithKept.xlsx in exports (")
+            && done.summary.ends_with(" KB)"),
+        "{}",
+        done.summary
+    );
+    assert!(
+        done.lines
+            .iter()
+            .any(|line| line == "Excel will calculate the formulas again when it opens the file."),
+        "{:?}",
+        done.lines
+    );
+    assert!(
+        done.lines
+            .iter()
+            .all(|line| !line.contains("bytes)") && !line.contains("recalculate on load")),
+        "{:?}",
+        done.lines
+    );
     h.stop();
 }
 

@@ -282,7 +282,6 @@ pub enum AppMsg {
     ExportFinished {
         task: u64,
         dest: PathBuf,
-        target: SpreadsheetPath,
         sheet: Option<String>,
         result: Result<ExportedSpreadsheet, String>,
     },
@@ -1881,11 +1880,10 @@ impl RainApp {
                 AppMsg::ExportFinished {
                     task,
                     dest,
-                    target,
                     sheet,
                     result,
                 } => {
-                    self.apply_export_finished(task, dest, target, sheet, result);
+                    self.apply_export_finished(task, dest, sheet, result);
                 }
                 AppMsg::SpreadsheetEdge { request, result } => {
                     self.apply_spreadsheet_edge(request, result);

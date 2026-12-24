@@ -4,7 +4,7 @@
 //! only reads the local source for planning and writes the exported bytes on this
 //! Mac, so the same flow works against an embedded or a remote server.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rain_client::ClientError;
 use rain_core::{
-    CellValue, CreateSpreadsheetResponse, ExportFormat, ExportReport, ExportedSpreadsheet,
-    FolderPath, ImportFormat, ImportNotice, ImportOptions, ImportPlan, ImportReport, NoticeKind,
+    CellValue, CreateSpreadsheetResponse, ExportFormat, ExportNotice, ExportNoticeKind,
+    ExportReport, ExportedSpreadsheet, FolderPath, ImportFormat, ImportOptions, ImportPlan,
     Spreadsheet, SpreadsheetPath, free_import_target,
 };
 use rune::{FileDialogOptions, SaveFileChoice, TextEdit, Tx};
@@ -199,204 +199,6 @@ impl FileTransferState {
     }
 }
 
-#[derive(Clone, Debug)]
-struct NoticeGroup {
-    kind: Option<NoticeKind>,
-    count: usize,
-    samples: Vec<String>,
-    details: Vec<String>,
-}
-
-const MAX_DETAIL_ROWS: usize = 250;
-
-fn sample_locations(locations: &[String]) -> String {
-    if locations.is_empty() {
-        return String::new();
-    }
-    let shown: Vec<&str> = locations.iter().take(3).map(String::as_str).collect();
-    if locations.len() > 3 {
-        format!(" ({}, +{} more)", shown.join(", "), locations.len() - 3)
-    } else {
-        format!(" ({})", shown.join(", "))
-    }
-}
-
-fn kind_label(kind: NoticeKind) -> String {
-    kind.to_string().replace('_', " ")
-}
-
-fn group_notices(notices: &[ImportNotice]) -> Vec<NoticeGroup> {
-    let mut order: Vec<NoticeKind> = Vec::new();
-    let mut groups: HashMap<NoticeKind, NoticeGroup> = HashMap::new();
-    for notice in notices {
-        let group = groups.entry(notice.kind).or_insert_with(|| {
-            order.push(notice.kind);
-            NoticeGroup {
-                kind: Some(notice.kind),
-                count: 0,
-                samples: Vec::new(),
-                details: Vec::new(),
-            }
-        });
-        group.count += 1;
-        if group.samples.len() < 3 {
-            group.samples.push(notice.location.clone());
-        }
-        if group.details.len() < MAX_DETAIL_ROWS {
-            group
-                .details
-                .push(format!("{} — {}", notice.location, notice.detail));
-        }
-    }
-    order
-        .into_iter()
-        .filter_map(|kind| groups.remove(&kind))
-        .collect()
-}
-
-/// A display group in the import report.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ReportGroup {
-    pub(crate) key: String,
-    pub(crate) line: String,
-    pub(crate) details: Vec<String>,
-    pub(crate) total: usize,
-}
-
-fn finish_location_groups(
-    order: Vec<String>,
-    mut groups: HashMap<String, ReportGroup>,
-) -> Vec<ReportGroup> {
-    order
-        .into_iter()
-        .filter_map(|reason| {
-            let mut group = groups.remove(&reason)?;
-            let samples: Vec<String> = group
-                .details
-                .iter()
-                .take(3)
-                .filter_map(|detail| detail.split_whitespace().next().map(str::to_owned))
-                .collect();
-            let more = group.total.saturating_sub(samples.len());
-            let suffix = if more > 0 {
-                format!("{}, +{more} more", samples.join(", "))
-            } else {
-                samples.join(", ")
-            };
-            group.line = format!("{} ({reason})", group.total);
-            if !suffix.is_empty() {
-                group.line.push_str(&format!(": {suffix}"));
-            }
-            Some(group)
-        })
-        .collect()
-}
-
-/// Kept Values grouped by reason, like the CLI text report.
-pub(crate) fn kept_groups(report: &ImportReport) -> Vec<ReportGroup> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, ReportGroup> = HashMap::new();
-    for kept in &report.kept_values {
-        let reason = kept.reason.clone();
-        let group = groups.entry(reason.clone()).or_insert_with(|| {
-            order.push(reason.clone());
-            ReportGroup {
-                key: format!("kept-{}", order.len() - 1),
-                line: String::new(),
-                details: Vec::new(),
-                total: 0,
-            }
-        });
-        group.total += 1;
-        if group.details.len() < MAX_DETAIL_ROWS {
-            let saved = kept.saved.as_deref().unwrap_or("none");
-            group.details.push(format!(
-                "{}!{}  {}  (saved: {saved}; {reason})",
-                kept.sheet, kept.cell, kept.formula
-            ));
-        }
-    }
-    finish_location_groups(order, groups)
-}
-
-/// Result differences grouped by reason.
-pub(crate) fn result_groups(report: &ImportReport) -> Vec<ReportGroup> {
-    let mut order: Vec<String> = Vec::new();
-    let mut groups: HashMap<String, ReportGroup> = HashMap::new();
-    for diff in &report.result_differences {
-        let reason = diff
-            .reason
-            .clone()
-            .unwrap_or_else(|| "engine result differs from Excel".to_owned());
-        let group = groups.entry(reason.clone()).or_insert_with(|| {
-            order.push(reason.clone());
-            ReportGroup {
-                key: format!("results-{}", order.len() - 1),
-                line: String::new(),
-                details: Vec::new(),
-                total: 0,
-            }
-        });
-        group.total += 1;
-        if group.details.len() < MAX_DETAIL_ROWS {
-            group.details.push(format!(
-                "{}!{}  {}  Excel saved {}, Rain calculates {} — {reason}",
-                diff.sheet, diff.cell, diff.formula, diff.saved, diff.calculated
-            ));
-        }
-    }
-    finish_location_groups(order, groups)
-}
-
-/// Renamed Sheets as one expandable group.
-pub(crate) fn rename_group(report: &ImportReport) -> Option<ReportGroup> {
-    if report.sheet_renames.is_empty() {
-        return None;
-    }
-    let total = report.sheet_renames.len();
-    let samples: Vec<String> = report
-        .sheet_renames
-        .iter()
-        .take(3)
-        .map(|rename| format!("{} -> {}", rename.from, rename.to))
-        .collect();
-    let mut line = format!("{total} renamed: {}", samples.join(", "));
-    if total > 3 {
-        line.push_str(&format!(", +{} more", total - 3));
-    }
-    let details = report
-        .sheet_renames
-        .iter()
-        .take(MAX_DETAIL_ROWS)
-        .map(|rename| format!("{} -> {} — {}", rename.from, rename.to, rename.reason))
-        .collect();
-    Some(ReportGroup {
-        key: "renames-0".to_owned(),
-        line,
-        details,
-        total,
-    })
-}
-
-/// Changed, dropped or unknown notices grouped by kind.
-pub(crate) fn notice_groups(notices: &[ImportNotice], section: &str) -> Vec<ReportGroup> {
-    group_notices(notices)
-        .into_iter()
-        .enumerate()
-        .map(|(index, group)| {
-            let kind = group.kind.unwrap_or(NoticeKind::UnknownContent);
-            let mut line = format!("{} {}", kind_label(kind), group.count);
-            line.push_str(&sample_locations(&group.samples));
-            ReportGroup {
-                key: format!("{section}-{index}"),
-                line,
-                details: group.details,
-                total: group.count,
-            }
-        })
-        .collect()
-}
-
 /// Counts of Sheets, cells and formulas for the report summary line.
 #[must_use]
 pub fn plan_counts(spreadsheet: &Spreadsheet) -> (usize, usize, usize) {
@@ -532,7 +334,7 @@ fn destination_error_for(
         .any(|sheet| sheet.path.as_str().eq_ignore_ascii_case(path.as_str()))
     {
         return Err(format!(
-            "spreadsheet already exists: {path}; choose another name"
+            "A Spreadsheet named \"{path}\" already exists. Choose another name."
         ));
     }
     Ok(path)
@@ -657,24 +459,118 @@ fn write_export_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn human_export_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{} bytes", bytes)
+    } else if bytes < 1024 * 1024 {
+        format!("{} KB", (bytes as f64 / 1024.0).round().max(1.0) as usize)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn export_folder_name(dest: &Path) -> String {
+    if let Some(parent) = dest.parent()
+        && downloads_dir().as_deref() == Some(parent)
+    {
+        return "Downloads".to_owned();
+    }
+    dest.parent()
+        .and_then(|parent| parent.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "this folder".to_owned())
+}
+
+fn export_notice_sentence(notice: &ExportNotice, formula_like: Option<usize>) -> String {
+    match notice.kind {
+        ExportNoticeKind::SheetRenamed => format!(
+            "A Sheet name was changed to fit Excel ({}).",
+            notice.location
+        ),
+        ExportNoticeKind::CellTextTruncated => {
+            "Some cell text was cut off at Excel's 32,767 character limit.".to_owned()
+        }
+        ExportNoticeKind::FormulaTooLong => {
+            "A formula was too long for Excel, so its value was saved instead.".to_owned()
+        }
+        ExportNoticeKind::ColumnWidthClamped => {
+            "A column width was adjusted to fit Excel's limits.".to_owned()
+        }
+        ExportNoticeKind::FrozenPanesClamped => {
+            "Frozen panes were reduced to fit Excel's limits.".to_owned()
+        }
+        ExportNoticeKind::DateFormatAdded => {
+            "Dates were given a date format so they read as dates in Excel.".to_owned()
+        }
+        ExportNoticeKind::DatePrecision => {
+            "A date or time could not be saved exactly in Excel.".to_owned()
+        }
+        ExportNoticeKind::DateOutOfRange => {
+            "A date is outside the range Excel can store.".to_owned()
+        }
+        ExportNoticeKind::KeptValueExternalWorkbook => {
+            "A kept formula refers to another workbook, so its value was saved instead.".to_owned()
+        }
+        ExportNoticeKind::KeptValueNotWritten => {
+            "A kept formula was saved as its value instead of a formula.".to_owned()
+        }
+        ExportNoticeKind::FormulaResultMissing => {
+            "A formula had no calculated result to save.".to_owned()
+        }
+        ExportNoticeKind::FormulaErrorUnsupported => {
+            "A formula's error is not one Excel understands.".to_owned()
+        }
+        ExportNoticeKind::StyleRangeTooLarge => {
+            "Some formatting applies to too many cells for Excel, so it was left out.".to_owned()
+        }
+        ExportNoticeKind::NumberFormatTooLong => {
+            "A number format was too long for Excel, so it was left out.".to_owned()
+        }
+        ExportNoticeKind::CsvFormulaPrefix => {
+            let count = formula_like.unwrap_or_else(|| {
+                notice
+                    .detail
+                    .split_whitespace()
+                    .next()
+                    .and_then(|word| word.parse::<usize>().ok())
+                    .unwrap_or(0)
+            });
+            if count == 1 {
+                "1 text cell looks like a formula to other apps and was written as shown."
+                    .to_owned()
+            } else {
+                format!(
+                    "{count} text cells look like formulas to other apps and were written as shown."
+                )
+            }
+        }
+        ExportNoticeKind::CalculationFailed => {
+            "Formulas could not be calculated, so their results were not saved to Excel.".to_owned()
+        }
+    }
+}
+
 fn export_done_lines(report: &ExportReport) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    for notice in report.notices.iter().take(6) {
-        lines.push(format!("{}: {}", notice.location, notice.detail));
+    for notice in report.notices.iter() {
+        let sentence = export_notice_sentence(notice, report.formula_like_text_cells);
+        if !lines.contains(&sentence) {
+            lines.push(sentence);
+        }
     }
-    if report.notices.len() > 6 {
-        lines.push(format!("and {} more notices", report.notices.len() - 6));
+    if report.recalculate_on_load {
+        lines.push("Excel will calculate the formulas again when it opens the file.".to_owned());
     }
-    if report.recalculate_on_load
-        && let Some(reason) = report.recalculate_reason.as_deref()
-    {
-        lines.push(format!("Excel will recalculate on load: {reason}"));
+    if lines.len() > 6 {
+        lines.truncate(6);
+        lines.push("And more export notices.".to_owned());
     }
     if report.truncated {
-        lines.push("The report was truncated.".to_owned());
+        lines.push("Some export report details were left out.".to_owned());
     }
     if lines.is_empty() {
-        lines.push("No changes were needed.".to_owned());
+        lines.push("Nothing needed changing.".to_owned());
     }
     lines
 }
@@ -1202,7 +1098,6 @@ impl RainApp {
                     let _ = tx.send(AppMsg::ExportFinished {
                         task,
                         dest: dest_for_job,
-                        target: path_for_job,
                         sheet: sheet_for_job,
                         result: Err(message),
                     });
@@ -1226,7 +1121,6 @@ impl RainApp {
             let _ = tx.send(AppMsg::ExportFinished {
                 task,
                 dest: dest_for_job,
-                target: path_for_job,
                 sheet: sheet_for_job,
                 result,
             });
@@ -1241,7 +1135,6 @@ impl RainApp {
         &mut self,
         task: TaskId,
         dest: PathBuf,
-        target: SpreadsheetPath,
         sheet: Option<String>,
         result: Result<ExportedSpreadsheet, String>,
     ) -> bool {
@@ -1257,15 +1150,14 @@ impl RainApp {
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_else(|| dest.display().to_string());
+                let size = human_export_size(bytes_len);
+                let folder = export_folder_name(&dest);
                 let summary = match report.format {
                     ExportFormat::Csv => format!(
-                        "Exported Sheet {} to {file_name} ({bytes_len} bytes)",
+                        "Saved Sheet {} as {file_name} in {folder} ({size})",
                         sheet.as_deref().unwrap_or("?"),
                     ),
-                    ExportFormat::Xlsx => format!(
-                        "Exported {} to {file_name} ({bytes_len} bytes)",
-                        target.file_stem()
-                    ),
+                    ExportFormat::Xlsx => format!("Saved {file_name} in {folder} ({size})"),
                 };
                 let lines = export_done_lines(&report);
                 self.close_other_overlays_for_file();

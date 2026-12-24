@@ -1,13 +1,10 @@
 //! Import report, refusal message and export completion dialogs.
 
-use rain_core::ImportFormat;
+use rain_core::{ImportFormat, NOTHING_CHANGED_SENTENCE, ReportTextLine, import_report_text};
 use rune::{El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::RainApp;
-use crate::sheet_files::{
-    ExportDoneModal, FileMessageModal, FileModal, ImportModalState, kept_groups, notice_groups,
-    rename_group, result_groups,
-};
+use crate::sheet_files::{ExportDoneModal, FileMessageModal, FileModal, ImportModalState};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
@@ -169,10 +166,11 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
             return el();
         };
         let report = &plan.report;
+        let report_text = import_report_text(report);
         let destination = state.import_destination();
         let dest_error = destination.as_ref().err().cloned();
         let validation_error = dest_error.clone();
-        let shown_error = modal.error.clone().or(validation_error);
+        let shown_error = modal.error.clone().or(validation_error.clone());
         let can_import = dest_error.is_none() && !modal.saving;
 
         dialog = dialog.child(header_row(title, palette, "import-close", "Cancel import"));
@@ -187,13 +185,28 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
         );
 
         // Name and Folder can be changed before importing.
+        let name_invalid = validation_error.is_some();
+        let name_border = if name_invalid {
+            palette.danger
+        } else {
+            palette.border
+        };
+        let name_ring = if name_invalid {
+            palette.danger
+        } else {
+            palette.accent
+        };
         let name_input = text_input(&modal.name, name_style)
             .key("import-name-input")
             .label("Spreadsheet name")
             .single_line()
             .w_full()
-            .px(9.0)
-            .py(7.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(7.0)
+            .fill(palette.surface)
+            .border(1.0, name_border)
+            .focus_ring(2.0, 1.0, name_ring)
             .color(palette.fg)
             .caret(palette.accent, palette.accent_soft)
             .on_edit(|app: &mut RainApp| &mut app.import_modal_mut().name)
@@ -215,11 +228,13 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
             .role("button")
             .label(format!("Destination folder: {folder_label}"))
             .w(210.0)
-            .px(9.0)
-            .py(7.0)
+            .px(10.0)
+            .py(8.0)
             .radius(7.0)
             .fill(palette.surface)
             .border(1.0, palette.border)
+            .focusable(true)
+            .focus_ring(2.0, 1.0, palette.accent)
             .hover(palette.surface_hover)
             .justify_between()
             .center_y()
@@ -409,12 +424,10 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
                             ),
                     )
                     .child(
-                        text(
-                            "Keep everything as text (no CSV amounts, dates or booleans converted)",
-                        )
-                        .font(small_style)
-                        .color(palette.fg)
-                        .wrap(),
+                        text("Keep everything as text")
+                            .font(small_style)
+                            .color(palette.fg)
+                            .wrap(),
                     ),
             );
         }
@@ -429,19 +442,23 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
             .pr(4.0)
             .scroll(ScrollSpec::default());
 
-        let nothing_lost = report.changed.is_empty()
-            && report.dropped.is_empty()
-            && report.unknown.is_empty()
-            && report.kept_values.is_empty()
-            && report.result_differences.is_empty()
-            && report.sheet_renames.is_empty()
-            && report.notes.is_empty();
-        if nothing_lost {
+        if report_text.nothing_changed {
             body = body.child(
-                text("Nothing was changed or dropped.")
+                text(NOTHING_CHANGED_SENTENCE)
                     .key("import-nothing")
                     .font(small_style)
                     .color(palette.fg_muted)
+                    .wrap(),
+            );
+        }
+        for (index, line) in report_text.csv_lines.iter().enumerate() {
+            body = body.child(
+                text(line.clone())
+                    .key(format!("import-csv-line-{index}"))
+                    .font(palette.ui_font(12.0, 480.0))
+                    .color(palette.fg)
+                    .w_full()
+                    .py(1.5)
                     .wrap(),
             );
         }
@@ -455,79 +472,14 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
                 .w_full()
                 .pt(4.0)
         };
-
-        if !report.kept_values.is_empty() {
+        for group in &report_text.groups {
             body = body.child(section_header(
-                format!("Kept Values ({})", report.kept_values.len()),
-                "import-section-kept",
+                group.title.to_owned(),
+                &format!("import-section-{}", group.key),
             ));
-            for group in kept_groups(report) {
-                body = body.child(group_row(palette, "kept", &group, expanded));
-            }
-        }
-        if !report.result_differences.is_empty() {
-            body = body.child(section_header(
-                format!("Different results ({})", report.result_differences.len()),
-                "import-section-results",
-            ));
-            for group in result_groups(report) {
-                body = body.child(group_row(palette, "results", &group, expanded));
-            }
-        }
-        if let Some(group) = rename_group(report) {
-            body = body.child(section_header(
-                format!("Renamed Sheets ({})", report.sheet_renames.len()),
-                "import-section-renames",
-            ));
-            body = body.child(group_row(palette, "renames", &group, expanded));
-        }
-        if !report.changed.is_empty() {
-            body = body.child(section_header(
-                format!("Changed ({})", report.changed.len()),
-                "import-section-changed",
-            ));
-            for group in notice_groups(&report.changed, "changed") {
-                body = body.child(group_row(palette, "changed", &group, expanded));
-            }
-        }
-        if !report.dropped.is_empty() {
-            body = body.child(section_header(
-                format!("Dropped ({})", report.dropped.len()),
-                "import-section-dropped",
-            ));
-            for group in notice_groups(&report.dropped, "dropped") {
-                body = body.child(group_row(palette, "dropped", &group, expanded));
-            }
-        }
-        if !report.unknown.is_empty() {
-            body = body.child(section_header(
-                format!("Unknown ({})", report.unknown.len()),
-                "import-section-unknown",
-            ));
-            for group in notice_groups(&report.unknown, "unknown") {
-                body = body.child(group_row(palette, "unknown", &group, expanded));
-            }
-        }
-        if !report.notes.is_empty() {
-            body = body.child(section_header("Notes".to_owned(), "import-section-notes"));
-            let total_notes = report.notes.len();
-            for (index, note) in report.notes.iter().take(100).enumerate() {
-                body = body.child(
-                    text(note.clone())
-                        .key(format!("import-note-{index}"))
-                        .font(palette.ui_font(11.0, 450.0))
-                        .color(palette.fg_muted)
-                        .w_full()
-                        .wrap(),
-                );
-            }
-            if total_notes > 100 {
-                body = body.child(
-                    text(format!("… and {} more notes", total_notes - 100))
-                        .font(small_style)
-                        .color(palette.fg_subtle)
-                        .wrap(),
-                );
+            for (index, line) in group.lines.iter().enumerate() {
+                let key = format!("{}-{index}", group.key);
+                body = body.child(group_row(palette, &key, line, expanded));
             }
         }
         dialog = dialog.child(body);
@@ -602,18 +554,18 @@ fn view_import(state: &RainApp, modal: &ImportModalState, palette: &ThemePalette
 
 fn group_row(
     palette: &ThemePalette,
-    _section: &str,
-    group: &crate::sheet_files::ReportGroup,
+    key_base: &str,
+    line: &ReportTextLine,
     expanded: &BTreeSet<String>,
 ) -> El {
-    let is_open = expanded.contains(&group.key);
-    let key = group.key.clone();
+    let is_open = expanded.contains(key_base);
+    let key = key_base.to_owned();
     let marker = if is_open { "▾" } else { "▸" };
     let mut col_node = col().w_full().gap(1.0).child(
         row()
-            .key(format!("import-group-{}", group.key))
+            .key(format!("import-group-{key_base}"))
             .role("button")
-            .label(group.line.clone())
+            .label(line.sentence.clone())
             .w_full()
             .min_w(0.0)
             .px(6.0)
@@ -632,7 +584,7 @@ fn group_row(
             )
             .child(
                 el().grow(1.0).min_w(0.0).child(
-                    text(group.line.clone())
+                    text(line.sentence.clone())
                         .font(palette.ui_font(11.5, 480.0))
                         .color(palette.fg)
                         .wrap(),
@@ -640,10 +592,12 @@ fn group_row(
             ),
     );
     if is_open {
-        for (index, detail) in group.details.iter().enumerate() {
+        const MAX_DETAIL_ROWS: usize = 250;
+        let shown = line.details.len().min(MAX_DETAIL_ROWS);
+        for (index, detail) in line.details.iter().take(shown).enumerate() {
             col_node = col_node.child(
                 text(detail.clone())
-                    .key(format!("import-detail-{}-{index}", group.key))
+                    .key(format!("import-detail-{key_base}-{index}"))
                     .font(palette.ui_font(11.0, 430.0))
                     .color(palette.fg_muted)
                     .w_full()
@@ -653,9 +607,11 @@ fn group_row(
                     .wrap(),
             );
         }
-        if group.total > group.details.len() {
+        let total = line.count.max(line.details.len());
+        if total > shown {
             col_node = col_node.child(
-                text(format!("… and {} more", group.total - group.details.len()))
+                text(format!("… and {} more", total - shown))
+                    .key(format!("import-detail-more-{key_base}"))
                     .font(palette.ui_font(11.0, 430.0))
                     .color(palette.fg_subtle)
                     .pl(22.0)

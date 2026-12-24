@@ -49,6 +49,7 @@ enum Shot {
     ImportReport,
     ImportRefused,
     ImportCsv,
+    ImportTakenName,
     ImportDropTarget,
     ExportDone,
 }
@@ -91,6 +92,7 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
             (Shot::ImportReport, None, "import-report"),
             (Shot::ImportRefused, None, "import-refused"),
             (Shot::ImportCsv, None, "import-csv"),
+            (Shot::ImportTakenName, None, "import-taken-name"),
             (Shot::ImportDropTarget, None, "import-drop-target"),
             (Shot::ExportDone, Some("Budget.sheet"), "export-done"),
         ] {
@@ -175,6 +177,13 @@ fn capture(
         write_organise_fixtures(tmp.path(), matches!(shot, Shot::Palette | Shot::Backlinks))?;
     }
     let incoming = TempDir::new().map_err(|e| format!("incoming dir: {e}"))?;
+    if matches!(shot, Shot::ImportTakenName) {
+        fs::write(
+            tmp.path().join("expenses.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet expenses\n@rows 1\nName\n",
+        )
+        .map_err(|e| format!("screenshot fixture expenses.sheet: {e}"))?;
+    }
     let tokio_rt = Arc::new(
         Builder::new_multi_thread()
             .worker_threads(2)
@@ -329,17 +338,25 @@ fn capture(
                 app.file_message_modal().is_some()
             })?;
         }
-        Shot::ImportCsv => {
+        Shot::ImportCsv | Shot::ImportTakenName => {
             let source = incoming.path().join("expenses.csv");
             fs::write(
                 &source,
-                "Date,Description,Amount,Balance\n2024-01-05,Rent,-1450.00,2540.00\n2024-02-05,Groceries,-512.40,2027.60\n",
+                "Date;Description;Amount;Balance;Code\n2024-01-05;Rent;\"-1.450,00\";\"2.540,00\";00412\n2024-02-05;Groceries;\"-512,40\";\"2.027,60\";00413\n",
             )
             .map_err(|e| format!("fixture: {e}"))?;
             stepper.update(move |app, _tx| app.begin_import_path(source, None));
             wait_for(&mut stepper, "csv report", |app| {
                 app.import_modal().is_some_and(|modal| modal.report_ready())
             })?;
+            if matches!(shot, Shot::ImportTakenName) {
+                stepper.update(|app, _tx| {
+                    let modal = app.import_modal_mut();
+                    modal.name.replace_text("expenses".to_owned());
+                    modal.name_auto = false;
+                });
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
         }
         Shot::ImportDropTarget => {
             stepper.update(|app, _tx| {
@@ -394,7 +411,9 @@ fn capture(
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            let dest = incoming.path().join("Budget.xlsx");
+            let downloads = incoming.path().join("Downloads");
+            fs::create_dir_all(&downloads).map_err(|e| format!("Downloads dir: {e}"))?;
+            let dest = downloads.join("Budget.xlsx");
             stepper
                 .runtime_mut()
                 .resolve_save_file_dialog(Some(SaveFileChoice {
@@ -419,6 +438,7 @@ fn capture(
         | Shot::ImportReport
         | Shot::ImportRefused
         | Shot::ImportCsv
+        | Shot::ImportTakenName
         | Shot::ImportDropTarget
         | Shot::ExportDone => {}
         Shot::Damaged => {
