@@ -1813,6 +1813,26 @@ fn resolved_target_sheet(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReferenceCorner {
+    absolute_row: bool,
+    absolute_column: bool,
+    row: i32,
+    column: i32,
+}
+
+struct ReferenceSpec<'a> {
+    sheet_name: &'a Option<String>,
+    sheet_index: u32,
+    corner: ReferenceCorner,
+}
+
+struct RangeSpec<'a> {
+    sheet_name: &'a Option<String>,
+    first: ReferenceCorner,
+    second: ReferenceCorner,
+}
+
 struct NodeCompare<'a> {
     movement: &'a ReferenceMove,
     old_context_sheet: String,
@@ -1834,17 +1854,13 @@ impl NodeCompare<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn compare_reference(
-        &self,
-        old_sheet_name: &Option<String>,
-        old_sheet_index: u32,
-        old_absolute_row: bool,
-        old_absolute_column: bool,
-        old_row: i32,
-        old_column: i32,
-        new: &Node,
-    ) -> Result<(), String> {
+    fn compare_reference(&self, old: &ReferenceSpec<'_>, new: &Node) -> Result<(), String> {
+        let old_sheet_name = old.sheet_name;
+        let old_sheet_index = old.sheet_index;
+        let old_absolute_row = old.corner.absolute_row;
+        let old_absolute_column = old.corner.absolute_column;
+        let old_row = old.corner.row;
+        let old_column = old.corner.column;
         let old_sheet = resolved_target_sheet(
             old_sheet_name,
             old_sheet_index,
@@ -1919,21 +1935,22 @@ impl NodeCompare<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments, clippy::collapsible_match)]
+    #[allow(clippy::collapsible_match)]
     fn compare_range(
         &self,
-        old_sheet_name: &Option<String>,
         old_sheet_index: u32,
-        old_abs_row1: bool,
-        old_abs_col1: bool,
-        old_row1: i32,
-        old_col1: i32,
-        old_abs_row2: bool,
-        old_abs_col2: bool,
-        old_row2: i32,
-        old_col2: i32,
+        old: &RangeSpec<'_>,
         new: &Node,
     ) -> Result<(), String> {
+        let old_sheet_name = old.sheet_name;
+        let old_abs_row1 = old.first.absolute_row;
+        let old_abs_col1 = old.first.absolute_column;
+        let old_row1 = old.first.row;
+        let old_col1 = old.first.column;
+        let old_abs_row2 = old.second.absolute_row;
+        let old_abs_col2 = old.second.absolute_column;
+        let old_row2 = old.second.row;
+        let old_col2 = old.second.column;
         let old_sheet = resolved_target_sheet(
             old_sheet_name,
             old_sheet_index,
@@ -2182,20 +2199,16 @@ impl NodeCompare<'_> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn compare_wrong_range(
-        &self,
-        old_sheet_name: &Option<String>,
-        old_abs_r1: bool,
-        old_abs_c1: bool,
-        old_r1: i32,
-        old_c1: i32,
-        old_abs_r2: bool,
-        old_abs_c2: bool,
-        old_r2: i32,
-        old_c2: i32,
-        new: &Node,
-    ) -> Result<(), String> {
+    fn compare_wrong_range(&self, old: &RangeSpec<'_>, new: &Node) -> Result<(), String> {
+        let old_sheet_name = old.sheet_name;
+        let old_abs_r1 = old.first.absolute_row;
+        let old_abs_c1 = old.first.absolute_column;
+        let old_r1 = old.first.row;
+        let old_c1 = old.first.column;
+        let old_abs_r2 = old.second.absolute_row;
+        let old_abs_c2 = old.second.absolute_column;
+        let old_r2 = old.second.row;
+        let old_c2 = old.second.column;
         let (
             sheet_name,
             absolute_row1,
@@ -2278,7 +2291,19 @@ impl NodeCompare<'_> {
                     column: ocol,
                 },
                 _,
-            ) => self.compare_reference(osn, *osi, *oar, *oac, *orow, *ocol, new),
+            ) => self.compare_reference(
+                &ReferenceSpec {
+                    sheet_name: osn,
+                    sheet_index: *osi,
+                    corner: ReferenceCorner {
+                        absolute_row: *oar,
+                        absolute_column: *oac,
+                        row: *orow,
+                        column: *ocol,
+                    },
+                },
+                new,
+            ),
             (
                 RangeKind {
                     sheet_name: osn,
@@ -2294,7 +2319,23 @@ impl NodeCompare<'_> {
                 },
                 _,
             ) => self.compare_range(
-                osn, *osi, *oar1, *oac1, *orow1, *ocol1, *oar2, *oac2, *orow2, *ocol2, new,
+                *osi,
+                &RangeSpec {
+                    sheet_name: osn,
+                    first: ReferenceCorner {
+                        absolute_row: *oar1,
+                        absolute_column: *oac1,
+                        row: *orow1,
+                        column: *ocol1,
+                    },
+                    second: ReferenceCorner {
+                        absolute_row: *oar2,
+                        absolute_column: *oac2,
+                        row: *orow2,
+                        column: *ocol2,
+                    },
+                },
+                new,
             ),
             (
                 WrongReferenceKind {
@@ -2327,15 +2368,21 @@ impl NodeCompare<'_> {
                 },
                 _,
             ) => self.compare_wrong_range(
-                sheet_name,
-                *absolute_row1,
-                *absolute_column1,
-                *row1,
-                *column1,
-                *absolute_row2,
-                *absolute_column2,
-                *row2,
-                *column2,
+                &RangeSpec {
+                    sheet_name,
+                    first: ReferenceCorner {
+                        absolute_row: *absolute_row1,
+                        absolute_column: *absolute_column1,
+                        row: *row1,
+                        column: *column1,
+                    },
+                    second: ReferenceCorner {
+                        absolute_row: *absolute_row2,
+                        absolute_column: *absolute_column2,
+                        row: *row2,
+                        column: *column2,
+                    },
+                },
                 new,
             ),
             (BooleanKind(a), BooleanKind(b)) if a == b => Ok(()),
