@@ -1528,6 +1528,15 @@ impl Rng {
 }
 
 fn settle(rt: &mut Runtime<RainApp>, label: &str) {
+    settle_inner(rt, label, false);
+}
+
+fn settle_history(rt: &mut Runtime<RainApp>, label: &str) {
+    settle_inner(rt, label, true);
+}
+
+fn settle_inner(rt: &mut Runtime<RainApp>, label: &str, allow_hidden_notice: bool) {
+    record_random_step(format!("settle {label}"));
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         rt.update(|state, _tx| {
@@ -1535,6 +1544,24 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
             state.pump_sheet_edits();
         });
         rt.frame(1.0 / 60.0);
+        if let Some(notice) = rt.state.spreadsheet.edit.notice.clone() {
+            let hidden = notice.starts_with("Row ")
+                && notice.ends_with("is hidden by the filter; clear the filter to see it.");
+            if allow_hidden_notice && hidden {
+                record_random_step(format!("hidden notice during {label}: {notice}"));
+            } else {
+                let lower = notice.to_lowercase();
+                assert!(
+                    !notice.starts_with("Could not ")
+                        && !lower.contains("could not")
+                        && !lower.contains("failed"),
+                    "unexpected error notice during {label}: {notice:?}; steps={:?}",
+                    random_steps()
+                );
+                record_random_step(format!("refusal during {label}: {notice}"));
+            }
+            rt.state.spreadsheet.edit.notice = None;
+        }
         let idle = {
             let app = &rt.state;
             let spread = &app.spreadsheet;
@@ -1546,6 +1573,7 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
                 && spread.edit.notice.is_none()
                 && spread.chrome.pending_open_sheet.is_none()
                 && spread.chrome.pending_history_sheet.is_none()
+                && spread.filters.pending_hidden.is_none()
                 && spread
                     .overview
                     .as_ref()
@@ -1565,14 +1593,60 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
             }
             return;
         }
-        if rt.state.spreadsheet.filters.pending_hidden.is_some() {
-            rt.click("sheet-hidden-confirm");
+        if let Some(pending) = rt.state.spreadsheet.filters.pending_hidden.as_ref() {
+            let pending_desc = format!(
+                "path={:?} sheet={:?} hidden={:?} action={:?}",
+                pending.path, pending.sheet, pending.hidden_rows, pending.action
+            );
+            if let Err(err) = rt.try_click("sheet-hidden-confirm") {
+                if rt.state.spreadsheet.filters.pending_hidden.is_none() {
+                    continue;
+                }
+                let keys: Vec<String> = rt
+                    .elements()
+                    .into_iter()
+                    .filter_map(|e| e.key)
+                    .filter(|k| {
+                        k.contains("hidden")
+                            || k.starts_with("sheet-sort")
+                            || k.starts_with("sheet-filter")
+                    })
+                    .collect();
+                panic!(
+                    "settle {label}: hidden confirm click failed: {err}; pending={pending_desc}; active_view={:?}; active_sheet={:?}; panel={} sort={} notice={:?}; keys={keys:?}; steps={:?}",
+                    rt.state.active_view,
+                    rt.state.spreadsheet.active_sheet_name(),
+                    rt.state.spreadsheet.filters.panel.is_some(),
+                    rt.state.spreadsheet.sort_dialog.is_some(),
+                    rt.state.spreadsheet.edit.notice,
+                    random_steps(),
+                );
+            }
+            rt.frame(1.0 / 60.0);
+            continue;
+        }
+        if rt.state.spreadsheet.chrome.result_refusal.is_some() {
+            if let Err(err) = rt.try_click("sheet-refusal-apply") {
+                if rt.state.spreadsheet.chrome.result_refusal.is_none() {
+                    continue;
+                }
+                panic!(
+                    "settle {label}: result refusal apply click failed: {err}; refusal={:?}; steps={:?}",
+                    rt.state
+                        .spreadsheet
+                        .chrome
+                        .result_refusal
+                        .as_ref()
+                        .map(|r| (r.message.clone(), r.apply_label.clone())),
+                    random_steps(),
+                );
+            }
             rt.frame(1.0 / 60.0);
             continue;
         }
         assert!(
             Instant::now() < deadline,
-            "settle timed out for {label}: mode={:?} notice={:?} failure={:?} refusal={:?} conflicts={} failed={} queue={} inflight={} rev={:?} overview_rev={:?} pending_open={:?}",
+            "settle timed out for {label}: mode={:?} notice={:?} failure={:?} refusal={:?} conflicts={} failed={} queue={} inflight={} rev={:?} overview_rev={:?} pending_open={:?} steps={:?}",
             rt.state.spreadsheet.edit.mode,
             rt.state.spreadsheet.edit.notice,
             rt.state.spreadsheet.edit.failure,
@@ -1589,9 +1663,28 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
             rt.state.spreadsheet.rev,
             rt.state.spreadsheet.overview.as_ref().map(|o| o.rev),
             rt.state.spreadsheet.chrome.pending_open_sheet,
+            random_steps(),
         );
         std::thread::sleep(Duration::from_millis(8));
     }
+}
+
+thread_local! {
+    static RANDOM_STEPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_random_step(step: impl Into<String>) {
+    RANDOM_STEPS.with(|steps| {
+        let mut steps = steps.borrow_mut();
+        steps.push(step.into());
+        if steps.len() > 100 {
+            steps.remove(0);
+        }
+    });
+}
+
+fn random_steps() -> Vec<String> {
+    RANDOM_STEPS.with(|steps| steps.borrow().clone())
 }
 
 fn random_focus_grid(rt: &mut Runtime<RainApp>) {
@@ -1626,6 +1719,7 @@ fn random_drag_cells(rt: &mut Runtime<RainApp>, from: (usize, usize), to: (usize
 
 fn run_random_round(seed: u64) {
     use rain_app::sheet_actions::SheetMenuAction;
+    record_random_step(format!("seed {seed}"));
     let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96\n@frozen rows=1\n@format A1:B1 bold\n@rows 1\nh1\th2\n1\t2\n3\t4\n5\t6\n\n@sheet Other\n@rows 1\nhello\tworld\n";
     let original = rain_core::Spreadsheet::parse(raw).unwrap().to_text();
     let (tmp, tokio_rt, client, mut rt) = start_app(&[("Random.sheet", original.as_str())]);
@@ -1638,6 +1732,10 @@ fn run_random_round(seed: u64) {
     for _ in 0..36 {
         step += 1;
         let kind = rng.range(142);
+        record_random_step(format!(
+            "step {step} kind {kind} mode={:?}",
+            rt.state.spreadsheet.edit.mode
+        ));
         if kind < 14 {
             let sheet_count = rt
                 .state
@@ -1680,18 +1778,22 @@ fn run_random_round(seed: u64) {
                 .map(|o| o.sheets.len())
                 .unwrap_or(1);
             let target_sheet_index = rng.range(sheet_count);
-            let original_row = 2 + rng.range(6);
-            let original_col = 2 + rng.range(2);
+            let requested_row = 2 + rng.range(6);
+            let requested_col = 2 + rng.range(2);
             rt.update(move |app, _tx| {
                 if app.spreadsheet.active_sheet != target_sheet_index {
                     app.switch_sheet(target_sheet_index);
                 }
                 app.spreadsheet
-                    .set_selection(GridSelection::single(original_row, original_col));
+                    .set_selection(GridSelection::single(requested_row, requested_col));
                 app.spreadsheet.sync_edit_to_selection();
             });
             rt.frame(1.0 / 60.0);
             random_focus_grid(&mut rt);
+            // A filter can move the selection to a visible row when the requested row is hidden.
+            let selected = rt.state.spreadsheet.selection.anchor;
+            let original_row = selected.row;
+            let original_col = selected.col;
             random_text_key(&mut rt, '=');
             let original_sheet = rt
                 .state
@@ -1705,6 +1807,9 @@ fn run_random_round(seed: u64) {
                     random_text_key(&mut rt, '+');
                 }
                 let gesture = rng.range(4);
+                record_random_step(format!(
+                    "pick gesture {gesture} picks={picks} index={pick_index}"
+                ));
                 match gesture {
                     0 => {
                         let row = rng.range(6);
@@ -1818,7 +1923,12 @@ fn run_random_round(seed: u64) {
             assert_eq!(
                 saved,
                 Some(rain_core::CellValue::Formula(shown.clone())),
-                "step {step} picking saved formula mismatch sheet={original_sheet} cell={cell:?} shown={shown:?}"
+                "seed={seed} step={step} picking saved formula mismatch sheet={original_sheet} cell={cell:?} shown={shown:?} mode={:?} active_sheet={:?} selection={:?} notice={:?} steps={:?}",
+                rt.state.spreadsheet.edit.mode,
+                rt.state.spreadsheet.active_sheet_name(),
+                rt.state.spreadsheet.selection,
+                rt.state.spreadsheet.edit.notice,
+                random_steps(),
             );
         } else if kind < 28 {
             let sheet_count = rt
@@ -2032,6 +2142,14 @@ fn run_random_round(seed: u64) {
             });
             rt.frame(1.0 / 60.0);
             send_cmd(&mut rt, if cut { 'x' } else { 'c' }, false);
+            if cut && let Some(notice) = rt.state.spreadsheet.edit.notice.clone() {
+                assert!(
+                    notice.contains("Cannot cut while rows are hidden by a filter."),
+                    "seed={seed} step={step}: unexpected notice on cut: {notice:?}; steps={:?}",
+                    random_steps()
+                );
+                rt.state.spreadsheet.edit.notice = None;
+            }
             settle(&mut rt, &format!("step {step} copy"));
             rt.update(move |app, _tx| {
                 app.spreadsheet.set_selection(GridSelection::single(dr, dc));
@@ -2085,10 +2203,10 @@ fn run_random_round(seed: u64) {
             }
         } else if kind < 122 {
             rt.update(|app, _tx| app.request_sheet_history(false));
-            settle(&mut rt, &format!("step {step} undo"));
+            settle_history(&mut rt, &format!("step {step} undo"));
         } else if kind < 125 {
             rt.update(|app, _tx| app.request_sheet_history(true));
-            settle(&mut rt, &format!("step {step} redo"));
+            settle_history(&mut rt, &format!("step {step} redo"));
         } else if kind < 135 {
             let target = rng.range(2).min(
                 rt.state
@@ -2122,20 +2240,37 @@ fn run_random_round(seed: u64) {
                 );
             });
             rt.frame(1.0 / 60.0);
-            send_key(&mut rt, Key::Enter, Mods::default());
-            let deadline = Instant::now() + Duration::from_secs(4);
-            loop {
-                rt.update(|state, _tx| {
-                    state.drain_messages();
-                    state.pump_sheet_edits();
-                });
-                rt.frame(1.0 / 60.0);
-                let idle = rt.state.spreadsheet.edit.in_flight.is_none()
-                    && rt.state.spreadsheet.edit.queue.is_empty();
-                if idle || Instant::now() >= deadline {
-                    break;
+            let sort_open = rt.state.spreadsheet.sort_dialog.is_some();
+            if sort_open {
+                send_key(&mut rt, Key::Enter, Mods::default());
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    rt.update(|state, _tx| {
+                        state.drain_messages();
+                        state.pump_sheet_edits();
+                    });
+                    rt.frame(1.0 / 60.0);
+                    let idle = rt.state.spreadsheet.edit.in_flight.is_none()
+                        && rt.state.spreadsheet.edit.queue.is_empty();
+                    if idle || Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                std::thread::sleep(Duration::from_millis(5));
+            } else {
+                let notice = rt.state.spreadsheet.edit.notice.clone().unwrap_or_default();
+                assert!(
+                    notice.contains("Select a cell or column in a table to sort or filter."),
+                    "seed={seed} step={step}: sort dialog did not open and gave no clear reason; notice={notice:?}; active_sheet={:?}; steps={:?}",
+                    rt.state.spreadsheet.active_sheet_name(),
+                    random_steps(),
+                );
+                assert_eq!(
+                    rt.state.spreadsheet.edit.mode,
+                    rain_app::spreadsheet_edit::EditMode::Select,
+                    "seed={seed} step={step}: refused sort changed edit mode; steps={:?}",
+                    random_steps(),
+                );
             }
             rt.update(|app, _tx| {
                 app.spreadsheet.edit.notice = None;
@@ -2186,30 +2321,97 @@ fn run_random_round(seed: u64) {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            rt.update(|app, _tx| {
-                if let Some(panel) = app.spreadsheet.filters.panel.as_mut() {
-                    let key = app
-                        .spreadsheet
-                        .filters
-                        .sheets
-                        .get(&panel.sheet)
-                        .and_then(|entry| entry.caches.get(&panel.column))
-                        .and_then(|cache| cache.distinct.first())
-                        .map(|(key, _)| key.clone());
-                    panel.set_all(false);
-                    if let Some(key) = key {
-                        panel.selected_keys.insert(key);
+            let panel_open = rt.state.spreadsheet.filters.panel.is_some();
+            if panel_open {
+                rt.update(|app, _tx| {
+                    if let Some(panel) = app.spreadsheet.filters.panel.as_mut() {
+                        let key = app
+                            .spreadsheet
+                            .filters
+                            .sheets
+                            .get(&panel.sheet)
+                            .and_then(|entry| entry.caches.get(&panel.column))
+                            .and_then(|cache| cache.distinct.first())
+                            .map(|(key, _)| key.clone());
+                        panel.set_all(false);
+                        if let Some(key) = key {
+                            panel.selected_keys.insert(key);
+                        }
                     }
-                }
-            });
-            rt.frame(1.0 / 60.0);
-            if rt
-                .elements()
-                .iter()
-                .any(|e| e.key.as_deref() == Some("sheet-filter-apply"))
-            {
-                rt.click("sheet-filter-apply");
+                });
                 rt.frame(1.0 / 60.0);
+                let apply = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| {
+                        !e.exiting && e.key.as_deref() == Some("sheet-filter-apply")
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "seed={seed} step={step}: filter panel is open but Apply is missing; panel={:?}; notice={:?}; steps={:?}",
+                            rt.state.spreadsheet.filters.panel.as_ref().map(|p| (
+                                p.sheet.clone(),
+                                p.column,
+                                p.tab.clone(),
+                                p.selection_initialized,
+                                p.visible_indices.len(),
+                            )),
+                            rt.state.spreadsheet.edit.notice,
+                            random_steps(),
+                        )
+                    });
+                if apply.disabled {
+                    let reason = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| {
+                            !e.exiting && e.key.as_deref() == Some("sheet-filter-apply-reason")
+                        })
+                        .and_then(|e| e.text.or(e.label))
+                        .unwrap_or_default();
+                    assert!(
+                        !reason.is_empty(),
+                        "seed={seed} step={step}: Apply is disabled without a reason; panel={:?}; steps={:?}",
+                        rt.state.spreadsheet.filters.panel.as_ref().map(|p| (
+                            p.sheet.clone(),
+                            p.column,
+                            p.selection_initialized,
+                            p.selected_all,
+                            p.selected_keys.clone(),
+                        )),
+                        random_steps(),
+                    );
+                } else {
+                    if let Err(err) = rt.try_click("sheet-filter-apply") {
+                        panic!(
+                            "seed={seed} step={step}: {err}; panel={:?}; notice={:?}; steps={:?}",
+                            rt.state.spreadsheet.filters.panel.as_ref().map(|p| (
+                                p.sheet.clone(),
+                                p.column,
+                                p.tab.clone(),
+                                p.selection_initialized,
+                                p.selected_all,
+                                p.selected_keys.clone(),
+                            )),
+                            rt.state.spreadsheet.edit.notice,
+                            random_steps(),
+                        );
+                    }
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.state.spreadsheet.filters.panel.is_none(),
+                        "seed={seed} step={step}: Apply did not close the filter panel; steps={:?}",
+                        random_steps(),
+                    );
+                }
+            } else {
+                let notice = rt.state.spreadsheet.edit.notice.clone().unwrap_or_default();
+                assert!(
+                    notice.contains("Select a cell or column in a table to sort or filter."),
+                    "seed={seed} step={step}: filter panel did not open and gave no clear reason; notice={notice:?}; active_sheet={:?}; steps={:?}",
+                    rt.state.spreadsheet.active_sheet_name(),
+                    random_steps(),
+                );
             }
             rt.update(|app, _tx| {
                 app.spreadsheet.filters.panel = None;
@@ -2227,6 +2429,19 @@ fn run_random_round(seed: u64) {
     });
     rt.frame(1.0 / 60.0);
 
+    record_random_step(format!(
+        "END STEPS mode={:?} selected? sheet={:?} notice={:?} undo_len={:?}",
+        rt.state.spreadsheet.edit.mode,
+        rt.state.spreadsheet.active_sheet_name(),
+        rt.state.spreadsheet.edit.notice,
+        rt.state
+            .spreadsheet
+            .edit
+            .histories
+            .get(&path)
+            .map(|h| h.undo.len()),
+    ));
+    let end_steps = random_steps();
     // Undo everything left; the file must equal the original bytes.
     let mut undos = 0;
     loop {
@@ -2242,7 +2457,22 @@ fn run_random_round(seed: u64) {
             break;
         }
         undos += 1;
-        assert!(undos < 200, "undo loop did not finish");
+        assert!(
+            undos < 200,
+            "seed={seed} undo loop did not finish after {undos}: undo_len={undo_len} mode={:?} notice={:?} failure={:?} failed={} queue={} inflight={} rev={:?} overview_rev={:?} panel={} sort={} pending_hidden={} steps={:?}",
+            rt.state.spreadsheet.edit.mode,
+            rt.state.spreadsheet.edit.notice,
+            rt.state.spreadsheet.edit.failure,
+            rt.state.spreadsheet.edit.failed_edits.len(),
+            rt.state.spreadsheet.edit.queue.len(),
+            rt.state.spreadsheet.edit.in_flight.is_some(),
+            rt.state.spreadsheet.rev,
+            rt.state.spreadsheet.overview.as_ref().map(|o| o.rev),
+            rt.state.spreadsheet.filters.panel.is_some(),
+            rt.state.spreadsheet.sort_dialog.is_some(),
+            rt.state.spreadsheet.filters.pending_hidden.is_some(),
+            end_steps,
+        );
         rt.update(|app, _tx| app.request_sheet_history(false));
         settle(&mut rt, &format!("final undo {undos}"));
     }

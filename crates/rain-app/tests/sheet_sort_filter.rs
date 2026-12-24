@@ -1701,6 +1701,93 @@ fn sort_dialog_can_be_driven_with_the_keyboard_alone_to_add_change_sort_and_undo
 }
 
 #[test]
+fn filter_and_sort_on_an_empty_sheet_say_why_they_cannot_open() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|app, tx| app.add_sheet(tx));
+    pump_until(&mut rt, "new empty sheet active", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Sheet1")
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|overview| app.spreadsheet.rev == Some(overview.rev))
+    });
+    rt.update(|app, tx| {
+        app.open_column_heading_menu(0, [200.0, 100.0], tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let entries = rt.state.sheet_menu_entries();
+    let filter = entries
+        .iter()
+        .find(|entry| entry.action == rain_app::sheet_actions::SheetMenuAction::FilterColumn)
+        .expect("filter menu entry");
+    assert!(filter.disabled);
+    assert_eq!(
+        filter.reason.as_deref(),
+        Some("Select a cell or column in a table to sort or filter.")
+    );
+    // The reason is visible in the menu, and choosing the action directly still
+    // explains why no filter dialog appears.
+    assert!(
+        rt.elements().iter().any(|e| {
+            e.text.as_deref() == Some("Select a cell or column in a table to sort or filter.")
+        }),
+        "{:?}",
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+    );
+    rt.update(|app, tx| {
+        app.run_sheet_menu_action(rain_app::sheet_actions::SheetMenuAction::FilterColumn, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.filters.panel.is_none());
+    assert_eq!(
+        rt.state.spreadsheet.edit.notice.as_deref(),
+        Some("Select a cell or column in a table to sort or filter.")
+    );
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(disk.contains("@sheet Sheet1"), "{disk}");
+    assert!(disk.contains("Name\tAmount\nA\t10"), "{disk}");
+
+    // Sorting says why too, and a refused sort does not start editing a cell.
+    rt.update(|app, tx| {
+        app.open_column_heading_menu(0, [200.0, 100.0], tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let entries = rt.state.sheet_menu_entries();
+    let sort = entries
+        .iter()
+        .find(|entry| entry.action == rain_app::sheet_actions::SheetMenuAction::SortMultiple)
+        .expect("sort menu entry");
+    assert!(sort.disabled);
+    assert_eq!(
+        sort.reason.as_deref(),
+        Some("Select a cell or column in a table to sort or filter.")
+    );
+    rt.update(|app, tx| {
+        app.run_sheet_menu_action(rain_app::sheet_actions::SheetMenuAction::SortMultiple, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.sort_dialog.is_none());
+    assert_eq!(
+        rt.state.spreadsheet.edit.notice.as_deref(),
+        Some("Select a cell or column in a table to sort or filter.")
+    );
+    assert_eq!(
+        rt.state.spreadsheet.edit.mode,
+        rain_app::spreadsheet_edit::EditMode::Select
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
 fn sort_and_filter_leave_a_total_row_directly_under_the_data_in_place() {
     let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nBeta\t20\nAlpha\t5\nGamma\t10\nTotal\t=SUM(B2:B4)\n";
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
