@@ -23,16 +23,15 @@ use crate::index::{
 };
 use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
-    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult,
-    ClipboardBlock, CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest,
-    EditCellChange, EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet,
-    IndexCalcMode, IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PREPARED_READ_ATTEMPTS,
-    PrecomputedStructural, PreparedReadSelection, PreparedSpreadsheetRead,
-    PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef, Spreadsheet,
-    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
-    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
-    export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
-    verify_formula_references,
+    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ClipboardBlock,
+    CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
+    EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet, IndexCalcMode,
+    IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PREPARED_READ_ATTEMPTS, PrecomputedStructural,
+    PreparedReadSelection, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange,
+    Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations, SpreadsheetCells,
+    SpreadsheetDisplaySnapshot, SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats,
+    SpreadsheetSummary, StructureChange, export_csv_with_options, export_xlsx, file_validator,
+    structural_changed_ranges, verify_formula_references,
 };
 
 enum LoadedSpreadsheet {
@@ -2049,27 +2048,6 @@ impl Vault {
     ///
     /// Used by the server for small edits before replying; large edits update
     /// through the background indexer so the reply is never delayed.
-    pub fn apply_spreadsheet_displayed_results(
-        &mut self,
-        path: &SpreadsheetPath,
-        changed: &[ChangedResult],
-    ) -> Result<(), VaultError> {
-        let Some(digest) = self.index.spreadsheet_digest(path)? else {
-            return Ok(());
-        };
-        let updates: Vec<IndexedDisplayUpdate> = changed
-            .iter()
-            .map(|item| IndexedDisplayUpdate {
-                sheet: item.sheet.clone(),
-                cell: item.cell,
-                displayed: item.displayed.clone(),
-            })
-            .collect();
-        self.index
-            .apply_spreadsheet_displayed_updates(path, &digest, &updates, false)?;
-        Ok(())
-    }
-
     /// Reads a spreadsheet overview without modifying the file.
     ///
     /// Malformed or newer-version files return their first problem line and raw text.
@@ -2343,38 +2321,7 @@ impl Vault {
     }
 
     /// Computes sum, average and filled-cell count for a Sheet range.
-    pub fn read_spreadsheet_stats(
-        &self,
-        path: &SpreadsheetPath,
-        sheet_name: Option<&str>,
-        range: CellRange,
-    ) -> Result<SpreadsheetStats, VaultError> {
-        Self::read_spreadsheet_retrying(
-            || self.prepare_spreadsheet_stats(path, sheet_name, range),
-            |outcome| match outcome {
-                PreparedSpreadsheetReadOutcome::Stats(stats) => PreparedReadSelection::Value(stats),
-                _ => PreparedReadSelection::Unexpected,
-            },
-        )
-    }
-
     /// Finds a keyboard data-edge destination in a Sheet.
-    pub fn read_spreadsheet_edge(
-        &self,
-        path: &SpreadsheetPath,
-        sheet_name: Option<&str>,
-        from: CellRef,
-        direction: EdgeDirection,
-    ) -> Result<SpreadsheetEdge, VaultError> {
-        Self::read_spreadsheet_retrying(
-            || self.prepare_spreadsheet_edge(path, sheet_name, from, direction),
-            |outcome| match outcome {
-                PreparedSpreadsheetReadOutcome::Edge(edge) => PreparedReadSelection::Value(edge),
-                _ => PreparedReadSelection::Unexpected,
-            },
-        )
-    }
-
     /// Finds the first few formula errors in a Sheet without modifying the file.
     pub fn read_spreadsheet_errors(
         &self,

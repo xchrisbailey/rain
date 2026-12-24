@@ -19,8 +19,8 @@ use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
     EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, FolderPath,
-    ImportOptions, ImportReport, MAX_READ_CELLS, PagePath, SpreadsheetPath, SpreadsheetRevision,
-    TodoFilter, VaultError, free_import_target, plan_import_file_with_options, serialize_page,
+    ImportOptions, MAX_READ_CELLS, PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter,
+    VaultError, free_import_target, plan_import_file_with_options, serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -393,13 +393,6 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
     }
 }
 
-fn render_import_report(report: &ImportReport) -> String {
-    rain_core::render_import_report_text(report)
-}
-
-fn print_import_report(report: &ImportReport) {
-    print!("{}", render_import_report(report));
-}
 #[allow(clippy::too_many_arguments)]
 async fn handle_sheet_import(
     vault_flag: Option<&Path>,
@@ -455,11 +448,11 @@ async fn handle_sheet_import(
     };
     if !yes {
         if !json_out {
-            print_import_report(&plan.report);
+            print!("{}", rain_core::render_import_report_text(&plan.report));
         }
         if !std::io::stdin().is_terminal() {
             if json_out {
-                eprint!("{}", render_import_report(&plan.report));
+                eprint!("{}", rain_core::render_import_report_text(&plan.report));
             }
             return Err(
                 "refusing to save without a terminal; pass --yes to skip the confirmation"
@@ -496,7 +489,7 @@ async fn handle_sheet_import(
             return Ok(());
         }
     } else if !json_out {
-        print_import_report(&plan.report);
+        print!("{}", rain_core::render_import_report_text(&plan.report));
     }
     let text = plan.to_text();
     let created = match &mut backend {
@@ -1082,9 +1075,6 @@ async fn handle_sheet_cmd(
             }
             Ok(())
         }
-        SheetCmd::Import { .. } | SheetCmd::Export { .. } => {
-            Err("internal error: import/export handled elsewhere".to_owned())
-        }
         SheetCmd::Rename {
             target,
             to,
@@ -1270,6 +1260,7 @@ async fn handle_sheet_cmd(
             }
             Ok(())
         }
+        _ => unreachable!("import and export are handled before backend resolution"),
     }
 }
 

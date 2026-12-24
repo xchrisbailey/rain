@@ -371,14 +371,6 @@ impl RainClient {
     }
 
     /// Alias for [`Self::edit_spreadsheet`] matching the "apply an Edit Batch" seam.
-    pub async fn apply_spreadsheet_edit(
-        &self,
-        path: &SpreadsheetPath,
-        batch: &EditBatch,
-    ) -> Result<EditSpreadsheetResponse, ClientError> {
-        self.edit_spreadsheet(path, batch).await
-    }
-
     /// `POST /v1/spreadsheets/{*path}/rename`
     pub async fn rename_spreadsheet(
         &self,
