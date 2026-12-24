@@ -113,6 +113,9 @@ pub struct StructureChange {
     /// Ordered moves that let a client carry pending cell text to its new address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<StructureMove>,
+    /// Ranges of cells whose stored formulas were rewritten by this change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewritten_ranges: Vec<super::ChangedRange>,
 }
 
 /// One structural move, in the order it was applied.
@@ -188,6 +191,8 @@ impl StructureChange {
         }
         self.sheets_changed |= other.sheets_changed;
         self.moves.extend(other.moves.iter().cloned());
+        self.rewritten_ranges
+            .extend(other.rewritten_ranges.iter().cloned());
     }
 }
 
@@ -1532,6 +1537,7 @@ fn apply_axis(
             rows_or_columns_moved: vec![target_name],
             sheets_changed: false,
             moves: Vec::new(),
+            rewritten_ranges: Vec::new(),
         },
         rewrites,
         structure_cells,
@@ -1820,6 +1826,7 @@ fn apply_add_sheet(
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
             moves: Vec::new(),
+            rewritten_ranges: Vec::new(),
         },
         rewrites: Vec::new(),
         structure_cells,
@@ -1858,6 +1865,7 @@ fn apply_rename_sheet(
                 rows_or_columns_moved: Vec::new(),
                 sheets_changed: true,
                 moves: Vec::new(),
+                rewritten_ranges: Vec::new(),
             },
             rewrites: Vec::new(),
             structure_cells: Vec::new(),
@@ -1970,6 +1978,7 @@ fn apply_rename_sheet(
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
             moves: Vec::new(),
+            rewritten_ranges: Vec::new(),
         },
         rewrites,
         structure_cells,
@@ -2000,6 +2009,7 @@ fn apply_move_sheet(
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
             moves: Vec::new(),
+            rewritten_ranges: Vec::new(),
         },
         rewrites: Vec::new(),
         structure_cells: Vec::new(),
@@ -2124,6 +2134,7 @@ fn apply_delete_sheet(
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
             moves: Vec::new(),
+            rewritten_ranges: Vec::new(),
         },
         rewrites,
         structure_cells,

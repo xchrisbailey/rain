@@ -2386,9 +2386,7 @@ impl RainApp {
         changed_ranges: Vec<ChangedRange>,
         structure: Option<StructureChange>,
     ) {
-        if let Some(structure) = structure.as_ref() {
-            self.apply_sheet_structure_change(&path, rev, structure);
-        }
+        self.apply_sheet_revision(&path, rev, &changed_ranges, structure.as_ref());
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
@@ -2401,6 +2399,7 @@ impl RainApp {
         path: SpreadsheetPath,
         rev: SpreadsheetRevision,
     ) {
+        let _ = self.note_vault_revision(rev);
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }

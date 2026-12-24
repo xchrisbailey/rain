@@ -1340,6 +1340,9 @@ impl Spreadsheet {
             }
             touched.extend(touched_here);
         }
+        if let Some(structure) = structure.as_mut() {
+            structure.rewritten_ranges = super::compact_changed_ranges(&structure_cells);
+        }
         let reverse_ops = reversals.into_iter().rev().flatten().collect();
         Ok(AppliedEdit {
             reverse_ops,

@@ -2123,3 +2123,191 @@ fn send_cmd(rt: &mut Runtime<RainApp>, ch: char, shift: bool) {
     });
     rt.frame(1.0 / 60.0);
 }
+
+#[test]
+fn revisions_that_change_pending_cells_never_rebase_drafts_queued_or_failed_edits() {
+    use rain_app::spreadsheet_edit::{EditPurpose, PendingCell, PendingEdit};
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na\tb\nc\td\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Pending.sheet", initial)]);
+    let path = SpreadsheetPath::new("Pending.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    let first_rev = rt.state.spreadsheet.rev.unwrap();
+
+    // A draft whose cell another writer changed is not rebased past that change,
+    // even when a later structure event shifts it.
+    select(&mut rt, 1, 1);
+    start_typing(&mut rt, "mine");
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "B2", "theirs");
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "draft shifted without rebase", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+            && app.spreadsheet.edit.edit_cell == Some(CellRef::parse_a1("B3").unwrap())
+    });
+    assert_eq!(rt.state.spreadsheet.edit.edit_base_rev, Some(first_rev));
+    commit_edit(&mut rt);
+    pump_until(&mut rt, "draft conflict", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+            conflict.cell == CellRef::parse_a1("B3").unwrap() && conflict.raw == "mine"
+        })
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B3"),
+        "theirs"
+    );
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.raw == "mine")
+        .unwrap()
+        .id;
+    rt.update(|app, tx| app.resolve_sheet_conflict_theirs(conflict_id, tx));
+    wait_idle(&mut rt, "draft conflict resolved");
+
+    // A queued edit whose cell changed and then shifted keeps its old base and conflicts.
+    let base = rt.state.spreadsheet.rev.unwrap();
+    let queue_entry = |rt: &mut Runtime<RainApp>, a1: &str, text: &str, id: u64| {
+        let path_for_entry = path.clone();
+        let a1 = a1.to_owned();
+        let text = text.to_owned();
+        rt.update(move |app, _tx| {
+            app.spreadsheet.edit.pending_conflict_check = Some(999);
+            app.spreadsheet
+                .edit
+                .queue
+                .push_back(QueueItem::Edit(PendingEdit {
+                    id,
+                    path: path_for_entry,
+                    purpose: EditPurpose::User,
+                    cells: vec![PendingCell {
+                        sheet: "Data".into(),
+                        cell: CellRef::parse_a1(&a1).unwrap(),
+                        raw: text.clone(),
+                        typed: text,
+                    }],
+                    ops: Vec::new(),
+                    batch: None,
+                    base_rev: Some(base),
+                }));
+        });
+    };
+    use rain_app::spreadsheet_edit::QueueItem;
+    let id = rt.state.spreadsheet.edit.next_id();
+    queue_entry(&mut rt, "B3", "queued", id);
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "B3", "other");
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "queued shifted without rebase", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+            && app.spreadsheet.edit.queue.iter().any(|item| {
+                matches!(item, QueueItem::Edit(entry)
+                    if entry.cells.first().is_some_and(|cell| cell.cell == CellRef::parse_a1("B4").unwrap())
+                        && entry.base_rev == Some(base))
+            })
+    });
+    rt.update(|app, _tx| {
+        app.spreadsheet.edit.pending_conflict_check = None;
+        app.pump_sheet_edits();
+    });
+    pump_until(&mut rt, "queued conflict", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+            conflict.cell == CellRef::parse_a1("B4").unwrap() && conflict.raw == "queued"
+        })
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B4"),
+        "other"
+    );
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.raw == "queued")
+        .unwrap()
+        .id;
+    rt.update(|app, tx| app.resolve_sheet_conflict_theirs(conflict_id, tx));
+    wait_idle(&mut rt, "queued conflict resolved");
+
+    // A failed edit whose cell changed and then shifted keeps its old base and conflicts on retry.
+    let base = rt.state.spreadsheet.rev.unwrap();
+    let id = rt.state.spreadsheet.edit.next_id();
+    let entry = PendingEdit {
+        id,
+        path: path.clone(),
+        purpose: EditPurpose::User,
+        cells: vec![PendingCell {
+            sheet: "Data".into(),
+            cell: CellRef::parse_a1("B4").unwrap(),
+            raw: "failed".into(),
+            typed: "failed".into(),
+        }],
+        ops: Vec::new(),
+        batch: None,
+        base_rev: Some(base),
+    };
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .edit
+            .add_failed_edit(path.clone(), "Could not save.".into(), entry);
+    });
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "B4", "other2");
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "failed shifted without rebase", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+            && app
+                .spreadsheet
+                .edit
+                .failed_edits
+                .get(&path)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| {
+                        entry.cells.first().is_some_and(|cell| cell.cell == CellRef::parse_a1("B5").unwrap())
+                            && entry.base_rev == Some(base)
+                    })
+                })
+    });
+    rt.update(|app, tx| app.retry_failed_sheet_save(tx));
+    pump_until(&mut rt, "failed conflict", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+            conflict.cell == CellRef::parse_a1("B5").unwrap() && conflict.raw == "failed"
+        })
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B5"),
+        "other2"
+    );
+    stop(rt, &tokio_rt);
+}

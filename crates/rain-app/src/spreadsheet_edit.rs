@@ -737,8 +737,12 @@ pub struct SheetEditState {
     pub edit_deleted: bool,
     /// Random token identifying this window's edits to the server.
     pub window_origin: String,
-    /// Revisions accepted in this window, per path, for own-edit conflict skipping.
-    pub own_revs: HashMap<SpreadsheetPath, Vec<SpreadsheetRevision>>,
+    /// Latest revision learned for each path, used as the base for new edits.
+    pub base_revs: HashMap<SpreadsheetPath, SpreadsheetRevision>,
+    /// Latest revision whose changes were applied to pending entries.
+    pub seen_revs: HashMap<SpreadsheetPath, SpreadsheetRevision>,
+    /// Highest revision observed anywhere in the vault, to notice missed events.
+    pub last_vault_rev: Option<SpreadsheetRevision>,
     /// Last revision whose structural moves were applied to pending cells.
     pub applied_structure_revs: HashMap<SpreadsheetPath, SpreadsheetRevision>,
     pub overlays: HashMap<SpreadsheetPath, HashMap<String, HashMap<CellRef, OptimisticCell>>>,
@@ -747,7 +751,6 @@ pub struct SheetEditState {
     pub notice: Option<String>,
     pub failure: Option<String>,
     pub failed_path: Option<SpreadsheetPath>,
-    pub base_revs: HashMap<SpreadsheetPath, SpreadsheetRevision>,
     pub queue: VecDeque<QueueItem>,
     pub in_flight: Option<InFlightEdit>,
     pub failed_edit: Option<PendingEdit>,
@@ -778,7 +781,9 @@ impl Default for SheetEditState {
             draft_path: None,
             edit_deleted: false,
             window_origin: rain_core::new_edit_origin(),
-            own_revs: HashMap::new(),
+            base_revs: HashMap::new(),
+            seen_revs: HashMap::new(),
+            last_vault_rev: None,
             applied_structure_revs: HashMap::new(),
             overlays: HashMap::new(),
             conflicts: Vec::new(),
@@ -786,7 +791,6 @@ impl Default for SheetEditState {
             notice: None,
             failure: None,
             failed_path: None,
-            base_revs: HashMap::new(),
             queue: VecDeque::new(),
             in_flight: None,
             failed_edit: None,
@@ -927,8 +931,8 @@ impl SheetEditState {
         if let Some(rev) = self.base_revs.remove(from) {
             self.base_revs.insert(to.clone(), rev);
         }
-        if let Some(revs) = self.own_revs.remove(from) {
-            self.own_revs.insert(to.clone(), revs);
+        if let Some(rev) = self.seen_revs.remove(from) {
+            self.seen_revs.insert(to.clone(), rev);
         }
         if let Some(rev) = self.applied_structure_revs.remove(from) {
             self.applied_structure_revs.insert(to.clone(), rev);
@@ -994,6 +998,21 @@ impl SheetEditState {
         }
     }
 
+    /// Records a revision number observed anywhere in the vault and reports
+    /// whether a revision between it and the last one seen may have been missed.
+    pub(crate) fn note_vault_revision(&mut self, rev: SpreadsheetRevision) -> bool {
+        let gap = self.last_vault_rev.is_some_and(|last| {
+            let delta = rev.value().saturating_sub(last.value());
+            rev > last && delta > 1 && delta < 1_000_000
+        });
+        if self.last_vault_rev.is_none_or(|last| {
+            rev > last || rev.value().saturating_add(1_000_000) < last.value()
+        }) {
+            self.last_vault_rev = Some(rev);
+        }
+        gap
+    }
+
     pub fn observe_rev_idle(
         &mut self,
         path: &SpreadsheetPath,
@@ -1001,9 +1020,21 @@ impl SheetEditState {
         drafting: bool,
     ) {
         if drafting || self.has_pending_for(path) {
+            // A revision learned without its event (for example after a
+            // reconnect) breaks the chain pending entries may advance along.
+            if self.seen_revs.get(path).is_none_or(|seen| rev > *seen) {
+                self.seen_revs.insert(path.clone(), rev);
+            }
+            if self.base_revs.get(path).is_none_or(|known| rev > *known) {
+                self.base_revs.insert(path.clone(), rev);
+            }
             return;
         }
         self.base_revs.insert(path.clone(), rev);
+        if self.seen_revs.get(path).is_none_or(|seen| rev > *seen) {
+            self.seen_revs.insert(path.clone(), rev);
+        }
+        let _ = self.note_vault_revision(rev);
     }
 
     fn restore_select_buffer(&mut self) {
@@ -1278,12 +1309,137 @@ impl RainApp {
             || !self.spreadsheet.edit.conflicts.is_empty()
     }
 
-    /// Carries drafts, queued edits, failed edits and conflicts through an external structure change.
+    /// Processes one committed revision for drafts, queued edits, failed
+    /// edits and conflicts. Entries advance their base only when this revision
+    /// is the strictly next one seen and did not change their cells.
+    pub(crate) fn apply_sheet_revision(
+        &mut self,
+        path: &SpreadsheetPath,
+        rev: SpreadsheetRevision,
+        changed_ranges: &[ChangedRange],
+        structure: Option<&StructureChange>,
+    ) {
+        let prev_seen = self.spreadsheet.edit.seen_revs.get(path).copied();
+        if prev_seen.is_some_and(|seen| rev <= seen) {
+            return;
+        }
+        let gap = self.note_vault_revision(rev);
+        self.spreadsheet.edit.seen_revs.insert(path.clone(), rev);
+        if self
+            .spreadsheet
+            .edit
+            .base_revs
+            .get(path)
+            .is_none_or(|known| rev > *known)
+        {
+            self.spreadsheet.edit.base_revs.insert(path.clone(), rev);
+        }
+        if gap {
+            for seen in self.spreadsheet.edit.seen_revs.values_mut() {
+                if *seen < rev {
+                    *seen = rev;
+                }
+            }
+        }
+        let allow_advance = !gap;
+        if let Some(structure) = structure {
+            self.apply_sheet_structure_change(path, rev, structure, prev_seen, allow_advance);
+        } else {
+            self.advance_pending_for_cell_revision(
+                path,
+                rev,
+                prev_seen,
+                allow_advance,
+                changed_ranges,
+            );
+        }
+    }
+
+    /// Records a revision number observed anywhere in the vault and reports
+    /// whether a revision between it and the last one seen may have been missed.
+    pub(crate) fn note_vault_revision(&mut self, rev: SpreadsheetRevision) -> bool {
+        self.spreadsheet.edit.note_vault_revision(rev)
+    }
+
+    fn advance_pending_for_cell_revision(
+        &mut self,
+        path: &SpreadsheetPath,
+        rev: SpreadsheetRevision,
+        prev_seen: Option<SpreadsheetRevision>,
+        allow_advance: bool,
+        changed_ranges: &[ChangedRange],
+    ) {
+        if !allow_advance {
+            return;
+        }
+        let Some(prev_seen) = prev_seen else {
+            return;
+        };
+        let entry_touched = |entry: &PendingEdit| -> bool {
+            entry
+                .cells
+                .iter()
+                .any(|cell| range_covers_cell(changed_ranges, &cell.sheet, cell.cell))
+                || entry.ops.iter().any(|op| {
+                    op.touched_cells().iter().any(|touched| {
+                        range_covers_cell(changed_ranges, &touched.sheet, touched.cell)
+                    })
+                })
+        };
+        for item in &mut self.spreadsheet.edit.queue {
+            if let QueueItem::Edit(entry) = item
+                && &entry.path == path
+                && entry.purpose == EditPurpose::User
+                && entry.base_rev == Some(prev_seen)
+                && !entry_touched(entry)
+            {
+                entry.base_rev = Some(rev);
+                if let Some(batch) = entry.batch.as_mut() {
+                    batch.base_rev = rev;
+                }
+            }
+        }
+        if let Some(entries) = self.spreadsheet.edit.failed_edits.get_mut(path) {
+            for entry in entries {
+                if entry.purpose == EditPurpose::User
+                    && entry.base_rev == Some(prev_seen)
+                    && !entry_touched(entry)
+                {
+                    entry.base_rev = Some(rev);
+                }
+            }
+        }
+        if self.spreadsheet.path.as_ref() == Some(path)
+            && self.spreadsheet.edit.mode != EditMode::Select
+            && !self.spreadsheet.edit.edit_deleted
+            && self.spreadsheet.edit.edit_base_rev == Some(prev_seen)
+        {
+            let sheet = self
+                .spreadsheet
+                .edit
+                .edit_sheet
+                .clone()
+                .or_else(|| self.spreadsheet.active_sheet_name().map(str::to_owned))
+                .unwrap_or_default();
+            let cell = self
+                .spreadsheet
+                .edit
+                .edit_cell
+                .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+            if !range_covers_cell(changed_ranges, &sheet, cell) {
+                self.spreadsheet.edit.edit_base_rev = Some(rev);
+            }
+        }
+    }
+
+    /// Carries drafts, queued edits, failed edits and conflicts through a structure change.
     pub(crate) fn apply_sheet_structure_change(
         &mut self,
         path: &SpreadsheetPath,
         rev: SpreadsheetRevision,
         structure: &StructureChange,
+        prev_seen: Option<SpreadsheetRevision>,
+        allow_advance: bool,
     ) {
         if self
             .spreadsheet
@@ -1299,6 +1455,11 @@ impl RainApp {
             .applied_structure_revs
             .insert(path.clone(), rev);
         self.apply_sheet_structure_to_chrome(path, structure);
+        if structure.moves.is_empty() {
+            // An edit outside Rain or a rescan: every cell counts as changed, so
+            // pending entries keep their old base and the server refuses them.
+            return;
+        }
         let mut clear_pending_target = false;
         if let Some(pending) = self.pending_sheet_target.as_mut()
             && &pending.path == path
@@ -1313,6 +1474,11 @@ impl RainApp {
             self.pending_sheet_target = None;
         }
         let map = |sheet: &str, cell: CellRef| map_cell_through_structure(sheet, cell, structure);
+        let rewritten = &structure.rewritten_ranges;
+        let cell_changed = |old_sheet: &str, old_cell: CellRef, new_sheet: &str, new_cell: CellRef| {
+            range_covers_cell(rewritten, new_sheet, new_cell)
+                || range_covers_cell(rewritten, old_sheet, old_cell)
+        };
 
         // Move overlays first so pending cells and their marks stay aligned.
         if let Some(old_sheets) = self.spreadsheet.edit.overlays.remove(path) {
@@ -1364,9 +1530,15 @@ impl RainApp {
                     sheet: new_sheet,
                     cell: new_cell,
                 } => {
+                    let changed = cell_changed(&old_sheet, old_cell, &new_sheet, new_cell);
                     self.spreadsheet.edit.edit_sheet = Some(new_sheet);
                     self.spreadsheet.edit.edit_cell = Some(new_cell);
-                    self.spreadsheet.edit.edit_base_rev = Some(rev);
+                    if allow_advance
+                        && !changed
+                        && self.spreadsheet.edit.edit_base_rev == prev_seen
+                    {
+                        self.spreadsheet.edit.edit_base_rev = Some(rev);
+                    }
                     if new_cell != old_cell {
                         self.spreadsheet.set_selection(GridSelection::single(
                             new_cell.row.saturating_sub(1) as usize,
@@ -1393,12 +1565,14 @@ impl RainApp {
                     if &entry.path == path && entry.purpose == EditPurpose::User =>
                 {
                     let mut kept_cells = Vec::new();
+                    let mut changed = false;
                     for cell in entry.cells {
                         match map(&cell.sheet, cell.cell) {
                             StructureCellMap::Kept {
                                 sheet: new_sheet,
                                 cell: new_cell,
                             } => {
+                                changed |= cell_changed(&cell.sheet, cell.cell, &new_sheet, new_cell);
                                 kept_cells.push(PendingCell {
                                     sheet: new_sheet,
                                     cell: new_cell,
@@ -1419,16 +1593,26 @@ impl RainApp {
                     }
                     entry.cells = kept_cells;
                     if !entry.ops.is_empty() {
-                        entry.ops = entry
+                        let before = entry.ops.len();
+                        let mapped: Vec<EditOp> = entry
                             .ops
                             .iter()
                             .filter_map(|op| {
                                 crate::sheet_actions::map_edit_op_through_structure(op, structure)
                             })
                             .collect();
+                        if mapped.len() != before {
+                            changed = true;
+                        }
+                        entry.ops = mapped;
                     }
                     if !entry.cells.is_empty() || !entry.ops.is_empty() {
-                        entry.base_rev = Some(rev);
+                        if allow_advance && !changed && entry.base_rev == prev_seen {
+                            entry.base_rev = Some(rev);
+                            if let Some(batch) = entry.batch.as_mut() {
+                                batch.base_rev = rev;
+                            }
+                        }
                         self.spreadsheet
                             .edit
                             .queue
@@ -1451,17 +1635,21 @@ impl RainApp {
                     continue;
                 }
                 let mut kept_cells = Vec::new();
+                let mut changed = false;
                 for cell in entry.cells {
                     match map(&cell.sheet, cell.cell) {
                         StructureCellMap::Kept {
                             sheet: new_sheet,
                             cell: new_cell,
-                        } => kept_cells.push(PendingCell {
-                            sheet: new_sheet,
-                            cell: new_cell,
-                            raw: cell.raw,
-                            typed: cell.typed,
-                        }),
+                        } => {
+                            changed |= cell_changed(&cell.sheet, cell.cell, &new_sheet, new_cell);
+                            kept_cells.push(PendingCell {
+                                sheet: new_sheet,
+                                cell: new_cell,
+                                raw: cell.raw,
+                                typed: cell.typed,
+                            });
+                        }
                         StructureCellMap::Deleted => {
                             deleted_conflicts.push((cell.sheet, cell.cell, cell.raw, cell.typed));
                         }
@@ -1469,16 +1657,23 @@ impl RainApp {
                 }
                 entry.cells = kept_cells;
                 if !entry.ops.is_empty() {
-                    entry.ops = entry
+                    let before = entry.ops.len();
+                    let mapped: Vec<EditOp> = entry
                         .ops
                         .iter()
                         .filter_map(|op| {
                             crate::sheet_actions::map_edit_op_through_structure(op, structure)
                         })
                         .collect();
+                    if mapped.len() != before {
+                        changed = true;
+                    }
+                    entry.ops = mapped;
                 }
                 if !entry.cells.is_empty() || !entry.ops.is_empty() {
-                    entry.base_rev = Some(rev);
+                    if allow_advance && !changed && entry.base_rev == prev_seen {
+                        entry.base_rev = Some(rev);
+                    }
                     kept_entries.push(entry);
                 }
             }
@@ -1794,6 +1989,12 @@ impl RainApp {
 pub(crate) enum StructureCellMap {
     Kept { sheet: String, cell: CellRef },
     Deleted,
+}
+
+fn range_covers_cell(ranges: &[ChangedRange], sheet: &str, cell: CellRef) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.sheet == sheet && range.range.contains(cell))
 }
 
 pub(crate) fn map_cell_through_structure(
@@ -3269,57 +3470,6 @@ impl RainApp {
         });
     }
 
-    fn advance_pending_base_revs(&mut self, path: &SpreadsheetPath, new_rev: SpreadsheetRevision) {
-        let own = self
-            .spreadsheet
-            .edit
-            .own_revs
-            .get(path)
-            .cloned()
-            .unwrap_or_default();
-        let can_advance = |from: SpreadsheetRevision| -> bool {
-            if new_rev.0 <= from.0 {
-                return false;
-            }
-            let needed = new_rev.0 - from.0;
-            let count = own
-                .iter()
-                .filter(|rev| rev.0 > from.0 && rev.0 <= new_rev.0)
-                .count() as u64;
-            count == needed
-        };
-        for item in &mut self.spreadsheet.edit.queue {
-            if let QueueItem::Edit(entry) = item
-                && &entry.path == path
-                && entry.purpose == EditPurpose::User
-                && let Some(base) = entry.base_rev
-                && can_advance(base)
-            {
-                entry.base_rev = Some(new_rev);
-                if let Some(batch) = entry.batch.as_mut() {
-                    batch.base_rev = new_rev;
-                }
-            }
-        }
-        if let Some(entries) = self.spreadsheet.edit.failed_edits.get_mut(path) {
-            for entry in entries {
-                if entry.purpose == EditPurpose::User
-                    && let Some(base) = entry.base_rev
-                    && can_advance(base)
-                {
-                    entry.base_rev = Some(new_rev);
-                }
-            }
-        }
-        if self.spreadsheet.path.as_ref() == Some(path)
-            && self.spreadsheet.edit.mode != EditMode::Select
-            && let Some(base) = self.spreadsheet.edit.edit_base_rev
-            && can_advance(base)
-        {
-            self.spreadsheet.edit.edit_base_rev = Some(new_rev);
-        }
-    }
-
     /// Sends queued edits in order; only one batch is in flight and history waits for its stack.
     pub fn pump_sheet_edits(&mut self) {
         loop {
@@ -3584,24 +3734,16 @@ impl RainApp {
         let sent_batch = in_flight.batch;
         match result {
             Ok(response) => {
-                if let Some(structure) = &response.structure {
-                    self.apply_sheet_structure_change(&path, response.rev, structure);
-                }
-                self.spreadsheet
-                    .edit
-                    .base_revs
-                    .insert(path.clone(), response.rev);
-                self.spreadsheet
-                    .edit
-                    .own_revs
-                    .entry(path.clone())
-                    .or_default()
-                    .push(response.rev);
+                self.apply_sheet_revision(
+                    &path,
+                    response.rev,
+                    &response.changed_ranges,
+                    response.structure.as_ref(),
+                );
                 if self.spreadsheet.path.as_ref() == Some(&path) {
                     self.spreadsheet.chrome.result_refusal = None;
                     self.spreadsheet.sheet_notice = None;
                 }
-                self.advance_pending_base_revs(&path, response.rev);
                 match entry.purpose {
                     EditPurpose::User => {
                         if crate::sheet_clipboard::ops_contain_cut_paste(&sent_batch.ops) {

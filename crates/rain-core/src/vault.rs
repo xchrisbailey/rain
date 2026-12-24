@@ -2492,6 +2492,7 @@ impl Vault {
                                 rows_or_columns_moved: moved,
                                 sheets_changed: true,
                                 moves: Vec::new(),
+                                rewritten_ranges: Vec::new(),
                             }),
                         });
                     }
