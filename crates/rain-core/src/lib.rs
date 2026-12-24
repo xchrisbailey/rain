@@ -34,10 +34,14 @@ pub use spreadsheet::export::{
     ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
     ExportResults, ExportedSpreadsheet, export_csv, export_csv_with_options, export_xlsx,
 };
+pub use spreadsheet::import::report_text::{
+    ImportReportText, NOTHING_CHANGED_SENTENCE, ReportTextGroup, ReportTextLine,
+    import_report_text, render_import_report_text,
+};
 pub use spreadsheet::import::{
-    ImportError, ImportFormat, ImportNotice, ImportOptions, ImportPlan, ImportReport,
-    KeptValueInfo, NoticeKind, ResultDifference, SheetRename, free_import_target,
-    plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
+    CsvColumnOutcome, CsvColumnSummary, ImportError, ImportFormat, ImportNotice, ImportOptions,
+    ImportPlan, ImportReport, KeptValueInfo, NoticeKind, ResultDifference, SheetRename,
+    free_import_target, plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
     plan_import_file_with_options,
 };
 pub use spreadsheet::{

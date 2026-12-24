@@ -788,6 +788,28 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .child(todos_row)
                 .child(calendar_row),
         );
+    if state.file_transfer.file_drop_target == Some(DropTarget::Root) {
+        top_controls = top_controls.child(
+            row()
+                .key("sidebar-file-drop-root")
+                .role("status")
+                .label("Drop to import into vault root")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(6.0)
+                .fill(palette.accent_soft)
+                .border(1.0, palette.accent)
+                .center_y()
+                .child(icon(&icons::SHEET, 12.0).color(palette.accent))
+                .child(
+                    text("Drop .xlsx or .csv to import")
+                        .font(TextStyle::new(11.5, 520.0).family(Family::Sans))
+                        .color(palette.accent),
+                ),
+        );
+    }
     if let Some(rb) = rename_bar {
         top_controls = top_controls.child(rb);
     }
@@ -840,7 +862,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(header)
         .child(top_controls)
         .child(scroll_area)
-        .child(footer);
+        .child(footer)
+        .on_drop_files(|app: &mut RainApp, files, _tx| {
+            app.import_dropped_files(files, None);
+        })
+        .on_drop_hover(|app: &mut RainApp, over, _tx| {
+            if over {
+                app.file_transfer.file_drop_target = Some(DropTarget::Root);
+            } else if app.file_transfer.file_drop_target == Some(DropTarget::Root) {
+                app.file_transfer.file_drop_target = None;
+            }
+        });
 
     if palette.floating_sidebar {
         el().key("sidebar-frame")
@@ -873,6 +905,7 @@ fn render_folder_node(
     let collapsed = state.collapsed_folders.contains(node.path.as_str());
     let drop_target = DropTarget::Folder(node.path.clone());
     let is_drop_hover = state.drag_over_target.as_ref() == Some(&drop_target);
+    let file_drop_here = state.file_transfer.file_drop_target.as_ref() == Some(&drop_target);
     let (fg_color, soft_bg) = palette.folder_color(node.color.as_deref());
     let folder_icon = icons::folder_icon_by_slug(node.icon.as_deref());
     let chev_icon = if collapsed {
@@ -894,6 +927,10 @@ fn render_folder_node(
     let hover_target = drop_target.clone();
     let leave_target = drop_target;
     let drop_dest = node.path.clone();
+    let file_drop_folder = node.path.clone();
+    let file_drop_hover_target = DropTarget::Folder(node.path.clone());
+    let file_drop_leave_target = DropTarget::Folder(node.path.clone());
+    let drop_highlight = is_drop_hover || file_drop_here;
 
     let mut folder_row = row()
         .key(format!("sidebar-folder-{}", node.path))
@@ -905,20 +942,20 @@ fn render_folder_node(
         .py(4.5)
         .gap(5.0)
         .radius(6.0)
-        .fill(if is_drop_hover {
+        .fill(if drop_highlight {
             palette.accent_soft
         } else {
             Color::TRANSPARENT
         })
         .border(
             1.0,
-            if is_drop_hover {
+            if drop_highlight {
                 palette.accent
             } else {
                 Color::TRANSPARENT
             },
         )
-        .hover(if is_drop_hover {
+        .hover(if drop_highlight {
             palette.accent_soft
         } else {
             palette.surface_hover
@@ -942,8 +979,18 @@ fn render_folder_node(
             app.drag_over_target = None;
             app.move_item_to_folder(dragged.0.clone(), Some(&drop_dest));
         })
-        .child(
-            row()
+        .on_drop_files(move |app: &mut RainApp, files, _tx: &mut Tx| {
+            app.import_dropped_files(files, Some(file_drop_folder.clone()));
+        })
+        .on_drop_hover(move |app: &mut RainApp, over, _tx: &mut Tx| {
+            if over {
+                app.file_transfer.file_drop_target = Some(file_drop_hover_target.clone());
+            } else if app.file_transfer.file_drop_target == Some(file_drop_leave_target.clone()) {
+                app.file_transfer.file_drop_target = None;
+            }
+        })
+        .child({
+            let mut left = row()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(5.0)
@@ -964,61 +1011,82 @@ fn render_folder_node(
                             .color(palette.fg)
                             .truncate(),
                     ),
-                ),
-        )
-        .child(
-            row()
-                .gap(2.0)
-                .center_y()
-                .child(
-                    text(node.total_items().to_string())
-                        .key(format!("sidebar-folder-count-{}", node.path))
-                        .font(count_style)
-                        .color(palette.fg_subtle),
-                )
-                .child(
-                    el().key(format!("sidebar-folder-add-page-{}", node.path))
-                        .role("button")
-                        .label(format!("New page in {}", node.path.name()))
-                        .w(18.0)
-                        .h(18.0)
+                );
+            if file_drop_here {
+                left = left.child(
+                    el().key(format!("sidebar-folder-file-drop-{}", node.path))
+                        .role("status")
+                        .label(format!("Drop to import into {}", node.path))
+                        .px(5.0)
+                        .py(1.0)
                         .radius(4.0)
-                        .hover(palette.surface)
-                        .center()
-                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                            app.create_untitled_page_in_folder(Some(&add_page_folder));
-                        })
-                        .child(icon(&icons::PLUS, 10.5).color(palette.fg_subtle)),
-                )
-                .child(
-                    el().key(format!("sidebar-folder-add-sheet-{}", node.path))
-                        .role("button")
-                        .label(format!("New spreadsheet in {}", node.path.name()))
-                        .w(18.0)
-                        .h(18.0)
-                        .radius(4.0)
-                        .hover(palette.surface)
-                        .center()
-                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                            app.create_untitled_spreadsheet_in_folder(Some(&add_sheet_folder));
-                        })
-                        .child(icon(&icons::SHEET, 10.5).color(palette.fg_subtle)),
-                )
-                .child(
-                    el().key(format!("sidebar-folder-edit-{}", node.path))
-                        .role("button")
-                        .label(format!("Edit folder {}", node.path.name()))
-                        .w(18.0)
-                        .h(18.0)
-                        .radius(4.0)
-                        .hover(palette.surface)
-                        .center()
-                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                            app.open_edit_folder_modal(&edit_summary);
-                        })
-                        .child(icon(&icons::SLIDERS, 10.5).color(palette.fg_subtle)),
-                ),
-        );
+                        .fill(palette.accent)
+                        .shrink()
+                        .child(
+                            text("Drop to import")
+                                .font(TextStyle::new(10.0, 600.0).family(Family::Sans))
+                                .color(palette.cta_fg),
+                        ),
+                );
+            }
+            left
+        });
+    let trailing = if file_drop_here {
+        row()
+    } else {
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(
+                text(node.total_items().to_string())
+                    .key(format!("sidebar-folder-count-{}", node.path))
+                    .font(count_style)
+                    .color(palette.fg_subtle),
+            )
+            .child(
+                el().key(format!("sidebar-folder-add-page-{}", node.path))
+                    .role("button")
+                    .label(format!("New page in {}", node.path.name()))
+                    .w(18.0)
+                    .h(18.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.create_untitled_page_in_folder(Some(&add_page_folder));
+                    })
+                    .child(icon(&icons::PLUS, 10.5).color(palette.fg_subtle)),
+            )
+            .child(
+                el().key(format!("sidebar-folder-add-sheet-{}", node.path))
+                    .role("button")
+                    .label(format!("New spreadsheet in {}", node.path.name()))
+                    .w(18.0)
+                    .h(18.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.create_untitled_spreadsheet_in_folder(Some(&add_sheet_folder));
+                    })
+                    .child(icon(&icons::SHEET, 10.5).color(palette.fg_subtle)),
+            )
+            .child(
+                el().key(format!("sidebar-folder-edit-{}", node.path))
+                    .role("button")
+                    .label(format!("Edit folder {}", node.path.name()))
+                    .w(18.0)
+                    .h(18.0)
+                    .radius(4.0)
+                    .hover(palette.surface)
+                    .center()
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.open_edit_folder_modal(&edit_summary);
+                    })
+                    .child(icon(&icons::SLIDERS, 10.5).color(palette.fg_subtle)),
+            )
+    };
+    folder_row = folder_row.child(trailing);
 
     // Prepend ancestor guide stems if nested inside a parent folder.
     if !ancestor_continues.is_empty() {

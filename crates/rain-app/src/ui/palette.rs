@@ -45,6 +45,8 @@ pub enum PaletteAction {
     ViewHome,
     NewPage,
     NewSpreadsheet,
+    ImportFile,
+    ExportSpreadsheet,
     NewFolder,
     MovePage,
     TogglePinPage,
@@ -68,6 +70,8 @@ impl PaletteAction {
         Self::ViewHome,
         Self::NewPage,
         Self::NewSpreadsheet,
+        Self::ImportFile,
+        Self::ExportSpreadsheet,
         Self::NewFolder,
         Self::MovePage,
         Self::TogglePinPage,
@@ -92,6 +96,8 @@ impl PaletteAction {
             Self::ViewHome => "Go to Home",
             Self::NewPage => "New Page",
             Self::NewSpreadsheet => "New Spreadsheet",
+            Self::ImportFile => "Import Spreadsheet...",
+            Self::ExportSpreadsheet => "Export Spreadsheet...",
             Self::NewFolder => "New Folder...",
             Self::MovePage => "Move Page to Folder...",
             Self::TogglePinPage => "Pin / Unpin Current Page",
@@ -117,6 +123,8 @@ impl PaletteAction {
             Self::ViewHome => "⌘0",
             Self::NewPage => "⌘N",
             Self::NewSpreadsheet => "⌘⇧N",
+            Self::ImportFile => "⌘⇧I",
+            Self::ExportSpreadsheet => "⌘⇧E",
             Self::NewFolder => "",
             Self::MovePage => "",
             Self::TogglePinPage => "",
@@ -202,6 +210,9 @@ pub fn build_entries(state: &RainApp) -> Vec<PaletteEntry> {
     }
 
     for action in PaletteAction::ALL {
+        if *action == PaletteAction::ExportSpreadsheet && !state.export_applicable() {
+            continue;
+        }
         if q_lower.is_empty() || action.label().to_ascii_lowercase().contains(&q_lower) {
             out.push(PaletteEntry::Action(*action));
         }
@@ -254,6 +265,10 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
             PaletteAction::ViewHome => app.open_home_view(),
             PaletteAction::NewPage => app.create_untitled_page(),
             PaletteAction::NewSpreadsheet => app.create_untitled_spreadsheet(),
+            PaletteAction::ImportFile => app.request_import(),
+            PaletteAction::ExportSpreadsheet => {
+                app.request_export();
+            }
             PaletteAction::NewFolder => app.open_create_folder_modal(None),
             PaletteAction::MovePage => {
                 let item = if let Some(doc) = app.doc.as_ref() {

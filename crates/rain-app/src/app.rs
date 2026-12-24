@@ -10,10 +10,11 @@ use std::time::{Duration, Instant};
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
     AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
-    CalendarSyncStatus, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter,
-    TodoItem, VaultEvent, VaultItemPath, default_settings_path, resolve_vault_path_from_env,
+    CalendarSyncStatus, ConnectionMode, CreateSpreadsheetResponse, ExportedSpreadsheet, FolderPath,
+    FolderSummary, ImportPlan, Page, PagePath, PageRevision, PageSummary, SearchHit,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
+    SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, VaultEvent, VaultItemPath,
+    default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -74,6 +75,7 @@ use crate::editor::ops::{redo_doc, undo_doc};
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
 use crate::recent;
+use crate::sheet_files::FileTransferState;
 use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
 use crate::spreadsheet_edit::SheetRegion;
 use crate::ui::backlinks::BacklinksState;
@@ -86,8 +88,8 @@ use crate::ui::quit_modal::QuitConfirmState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::{
-    backlinks, calendar_modal, calendar_view, delete_modal, editor_view, folder_modal, pair_modal,
-    palette, quit_modal, sidebar, spreadsheet_view, todos_view,
+    backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
+    folder_modal, pair_modal, palette, quit_modal, sidebar, spreadsheet_view, todos_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -282,6 +284,22 @@ pub enum AppMsg {
         device_id: Option<String>,
     },
     PairError(String),
+    ImportPlanned {
+        task: u64,
+        source_name: String,
+        result: Result<ImportPlan, String>,
+    },
+    ImportSaved {
+        task: u64,
+        target: SpreadsheetPath,
+        result: Result<CreateSpreadsheetResponse, String>,
+    },
+    ExportFinished {
+        task: u64,
+        dest: PathBuf,
+        sheet: Option<String>,
+        result: Result<ExportedSpreadsheet, String>,
+    },
     Notice(String),
 }
 
@@ -308,6 +326,7 @@ pub struct RainApp {
     pub quit_confirm: Option<QuitConfirmState>,
     pub quit_discarding_sheets: bool,
     pub drag_over_target: Option<DropTarget>,
+    pub file_transfer: FileTransferState,
     pub palette: PaletteState,
     pub home: HomeViewState,
     pub todos: TodosViewState,
@@ -528,6 +547,7 @@ impl RainApp {
             quit_confirm: None,
             quit_discarding_sheets: false,
             drag_over_target: None,
+            file_transfer: FileTransferState::default(),
             palette: PaletteState::default(),
             home,
             todos: TodosViewState::default(),
@@ -1791,6 +1811,7 @@ impl RainApp {
         self.delete_modal = None;
         self.calendar.modal_open = false;
         self.drag_over_target = None;
+        self.dismiss_file_overlays();
         self.renaming_item = None;
         self.spreadsheet.chrome.menu = None;
         self.spreadsheet.chrome.rename = None;
@@ -1856,6 +1877,28 @@ impl RainApp {
                 }
                 AppMsg::SpreadsheetStats { request, result } => {
                     self.apply_spreadsheet_stats(request, result);
+                }
+                AppMsg::ImportPlanned {
+                    task,
+                    source_name,
+                    result,
+                } => {
+                    self.apply_import_planned(task, &source_name, result);
+                }
+                AppMsg::ImportSaved {
+                    task,
+                    target,
+                    result,
+                } => {
+                    self.apply_import_saved(task, target, result);
+                }
+                AppMsg::ExportFinished {
+                    task,
+                    dest,
+                    sheet,
+                    result,
+                } => {
+                    self.apply_export_finished(task, dest, sheet, result);
                 }
                 AppMsg::SpreadsheetEdge { request, result } => {
                     self.apply_spreadsheet_edge(request, result);
@@ -2431,6 +2474,16 @@ impl RainApp {
                 }
                 true
             }
+            ('i', true) => {
+                self.request_import();
+                true
+            }
+            ('e', true) => {
+                if self.export_applicable() {
+                    self.request_export();
+                }
+                true
+            }
             ('t', true) => {
                 self.cycle_theme_preset();
                 true
@@ -2507,6 +2560,9 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
     }
     let mut changed = app.drain_messages();
     app.pump_sheet_edits();
+    if app.tick_file_transfer(tx) {
+        changed = true;
+    }
     if app.resolve_pending_spreadsheet_target() {
         changed = true;
     }
@@ -2639,6 +2695,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(delete_modal::view(state, &palette));
     } else if state.calendar.modal_open {
         root = root.child(calendar_modal::view(state, &palette));
+    } else if state.file_transfer.modal.is_some() {
+        root = root.child(file_transfer::view(state, &palette));
     }
 
     let _ = Color::TRANSPARENT;

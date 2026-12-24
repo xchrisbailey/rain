@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use rain_client::RainClient;
 use rain_core::{AppSettings, CellRef, ConnectionMode, SpreadsheetPath, ThemeMode, ThemePreset};
 use rain_server::{RainServer, ServerConfig};
-use rune::App;
 use rune::tooling::{HeadlessStepper, HeadlessStepperConfig};
+use rune::{App, SaveFileChoice};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
@@ -50,6 +50,12 @@ enum Shot {
     FillPreviewDrag,
     FillResult,
     PasteRefused,
+    ImportReport,
+    ImportRefused,
+    ImportCsv,
+    ImportTakenName,
+    ImportDropTarget,
+    ExportDone,
 }
 
 /// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
@@ -95,6 +101,12 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
             ),
             (Shot::FillResult, Some("Clipboard.sheet"), "fill-result"),
             (Shot::PasteRefused, Some("Clipboard.sheet"), "refused-paste"),
+            (Shot::ImportReport, None, "import-report"),
+            (Shot::ImportRefused, None, "import-refused"),
+            (Shot::ImportCsv, None, "import-csv"),
+            (Shot::ImportTakenName, None, "import-taken-name"),
+            (Shot::ImportDropTarget, None, "import-drop-target"),
+            (Shot::ExportDone, Some("Budget.sheet"), "export-done"),
         ] {
             capture(out, mode, label, file, name, shot)
                 .map_err(|e| format!("{name}-{label}: {e}"))?;
@@ -144,6 +156,7 @@ fn capture(
             | Shot::ToolbarFormatted
             | Shot::ColorMenu
             | Shot::NarrowWindow
+            | Shot::ExportDone
     ) {
         crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
     }
@@ -177,9 +190,21 @@ fn capture(
     }
     if matches!(
         shot,
-        Shot::SidebarFolders | Shot::Home | Shot::Palette | Shot::Backlinks
+        Shot::SidebarFolders
+            | Shot::Home
+            | Shot::Palette
+            | Shot::Backlinks
+            | Shot::ImportDropTarget
     ) {
         write_organise_fixtures(tmp.path(), matches!(shot, Shot::Palette | Shot::Backlinks))?;
+    }
+    let incoming = TempDir::new().map_err(|e| format!("incoming dir: {e}"))?;
+    if matches!(shot, Shot::ImportTakenName) {
+        fs::write(
+            tmp.path().join("expenses.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet expenses\n@rows 1\nName\n",
+        )
+        .map_err(|e| format!("screenshot fixture expenses.sheet: {e}"))?;
     }
     let tokio_rt = Arc::new(
         Builder::new_multi_thread()
@@ -314,13 +339,130 @@ fn capture(
                     && !app.backlinks.backlinks.is_empty()
             })?;
         }
+        Shot::ImportReport => {
+            let source = incoming.path().join("report_groups.xlsx");
+            fs::write(
+                &source,
+                include_bytes!("../tests/fixtures/report_groups.xlsx"),
+            )
+            .map_err(|e| format!("fixture: {e}"))?;
+            stepper.update(move |app, _tx| app.begin_import_path(source, None));
+            wait_for(&mut stepper, "import report", |app| {
+                app.import_modal().is_some_and(|modal| modal.report_ready())
+            })?;
+        }
+        Shot::ImportRefused => {
+            let source = incoming.path().join("locked.xlsx");
+            fs::write(&source, b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1locked")
+                .map_err(|e| format!("fixture: {e}"))?;
+            stepper.update(move |app, _tx| app.begin_import_path(source, None));
+            wait_for(&mut stepper, "refused import", |app| {
+                app.file_message_modal().is_some()
+            })?;
+        }
+        Shot::ImportCsv | Shot::ImportTakenName => {
+            let source = incoming.path().join("expenses.csv");
+            fs::write(
+                &source,
+                "Date;Description;Amount;Balance;Code\n2024-01-05;Rent;\"-1.450,00\";\"2.540,00\";00412\n2024-02-05;Groceries;\"-512,40\";\"2.027,60\";00413\n",
+            )
+            .map_err(|e| format!("fixture: {e}"))?;
+            stepper.update(move |app, _tx| app.begin_import_path(source, None));
+            wait_for(&mut stepper, "csv report", |app| {
+                app.import_modal().is_some_and(|modal| modal.report_ready())
+            })?;
+            if matches!(shot, Shot::ImportTakenName) {
+                stepper.update(|app, _tx| {
+                    let modal = app.import_modal_mut();
+                    modal.name.replace_text("expenses".to_owned());
+                    modal.name_auto = false;
+                });
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+        }
+        Shot::ImportDropTarget => {
+            stepper.update(|app, _tx| {
+                app.refresh_folders();
+                app.refresh_pages();
+                app.refresh_spreadsheets();
+            });
+            wait_for(&mut stepper, "drop fixtures listed", |app| {
+                app.pages.iter().any(|p| p.path.as_str() == "Work/Plan.md")
+            })?;
+            let rect = stepper
+                .runtime()
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("sidebar-folder-Work"))
+                .map(|e| e.rect)
+                .ok_or_else(|| "Work folder row missing".to_owned())?;
+            let source = incoming.path().join("import_groups.xlsx");
+            fs::write(
+                &source,
+                include_bytes!("../tests/fixtures/import_groups.xlsx"),
+            )
+            .map_err(|e| format!("fixture: {e}"))?;
+            stepper.runtime_mut().drag_files(
+                vec![source],
+                Some((rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)),
+            );
+            wait_for(&mut stepper, "folder file drop hover", |app| {
+                app.file_transfer.file_drop_target.is_some()
+            })?;
+            stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+        }
+        Shot::ExportDone => {
+            let path = path.expect("spreadsheet path");
+            stepper.update(|app, _tx| app.open_spreadsheet(path));
+            wait_for(&mut stepper, "budget loaded for export", |app| {
+                app.active_view == ActiveView::Spreadsheet
+                    && app.spreadsheet.active_sheet_name() == Some("Budget")
+                    && app.export_applicable()
+            })?;
+            stepper.update(|app, _tx| {
+                app.request_export();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+                if stepper.runtime().file_dialog().is_some() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("save dialog did not open".to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let downloads = incoming.path().join("Downloads");
+            fs::create_dir_all(&downloads).map_err(|e| format!("Downloads dir: {e}"))?;
+            let dest = downloads.join("Budget.xlsx");
+            stepper
+                .runtime_mut()
+                .resolve_save_file_dialog(Some(SaveFileChoice {
+                    path: dest,
+                    filter_index: Some(0),
+                }))
+                .map_err(|e| format!("resolve save dialog: {e}"))?;
+            wait_for(&mut stepper, "export done message", |app| {
+                app.export_done_modal().is_some()
+            })?;
+        }
         _ => {
             let path = path.expect("spreadsheet path");
             stepper.update(|app, _tx| app.open_spreadsheet(path));
         }
     }
     match shot {
-        Shot::SidebarFolders | Shot::Home | Shot::Palette | Shot::Backlinks => {}
+        Shot::SidebarFolders
+        | Shot::Home
+        | Shot::Palette
+        | Shot::Backlinks
+        | Shot::ImportReport
+        | Shot::ImportRefused
+        | Shot::ImportCsv
+        | Shot::ImportTakenName
+        | Shot::ImportDropTarget
+        | Shot::ExportDone => {}
         Shot::Damaged => {
             wait_for(&mut stepper, "damaged view", |app| {
                 app.active_view == ActiveView::Spreadsheet
