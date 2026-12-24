@@ -335,6 +335,7 @@ impl SpreadsheetState {
             return;
         }
         self.active_sheet = index;
+        self.chrome.tab_scroll_target = Some(index);
         self.sheet_notice = None;
         self.chrome.menu = None;
         self.chrome.rename = None;
@@ -1213,6 +1214,17 @@ impl SpreadsheetState {
                 .applied_structure_selection_rev
                 .is_none_or(|applied| rev > applied)
         {
+            let active_renamed = active_sheet.as_deref().is_some_and(|active| {
+                change.moves.iter().any(|movement| {
+                    matches!(
+                        movement,
+                        rain_core::StructureMove::RenameSheet { sheet, .. } if sheet == active
+                    )
+                })
+            });
+            if active_renamed {
+                self.chrome.tab_scroll_target = Some(self.active_sheet);
+            }
             if let Some(name) = active_sheet.as_deref() {
                 let mapped = crate::sheet_actions::map_selection_through_structure(
                     name,
@@ -1544,6 +1556,7 @@ impl SpreadsheetState {
                 self.overview = Some(overview);
                 if reset_active {
                     self.active_sheet = new_active;
+                    self.chrome.tab_scroll_target = Some(new_active);
                     self.chrome.menu = None;
                     self.chrome.rename = None;
                     self.chrome.drag = Default::default();
@@ -1571,6 +1584,7 @@ impl SpreadsheetState {
                     self.reset_stats_schedule();
                 } else if new_active != self.active_sheet {
                     self.active_sheet = new_active;
+                    self.chrome.tab_scroll_target = Some(new_active);
                 }
                 self.rebuild_col_offsets();
                 let new_rules = self.format_rules();
@@ -1935,6 +1949,19 @@ impl RainApp {
             return false;
         }
         let mut changed = false;
+        if let Some(index) = self.spreadsheet.chrome.tab_scroll_target {
+            let ready = self
+                .spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|overview| index < overview.sheets.len())
+                && self.spreadsheet.chrome.tab_rects.contains_key(&index);
+            if ready {
+                self.spreadsheet.chrome.tab_scroll_target = None;
+                tx.scroll_into_view_in("sheet-tabs-scroll", format!("sheet-tab-{index}"));
+                changed = true;
+            }
+        }
         if let Some((path, sheet)) = self.spreadsheet.chrome.pending_history_sheet.clone() {
             if self.spreadsheet.path.as_ref() == Some(&path) && self.spreadsheet.overview.is_some()
             {

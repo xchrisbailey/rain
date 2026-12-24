@@ -355,8 +355,8 @@ fn capture(
                 Shot::RowMenu => {
                     stepper.update(|app, tx| {
                         app.spreadsheet.set_selection(GridSelection {
-                            anchor: GridCellPos::new(3, 0),
-                            focus: GridCellPos::new(5, 0),
+                            anchor: GridCellPos::new(23, 0),
+                            focus: GridCellPos::new(25, 0),
                             kind: crate::ui::grid::GridSelectionKind::Rows,
                         });
                         let rect = app
@@ -366,9 +366,9 @@ fn capture(
                             .unwrap_or([300.0, 200.0, 700.0, 500.0]);
                         let anchor = [
                             rect[0] + 36.0,
-                            rect[1] + HEADING_HEIGHT + 3.0 * ROW_HEIGHT + 12.0,
+                            rect[1] + HEADING_HEIGHT + 23.0 * ROW_HEIGHT + 13.0,
                         ];
-                        app.open_row_heading_menu(3, anchor, tx);
+                        app.open_row_heading_menu(23, anchor, tx);
                     });
                 }
                 Shot::ColumnMenu => {
@@ -450,7 +450,7 @@ fn capture(
                     && app.spreadsheet.active_sheet_name().is_some()
             })?;
             stepper.update(|app, _tx| app.switch_sheet(1));
-            for _ in 0..3 {
+            for _ in 0..5 {
                 stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
             }
         }
@@ -658,11 +658,47 @@ fn write_organise_fixtures(vault: &Path, with_budget_notes: bool) -> Result<(), 
 }
 
 fn write_sheet_menu_fixtures(vault: &Path) -> Result<(), String> {
-    fs::write(
-        vault.join("Menus.sheet"),
-        "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96 C=80\n@frozen rows=1\n@format A1:C1 bold\n@rows 1\nCategory\tPlanned\tActual\nRent\t1450\t1450\nGroceries\t600\t512.4\nUtilities\t180\t203.15\nTransport\t120\t86\nTotal\t=SUM(B2:B5)\t=SUM(C2:C5)\n\n@sheet Summary\n@rows 1\nMeasure\tValue\nSpent\t=Data!C6\n",
-    )
-    .map_err(|e| format!("screenshot fixture Menus.sheet: {e}"))?;
+    let rows = [
+        ("Rent", "1450", "1450"),
+        ("Groceries", "600", "512.4"),
+        ("Utilities", "180", "203.15"),
+        ("Transport", "120", "86"),
+        ("Eating out", "200", "241.8"),
+        ("Insurance", "140", "140"),
+        ("Phone", "45", "45"),
+        ("Internet", "60", "60"),
+        ("Subscriptions", "35", "42.5"),
+        ("Gym", "50", "50"),
+        ("Books", "30", "18"),
+        ("Clothes", "80", "62"),
+        ("Gifts", "40", "55"),
+        ("Savings", "500", "500"),
+        ("Emergency fund", "200", "200"),
+        ("Pension", "300", "300"),
+        ("Childcare", "450", "450"),
+        ("Pets", "60", "48"),
+        ("Garden", "25", "0"),
+        ("Fuel", "90", "104"),
+        ("Parking", "30", "18"),
+        ("Repairs", "75", "120"),
+        ("Cleaning", "40", "40"),
+        ("Laundry", "20", "15"),
+        ("Streaming", "25", "25"),
+        ("Music", "15", "15"),
+        ("Cloud storage", "10", "10"),
+        ("Software", "35", "35"),
+    ];
+    let mut menus = String::from(
+        "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96 C=80\n@frozen rows=1\n@format A1:C1 bold\n@rows 1\nCategory\tPlanned\tActual\n",
+    );
+    for (name, planned, actual) in rows {
+        menus.push_str(&format!("{name}\t{planned}\t{actual}\n"));
+    }
+    menus.push_str(
+        "Total\t=SUM(B2:B29)\t=SUM(C2:C29)\n\n@sheet Summary\n@rows 1\nMeasure\tValue\nSpent\t=Data!C30\n",
+    );
+    fs::write(vault.join("Menus.sheet"), menus)
+        .map_err(|e| format!("screenshot fixture Menus.sheet: {e}"))?;
     fs::write(
         vault.join("Refusal.sheet"),
         "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=96 B=96 C=96 D=96 E=96 F=96 G=96 H=130\n@rows 1 H\n=SUM(A3:INDEX(A:F,4,2))\n@rows 3\n5\t4\n@rows 4\n\t7\n",

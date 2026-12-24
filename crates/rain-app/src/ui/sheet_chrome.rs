@@ -1,6 +1,8 @@
 //! Sheet tabs, inline rename, heading/Sheet overlay menus and refusal banner.
 
-use rune::{Color, El, TextStyle, Tx, col, edit_access_opt, el, row, text, text_input};
+use rune::{
+    Align, Color, El, Side, TextStyle, Tx, col, edit_access_opt, el, row, text, text_input,
+};
 
 use crate::app::RainApp;
 use crate::sheet_actions::{
@@ -11,6 +13,15 @@ use crate::ui::theme::ThemePalette;
 
 pub fn tabs_strip(state: &RainApp, palette: &ThemePalette) -> El {
     let mut tabs = row().key("sheet-tabs").gap(2.0).center_y().h(26.0).shrink();
+    let strip_width = state
+        .spreadsheet
+        .chrome
+        .tabs_viewport_rect
+        .map(|rect| rect[2])
+        .filter(|width| width.is_finite() && *width > 0.0)
+        .unwrap_or(170.0);
+    let max_tab_width = (strip_width - 8.0).clamp(24.0, 170.0);
+    let max_label_width = (max_tab_width - 18.0).max(0.0);
     let drop_gap = state.spreadsheet.chrome.drag.target_gap;
     let gap_el = |gap: usize| {
         el().key(format!("sheet-tab-drop-{gap}"))
@@ -54,13 +65,14 @@ pub fn tabs_strip(state: &RainApp, palette: &ThemePalette) -> El {
                     el().key(format!("sheet-tab-{index}"))
                         .role("button")
                         .label(name.clone())
+                        .help(name.clone())
                         .a11y_selected(active)
                         .focusable(true)
                         .press_on_return()
                         .px(9.0)
                         .py(4.0)
                         .min_w(0.0)
-                        .max_w(170.0)
+                        .max_w(max_tab_width)
                         .fill(if active {
                             palette.accent_soft
                         } else {
@@ -132,7 +144,8 @@ pub fn tabs_strip(state: &RainApp, palette: &ThemePalette) -> El {
                 )
                 .child(
                     text(name)
-                        .max_w(150.0)
+                        .key(format!("sheet-tab-label-{index}"))
+                        .max_w(max_label_width)
                         .font(palette.ui_font(12.5, if active { 560.0 } else { 450.0 }))
                         .color(if active {
                             palette.accent
@@ -153,6 +166,17 @@ pub fn tabs_strip(state: &RainApp, palette: &ThemePalette) -> El {
         .min_w(0.0)
         .h(26.0)
         .scroll_x()
+        .on_layout_tx(|app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
+            let changed = app.spreadsheet.chrome.tabs_viewport_rect.is_none_or(|old| {
+                old.iter()
+                    .zip(rect.iter())
+                    .any(|(a, b)| (a - b).abs() > 0.25)
+            });
+            if changed {
+                app.spreadsheet.chrome.tabs_viewport_rect = Some(rect);
+                tx.instant();
+            }
+        })
         .child(tabs);
     let add_button = palette
         .style_control(
@@ -476,18 +500,21 @@ pub fn menu_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
         .shell_rect
         .unwrap_or([0.0, 0.0, 1280.0, 820.0]);
     let width = 248.0_f32.min((shell[2] - 16.0).max(140.0));
-    let x = (menu.anchor[0] - shell[0]).clamp(8.0, (shell[2] - width - 8.0).max(8.0));
-    let y = (menu.anchor[1] - shell[1] + 8.0).clamp(8.0, (shell[3] - 250.0).max(8.0));
-    Some(
-        row()
-            .key("sheet-context-menu")
-            .absolute(x, y)
-            .w(width)
-            .child(
-                palette
-                    .style_modal(content.padding(6.0).gap(2.0).w_full().min_w(0.0))
-                    .w_full()
-                    .min_w(0.0),
-            ),
-    )
+    let panel = row().key("sheet-context-menu").w(width).child(
+        palette
+            .style_modal(content.padding(6.0).gap(2.0).w_full().min_w(0.0))
+            .w_full()
+            .min_w(0.0),
+    );
+    Some(match &menu.target {
+        SheetMenuTarget::Sheet { index, .. } => {
+            panel.anchored(format!("sheet-tab-{index}"), Side::Top, Align::Start, 4.0)
+        }
+        _ => panel.anchored_rect(
+            [menu.anchor[0], menu.anchor[1], 0.0, 0.0],
+            Side::Bottom,
+            Align::Start,
+            4.0,
+        ),
+    })
 }

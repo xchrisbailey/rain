@@ -1583,15 +1583,14 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
     }
 }
 
-#[test]
-fn random_menu_typing_undo_redo_restores_bytes_and_matches_server() {
+fn run_random_round(seed: u64) {
     use rain_app::sheet_actions::SheetMenuAction;
     let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96\n@frozen rows=1\n@format A1:B1 bold\n@rows 1\nh1\th2\n1\t2\n3\t4\n5\t6\n\n@sheet Other\n@rows 1\nhello\tworld\n";
     let original = rain_core::Spreadsheet::parse(raw).unwrap().to_text();
     let (tmp, tokio_rt, client, mut rt) = start_app(&[("Random.sheet", original.as_str())]);
     let path = SpreadsheetPath::new("Random.sheet").unwrap();
     open_sheet(&mut rt, &path);
-    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut rng = Rng(seed);
     let mut step = 0usize;
     for _ in 0..36 {
         step += 1;
@@ -2139,4 +2138,499 @@ fn keyboard_on_sheet_tab_switches_sheet_with_return() {
         app.spreadsheet.active_sheet_name() == Some("Second")
     });
     stop(rt, &tokio_rt);
+}
+
+fn layout_tabs_fixture() -> String {
+    "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na\n\n@sheet Second\n@rows 1\nb\n\n@sheet Third\n@rows 1\nc\n\n@sheet Fourth\n@rows 1\nd\n".to_owned()
+}
+
+fn many_tabs_fixture() -> String {
+    let names = [
+        "Quarterly Budget 2026",
+        "Projected Spending",
+        "Annual Summary 2026",
+        "Cash Flow Forecast",
+        "Savings Tracker",
+        "Travel Budget",
+        "Home Renovation",
+        "Grocery Planning",
+        "Subscriptions List",
+        "Income by Month",
+        "Tax Estimate 2026",
+        "Notes and Assumptions",
+    ];
+    let mut text = String::from("# rain-spreadsheet 1\n");
+    for (index, name) in names.iter().enumerate() {
+        text.push_str(&format!("\n@sheet {name}\n@rows 1\ncell {}\n", index + 1));
+    }
+    text
+}
+
+fn tab_is_fully_visible(rt: &Runtime<RainApp>, index: usize) -> bool {
+    let tab_key = format!("sheet-tab-{index}");
+    let Some(tab) = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(tab_key.as_str()))
+    else {
+        return false;
+    };
+    let Some(strip) = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-tabs-scroll"))
+    else {
+        return false;
+    };
+    tab.rect[0] >= strip.rect[0] - 0.75
+        && tab.rect[0] + tab.rect[2] <= strip.rect[0] + strip.rect[2] + 0.75
+}
+
+#[test]
+fn sheet_tab_menu_sits_directly_above_its_tab_and_stays_in_window() {
+    let initial = layout_tabs_fixture();
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial.as_str())]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let assert_above = |rt: &Runtime<RainApp>, tab_index: usize, label: &str| {
+        let tab = element_rect(rt, &format!("sheet-tab-{tab_index}"));
+        let menu = element_rect(rt, "sheet-context-menu");
+        let gap = tab[1] - (menu[1] + menu[3]);
+        assert!(
+            (gap - 4.0).abs() <= 2.0,
+            "{label}: menu gap above tab {gap}; menu={menu:?} tab={tab:?}"
+        );
+        assert!(
+            (menu[0] - tab[0]).abs() <= 2.0,
+            "{label}: menu left {:?} vs tab left {:?}",
+            menu[0],
+            tab[0]
+        );
+        assert!(menu[1] >= 7.0, "{label}: menu above window {menu:?}");
+    };
+
+    right_click_key(&mut rt, "sheet-tab-1");
+    assert_above(&rt, 1, "mouse");
+    send_key(&mut rt, Key::Escape, Mods::default());
+
+    rt.update(|_app, tx| tx.focus("sheet-tab-1", false));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    send_key(&mut rt, Key::ContextMenu, Mods::default());
+    assert_above(&rt, 1, "keyboard");
+    send_key(&mut rt, Key::Escape, Mods::default());
+    stop(rt, &tokio_rt);
+
+    // Near the right edge in a small window the menu stays inside the window.
+    let (_tmp, tokio_rt, _client, mut rt) =
+        start_app_with_size(&[("S.sheet", initial.as_str())], (520.0, 420.0));
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|app, _tx| app.set_sidebar_open(false));
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.update(|app, tx| {
+        app.open_sheet_menu(3, [505.0, 395.0], tx);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let menu = element_rect(&rt, "sheet-context-menu");
+    let tab = element_rect(&rt, "sheet-tab-3");
+    assert!(
+        menu[0] >= 7.0 && menu[0] + menu[2] <= 520.0 - 7.0,
+        "small window right edge: menu={menu:?}"
+    );
+    assert!(
+        menu[1] >= 7.0 && menu[1] + menu[3] <= 420.0 - 7.0,
+        "small window bottom edge: menu={menu:?}"
+    );
+    let gap = tab[1] - (menu[1] + menu[3]);
+    assert!(
+        (0.0..=12.0).contains(&gap),
+        "small window menu should sit above tab: gap={gap} menu={menu:?} tab={tab:?}"
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn heading_menus_use_real_size_flip_up_at_bottom_and_stay_in_window() {
+    let initial = layout_tabs_fixture();
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial.as_str())]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let _ = tmp;
+    // Plenty of room below: opens below the point with a small gap.
+    rt.update(|app, tx| app.open_row_heading_menu(0, [420.0, 220.0], tx));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let menu = element_rect(&rt, "sheet-context-menu");
+    assert!(
+        (menu[1] - 224.0).abs() <= 2.0,
+        "menu should open 4pt below point: menu={menu:?}"
+    );
+    assert!(
+        (menu[0] - 420.0).abs() <= 2.0,
+        "menu left misaligned: {menu:?}"
+    );
+    send_key(&mut rt, Key::Escape, Mods::default());
+
+    // Near the bottom right, there is no room below: open upwards and clamp horizontally.
+    rt.update(|app, tx| app.open_column_heading_menu(1, [750.0, 805.0], tx));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let menu = element_rect(&rt, "sheet-context-menu");
+    let bottom_gap = 805.0 - (menu[1] + menu[3]);
+    assert!(
+        (bottom_gap - 4.0).abs() <= 2.0,
+        "menu should flip directly above point: gap={bottom_gap} menu={menu:?}"
+    );
+    assert!(
+        menu[0] >= 0.0 && menu[0] + menu[2] <= 1280.0 + 0.5,
+        "menu overflows window: {menu:?}"
+    );
+    assert!(
+        menu[1] >= 0.0 && menu[1] + menu[3] <= 820.0 + 0.5,
+        "menu outside window: {menu:?}"
+    );
+    send_key(&mut rt, Key::Escape, Mods::default());
+
+    // Small window: real height must still sit within the visible window.
+    let (_tmp2, tokio_rt2, _client2, mut rt2) =
+        start_app_with_size(&[("S.sheet", initial.as_str())], (520.0, 420.0));
+    let path2 = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt2, &path2);
+    for _ in 0..3 {
+        rt2.frame(1.0 / 60.0);
+    }
+    rt2.update(|app, tx| app.open_row_heading_menu(0, [500.0, 400.0], tx));
+    for _ in 0..3 {
+        rt2.frame(1.0 / 60.0);
+    }
+    let menu = element_rect(&rt2, "sheet-context-menu");
+    assert!(
+        menu[1] >= 7.0 && menu[1] + menu[3] <= 420.0 - 7.0,
+        "small window menu outside vertically: {menu:?}"
+    );
+    assert!(
+        menu[0] >= 7.0 && menu[0] + menu[2] <= 520.0 - 7.0,
+        "small window menu outside horizontally: {menu:?}"
+    );
+    stop(rt2, &tokio_rt2);
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn active_tab_scrolls_into_view_on_every_change_and_user_scroll_sticks() {
+    let fixture = many_tabs_fixture();
+    let (tmp, tokio_rt, _client, mut rt) =
+        start_app_with_size(&[("Many.sheet", fixture.as_str())], (760.0, 560.0));
+    let path = SpreadsheetPath::new("Many.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        tab_is_fully_visible(&rt, 0),
+        "initial active tab not visible"
+    );
+
+    // Programmatic switch (same path as click and keyboard).
+    rt.update(|app, _tx| app.switch_sheet(10));
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        tab_is_fully_visible(&rt, 10),
+        "switched active tab 10 not visible: {:?}",
+        element_rect(&rt, "sheet-tab-10")
+    );
+
+    // A person scrolls the strip themselves: the app must not pull it back.
+    rt.update(|_app, tx| tx.scroll_to_x("sheet-tabs-scroll", 0.0));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let tab0 = element_rect(&rt, "sheet-tab-0");
+    assert!(
+        tab_is_fully_visible(&rt, 0),
+        "user scroll did not move strip: {tab0:?}"
+    );
+    assert!(!tab_is_fully_visible(&rt, 10));
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        tab_is_fully_visible(&rt, 0),
+        "unrelated refresh fought the user's scroll: {:?}",
+        element_rect(&rt, "sheet-tab-0")
+    );
+    assert!(!tab_is_fully_visible(&rt, 10));
+
+    // Add a Sheet: the new last tab opens and becomes visible.
+    rt.update(|app, tx| app.add_sheet(tx));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|app, _tx| {
+            app.drain_messages();
+            app.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        let active = rt.state.spreadsheet.active_sheet;
+        if rt
+            .state
+            .spreadsheet
+            .overview
+            .as_ref()
+            .is_some_and(|overview| overview.sheets.len() == 13)
+            && tab_is_fully_visible(&rt, active)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "new Sheet's tab did not become visible"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let active = rt.state.spreadsheet.active_sheet;
+    let new_name = rt.state.spreadsheet.active_sheet_name().unwrap().to_owned();
+
+    // Rename the active tab to a long name; whole tab stays visible, text truncates with a tooltip.
+    let long_name = "Final extremely long sheet 12".to_owned();
+    assert!(long_name.len() <= 31, "{}", long_name.len());
+    rt.update(|app, tx| {
+        let name = app.spreadsheet.active_sheet_name().unwrap().to_owned();
+        app.start_sheet_rename_named(&name, tx);
+        if let Some(rename) = app.spreadsheet.chrome.rename.as_mut() {
+            rename.edit.replace_text(long_name.clone());
+        }
+        app.submit_sheet_rename(tx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|app, _tx| {
+            app.drain_messages();
+            app.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.spreadsheet.active_sheet_name() == Some(long_name.as_str())
+            && tab_is_fully_visible(&rt, active)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "renamed active tab did not become visible"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let label_key = format!("sheet-tab-label-{active}");
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(label_key.as_str()))
+        .expect("tab label");
+    assert!(label.truncate, "tab label should truncate");
+    assert!(label.text_cut, "long tab label should be cut with ellipsis");
+    let button = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(format!("sheet-tab-{active}").as_str()))
+        .expect("tab button");
+    assert_eq!(button.help.as_deref(), Some(long_name.as_str()));
+
+    // Delete the active Sheet, then undo: the restored active tab is visible again.
+    rt.update(|app, tx| {
+        app.open_sheet_menu(active, [700.0, 520.0], tx);
+        app.run_sheet_menu_action(rain_app::sheet_actions::SheetMenuAction::DeleteSheet, tx);
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|app, _tx| {
+            app.drain_messages();
+            app.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.spreadsheet.active_sheet_name() != Some(long_name.as_str())
+            && rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|o| o.sheets.len() == 12)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "active sheet delete timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    send_cmd(&mut rt, 'z', false);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|app, _tx| {
+            app.drain_messages();
+            app.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.spreadsheet.active_sheet_name() == Some(long_name.as_str()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "undo delete timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        tab_is_fully_visible(&rt, active),
+        "undo did not reveal restored active tab"
+    );
+
+    // Opening a link to a different Sheet reveals that Sheet's tab.
+    rt.update(|app, _tx| {
+        app.open_spreadsheet_at(
+            path.clone(),
+            Some("Travel Budget"),
+            Some(CellRef::parse_a1("A1").unwrap()),
+        );
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.spreadsheet.active_sheet_name() == Some("Travel Budget")
+            && tab_is_fully_visible(&rt, 5)
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "link target tab not visible");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Opening the file again reveals its first tab.
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.spreadsheet.active_sheet_name() == Some("Quarterly Budget 2026")
+            && tab_is_fully_visible(&rt, 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reopened file did not reveal first tab"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = (tmp, new_name);
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn tab_wider_than_narrow_strip_truncates_with_ellipsis_and_tooltip() {
+    let long_name = "A very long single sheet name";
+    assert!(long_name.len() <= 31);
+    let fixture = format!("# rain-spreadsheet 1\n\n@sheet {long_name}\n@rows 1\nx\n");
+    let (_tmp, tokio_rt, _client, mut rt) =
+        start_app_with_size(&[("Narrow.sheet", fixture.as_str())], (320.0, 420.0));
+    rt.update(|app, _tx| app.set_sidebar_open(false));
+    let path = SpreadsheetPath::new("Narrow.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    for _ in 0..5 {
+        rt.frame(1.0 / 60.0);
+    }
+    let strip = element_rect(&rt, "sheet-tabs-scroll");
+    let tab = element_rect(&rt, "sheet-tab-0");
+    assert!(
+        tab[2] <= strip[2] + 0.75,
+        "tab {tab:?} wider than strip {strip:?}"
+    );
+    assert!(
+        tab[0] >= strip[0] - 0.75 && tab[0] + tab[2] <= strip[0] + strip[2] + 0.75,
+        "tab outside strip: tab={tab:?} strip={strip:?}"
+    );
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-tab-label-0"))
+        .expect("label");
+    assert!(
+        label.truncate && label.text_cut,
+        "label not truncated: {label:?}"
+    );
+    let button = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-tab-0"))
+        .expect("button");
+    assert_eq!(button.help.as_deref(), Some(long_name));
+    stop(rt, &tokio_rt);
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut value = *state;
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn parse_random_seed(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).map_err(|err| format!("invalid hex seed {raw:?}: {err}"))
+    } else {
+        trimmed
+            .parse::<u64>()
+            .map_err(|err| format!("invalid seed {raw:?}: {err}"))
+    }
+}
+
+#[test]
+fn random_menu_typing_undo_redo_restores_bytes_and_matches_server() {
+    let seed_env = std::env::var("RAIN_SHEET_RANDOM_SEED").ok();
+    let runs_env = std::env::var("RAIN_SHEET_RANDOM_RUNS").ok();
+    let configured_seed = seed_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_random_seed(raw).unwrap_or_else(|err| panic!("{err}")));
+    let runs = runs_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            raw.parse::<usize>()
+                .unwrap_or_else(|err| panic!("invalid RAIN_SHEET_RANDOM_RUNS {raw:?}: {err}"))
+        })
+        .unwrap_or_else(|| if configured_seed.is_some() { 1 } else { 3 })
+        .max(1);
+    let base_seed = configured_seed.unwrap_or(0x9e37_79b9_7f4a_7c15);
+    let mut seeds = Vec::with_capacity(runs);
+    let mut mix_state = base_seed;
+    for index in 0..runs {
+        if index == 0 {
+            seeds.push(base_seed);
+        } else {
+            seeds.push(splitmix64(&mut mix_state));
+        }
+    }
+    for seed in seeds {
+        run_random_round(seed);
+    }
 }

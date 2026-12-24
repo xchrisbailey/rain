@@ -112,6 +112,8 @@ pub struct SheetChromeState {
     pub pending_history_sheet: Option<(SpreadsheetPath, String)>,
     pub grid_rect: Option<[f32; 4]>,
     pub tab_rects: std::collections::HashMap<usize, [f32; 4]>,
+    pub tabs_viewport_rect: Option<[f32; 4]>,
+    pub tab_scroll_target: Option<usize>,
     pub focused_tab: Option<usize>,
     pub add_focused: bool,
 }
