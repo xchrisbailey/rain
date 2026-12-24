@@ -191,11 +191,14 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 }
                 Backend::Local(vault) => {
                     let pages = vault.list_pages(None).map_err(|e| e.to_string())?;
+                    let spreadsheet_count =
+                        vault.count_spreadsheets().map_err(|e| e.to_string())?;
                     let open_todos: usize = pages.iter().map(|p| p.open_todos).sum();
                     let total_todos: usize = pages.iter().map(|p| p.total_todos).sum();
                     json!({
                         "vault_path": vault.root().to_string_lossy(),
                         "page_count": pages.len(),
+                        "spreadsheet_count": spreadsheet_count,
                         "open_todos": open_todos,
                         "total_todos": total_todos,
                     })
@@ -206,6 +209,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             } else {
                 println!("Vault: {}", data["vault_path"].as_str().unwrap_or(""));
                 println!("Pages: {}", data["page_count"].as_u64().unwrap_or(0));
+                println!(
+                    "Spreadsheets: {}",
+                    data["spreadsheet_count"].as_u64().unwrap_or(0)
+                );
                 println!(
                     "Todos: {} open / {} total",
                     data["open_todos"].as_u64().unwrap_or(0),
@@ -443,13 +450,15 @@ async fn handle_sheet_cmd(
                 serde_json::from_value(value).map_err(|e| format!("invalid edit batch: {e}"))?;
             emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
         }
-        SheetCmd::List => {
+        SheetCmd::List { folder } => {
             let spreadsheets = match backend {
                 Backend::Remote(client) => client
-                    .list_spreadsheets()
+                    .list_spreadsheets_in(folder.as_deref())
                     .await
                     .map_err(|e| e.to_string())?,
-                Backend::Local(vault) => vault.list_spreadsheets().map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .list_spreadsheets_in(folder.as_deref())
+                    .map_err(|e| e.to_string())?,
             };
             if json_out {
                 emit_json_ok(&json!({ "spreadsheets": spreadsheets }));
@@ -466,6 +475,58 @@ async fn handle_sheet_cmd(
                         println!("{}  ({})", sheet.path, sheet.sheets.join(", "));
                     }
                 }
+            }
+            Ok(())
+        }
+        SheetCmd::Rename {
+            target,
+            to,
+            base_rev,
+        } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
+            let from =
+                SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
+            let to = SpreadsheetPath::normalize_with_extension(&to).map_err(|e| e.to_string())?;
+            let base_rev = base_rev.map(SpreadsheetRevision::new);
+            let summary = match backend {
+                Backend::Remote(client) => client
+                    .rename_spreadsheet(&from, &to, base_rev)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .rename_spreadsheet(&from, &to, base_rev)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&summary);
+            } else {
+                println!("Renamed {from} -> {to} (r{})", summary.rev.value());
+            }
+            Ok(())
+        }
+        SheetCmd::Delete { target, permanent } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
+            let path =
+                SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
+            match backend {
+                Backend::Remote(client) => client
+                    .delete_spreadsheet(&path, permanent)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .delete_spreadsheet(&path, permanent)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "deleted": path, "permanent": permanent }));
+            } else if permanent {
+                println!("Deleted {path} permanently");
+            } else {
+                println!("Moved {path} to trash");
             }
             Ok(())
         }
@@ -682,7 +743,10 @@ async fn handle_folder_cmd(
                         (None, Some(c)) => format!("  [{c}]"),
                         (None, None) => String::new(),
                     };
-                    println!("{}{meta}", f.path);
+                    println!(
+                        "{}{meta}  ({} pages, {} spreadsheets)",
+                        f.path, f.page_count, f.spreadsheet_count
+                    );
                 }
             }
             Ok(())
@@ -760,7 +824,9 @@ async fn handle_folder_cmd(
             } else if permanent {
                 println!("Deleted folder {fp} permanently.");
             } else {
-                println!("Moved pages from {fp} to .rain/trash/ and removed folder.");
+                println!(
+                    "Moved pages and spreadsheets from {fp} to .rain/trash/ and removed folder."
+                );
             }
             Ok(())
         }
@@ -774,15 +840,19 @@ async fn handle_page_cmd(
 ) -> Result<(), String> {
     match cmd {
         PageCmd::List { folder } => {
-            let pages = match backend {
+            let (pages, spreadsheets) = match backend {
                 Backend::Remote(c) => c
-                    .list_pages(folder.as_deref())
+                    .list_pages_and_spreadsheets(folder.as_deref())
                     .await
                     .map_err(|e| e.to_string())?,
-                Backend::Local(v) => v.list_pages(folder.as_deref()).map_err(|e| e.to_string())?,
+                Backend::Local(v) => (
+                    v.list_pages(folder.as_deref()).map_err(|e| e.to_string())?,
+                    v.list_spreadsheets_in(folder.as_deref())
+                        .map_err(|e| e.to_string())?,
+                ),
             };
             if json_out {
-                emit_json_ok(&json!({ "pages": pages }));
+                emit_json_ok(&json!({ "pages": pages, "spreadsheets": spreadsheets }));
             } else {
                 for p in pages {
                     println!(
@@ -792,6 +862,23 @@ async fn handle_page_cmd(
                         p.open_todos,
                         p.title
                     );
+                }
+                for s in spreadsheets {
+                    match &s.problem {
+                        Some(problem) => println!(
+                            "{}  (r{}, spreadsheet, line {}: {})",
+                            s.path,
+                            s.rev.value(),
+                            problem.line,
+                            problem.message
+                        ),
+                        None => println!(
+                            "{}  (r{}, spreadsheet)  {}",
+                            s.path,
+                            s.rev.value(),
+                            s.sheets.join(", ")
+                        ),
+                    }
                 }
             }
             Ok(())

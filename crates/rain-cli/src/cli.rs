@@ -237,7 +237,11 @@ pub enum FolderCmd {
 #[derive(Subcommand, Debug)]
 pub enum SheetCmd {
     /// List spreadsheet files in the vault.
-    List,
+    List {
+        /// Optional vault-relative folder prefix.
+        #[arg(long)]
+        folder: Option<String>,
+    },
     /// Show a spreadsheet overview, or its problem line and plain text when invalid.
     Info {
         /// Vault-relative path (appends .sheet if omitted).
@@ -274,6 +278,24 @@ pub enum SheetCmd {
         /// Base revision override for the batch read from standard input.
         #[arg(long)]
         base_rev: Option<u64>,
+    },
+    /// Rename or move a Spreadsheet.
+    Rename {
+        /// Existing vault-relative path (appends .sheet if omitted).
+        target: String,
+        /// Destination vault-relative path (appends .sheet if omitted).
+        to: String,
+        /// Optional base revision to check.
+        #[arg(long)]
+        base_rev: Option<u64>,
+    },
+    /// Delete a Spreadsheet (moves to .rain/trash/ by default).
+    Delete {
+        /// Vault-relative path (appends .sheet if omitted).
+        target: String,
+        /// Permanently remove the .sheet file instead of moving it to trash.
+        #[arg(long)]
+        permanent: bool,
     },
     /// Read cells from a Sheet range (at most 2,000 cells per call).
     Read {

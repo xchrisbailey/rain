@@ -26,6 +26,9 @@ pub struct VaultInfoResponse {
     pub vault_path: String,
     /// Number of indexed pages.
     pub page_count: usize,
+    /// Number of Spreadsheet files in the vault.
+    #[serde(default)]
+    pub spreadsheet_count: usize,
     /// Total open (unchecked) todos across the vault.
     pub open_todos: usize,
     /// Total todos across the vault.
@@ -42,6 +45,9 @@ pub struct VaultInfoResponse {
 pub struct PageListResponse {
     /// Indexed page summaries.
     pub pages: Vec<PageSummary>,
+    /// Spreadsheet summaries in the same folder scope.
+    #[serde(default)]
+    pub spreadsheets: Vec<SpreadsheetSummary>,
 }
 
 /// Response for `GET /v1/spreadsheets`.
@@ -137,6 +143,23 @@ pub struct RenamePageRequest {
 pub struct DeletePageResponse {
     /// Path of the deleted page.
     pub deleted: PagePath,
+}
+
+/// Request body for `POST /v1/spreadsheets/{*path}/rename`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameSpreadsheetRequest {
+    /// Destination vault-relative spreadsheet path.
+    pub to: SpreadsheetPath,
+    /// Optional optimistic concurrency revision check.
+    #[serde(default)]
+    pub base_rev: Option<SpreadsheetRevision>,
+}
+
+/// Response for `DELETE /v1/spreadsheets/{*path}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteSpreadsheetResponse {
+    /// Path of the deleted Spreadsheet.
+    pub deleted: SpreadsheetPath,
 }
 
 /// Response for `GET /v1/folders`.

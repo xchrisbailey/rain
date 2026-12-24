@@ -26,6 +26,9 @@ pub struct VaultInfo {
     pub vault_path: String,
     /// Indexed page count.
     pub page_count: usize,
+    /// Spreadsheet file count.
+    #[serde(default)]
+    pub spreadsheet_count: usize,
     /// Open todo count.
     pub open_todos: usize,
     /// Total todo count.
@@ -99,6 +102,8 @@ pub struct DeviceInfo {
 #[derive(Deserialize)]
 pub(crate) struct PageListEnvelope {
     pub(crate) pages: Vec<PageSummary>,
+    #[serde(default)]
+    pub(crate) spreadsheets: Vec<SpreadsheetSummary>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +124,13 @@ pub(crate) struct CreateSpreadsheetBody<'a> {
     pub(crate) path: &'a SpreadsheetPath,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sheet_name: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RenameSpreadsheetBody<'a> {
+    pub(crate) to: &'a SpreadsheetPath,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) base_rev: Option<SpreadsheetRevision>,
 }
 
 #[derive(Deserialize)]

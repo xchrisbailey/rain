@@ -180,6 +180,12 @@ pub struct FolderSummary {
     /// Optional color swatch slug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Number of Pages inside this folder and its descendants.
+    #[serde(default)]
+    pub page_count: usize,
+    /// Number of Spreadsheets inside this folder and its descendants.
+    #[serde(default)]
+    pub spreadsheet_count: usize,
 }
 
 /// Validated vault-relative forward-slash `.md` path (for example `projects/rain.md`).
@@ -763,10 +769,19 @@ pub enum VaultEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         structure: Option<crate::spreadsheet::StructureChange>,
     },
-    /// A Spreadsheet file was removed outside Rain.
+    /// A Spreadsheet was deleted (moved to trash, permanently removed, or removed outside Rain).
     SpreadsheetDeleted {
         /// Deleted Spreadsheet path.
         path: SpreadsheetPath,
+    },
+    /// A Spreadsheet was renamed or moved.
+    SpreadsheetRenamed {
+        /// Previous path.
+        from: SpreadsheetPath,
+        /// New path.
+        to: SpreadsheetPath,
+        /// Revision of the renamed Spreadsheet.
+        rev: SpreadsheetRevision,
     },
     /// A full vault rescan completed.
     VaultRescanned,

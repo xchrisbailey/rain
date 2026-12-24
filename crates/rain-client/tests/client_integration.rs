@@ -1315,6 +1315,386 @@ async fn timed_out_edit_saves_says_results_unknown_and_covers_formula_sheet() {
     handle.shutdown().await;
 }
 
+async fn wait_for_event(
+    sub: &mut rain_client::EventSubscription,
+    mut pred: impl FnMut(&rain_core::VaultEvent) -> bool,
+) -> rain_core::VaultEvent {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, sub.recv()).await {
+            Ok(Some(ev)) if pred(&ev) => return ev,
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("event stream ended"),
+            Err(_) => panic!("timed out waiting for event"),
+        }
+    }
+}
+
+async fn collect_events_for(
+    sub: &mut rain_client::EventSubscription,
+    wait: Duration,
+) -> Vec<rain_core::VaultEvent> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, sub.recv()).await {
+            Ok(Some(ev)) => out.push(ev),
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn client_renames_and_deletes_spreadsheets_with_events_trash_and_folder_counts() {
+    use rain_core::{
+        EditBatch, FolderPath, PagePath, SpreadsheetPath, SpreadsheetRevision, VaultEvent,
+    };
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+
+    // Page and Spreadsheet with the same stem can sit side by side.
+    let page = PagePath::new("Budget.md").unwrap();
+    client.create_page(&page, None, Some("page")).await.unwrap();
+    let lower = SpreadsheetPath::new("budget.sheet").unwrap();
+    let created = client
+        .create_spreadsheet(&lower, Some("Sheet1"))
+        .await
+        .unwrap();
+    let renamed_case = SpreadsheetPath::new("Budget.sheet").unwrap();
+    let renamed = client
+        .rename_spreadsheet(&lower, &renamed_case, Some(created.rev))
+        .await
+        .unwrap();
+    assert_eq!(renamed.path, renamed_case);
+    assert_eq!(renamed.rev, created.rev);
+    wait_for_event(&mut sub, |ev| {
+        matches!(ev, VaultEvent::SpreadsheetRenamed { from, to, .. } if *from == lower && *to == renamed_case)
+    })
+    .await;
+    assert!(client.read_spreadsheet(&renamed_case).await.is_ok());
+    assert_eq!(client.read_page(page.as_str()).await.unwrap().path, page);
+
+    // History survives rename: an edit based on the pre-rename revision succeeds.
+    let batch = EditBatch {
+        base_rev: created.rev,
+        ops: vec![sheet_set("Sheet1", &[("A1", "7")])],
+    };
+    let edited = client
+        .edit_spreadsheet(&renamed_case, &batch)
+        .await
+        .unwrap();
+    assert_eq!(edited.rev.value(), created.rev.value() + 1);
+    let _ = recv_sheet_update(&mut sub, &renamed_case).await;
+    let _ = recv_sheet_update(&mut sub, &renamed_case).await;
+
+    // Renaming over another existing Spreadsheet is refused.
+    let other = SpreadsheetPath::new("Other.sheet").unwrap();
+    client.create_spreadsheet(&other, None).await.unwrap();
+    let err = client
+        .rename_spreadsheet(&renamed_case, &other, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already exists"), "{err:?}");
+    assert!(client.read_spreadsheet(&renamed_case).await.is_ok());
+    assert!(client.read_spreadsheet(&other).await.is_ok());
+
+    // A stale revision is refused for rename.
+    let stale = SpreadsheetRevision::new(created.rev.value());
+    let dest = SpreadsheetPath::new("Work/Budget.sheet").unwrap();
+    let err = client
+        .rename_spreadsheet(&renamed_case, &dest, Some(stale))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::SpreadsheetConflict { .. }),
+        "{err:?}"
+    );
+    assert!(tmp.path().join("Budget.sheet").is_file());
+    assert!(!tmp.path().join("Work/Budget.sheet").exists());
+
+    // Folder counts and listings include Spreadsheets.
+    let work = FolderPath::new("Work").unwrap();
+    client
+        .create_spreadsheet(&dest, Some("Sheet1"))
+        .await
+        .unwrap();
+    let note = PagePath::new("Work/Note.md").unwrap();
+    client.create_page(&note, None, Some("note")).await.unwrap();
+    let folders = client.list_folders().await.unwrap();
+    let work_summary = folders.iter().find(|f| f.path == work).unwrap();
+    assert_eq!(work_summary.page_count, 1);
+    assert_eq!(work_summary.spreadsheet_count, 1);
+    let (pages, sheets) = client
+        .list_pages_and_spreadsheets(Some("Work"))
+        .await
+        .unwrap();
+    assert_eq!(pages.len(), 1);
+    assert_eq!(sheets.len(), 1);
+    assert_eq!(sheets[0].path, dest);
+    assert_eq!(client.vault_info().await.unwrap().spreadsheet_count, 3);
+
+    // Deleting a folder with unmanaged files fails without moving anything.
+    std::fs::write(tmp.path().join("Work/attachment.txt"), "keep").unwrap();
+    let err = client.delete_folder(&work, false).await.unwrap_err();
+    assert!(err.to_string().contains("does not manage"), "{err:?}");
+    assert!(tmp.path().join("Work/Budget.sheet").is_file());
+    assert!(tmp.path().join("Work/Note.md").is_file());
+    std::fs::remove_file(tmp.path().join("Work/attachment.txt")).unwrap();
+
+    // Rename the folder: sheets move with it and keep their revisions.
+    let before_rev = client.read_spreadsheet(&dest).await.unwrap().rev;
+    let studio = FolderPath::new("Studio").unwrap();
+    let renamed_folder = client.rename_folder(&work, &studio, true).await.unwrap();
+    assert_eq!(renamed_folder.path, studio);
+    assert_eq!(renamed_folder.page_count, 1);
+    assert_eq!(renamed_folder.spreadsheet_count, 1);
+    let moved_sheet = SpreadsheetPath::new("Studio/Budget.sheet").unwrap();
+    let after_rev = client.read_spreadsheet(&moved_sheet).await.unwrap().rev;
+    assert_eq!(after_rev, before_rev);
+    let moved_batch = EditBatch {
+        base_rev: before_rev,
+        ops: vec![sheet_set("Sheet1", &[("A2", "still works")])],
+    };
+    client
+        .edit_spreadsheet(&moved_sheet, &moved_batch)
+        .await
+        .unwrap();
+    let _ = recv_sheet_update(&mut sub, &moved_sheet).await;
+    let _ = recv_sheet_update(&mut sub, &moved_sheet).await;
+
+    // Rain's folder rename must not come back from the watcher as outside sheet changes.
+    let extra = collect_events_for(&mut sub, Duration::from_millis(500)).await;
+    assert!(
+        !extra.iter().any(|ev| matches!(
+            ev,
+            VaultEvent::SpreadsheetDeleted { .. }
+                | VaultEvent::SpreadsheetCreated { .. }
+                | VaultEvent::SpreadsheetUpdated { .. }
+        )),
+        "unexpected sheet events after folder rename: {extra:?}"
+    );
+
+    // Deleting the Spreadsheet reports an event and moves it to Trash.
+    client
+        .delete_spreadsheet(&moved_sheet, false)
+        .await
+        .unwrap();
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::SpreadsheetDeleted { path } if *path == moved_sheet),
+    )
+    .await;
+    assert!(!tmp.path().join("Studio/Budget.sheet").exists());
+    let trash: Vec<_> = std::fs::read_dir(tmp.path().join(".rain/trash"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(trash.len(), 1, "trash: {trash:?}");
+    assert!(trash[0].ends_with("Studio__Budget.sheet"));
+
+    // Damaged Spreadsheets can be renamed and deleted through the client.
+    let damaged = SpreadsheetPath::new("Broken.sheet").unwrap();
+    std::fs::write(
+        tmp.path().join("Broken.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Bad\n@rows 1\nbad\\q\n",
+    )
+    .unwrap();
+    let damaged_moved = SpreadsheetPath::new("Studio/Broken.sheet").unwrap();
+    let renamed_damaged = client
+        .rename_spreadsheet(&damaged, &damaged_moved, None)
+        .await
+        .unwrap();
+    assert!(renamed_damaged.problem.is_some());
+    client
+        .delete_spreadsheet(&damaged_moved, false)
+        .await
+        .unwrap();
+    assert!(!tmp.path().join("Studio/Broken.sheet").exists());
+
+    // Deleting the folder moves remaining Pages and Spreadsheets to Trash.
+    let folder_sheet = SpreadsheetPath::new("Studio/Remaining.sheet").unwrap();
+    client
+        .create_spreadsheet(&folder_sheet, None)
+        .await
+        .unwrap();
+    client.delete_folder(&studio, false).await.unwrap();
+    assert!(!tmp.path().join("Studio").exists());
+    let trash: Vec<_> = std::fs::read_dir(tmp.path().join(".rain/trash"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(trash.len(), 4, "trash: {trash:?}");
+    assert!(trash.iter().any(|n| n.ends_with("Studio__Note.md")));
+    assert!(trash.iter().any(|n| n.ends_with("Studio__Broken.sheet")));
+    assert!(trash.iter().any(|n| n.ends_with("Studio__Remaining.sheet")));
+    assert!(trash.iter().any(|n| n.ends_with("Studio__Budget.sheet")));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_calculation_running_during_rename_or_delete_never_revives_old_path() {
+    use rain_core::{EditBatch, SpreadsheetPath, VaultEvent};
+    let tmp = TempDir::new().unwrap();
+    let slow = "\
+# rain-spreadsheet 1
+
+@sheet Slow
+@rows 1
+plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)
+";
+    std::fs::write(tmp.path().join("Slow.sheet"), slow).unwrap();
+    std::fs::write(tmp.path().join("Delete.sheet"), slow).unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(500);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+
+    let old = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let new = SpreadsheetPath::new("Slower.sheet").unwrap();
+    let rev = client.read_spreadsheet(&old).await.unwrap().rev;
+    let edit_client = client.clone();
+    let old_for_task = old.clone();
+    let edit_task = tokio::spawn(async move {
+        edit_client
+            .edit_spreadsheet(
+                &old_for_task,
+                &EditBatch {
+                    base_rev: rev,
+                    ops: vec![sheet_set("Slow", &[("F1", "edited")])],
+                },
+            )
+            .await
+    });
+    let first = wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::SpreadsheetUpdated { path, .. } if *path == old),
+    )
+    .await;
+    assert!(matches!(first, VaultEvent::SpreadsheetUpdated { .. }));
+
+    // Rename while the committed edit is still calculating.
+    let renamed = client.rename_spreadsheet(&old, &new, None).await.unwrap();
+    assert_eq!(renamed.path, new);
+    let edit_result = tokio::time::timeout(Duration::from_secs(4), edit_task)
+        .await
+        .expect("edit finishes")
+        .unwrap();
+    assert!(edit_result.is_ok(), "{edit_result:?}");
+    let events = collect_events_for(&mut sub, Duration::from_millis(600)).await;
+    assert!(
+        events.iter().any(|ev| matches!(ev, VaultEvent::SpreadsheetRenamed { from, to, .. } if *from == old && *to == new)),
+        "rename event missing: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, VaultEvent::SpreadsheetUpdated { path, .. } if *path == old)),
+        "stale calculation event revived old path: {events:?}"
+    );
+    assert!(!tmp.path().join("Slow.sheet").exists());
+    assert!(tmp.path().join("Slower.sheet").is_file());
+
+    // Delete while a committed edit is still calculating.
+    let doomed = SpreadsheetPath::new("Delete.sheet").unwrap();
+    let rev = client.read_spreadsheet(&doomed).await.unwrap().rev;
+    let edit_client = client.clone();
+    let doomed_for_task = doomed.clone();
+    let edit_task = tokio::spawn(async move {
+        edit_client
+            .edit_spreadsheet(
+                &doomed_for_task,
+                &EditBatch {
+                    base_rev: rev,
+                    ops: vec![sheet_set("Slow", &[("G1", "edited")])],
+                },
+            )
+            .await
+    });
+    let first = wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::SpreadsheetUpdated { path, .. } if *path == doomed),
+    )
+    .await;
+    assert!(matches!(first, VaultEvent::SpreadsheetUpdated { .. }));
+    client.delete_spreadsheet(&doomed, false).await.unwrap();
+    let edit_result = tokio::time::timeout(Duration::from_secs(4), edit_task)
+        .await
+        .expect("edit finishes")
+        .unwrap();
+    assert!(edit_result.is_ok(), "{edit_result:?}");
+    let events = collect_events_for(&mut sub, Duration::from_millis(600)).await;
+    assert!(
+        events
+            .iter()
+            .any(|ev| matches!(ev, VaultEvent::SpreadsheetDeleted { path } if *path == doomed)),
+        "delete event missing: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, VaultEvent::SpreadsheetUpdated { path, .. } if *path == doomed)),
+        "stale calculation event revived deleted path: {events:?}"
+    );
+    assert!(!tmp.path().join("Delete.sheet").exists());
+    assert!(client.read_spreadsheet(&doomed).await.is_err());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_reports_outside_sheet_rename_as_deleted_old_and_created_new() {
+    use rain_core::{SpreadsheetPath, VaultEvent};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Old.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    std::fs::rename(tmp.path().join("Old.sheet"), tmp.path().join("New.sheet")).unwrap();
+    let old = SpreadsheetPath::new("Old.sheet").unwrap();
+    let new = SpreadsheetPath::new("New.sheet").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut saw_deleted = false;
+    let mut saw_created = false;
+    while tokio::time::Instant::now() < deadline && !(saw_deleted && saw_created) {
+        match tokio::time::timeout(Duration::from_millis(300), sub.recv()).await {
+            Ok(Some(VaultEvent::SpreadsheetDeleted { path })) if path == old => {
+                saw_deleted = true;
+            }
+            Ok(Some(VaultEvent::SpreadsheetCreated { path, .. })) if path == new => {
+                saw_created = true;
+            }
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => panic!("event stream ended"),
+        }
+    }
+    assert!(saw_deleted, "missing deleted event for old path");
+    assert!(saw_created, "missing created event for new path");
+    let listed = client.list_spreadsheets().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, new);
+    handle.shutdown().await;
+}
+
 #[tokio::test]
 async fn client_structural_edits_events_structure_conflicts_and_reverse() {
     use rain_core::{CellRef, EditBatch, EditOp, SpreadsheetPath, VaultEvent};
