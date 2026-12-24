@@ -26,11 +26,12 @@ use crate::protocol::{
     CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest,
     CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DeleteFolderResponse,
     DeletePageResponse, DeleteSpreadsheetResponse, DeviceListResponse, ErrorResponse,
-    FolderListResponse, HealthResponse, PageListResponse, PairClaimRequest, PairClaimResponse,
-    PairStartRequest, RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest,
-    ResultChangeResponse, RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse,
-    SpreadsheetListResponse, TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest,
-    UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
+    FolderListResponse, HealthResponse, ImportSpreadsheetRequest, PageListResponse,
+    PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
+    RenameSpreadsheetRequest, ResultChangeResponse, RevokeDeviceResponse, SearchResponse,
+    SpreadsheetConflictResponse, SpreadsheetListResponse, TodoListResponse, ToggleTodoRequest,
+    UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest,
+    VaultInfoResponse,
 };
 use rain_core::sheet_index::EditDisplayUpdate;
 
@@ -636,6 +637,27 @@ pub(crate) async fn post_spreadsheet_action(
             );
         }
     };
+    if let Some(sheet_raw) = raw_path.strip_suffix("/import") {
+        let req: ImportSpreadsheetRequest = match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let path = match SpreadsheetPath::new(sheet_raw) {
+            Ok(path) => path,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let mut vault = state.vault.lock().await;
+        return match vault.import_spreadsheet(&path, &req.text) {
+            Ok(created) => {
+                let _ = state.events_tx.send(VaultEvent::SpreadsheetCreated {
+                    path: created.path.clone(),
+                    rev: created.rev,
+                });
+                (StatusCode::CREATED, Json(created)).into_response()
+            }
+            Err(e) => map_vault_error(e),
+        };
+    }
     if let Some(sheet_raw) = raw_path.strip_suffix("/rename") {
         let req: RenameSpreadsheetRequest = match serde_json::from_slice(&body) {
             Ok(req) => req,

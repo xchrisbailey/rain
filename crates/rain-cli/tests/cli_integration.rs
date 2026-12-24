@@ -1584,3 +1584,187 @@ async fn cli_search_and_backlinks_handle_spreadsheets_against_live_server() {
     .unwrap();
     handle.shutdown().await;
 }
+
+fn minimal_xlsx_bytes() -> Vec<u8> {
+    use std::io::{Cursor, Write as _};
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let files: [(&str, &str); 7] = [
+        ("[Content_Types].xml", "<Types/>"),
+        (
+            "_rels/.rels",
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/workbook.xml",
+            r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+        ),
+        (
+            "xl/_rels/workbook.xml.rels",
+            r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+        ),
+        (
+            "xl/styles.xml",
+            r#"<styleSheet><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>"#,
+        ),
+        (
+            "xl/worksheets/sheet1.xml",
+            r#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Hello</t></is></c><c r="B1"><v>42</v></c></row></sheetData></worksheet>"#,
+        ),
+        ("xl/sharedStrings.xml", r#"<sst/>"#),
+    ];
+    for (name, data) in files {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(data.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+#[test]
+fn cli_sheet_import_local_csv_xlsx_names_and_confirmation() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let vault_s = vault.to_str().unwrap();
+    let source = tmp.path().join("Budget.csv");
+    let csv = "Item,Amount\nRent,1450\nNote,\"=SUM(1,2)\"\n";
+    fs::write(&source, csv).unwrap();
+    let source_s = source.to_str().unwrap();
+
+    // Without --yes and without a terminal the command refuses.
+    let (ok, err) = run_json(
+        &["--vault", vault_s, "--json", "sheet", "import", source_s],
+        None,
+    );
+    assert!(!ok && err["ok"] == false);
+    assert!(err["error"].as_str().unwrap().contains("terminal"));
+    assert!(!vault.join("Budget.sheet").exists());
+
+    // --yes saves and --json returns only the report envelope.
+    let (ok, val) = run_json(
+        &[
+            "--vault", vault_s, "--json", "sheet", "import", source_s, "--yes",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["saved"], true);
+    assert_eq!(val["data"]["path"], "Budget.sheet");
+    assert_eq!(val["data"]["report"]["format"], "csv");
+    assert_eq!(val["data"]["report"]["notes"][0], "CSV encoding: UTF-8");
+    assert_eq!(fs::read_to_string(&source).unwrap(), csv);
+    let saved = fs::read_to_string(vault.join("Budget.sheet")).unwrap();
+    assert!(saved.contains("@sheet Budget"));
+    assert!(saved.contains("'=SUM(1,2)"));
+
+    // A second import uses a free name and never overwrites.
+    let (ok, val) = run_json(
+        &[
+            "--vault", vault_s, "--json", "sheet", "import", source_s, "--yes",
+        ],
+        None,
+    );
+    assert!(ok, "{val}");
+    assert_eq!(val["data"]["path"], "Budget (2).sheet");
+    assert!(vault.join("Budget (2).sheet").exists());
+
+    // An explicit destination that exists is refused.
+    let (ok, err) = run_json(
+        &[
+            "--vault",
+            vault_s,
+            "--json",
+            "sheet",
+            "import",
+            source_s,
+            "--to",
+            "Budget.sheet",
+            "--yes",
+        ],
+        None,
+    );
+    assert!(!ok && err["error"].as_str().unwrap().contains("already exists"));
+
+    // Excel import through the CLI.
+    let xlsx = tmp.path().join("Book.xlsx");
+    fs::write(&xlsx, minimal_xlsx_bytes()).unwrap();
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            vault_s,
+            "--json",
+            "sheet",
+            "import",
+            xlsx.to_str().unwrap(),
+            "--yes",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Book.sheet");
+    assert_eq!(val["data"]["report"]["format"], "xlsx");
+    let saved = fs::read_to_string(vault.join("Book.sheet")).unwrap();
+    assert!(saved.contains("@sheet Data"));
+    assert!(saved.contains("Hello\t42"));
+
+    // Human output prints the report and the saved line.
+    let out = rain_cmd()
+        .args([
+            "--vault",
+            vault_s,
+            "sheet",
+            "import",
+            source_s,
+            "--to",
+            "Human.sheet",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Import Budget.csv (csv)"));
+    assert!(stdout.contains("Notes:"));
+    assert!(stdout.contains("Imported Human.sheet at revision"));
+}
+
+#[tokio::test]
+async fn cli_sheet_import_remote_reads_source_locally_and_server_writes() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let mut cfg = ServerConfig::new(vault.clone());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let source = tmp.path().join("Remote.csv");
+    fs::write(&source, "a,b\n1,2\n").unwrap();
+    let source_s = source.to_str().unwrap().to_owned();
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server", &u, "--token", &t, "--json", "sheet", "import", &source_s, "--yes",
+            ],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["path"], "Remote.sheet");
+    assert!(vault.join("Remote.sheet").exists());
+    let client = RainClient::new(url, tok);
+    let overview = client
+        .read_spreadsheet(&rain_core::SpreadsheetPath::new("Remote.sheet").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(overview.sheets[0].name, "Remote");
+    handle.shutdown().await;
+}

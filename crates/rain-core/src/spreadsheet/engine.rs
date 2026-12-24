@@ -1264,6 +1264,21 @@ fn has_identifier(text: &str, wanted: &str) -> bool {
     found
 }
 
+pub(super) fn imported_formula_volatile(text: &str) -> bool {
+    contains_volatile(text)
+}
+
+/// Checks a formula against Rain's calculation limits without evaluating it.
+pub(super) fn imported_formula_supported(
+    sheet_names: &[String],
+    sheet_name: &str,
+    cell: CellRef,
+    text: &str,
+) -> bool {
+    let mut policy = FormulaPolicy::new(sheet_names);
+    policy.accepts(sheet_name, cell, text)
+}
+
 fn contains_volatile(text: &str) -> bool {
     const VOLATILE: [&str; 5] = ["NOW", "TODAY", "RAND", "RANDBETWEEN", "RANDARRAY"];
     let mut found = false;

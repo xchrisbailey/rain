@@ -6,15 +6,17 @@ mod cli;
 mod mcp_stdio;
 mod output;
 
-use std::io::Read as _;
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
-    EditOp, EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PagePath, SpreadsheetPath,
-    SpreadsheetRevision, TodoFilter, VaultError, serialize_page,
+    EditOp, EditSpreadsheetResponse, FolderPath, ImportFormat, ImportReport, MAX_READ_CELLS,
+    PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError, free_import_target,
+    plan_import_file, serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -229,10 +231,24 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_folder_cmd(&mut backend, cmd, json_out).await
         }
-        Command::Sheet { cmd } => {
-            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
-            handle_sheet_cmd(&mut backend, cmd, json_out).await
-        }
+        Command::Sheet { cmd } => match cmd {
+            SheetCmd::Import { source, to, yes } => {
+                handle_sheet_import(
+                    vault_flag,
+                    server_flag,
+                    token_flag,
+                    &source,
+                    to.as_deref(),
+                    yes,
+                    json_out,
+                )
+                .await
+            }
+            other => {
+                let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+                handle_sheet_cmd(&mut backend, other, json_out).await
+            }
+        },
         Command::Todo { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_todo_cmd(&mut backend, cmd, json_out).await
@@ -330,6 +346,183 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             mcp_stdio::run_stdio_mcp(backend).await
         }
     }
+}
+
+fn print_import_report(report: &ImportReport) {
+    let format = match report.format {
+        ImportFormat::Xlsx => "xlsx",
+        ImportFormat::Csv => "csv",
+    };
+    println!("Import {} ({format})", report.source);
+    if !report.sheet_renames.is_empty() {
+        println!("Renamed Sheets:");
+        for rename in &report.sheet_renames {
+            println!("  {} -> {} ({})", rename.from, rename.to, rename.reason);
+        }
+    }
+    if !report.changed.is_empty() {
+        println!("Changed:");
+        for notice in &report.changed {
+            println!("  [{}] {}: {}", notice.kind, notice.location, notice.detail);
+        }
+    }
+    if !report.dropped.is_empty() {
+        println!("Dropped:");
+        for notice in &report.dropped {
+            println!("  [{}] {}: {}", notice.kind, notice.location, notice.detail);
+        }
+    }
+    if !report.unknown.is_empty() {
+        println!("Unknown:");
+        for notice in &report.unknown {
+            println!("  [{}] {}: {}", notice.kind, notice.location, notice.detail);
+        }
+    }
+    if !report.kept_values.is_empty() {
+        println!("Kept Values:");
+        for kept in &report.kept_values {
+            let saved = kept.saved.as_deref().unwrap_or("(no saved value)");
+            println!(
+                "  {}!{} {} (saved {saved}; {})",
+                kept.sheet, kept.cell, kept.formula, kept.reason
+            );
+        }
+    }
+    if !report.result_differences.is_empty() {
+        println!("Result differences:");
+        for diff in &report.result_differences {
+            println!(
+                "  {}!{} {}: Excel saved {}, Rain calculated {}",
+                diff.sheet, diff.cell, diff.formula, diff.saved, diff.calculated
+            );
+        }
+    }
+    if !report.notes.is_empty() {
+        println!("Notes:");
+        for note in &report.notes {
+            println!("  {note}");
+        }
+    }
+    if report.truncated {
+        println!("  (report was truncated)");
+    }
+}
+
+async fn handle_sheet_import(
+    vault_flag: Option<&Path>,
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    source: &Path,
+    to: Option<&str>,
+    yes: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let plan = plan_import_file(source).map_err(|error| error.to_string())?;
+    let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+    let existing: Vec<String> = match &backend {
+        Backend::Remote(client) => client
+            .list_spreadsheets()
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|summary| summary.path.as_str().to_owned())
+            .collect(),
+        Backend::Local(vault) => vault
+            .list_spreadsheets()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|summary| summary.path.as_str().to_owned())
+            .collect(),
+    };
+    let target = if let Some(raw) = to {
+        let path =
+            SpreadsheetPath::normalize_with_extension(raw).map_err(|error| error.to_string())?;
+        if existing
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(path.as_str()))
+        {
+            return Err(format!(
+                "spreadsheet already exists: {path}; choose another --to name"
+            ));
+        }
+        path
+    } else {
+        let source_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        free_import_target(&source_name, &existing).map_err(|error| error.to_string())?
+    };
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            return Err(
+                "refusing to save without a terminal; pass --yes to skip the confirmation"
+                    .to_owned(),
+            );
+        }
+        if !json_out {
+            print_import_report(&plan.report);
+        }
+        if json_out {
+            eprint!("Import to {target}? [y/N] ");
+            std::io::stderr()
+                .flush()
+                .map_err(|error| error.to_string())?;
+        } else {
+            print!("Import to {target}? [y/N] ");
+            std::io::stdout()
+                .flush()
+                .map_err(|error| error.to_string())?;
+        }
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|error| error.to_string())?;
+        let accepted = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        if !accepted {
+            if json_out {
+                emit_json_ok(&json!({
+                    "saved": false,
+                    "cancelled": true,
+                    "path": target,
+                    "report": plan.report,
+                }));
+            } else {
+                println!("Import cancelled; nothing saved.");
+            }
+            return Ok(());
+        }
+    } else if !json_out {
+        print_import_report(&plan.report);
+    }
+    let text = plan.to_text();
+    let created = match &mut backend {
+        Backend::Remote(client) => client
+            .import_spreadsheet(&target, &text)
+            .await
+            .map_err(|error| error.to_string())?,
+        Backend::Local(vault) => {
+            vault.set_read_only_revisions(false);
+            vault
+                .import_spreadsheet(&target, &text)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    if json_out {
+        emit_json_ok(&json!({
+            "saved": true,
+            "path": created.path,
+            "rev": created.rev.value(),
+            "report": plan.report,
+        }));
+    } else {
+        println!(
+            "Imported {} at revision {}",
+            created.path,
+            created.rev.value()
+        );
+    }
+    Ok(())
 }
 
 async fn handle_sheet_cmd(
@@ -518,6 +711,7 @@ async fn handle_sheet_cmd(
             }
             Ok(())
         }
+        SheetCmd::Import { .. } => Err("internal error: import handled elsewhere".to_owned()),
         SheetCmd::Rename {
             target,
             to,

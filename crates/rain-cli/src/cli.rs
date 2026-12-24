@@ -282,6 +282,17 @@ pub enum SheetCmd {
         #[arg(long)]
         allow_changed_results: bool,
     },
+    /// Import an .xlsx or CSV file into a new Spreadsheet.
+    Import {
+        /// Source .xlsx or .csv file (opened read-only).
+        source: PathBuf,
+        /// Destination vault-relative path (appends .sheet if omitted).
+        #[arg(long)]
+        to: Option<String>,
+        /// Save without asking for confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Rename or move a Spreadsheet.
     Rename {
         /// Existing vault-relative path (appends .sheet if omitted).

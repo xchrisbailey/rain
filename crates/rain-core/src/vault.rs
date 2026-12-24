@@ -1303,6 +1303,32 @@ impl Vault {
             ));
         }
         let spreadsheet = Spreadsheet::new(vec![Sheet::new(name)]);
+        self.install_new_spreadsheet(path, spreadsheet)
+    }
+
+    /// Creates a new Spreadsheet from imported `.sheet` text, refusing to overwrite.
+    pub fn import_spreadsheet(
+        &mut self,
+        path: &SpreadsheetPath,
+        text: &str,
+    ) -> Result<crate::spreadsheet::CreateSpreadsheetResponse, VaultError> {
+        let spreadsheet = Spreadsheet::parse(text).map_err(|error| {
+            VaultError::InvalidEdit(format!("imported spreadsheet is invalid: {error}"))
+        })?;
+        let _lock = self.acquire_lock()?;
+        self.prepare_revisions(true, true)?;
+        self.install_new_spreadsheet(path, spreadsheet)
+    }
+
+    fn install_new_spreadsheet(
+        &mut self,
+        path: &SpreadsheetPath,
+        spreadsheet: Spreadsheet,
+    ) -> Result<crate::spreadsheet::CreateSpreadsheetResponse, VaultError> {
+        let abs = self.root.join(path.to_relative_path());
+        if fs::symlink_metadata(&abs).is_ok() {
+            return Err(VaultError::SpreadsheetAlreadyExists(path.clone()));
+        }
         let sheet_names = spreadsheet.sheet_names();
         let bytes = spreadsheet.to_text().into_bytes();
         let digest: CalcDigest = Sha256::digest(&bytes).into();

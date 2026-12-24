@@ -30,6 +30,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5139366a59856140d5703
 rune-headless = { git = "https://github.com/anomalyco/rune", rev = "5139366a59856140d5703463abc706679560d013" }
 rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "5139366a59856140d5703463abc706679560d013" }
 ironcalc_base = { git = "https://github.com/ironcalc/IronCalc", rev = "119aada6d72f81a0412032816835578c17e5cd83" }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
 tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
 tear-host = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
 tear-run = { git = "https://github.com/anomalyco/tear", rev = "0ec1fd441f5b0ab795ccaf195c20804da3d31a1a" }
