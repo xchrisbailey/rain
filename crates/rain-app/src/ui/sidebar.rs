@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rain_core::{
-    ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, ThemeMode, ThemePreset,
+    ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, SpreadsheetSummary,
+    ThemeMode, ThemePreset,
 };
 use rune::{
     Color, El, Family, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx, col,
@@ -552,6 +553,36 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         ));
     }
 
+    if !state.spreadsheets.is_empty() {
+        tree = tree.child(
+            row()
+                .key("sidebar-spreadsheets-header")
+                .w_full()
+                .px(8.0)
+                .pt(10.0)
+                .pb(3.0)
+                .justify_between()
+                .center_y()
+                .child(text("SPREADSHEETS").font(section_style).color(palette.fg_subtle))
+                .child(
+                    text(state.spreadsheets.len().to_string())
+                        .font(count_style)
+                        .color(palette.fg_subtle),
+                ),
+        );
+        for sheet in &state.spreadsheets {
+            let is_active = state.active_view == ActiveView::Spreadsheet
+                && state.spreadsheet.path.as_ref() == Some(&sheet.path);
+            tree = tree.child(spreadsheet_row(
+                sheet,
+                is_active,
+                palette,
+                body_style,
+                active_style,
+            ));
+        }
+    }
+
     // FOLDERS section — always visible with `+` icon button to create a new folder
     let folders_header = row()
         .key("sidebar-folders-header")
@@ -999,6 +1030,53 @@ fn tree_guide(is_last: bool, color: Color) -> El {
                 .h(1.0)
                 .pin(Some(14.0), None, None, Some(6.0))
                 .fill(color),
+        )
+}
+
+fn spreadsheet_row(
+    sheet: &SpreadsheetSummary,
+    is_active: bool,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    active_style: TextStyle,
+) -> El {
+    let path_for_open = sheet.path.clone();
+    let title = sheet.path.file_stem().to_owned();
+    let label = title.clone();
+    palette
+        .style_nav_item(
+            row()
+                .key(format!("sidebar-spreadsheet-{}", sheet.path))
+                .role("button")
+                .label(label)
+                .w_full()
+                .min_w(0.0)
+                .px(7.0)
+                .py(5.0)
+                .gap(6.0),
+            is_active,
+        )
+        .press(palette.surface_active)
+        .center_y()
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            app.open_spreadsheet(path_for_open.clone());
+        })
+        .child(icon(&icons::SHEET, 13.0).color(if is_active {
+            palette.fg
+        } else {
+            palette.fg_subtle
+        }))
+        .child(
+            el().grow(1.0).min_w(0.0).clip_x().child(
+                text(&title)
+                    .font(if is_active { active_style } else { body_style })
+                    .color(if is_active {
+                        palette.fg
+                    } else {
+                        palette.fg_muted
+                    })
+                    .truncate(),
+            ),
         )
 }
 

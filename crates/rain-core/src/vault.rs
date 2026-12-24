@@ -21,7 +21,7 @@ use crate::spreadsheet::{
     CalcDigest, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit, EditBatch,
     EditCalculationRequest, EditCellChange, PreparedSpreadsheetRead,
     PreparedSpreadsheetReadOutcome, Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary, file_validator,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, file_validator,
 };
 
 enum LoadedSpreadsheet {
@@ -920,6 +920,28 @@ impl Vault {
         from: Option<CellRef>,
         limit: usize,
     ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_spreadsheet_query(path, sheet_name, range, from, limit, false)
+    }
+
+    /// Prepares a selection sum/average/count calculation outside the vault lock.
+    pub fn prepare_spreadsheet_stats(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: CellRange,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_spreadsheet_query(path, sheet_name, Some(range), None, 0, true)
+    }
+
+    fn prepare_spreadsheet_query(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: Option<CellRange>,
+        from: Option<CellRef>,
+        limit: usize,
+        stats: bool,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
         self.prepare_revisions(false, false)?;
         let abs = self.root.join(path.to_relative_path());
         let bytes = self.read_spreadsheet_bytes(path)?;
@@ -935,6 +957,20 @@ impl Vault {
             };
             match &content.state {
                 CachedSpreadsheetState::Invalid { error, text } => {
+                    if stats {
+                        let stats = SpreadsheetStats {
+                            path: path.clone(),
+                            sheet: sheet_name.unwrap_or_default().to_owned(),
+                            range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
+                            sum: 0.0,
+                            average: None,
+                            count: 0,
+                            problem: Some(error.clone()),
+                            text: Some(text.clone()),
+                            calculation_problem: None,
+                        };
+                        return Ok(PreparedSpreadsheetRead::immediate_stats(stats));
+                    }
                     let cells = SpreadsheetCells {
                         path: path.clone(),
                         sheet: sheet_name.unwrap_or_default().to_owned(),
@@ -979,6 +1015,7 @@ impl Vault {
             range,
             from,
             limit,
+            stats,
             validator,
         ))
     }
@@ -998,6 +1035,27 @@ impl Vault {
             let prepared = self.prepare_spreadsheet_read(path, sheet_name, range, from, limit)?;
             match prepared.read() {
                 PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
+                PreparedSpreadsheetReadOutcome::Stats(_) => {}
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
+    }
+
+    /// Computes sum, average and filled-cell count for a Sheet range.
+    pub fn read_spreadsheet_stats(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: CellRange,
+    ) -> Result<SpreadsheetStats, VaultError> {
+        for _ in 0..8 {
+            let prepared = self.prepare_spreadsheet_stats(path, sheet_name, range)?;
+            match prepared.read() {
+                PreparedSpreadsheetReadOutcome::Stats(stats) => return Ok(stats),
+                PreparedSpreadsheetReadOutcome::Cells(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }

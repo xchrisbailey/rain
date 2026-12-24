@@ -17,9 +17,9 @@ use super::engine::ChangedCell;
 use super::{
     CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, EditBatch,
     EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS, NewCellError, Sheet,
-    SheetCellRef, Spreadsheet, SpreadsheetCells, build_sheet_cell, calculated_used_range,
-    compact_changed_ranges, formula_sheet_ranges, read_cells_with_engine, uncalculated_cells,
-    unknown_changed_ranges,
+    SheetCellRef, Spreadsheet, SpreadsheetCells, SpreadsheetStats, build_sheet_cell,
+    calculated_used_range, compact_changed_ranges, formula_sheet_ranges, read_cells_with_engine,
+    read_stats_with_engine, uncalculated_cells, unknown_changed_ranges,
 };
 use crate::domain::SpreadsheetRevision;
 
@@ -81,6 +81,7 @@ enum CalcState {
 
 pub(crate) enum CalcReadOutcome {
     Cells(SpreadsheetCells),
+    Stats(Box<SpreadsheetStats>),
     FileChanged,
 }
 
@@ -193,6 +194,7 @@ impl SpreadsheetCalculations {
             range,
             from,
             limit,
+            stats,
             validator,
         } = request;
         let timeout = self
@@ -232,6 +234,7 @@ impl SpreadsheetCalculations {
                             range,
                             from,
                             limit,
+                            stats,
                             BUSY_REASON.to_owned(),
                         );
                     }
@@ -273,7 +276,16 @@ impl SpreadsheetCalculations {
                 Some(CalcState::Failed(reason)) => {
                     let reason = reason.clone();
                     drop(state);
-                    return failure(&path, &spreadsheet, sheet_index, range, from, limit, reason);
+                    return failure(
+                        &path,
+                        &spreadsheet,
+                        sheet_index,
+                        range,
+                        from,
+                        limit,
+                        stats,
+                        reason,
+                    );
                 }
                 Some(CalcState::Running { .. }) => {
                     let now = Instant::now();
@@ -286,6 +298,7 @@ impl SpreadsheetCalculations {
                             range,
                             from,
                             limit,
+                            stats,
                             TIMEOUT_REASON.to_owned(),
                         );
                     }
@@ -311,6 +324,7 @@ impl SpreadsheetCalculations {
                                 range,
                                 from,
                                 limit,
+                                stats,
                                 BUSY_REASON.to_owned(),
                             );
                         }
@@ -359,9 +373,51 @@ impl SpreadsheetCalculations {
                             range,
                             from,
                             limit,
+                            stats,
                             format!("sheet index {sheet_index} not found"),
                         );
                     };
+                    if stats {
+                        let chosen_range =
+                            range.unwrap_or_else(|| CellRange::single(CellRef::new(1, 1)));
+                        match read_stats_with_engine(sheet, engine, sheet_index, chosen_range) {
+                            Ok((sum, average, count)) => {
+                                if validator().as_ref() != Some(&digest) {
+                                    return CalcReadOutcome::FileChanged;
+                                }
+                                drop(state);
+                                return CalcReadOutcome::Stats(Box::new(SpreadsheetStats {
+                                    path,
+                                    sheet: sheet.name.clone(),
+                                    range: chosen_range,
+                                    sum,
+                                    average,
+                                    count,
+                                    problem: None,
+                                    text: None,
+                                    calculation_problem: None,
+                                }));
+                            }
+                            Err(error) => {
+                                let reason = error.message();
+                                if let Some(entry) = state.entries.get_mut(&digest) {
+                                    entry.state = CalcState::Failed(reason.clone());
+                                }
+                                drop(state);
+                                self.inner.ready.notify_all();
+                                return failure(
+                                    &path,
+                                    &spreadsheet,
+                                    sheet_index,
+                                    range,
+                                    from,
+                                    limit,
+                                    stats,
+                                    reason,
+                                );
+                            }
+                        }
+                    }
                     let read_result = read_ready(engine, sheet, sheet_index, range, from, limit);
                     match read_result {
                         Ok((chosen_range, page)) => {
@@ -394,6 +450,7 @@ impl SpreadsheetCalculations {
                                 range,
                                 from,
                                 limit,
+                                stats,
                                 reason,
                             );
                         }
@@ -1002,6 +1059,7 @@ fn read_ready(
     Ok((chosen_range, page))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn failure(
     path: &SpreadsheetPath,
     spreadsheet: &Spreadsheet,
@@ -1009,8 +1067,28 @@ fn failure(
     range: Option<CellRange>,
     from: Option<CellRef>,
     limit: usize,
+    stats: bool,
     reason: String,
 ) -> CalcReadOutcome {
+    if stats {
+        let range = range.unwrap_or_else(|| CellRange::single(CellRef::new(1, 1)));
+        let sheet = spreadsheet
+            .sheets
+            .get(sheet_index as usize)
+            .map(|sheet| sheet.name.clone())
+            .unwrap_or_default();
+        return CalcReadOutcome::Stats(Box::new(SpreadsheetStats {
+            path: path.clone(),
+            sheet,
+            range,
+            sum: 0.0,
+            average: None,
+            count: 0,
+            problem: None,
+            text: None,
+            calculation_problem: Some(reason),
+        }));
+    }
     match spreadsheet.sheets.get(sheet_index as usize) {
         Some(sheet) => CalcReadOutcome::Cells(uncalculated_cells(
             path.clone(),
@@ -1089,6 +1167,7 @@ pub struct PreparedSpreadsheetRead {
 
 enum PreparedKind {
     Immediate(Box<SpreadsheetCells>),
+    ImmediateStats(Box<SpreadsheetStats>),
     Calculate(Box<PreparedCalculation>),
 }
 
@@ -1105,6 +1184,7 @@ struct CalcRequest {
     range: Option<CellRange>,
     from: Option<CellRef>,
     limit: usize,
+    stats: bool,
     validator: Validator,
 }
 
@@ -1112,6 +1192,8 @@ struct CalcRequest {
 pub enum PreparedSpreadsheetReadOutcome {
     /// Calculated cells or a calculation failure with stored contents.
     Cells(SpreadsheetCells),
+    /// Selection sum, average and count over a range.
+    Stats(SpreadsheetStats),
     /// The file changed during calculation; discard and prepare it again.
     FileChanged,
 }
@@ -1136,6 +1218,7 @@ pub(crate) fn calculate_cells_once(
         range: Some(range),
         from,
         limit,
+        stats: false,
         validator,
     }) {
         CalcReadOutcome::Cells(cells) => {
@@ -1148,6 +1231,7 @@ pub(crate) fn calculate_cells_once(
                 })
             }
         }
+        CalcReadOutcome::Stats(_) => unreachable!("cell read requested stats"),
         CalcReadOutcome::FileChanged => Err(super::SpreadsheetParseError::calculation(
             "Spreadsheet changed while calculating",
         )),
@@ -1161,6 +1245,12 @@ impl PreparedSpreadsheetRead {
         }
     }
 
+    pub(crate) fn immediate_stats(stats: SpreadsheetStats) -> Self {
+        Self {
+            kind: PreparedKind::ImmediateStats(Box::new(stats)),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn calculation(
         calculations: Arc<SpreadsheetCalculations>,
@@ -1171,6 +1261,7 @@ impl PreparedSpreadsheetRead {
         range: Option<CellRange>,
         from: Option<CellRef>,
         limit: usize,
+        stats: bool,
         validator: Validator,
     ) -> Self {
         Self {
@@ -1184,6 +1275,7 @@ impl PreparedSpreadsheetRead {
                     range,
                     from,
                     limit,
+                    stats,
                     validator,
                 },
             })),
@@ -1195,6 +1287,9 @@ impl PreparedSpreadsheetRead {
     pub fn read(self) -> PreparedSpreadsheetReadOutcome {
         match self.kind {
             PreparedKind::Immediate(cells) => PreparedSpreadsheetReadOutcome::Cells(*cells),
+            PreparedKind::ImmediateStats(stats) => {
+                PreparedSpreadsheetReadOutcome::Stats(*stats)
+            }
             PreparedKind::Calculate(prepared) => {
                 let PreparedCalculation {
                     calculations,
@@ -1202,6 +1297,9 @@ impl PreparedSpreadsheetRead {
                 } = *prepared;
                 match calculations.read(request) {
                     CalcReadOutcome::Cells(cells) => PreparedSpreadsheetReadOutcome::Cells(cells),
+                    CalcReadOutcome::Stats(stats) => {
+                        PreparedSpreadsheetReadOutcome::Stats(*stats)
+                    }
                     CalcReadOutcome::FileChanged => PreparedSpreadsheetReadOutcome::FileChanged,
                 }
             }
@@ -1228,6 +1326,7 @@ mod tests {
             range: None,
             from: None,
             limit: 2000,
+            stats: false,
             validator,
         })
     }
@@ -1268,6 +1367,7 @@ mod tests {
                     assert!(reason.contains("formula engine failed"), "{reason}");
                     assert_eq!(cells.cells.len(), 3);
                 }
+                CalcReadOutcome::Stats(_) => panic!("unexpected stats"),
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
             }
         }
@@ -1300,6 +1400,7 @@ mod tests {
                     let reason = cells.calculation_problem.as_deref().expect("timed out");
                     assert!(reason.contains("took too long to calculate"), "{reason}");
                 }
+                CalcReadOutcome::Stats(_) => panic!("unexpected stats"),
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
             }
         }
@@ -1318,6 +1419,7 @@ mod tests {
                     let reason = cells.calculation_problem.as_deref().expect("timed out");
                     assert!(reason.contains("took too long"), "{reason}");
                 }
+                CalcReadOutcome::Stats(_) => panic!("unexpected stats"),
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
             }
         }
@@ -1332,6 +1434,7 @@ mod tests {
                     .expect("capacity reported");
                 assert!(reason.contains("Too many Spreadsheets"), "{reason}");
             }
+            CalcReadOutcome::Stats(_) => panic!("unexpected stats"),
             CalcReadOutcome::FileChanged => panic!("unexpected file change"),
         }
         assert_eq!(calculations.spawned_workers(), 3);
@@ -1362,6 +1465,7 @@ mod tests {
             CalcReadOutcome::Cells(cells) => {
                 assert!(cells.calculation_problem.is_some());
             }
+            CalcReadOutcome::Stats(_) => panic!("unexpected stats"),
             CalcReadOutcome::FileChanged => panic!("should have timed out first"),
         }
         changed.store(true, Ordering::SeqCst);

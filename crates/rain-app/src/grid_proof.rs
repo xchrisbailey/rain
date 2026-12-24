@@ -6,7 +6,7 @@ use std::time::Instant;
 use rain_core::{ThemeMode, ThemePreset};
 use rune::{App, AppSpec, Cx, El, Env, Runtime, col, row, text};
 
-use crate::ui::grid::{Grid, GridState, viewport_key};
+use crate::ui::grid::{Grid, GridCell, GridState, viewport_key};
 use crate::ui::theme::ThemePalette;
 
 pub const PROOF_GRID_KEY: &str = "proof-grid";
@@ -126,7 +126,7 @@ pub fn view(state: &GridProofState, cx: &mut Cx<GridProofState>) -> El {
         .frozen_rows(state.frozen_rows)
         .frozen_cols(state.frozen_cols)
         .col_width(|s: &GridProofState, c| s.width(c))
-        .cell(|s: &GridProofState, r, c| s.cell_text(r, c))
+        .cell(|s: &GridProofState, r, c| GridCell::text(s.cell_text(r, c)))
         .build(&state.grid, state);
     col()
         .key("grid-proof-root")

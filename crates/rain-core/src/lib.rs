@@ -37,7 +37,7 @@ pub use spreadsheet::{
     MAX_ROWS, NamedColor, NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
     ResolvedCellFormat, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
     SpreadsheetCells, SpreadsheetDate, SpreadsheetOverview, SpreadsheetParseError,
-    SpreadsheetSummary, encode_typed_cell, parse_typed_cell,
+    SpreadsheetStats, SpreadsheetSummary, encode_typed_cell, parse_typed_cell, resolve_format,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

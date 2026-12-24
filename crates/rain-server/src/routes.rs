@@ -222,6 +222,54 @@ pub(crate) async fn get_spreadsheet(
     Path(raw_path): Path<String>,
     Query(query): Query<SpreadsheetReadQuery>,
 ) -> Response {
+    if let Some(raw) = raw_path.strip_suffix("/stats") {
+        let path = match SpreadsheetPath::new(raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let Some(range) = query.range.as_deref() else {
+            return json_error(StatusCode::BAD_REQUEST, "missing range");
+        };
+        let range = match CellRange::parse_a1(range) {
+            Ok(r) => r,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        };
+        for _ in 0..4 {
+            let prepared = {
+                let vault = state.vault.lock().await;
+                match vault.prepare_spreadsheet_stats(&path, query.sheet.as_deref(), range) {
+                    Ok(prepared) => prepared,
+                    Err(e) => return map_vault_error(e),
+                }
+            };
+            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Spreadsheet calculation task failed",
+                    );
+                }
+            };
+            match outcome {
+                PreparedSpreadsheetReadOutcome::Stats(stats) => {
+                    return Json(stats).into_response();
+                }
+                PreparedSpreadsheetReadOutcome::Cells(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "unexpected cell reply for stats",
+                    );
+                }
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        return json_error(
+            StatusCode::CONFLICT,
+            "Spreadsheet kept changing while calculating",
+        );
+    }
+
     if let Some(raw) = raw_path.strip_suffix("/read") {
         let path = match SpreadsheetPath::new(raw) {
             Ok(p) => p,
@@ -268,6 +316,12 @@ pub(crate) async fn get_spreadsheet(
             match outcome {
                 PreparedSpreadsheetReadOutcome::Cells(cells) => {
                     return Json(cells).into_response();
+                }
+                PreparedSpreadsheetReadOutcome::Stats(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "unexpected stats reply for cell read",
+                    );
                 }
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }

@@ -32,10 +32,23 @@ fn main() -> ExitCode {
         app.run();
         return ExitCode::SUCCESS;
     }
+    if let Some(pos) = args.iter().position(|a| a == "--sheet-shots") {
+        let dir = args
+            .get(pos + 1)
+            .cloned()
+            .unwrap_or_else(|| "rain-spreadsheet-screenshots".to_owned());
+        return match rain_app::screenshots::run_sheet_shots(&dir) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("rain-app: screenshots failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
-                println!("[rain-smoke] PASS (7/7 scenarios, 0 overflow warnings)");
+                println!("[rain-smoke] PASS (8/8 scenarios, 0 overflow warnings)");
                 ExitCode::SUCCESS
             }
             Err(err) => {

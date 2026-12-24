@@ -188,6 +188,12 @@ async fn client_lists_reads_overview_and_cells_without_rewriting() {
     assert_eq!(overview.sheets[0].name, "Budget");
     assert_eq!(overview.sheets[0].cells, 9);
     assert_eq!(overview.sheets[0].frozen.rows, 1);
+    assert_eq!(overview.sheets[0].format_rules.len(), 1);
+    assert_eq!(
+        overview.sheets[0].format_rules[0].format.bold,
+        Some(true)
+    );
+    assert!(overview.sheets[0].kept_cells.is_empty());
 
     let range = rain_core::CellRange::parse_a1("A2:C3").unwrap();
     let cells = client
@@ -231,6 +237,39 @@ async fn client_lists_reads_overview_and_cells_without_rewriting() {
         std::fs::read_to_string(tmp.path().join("Bad.sheet")).unwrap(),
         bad_text
     );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_reads_selection_stats_over_whole_sheet_range() {
+    let tmp = TempDir::new().unwrap();
+    let sample = "\
+# rain-spreadsheet 1
+
+@sheet Stats
+@rows 1
+Label\tAmount
+One\t1
+Bad\t=1/0
+Two\t2
+Total\t=SUM(B2,B4)
+Text\tnot a number
+";
+    std::fs::write(tmp.path().join("Stats.sheet"), sample).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = rain_core::SpreadsheetPath::new("Stats.sheet").unwrap();
+    let range = rain_core::CellRange::parse_a1("A1:B1048576").unwrap();
+    let stats = client
+        .spreadsheet_stats(&path, Some("Stats"), range)
+        .await
+        .unwrap();
+    assert_eq!(stats.sheet, "Stats");
+    assert!((stats.sum - 6.0).abs() < 1e-9, "sum {}", stats.sum);
+    assert_eq!(stats.average, Some(2.0));
+    assert_eq!(stats.count, 12);
+    assert!(stats.problem.is_none());
+    assert!(stats.calculation_problem.is_none());
     handle.shutdown().await;
 }
 

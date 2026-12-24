@@ -1,30 +1,206 @@
 //! Reusable 2D spreadsheet grid built on Rune's `virtual_rows` and sticky edges.
 //!
-//! The caller supplies the number of rows and columns, cell contents, column sizes,
-//! row height and frozen row/column counts. A `ColumnPlan` mounts frozen leading columns
-//! and the columns near the viewport, filling the gaps with fixed-width spacers so every
-//! column keeps its exact x position. Rows are virtualized vertically; frozen rows and the
-//! column-heading row are built outside `virtual_rows` so they stay sticky while the body
+//! The caller supplies the number of rows and columns, cell contents and styles, column sizes,
+//! row height, frozen row/column counts and the current selection. A `ColumnPlan` mounts frozen
+//! leading columns and the columns near the viewport, filling the gaps with fixed-width spacers
+//! so every column keeps its exact x position. Rows are virtualized vertically; frozen rows and
+//! the column-heading row are built outside `virtual_rows` so they stay sticky while the body
 //! scrolls underneath.
 
 use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    Color, Direction, El, GrowthSpec, ScrollSpec, Shadow, TextStyle, Tx, col, el, row, text,
+    Color, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Phase, ScrollSpec, Shadow,
+    TextDecoration, TextStyle, Tx, col, el, row, text,
 };
 use rune_headless::TableRole;
-use rune_headless::table::{aria_cell, aria_column_header, aria_row, aria_row_header, aria_table};
+use rune_headless::table::{
+    aria_cell_selected, aria_column_header, aria_row, aria_row_header, aria_table,
+};
 
 use crate::ui::theme::ThemePalette;
 
 type ColWidthFn<S> = Rc<dyn Fn(&S, usize) -> f32>;
-type CellFn<S> = Rc<dyn Fn(&S, usize, usize) -> String>;
+type CellFn<S> = Rc<dyn Fn(&S, usize, usize) -> GridCell>;
+type SelectionFn<S> = Rc<dyn Fn(&S) -> GridSelection>;
+type OnSelectionFn<S> = Rc<dyn Fn(&mut S, GridSelection)>;
+type UsedBoundsFn<S> = Rc<dyn Fn(&S) -> Option<(usize, usize)>>;
+type DataEdgeFn<S> = Rc<dyn Fn(&S, GridCellPos, GridDirection) -> GridCellPos>;
 
 const INITIAL_VIEW_W: f32 = 1280.0;
 const OVERSCAN_RATIO: f32 = 0.5;
 const MIN_OVERSCAN: f32 = 200.0;
 const EDGE_RATIO: f32 = 0.5;
+
+/// Zero-based cell coordinate used by the grid and its selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridCellPos {
+    /// Zero-based row.
+    pub row: usize,
+    /// Zero-based column.
+    pub col: usize,
+}
+
+impl GridCellPos {
+    #[must_use]
+    pub const fn new(row: usize, col: usize) -> Self {
+        Self { row, col }
+    }
+}
+
+/// Direction for keyboard data jumps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Shape of an active selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridSelectionKind {
+    #[default]
+    Cells,
+    Rows,
+    Columns,
+}
+
+/// Selection anchor (active cell) and focus (moving corner).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridSelection {
+    pub anchor: GridCellPos,
+    pub focus: GridCellPos,
+    pub kind: GridSelectionKind,
+}
+
+impl GridSelection {
+    #[must_use]
+    pub const fn single(row: usize, col: usize) -> Self {
+        Self {
+            anchor: GridCellPos::new(row, col),
+            focus: GridCellPos::new(row, col),
+            kind: GridSelectionKind::Cells,
+        }
+    }
+
+    #[must_use]
+    pub const fn cells(anchor: GridCellPos, focus: GridCellPos) -> Self {
+        Self {
+            anchor,
+            focus,
+            kind: GridSelectionKind::Cells,
+        }
+    }
+
+    /// Inclusive `(top, bottom, left, right)` bounds clamped to the given grid size.
+    #[must_use]
+    pub fn bounds(self, rows: usize, cols: usize) -> (usize, usize, usize, usize) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        let (a, f) = (self.anchor, self.focus);
+        match self.kind {
+            GridSelectionKind::Cells => (
+                a.row.min(f.row).min(rows - 1),
+                a.row.max(f.row).min(rows - 1),
+                a.col.min(f.col).min(cols - 1),
+                a.col.max(f.col).min(cols - 1),
+            ),
+            GridSelectionKind::Rows => (
+                a.row.min(f.row).min(rows - 1),
+                a.row.max(f.row).min(rows - 1),
+                0,
+                cols - 1,
+            ),
+            GridSelectionKind::Columns => (
+                0,
+                rows - 1,
+                a.col.min(f.col).min(cols - 1),
+                a.col.max(f.col).min(cols - 1),
+            ),
+        }
+    }
+
+    #[must_use]
+    pub fn contains(self, row: usize, col: usize, rows: usize, cols: usize) -> bool {
+        let (top, bottom, left, right) = self.bounds(rows, cols);
+        row >= top && row <= bottom && col >= left && col <= right
+    }
+}
+
+/// Horizontal alignment of grid cell text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GridAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Visible non-colour state marker drawn in a cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridMark {
+    Error,
+    Kept,
+    NotCalculated,
+}
+
+impl GridMark {
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Error => "▲",
+            Self::Kept => "K",
+            Self::NotCalculated => "…",
+        }
+    }
+
+    fn a11y(self) -> &'static str {
+        match self {
+            Self::Error => ", error",
+            Self::Kept => ", Kept Value",
+            Self::NotCalculated => ", not calculated",
+        }
+    }
+}
+
+/// Visual styling for one grid cell.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridCellStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub align: GridAlign,
+    pub color: Option<Color>,
+    pub fill: Option<Color>,
+    pub mark: Option<GridMark>,
+}
+
+/// One cell returned by the caller's cell function.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridCell {
+    pub text: String,
+    pub style: GridCellStyle,
+}
+
+impl GridCell {
+    #[must_use]
+    pub fn text(value: impl Into<String>) -> Self {
+        Self {
+            text: value.into(),
+            style: GridCellStyle::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn styled(value: impl Into<String>, style: GridCellStyle) -> Self {
+        Self {
+            text: value.into(),
+            style,
+        }
+    }
+}
 
 /// Shared scroll-window state owned by the grid's caller.
 ///
@@ -37,7 +213,11 @@ pub struct GridState {
 
 struct GridStateInner {
     viewport_x: Cell<f32>,
+    viewport_y: Cell<f32>,
     viewport_w: Cell<f32>,
+    viewport_h: Cell<f32>,
+    scroll_x: Cell<f32>,
+    scroll_y: Cell<f32>,
     anchor_x: Cell<f32>,
     rtl: Cell<bool>,
 }
@@ -54,11 +234,27 @@ impl GridState {
         Self {
             inner: Rc::new(GridStateInner {
                 viewport_x: Cell::new(0.0),
+                viewport_y: Cell::new(0.0),
                 viewport_w: Cell::new(0.0),
+                viewport_h: Cell::new(0.0),
+                scroll_x: Cell::new(0.0),
+                scroll_y: Cell::new(0.0),
                 anchor_x: Cell::new(0.0),
                 rtl: Cell::new(false),
             }),
         }
+    }
+
+    /// Current scroll offsets `(x, y)` in content points, last reported by layout.
+    #[must_use]
+    pub fn scroll_offset(&self) -> (f32, f32) {
+        (self.inner.scroll_x.get(), self.inner.scroll_y.get())
+    }
+
+    /// Last laid-out viewport size `(width, height)`.
+    #[must_use]
+    pub fn viewport_size(&self) -> (f32, f32) {
+        (self.inner.viewport_w.get(), self.inner.viewport_h.get())
     }
 
     fn viewport_w(&self) -> f32 {
@@ -108,6 +304,17 @@ fn spacer_el(key: String, width: f32) -> El {
 
 fn opaque(c: Color) -> Color {
     Color { a: 1.0, ..c }
+}
+
+fn blend(base: Color, tint: Color) -> Color {
+    let base = opaque(base);
+    let a = tint.a.clamp(0.0, 1.0);
+    Color {
+        r: base.r * (1.0 - a) + tint.r * a,
+        g: base.g * (1.0 - a) + tint.g * a,
+        b: base.b * (1.0 - a) + tint.b * a,
+        a: 1.0,
+    }
 }
 
 fn finite_positive(v: f32, fallback: f32) -> f32 {
@@ -169,15 +376,9 @@ struct ColumnPlan {
 }
 
 impl ColumnPlan {
-    fn compute(sizes: &[f32], frozen_leading: usize, view_w: f32, anchor_x: f32) -> Self {
-        let n = sizes.len();
-        let mut xs = Vec::with_capacity(n + 1);
-        xs.push(0.0f32);
-        for &w in sizes {
-            let next = xs.last().copied().unwrap_or(0.0) + w;
-            xs.push(if next.is_finite() { next } else { f32::MAX });
-        }
-        let total = xs[n];
+    fn compute(xs: &[f32], frozen_leading: usize, view_w: f32, anchor_x: f32) -> Self {
+        let n = xs.len().saturating_sub(1);
+        let total = xs.get(n).copied().unwrap_or(0.0);
         let effective_w = if view_w.is_finite() && view_w > 0.0 {
             view_w
         } else {
@@ -262,11 +463,205 @@ impl ColumnPlan {
     }
 }
 
+#[derive(Clone)]
+struct GridGeometry {
+    viewport_key: String,
+    xs: Rc<[f32]>,
+    row_count: usize,
+    col_count: usize,
+    row_height: f32,
+    heading_width: f32,
+    heading_height: f32,
+    frozen_rows: usize,
+    frozen_cols: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridHit {
+    Cell(usize, usize),
+    RowHeader(usize),
+    ColumnHeader(usize),
+    Corner,
+}
+
+impl GridGeometry {
+    fn sticky_left_width(&self) -> f32 {
+        let idx = (1 + self.frozen_cols).min(self.col_count);
+        self.xs.get(idx + 1).copied().unwrap_or(self.total_width())
+    }
+
+    fn sticky_top_height(&self) -> f32 {
+        self.heading_height + self.frozen_rows as f32 * self.row_height
+    }
+
+    fn total_width(&self) -> f32 {
+        self.xs.last().copied().unwrap_or(0.0)
+    }
+
+    fn total_height(&self) -> f32 {
+        self.heading_height + self.row_count as f32 * self.row_height
+    }
+
+    fn column_at_content_x(&self, content_x: f32) -> usize {
+        if content_x < 0.0 || self.col_count == 0 {
+            return 0;
+        }
+        let idx = self
+            .xs
+            .partition_point(|&edge| edge <= content_x)
+            .saturating_sub(1);
+        idx.saturating_sub(1).min(self.col_count - 1)
+    }
+
+    fn column_at_header_x(&self, state: &GridState, x: f32) -> usize {
+        let heading = self.heading_width;
+        let frozen_w = self.sticky_left_width();
+        if self.frozen_cols > 0 && x < frozen_w {
+            return self.column_at_content_x(x);
+        }
+        let scroll_x = state.scroll_offset().0;
+        let content_x = if x < heading {
+            heading
+        } else if self.frozen_cols > 0 && x < frozen_w {
+            x
+        } else {
+            scroll_x + x
+        };
+        self.column_at_content_x(content_x.max(heading))
+    }
+
+    fn row_at_content_y(&self, content_y: f32) -> usize {
+        if self.row_count == 0 {
+            return 0;
+        }
+        let raw = ((content_y - self.heading_height) / self.row_height).floor();
+        if raw < 0.0 {
+            0
+        } else {
+            (raw as usize).min(self.row_count - 1)
+        }
+    }
+
+    fn row_at_header_y(&self, state: &GridState, y: f32) -> usize {
+        let sticky_top = self.sticky_top_height();
+        if self.frozen_rows > 0 && y < sticky_top {
+            return self.row_at_content_y(y.max(self.heading_height));
+        }
+        let scroll_y = state.scroll_offset().1;
+        let content_y = if y < self.heading_height {
+            self.heading_height
+        } else if self.frozen_rows > 0 && y < sticky_top {
+            y
+        } else {
+            scroll_y + y
+        };
+        self.row_at_content_y(content_y.max(self.heading_height))
+    }
+
+    fn hit(&self, state: &GridState, x: f32, y: f32) -> GridHit {
+        if y < self.heading_height {
+            if x < self.heading_width {
+                return GridHit::Corner;
+            }
+            return GridHit::ColumnHeader(self.column_at_header_x(state, x));
+        }
+        if x < self.heading_width {
+            return GridHit::RowHeader(self.row_at_header_y(state, y));
+        }
+        GridHit::Cell(
+            self.row_at_header_y(state, y),
+            self.column_at_header_x(state, x),
+        )
+    }
+
+    fn cell_at(&self, state: &GridState, x: f32, y: f32) -> GridCellPos {
+        GridCellPos::new(
+            self.row_at_header_y(state, y),
+            self.column_at_header_x(state, x),
+        )
+    }
+
+    fn cell_origin(&self, row: usize, col: usize) -> (f32, f32) {
+        let col = col.min(self.col_count.saturating_sub(1));
+        let left = self.xs.get(col + 1).copied().unwrap_or(self.heading_width);
+        let top = self.heading_height + row as f32 * self.row_height;
+        (left, top)
+    }
+
+    fn cell_width(&self, col: usize) -> f32 {
+        let idx = col.min(self.col_count.saturating_sub(1));
+        let left = self.xs.get(idx + 1).copied().unwrap_or(0.0);
+        let right = self
+            .xs
+            .get(idx + 2)
+            .copied()
+            .unwrap_or(left + 100.0);
+        (right - left).max(1.0)
+    }
+
+    fn reveal(&self, state: &GridState, cell: GridCellPos, tx: &mut Tx) {
+        let (vp_w, vp_h) = state.viewport_size();
+        if !(vp_w > 0.0 && vp_h > 0.0) {
+            return;
+        }
+        let (ox, oy) = state.scroll_offset();
+        let mut nx = ox;
+        let mut ny = oy;
+        let sticky_left = self.sticky_left_width();
+        let sticky_top = self.sticky_top_height();
+        let max_scroll_x = finite_non_neg(self.total_width() - vp_w);
+        let max_scroll_y = finite_non_neg(self.total_height() - vp_h);
+        if cell.col >= self.frozen_cols {
+            let (left, _) = self.cell_origin(cell.row, cell.col);
+            let right = left + self.cell_width(cell.col);
+            let screen_left = left - ox;
+            let screen_right = right - ox;
+            if screen_left < sticky_left {
+                nx = left - sticky_left;
+            } else if screen_right > vp_w {
+                nx = right - vp_w;
+            }
+            nx = nx.clamp(0.0, max_scroll_x);
+        }
+        if cell.row >= self.frozen_rows {
+            let top = self.heading_height + cell.row as f32 * self.row_height;
+            let bottom = top + self.row_height;
+            let screen_top = top - oy;
+            let screen_bottom = bottom - oy;
+            if screen_top < sticky_top {
+                ny = top - sticky_top;
+            } else if screen_bottom > vp_h {
+                ny = bottom - vp_h;
+            }
+            ny = ny.clamp(0.0, max_scroll_y);
+        }
+        if (nx - ox).abs() > 0.01 || (ny - oy).abs() > 0.01 {
+            tx.scroll_to_instant(self.viewport_key.clone(), nx, ny);
+        }
+    }
+}
+
+fn commit_selection<S>(
+    s: &mut S,
+    selection: GridSelection,
+    on_selection: &OnSelectionFn<S>,
+    geom: &GridGeometry,
+    state: &GridState,
+    tx: &mut Tx,
+) {
+    (on_selection)(s, selection);
+    geom.reveal(state, selection.focus, tx);
+}
+
 struct RowRender<S: 'static> {
     key: String,
     palette: ThemePalette,
     plan: Rc<ColumnPlan>,
     sizes: Rc<[f32]>,
+    selection: GridSelection,
+    bounds: (usize, usize, usize, usize),
+    row_count: usize,
+    col_count: usize,
     row_height: f32,
     heading_width: f32,
     frozen_cols: usize,
@@ -289,6 +684,13 @@ impl<S: 'static> RowRender<S> {
 
     fn heading_cell(&self, r: usize) -> El {
         let label = (r + 1).to_string();
+        let (top, bottom, _, _) = self.bounds;
+        let hit = r >= top && r <= bottom;
+        let fill = if hit {
+            blend(opaque(self.palette.well), self.palette.accent_soft)
+        } else {
+            opaque(self.palette.well)
+        };
         let mut cell = aria_row_header(row(), label.clone(), Some(1))
             .key(row_header_key(&self.key, r))
             .w(self.heading_width)
@@ -298,10 +700,10 @@ impl<S: 'static> RowRender<S> {
             .justify_end()
             .center_y()
             .clip_soft(0.0)
-            .fill(opaque(self.palette.well))
+            .fill(fill)
             .border(1.0, self.palette.border);
         if self.plan.frozen_active {
-            cell = cell.sticky_left(0.0).fill(opaque(self.palette.well));
+            cell = cell.sticky_left(0.0).fill(fill);
             if self.frozen_cols == 0 {
                 cell = cell.stuck_shadow(self.divider_shadow());
             }
@@ -309,7 +711,11 @@ impl<S: 'static> RowRender<S> {
         cell.child(
             text(label)
                 .font(self.heading_font)
-                .color(self.palette.fg_muted)
+                .color(if hit {
+                    self.palette.accent
+                } else {
+                    self.palette.fg_muted
+                })
                 .truncate()
                 .shrink()
                 .min_w(0.0),
@@ -317,31 +723,122 @@ impl<S: 'static> RowRender<S> {
     }
 
     fn data_cell(&self, s: &S, r: usize, col: usize, width: f32, frozen_left: Option<f32>) -> El {
-        let value = (self.cell)(s, r, col);
-        let mut cell = aria_cell(row(), true, Some(col + 2), None)
-            .key(cell_key(&self.key, r, col))
-            .w(width)
-            .min_w(width)
-            .h_full()
-            .px(6.0)
-            .center_y()
-            .clip_soft(0.0)
-            .fill(opaque(self.palette.bg))
-            .border(1.0, self.palette.border);
+        let cell = (self.cell)(s, r, col);
+        let style = &cell.style;
+        let pos = GridCellPos::new(r, col);
+        let is_active = self.selection.anchor == pos;
+        let is_selected = self.selection.contains(r, col, self.row_count, self.col_count);
+        let base_fill = style
+            .fill
+            .map(opaque)
+            .unwrap_or_else(|| opaque(self.palette.surface));
+        let fill = if is_active {
+            base_fill
+        } else if is_selected {
+            blend(base_fill, self.palette.accent_soft)
+        } else {
+            base_fill
+        };
+        let text_color = if style.mark == Some(GridMark::Error) {
+            self.palette.danger
+        } else {
+            style.color.unwrap_or(self.palette.fg)
+        };
+        let mut font = self.cell_font;
+        font.weight = if style.bold { 650.0 } else { 450.0 };
+        if style.italic {
+            font = font.italic();
+        }
+        let address = format!("{}{}", column_label(col), r + 1);
+        let displayed = if cell.text.is_empty() {
+            "empty".to_owned()
+        } else {
+            cell.text.clone()
+        };
+        let mut a11y_label = format!("{address}, {displayed}");
+        if let Some(mark) = style.mark {
+            a11y_label.push_str(mark.a11y());
+        }
+        let mut el_cell = aria_cell_selected(
+            row(),
+            true,
+            Some(col + 2),
+            None,
+            Some(is_selected),
+        )
+        .key(cell_key(&self.key, r, col))
+        .label(a11y_label)
+        .w(width)
+        .min_w(width)
+        .h_full()
+        .px(6.0)
+        .center_y()
+        .clip_soft(0.0)
+        .fill(fill)
+        .border(
+            if is_active { 2.0 } else { 1.0 },
+            if is_active {
+                self.palette.accent
+            } else {
+                self.palette.border
+            },
+        );
+        el_cell = match style.align {
+            GridAlign::Left => el_cell.justify_start(),
+            GridAlign::Center => el_cell.justify_center(),
+            GridAlign::Right => el_cell.justify_end(),
+        };
         if let Some(inset) = frozen_left {
-            cell = cell.sticky_left(inset).fill(opaque(self.palette.bg));
+            el_cell = el_cell.sticky_left(inset).fill(fill);
             if col + 1 == self.frozen_cols {
-                cell = cell.stuck_shadow(self.divider_shadow());
+                el_cell = el_cell.stuck_shadow(self.divider_shadow());
             }
         }
-        cell.child(
-            text(value)
-                .font(self.cell_font)
-                .color(self.palette.fg)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
+        if let Some(mark) = style.mark {
+            let mark_color = match mark {
+                GridMark::Error => self.palette.danger,
+                GridMark::Kept => self.palette.warning,
+                GridMark::NotCalculated => self.palette.fg_muted,
+            };
+            let mark_font = self
+                .palette
+                .ui_font(10.0, 700.0)
+                .features("'tnum' 1");
+            el_cell = el_cell.child(
+                text(cell.text.clone())
+                    .font(font)
+                    .color(text_color)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .cond(style.strike, |t| t.strike(0, cell.text.len(), None))
+                    .cond(style.underline, |t| {
+                        t.text_decoration(TextDecoration::underline(0..cell.text.len()).color(text_color))
+                    }),
+            );
+            el_cell = el_cell.child(
+                text(mark.glyph())
+                    .key(format!("{}-mark", cell_key(&self.key, r, col)))
+                    .font(mark_font)
+                    .color(mark_color)
+                    .ml(3.0)
+                    .shrink_by(0.0),
+            );
+        } else {
+            el_cell = el_cell.child(
+                text(cell.text.clone())
+                    .font(font)
+                    .color(text_color)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .cond(style.strike, |t| t.strike(0, cell.text.len(), None))
+                    .cond(style.underline, |t| {
+                        t.text_decoration(TextDecoration::underline(0..cell.text.len()).color(text_color))
+                    }),
+            );
+        }
+        el_cell
     }
 
     fn row(&self, s: &S, r: usize, sticky_top: Option<f32>) -> El {
@@ -352,7 +849,9 @@ impl<S: 'static> RowRender<S> {
             None,
         );
         if let Some(inset) = sticky_top {
-            r_el = r_el.fill(opaque(self.palette.bg)).sticky_top(inset);
+            r_el = r_el
+                .fill(opaque(self.palette.surface))
+                .sticky_top(inset);
         }
         let mut spacer_idx = 0usize;
         for item in &self.plan.items {
@@ -376,6 +875,18 @@ impl<S: 'static> RowRender<S> {
     }
 }
 
+// Small extension trait used only to keep cell text decoration conditional without branching
+// into duplicated builder chains.
+trait ElCond: Sized {
+    fn cond(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self;
+}
+
+impl ElCond for El {
+    fn cond(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if condition { f(self) } else { self }
+    }
+}
+
 fn column_label(mut col: usize) -> String {
     let mut chars = Vec::new();
     loop {
@@ -394,6 +905,7 @@ struct HeaderSpec<'a> {
     palette: ThemePalette,
     plan: &'a Rc<ColumnPlan>,
     sizes: &'a Rc<[f32]>,
+    bounds: (usize, usize, usize, usize),
     heading_width: f32,
     heading_height: f32,
     frozen_cols: usize,
@@ -406,11 +918,13 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
         palette,
         plan,
         sizes,
+        bounds,
         heading_width,
         heading_height,
         frozen_cols,
         header_font,
     } = spec;
+    let (_, _, left, right) = bounds;
     let mut h = aria_row(
         row()
             .key(header_key(key))
@@ -457,6 +971,12 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
                     let col = index - 1;
                     let label = column_label(col);
                     let width = sizes.get(index).copied().unwrap_or(80.0);
+                    let hit = col >= left && col <= right;
+                    let fill = if hit {
+                        blend(opaque(palette.well), palette.accent_soft)
+                    } else {
+                        opaque(palette.well)
+                    };
                     let mut cell = aria_column_header(row(), label.clone(), None, Some(col + 2))
                         .key(column_header_key(key, col))
                         .w(width)
@@ -466,10 +986,10 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
                         .justify_center()
                         .center_y()
                         .clip_soft(0.0)
-                        .fill(opaque(palette.well))
+                        .fill(fill)
                         .border(1.0, palette.border);
                     if let Some(inset) = frozen_left {
-                        cell = cell.sticky_left(inset).fill(opaque(palette.well));
+                        cell = cell.sticky_left(inset).fill(fill);
                         if col + 1 == frozen_cols {
                             cell = cell.stuck_shadow(divider);
                         }
@@ -478,7 +998,7 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
                         cell.child(
                             text(label)
                                 .font(header_font)
-                                .color(palette.fg_muted)
+                                .color(if hit { palette.accent } else { palette.fg_muted })
                                 .truncate()
                                 .shrink()
                                 .min_w(0.0),
@@ -491,7 +1011,8 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
     h
 }
 
-/// A virtualized spreadsheet grid whose contents, sizes and frozen counts come from the caller.
+/// A virtualized spreadsheet grid whose contents, sizes, selection and frozen counts come from
+/// the caller.
 pub struct Grid<S: 'static> {
     key: String,
     rows: usize,
@@ -504,6 +1025,10 @@ pub struct Grid<S: 'static> {
     frozen_cols: usize,
     col_width: ColWidthFn<S>,
     cell: CellFn<S>,
+    selection: SelectionFn<S>,
+    on_selection: Option<OnSelectionFn<S>>,
+    used_bounds: UsedBoundsFn<S>,
+    data_edge: Option<DataEdgeFn<S>>,
 }
 
 impl<S: 'static> Grid<S> {
@@ -519,7 +1044,11 @@ impl<S: 'static> Grid<S> {
             frozen_rows: 0,
             frozen_cols: 0,
             col_width: Rc::new(|_: &S, _| 100.0),
-            cell: Rc::new(|_: &S, _, _| String::new()),
+            cell: Rc::new(|_: &S, _, _| GridCell::default()),
+            selection: Rc::new(|_: &S| GridSelection::default()),
+            on_selection: None,
+            used_bounds: Rc::new(|_: &S| None),
+            data_edge: None,
         }
     }
 
@@ -560,8 +1089,37 @@ impl<S: 'static> Grid<S> {
     }
 
     #[must_use]
-    pub fn cell(mut self, f: impl Fn(&S, usize, usize) -> String + 'static) -> Self {
+    pub fn cell(mut self, f: impl Fn(&S, usize, usize) -> GridCell + 'static) -> Self {
         self.cell = Rc::new(f);
+        self
+    }
+
+    #[must_use]
+    pub fn selection(mut self, f: impl Fn(&S) -> GridSelection + 'static) -> Self {
+        self.selection = Rc::new(f);
+        self
+    }
+
+    #[must_use]
+    pub fn on_selection(mut self, f: impl Fn(&mut S, GridSelection) + 'static) -> Self {
+        self.on_selection = Some(Rc::new(f));
+        self
+    }
+
+    /// Inclusive zero-based bottom-right of used cells, used by End and Cmd+End.
+    #[must_use]
+    pub fn used_bounds(mut self, f: impl Fn(&S) -> Option<(usize, usize)> + 'static) -> Self {
+        self.used_bounds = Rc::new(f);
+        self
+    }
+
+    /// Where Cmd+Arrow jumps from a cell in a direction.
+    #[must_use]
+    pub fn data_edge(
+        mut self,
+        f: impl Fn(&S, GridCellPos, GridDirection) -> GridCellPos + 'static,
+    ) -> Self {
+        self.data_edge = Some(Rc::new(f));
         self
     }
 
@@ -578,6 +1136,10 @@ impl<S: 'static> Grid<S> {
             frozen_cols,
             col_width,
             cell,
+            selection: selection_fn,
+            on_selection: on_selection_fn,
+            used_bounds,
+            data_edge,
         } = self;
         let frozen_rows = frozen_rows.min(rows);
         let frozen_cols = frozen_cols.min(cols);
@@ -591,15 +1153,24 @@ impl<S: 'static> Grid<S> {
             sizes.push(finite_positive((col_width)(s, c), 100.0));
         }
         let sizes: Rc<[f32]> = Rc::from(sizes);
+        let mut xs = Vec::with_capacity(sizes.len() + 1);
+        xs.push(0.0f32);
+        for &w in sizes.iter() {
+            let next = xs.last().copied().unwrap_or(0.0) + w;
+            xs.push(if next.is_finite() { next } else { f32::MAX });
+        }
+        let xs: Rc<[f32]> = Rc::from(xs);
         let frozen_leading = (1 + frozen_cols).min(sizes.len());
         let view_w = grid_state.viewport_w();
         let plan = Rc::new(ColumnPlan::compute(
-            &sizes,
+            &xs,
             frozen_leading,
             view_w,
             grid_state.anchor_x(),
         ));
 
+        let selection = (selection_fn)(s);
+        let bounds = selection.bounds(rows, cols);
         let cell_font = palette.ui_font(12.0, 450.0);
         let header_font = palette.ui_font(11.0, 600.0);
         let heading_font = palette.ui_font(11.0, 500.0);
@@ -608,6 +1179,10 @@ impl<S: 'static> Grid<S> {
             palette,
             plan: Rc::clone(&plan),
             sizes: Rc::clone(&sizes),
+            selection,
+            bounds,
+            row_count: rows,
+            col_count: cols,
             row_height,
             heading_width,
             frozen_cols,
@@ -621,6 +1196,7 @@ impl<S: 'static> Grid<S> {
             palette,
             plan: &plan,
             sizes: &sizes,
+            bounds,
             heading_width,
             heading_height,
             frozen_cols,
@@ -689,8 +1265,27 @@ impl<S: 'static> Grid<S> {
             });
         }
 
+        let geom = Rc::new(GridGeometry {
+            viewport_key: viewport_key(&key),
+            xs,
+            row_count: rows,
+            col_count: cols,
+            row_height,
+            heading_width,
+            heading_height,
+            frozen_rows,
+            frozen_cols,
+        });
+
         let st_bounds = grid_state.clone();
         let st_scroll = grid_state.clone();
+        let geom_drag = Rc::clone(&geom);
+        let state_drag = grid_state.clone();
+        let root_key_drag = key.clone();
+        let selection_fn_drag = Rc::clone(&selection_fn);
+        let selection_fn_key = Rc::clone(&selection_fn);
+        let on_selection_drag = on_selection_fn.clone();
+        let on_selection_key = on_selection_fn;
         let viewport = col()
             .key(viewport_key(&key))
             .w_full()
@@ -702,27 +1297,298 @@ impl<S: 'static> Grid<S> {
             .scroll_xy()
             .on_scroll_offset(move |pos| {
                 st_scroll.inner.rtl.set(pos.direction == Direction::Rtl);
+                st_scroll.inner.scroll_x.set(finite_non_neg(pos.offset[0]));
+                st_scroll.inner.scroll_y.set(finite_non_neg(pos.offset[1]));
             })
             .on_layout_tx(move |_: &mut S, rect: [f32; 4], tx: &mut Tx| {
                 let x = rect[0];
+                let y = rect[1];
                 let w = finite_non_neg(rect[2]);
+                let h = finite_non_neg(rect[3]);
                 let changed = (st_bounds.inner.viewport_x.get() - x).abs() > 0.001
-                    || (st_bounds.inner.viewport_w.get() - w).abs() > 0.001;
+                    || (st_bounds.inner.viewport_y.get() - y).abs() > 0.001
+                    || (st_bounds.inner.viewport_w.get() - w).abs() > 0.001
+                    || (st_bounds.inner.viewport_h.get() - h).abs() > 0.001;
                 st_bounds.inner.viewport_x.set(x);
+                st_bounds.inner.viewport_y.set(y);
                 st_bounds.inner.viewport_w.set(w);
+                st_bounds.inner.viewport_h.set(h);
                 if !changed {
                     tx.live_only();
                 }
             })
+            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                let Some(on_selection) = on_selection_drag.as_ref() else {
+                    return;
+                };
+                let root_focus = root_key_drag.clone();
+                let current = (selection_fn_drag)(s);
+                match d.phase {
+                    Phase::Down => {
+                        tx.focus(root_focus, false);
+                        let hit = geom_drag.hit(&state_drag, d.x, d.y);
+                        let mods = d.press_mods();
+                        match hit {
+                            GridHit::Cell(row, col) => {
+                                let pos = GridCellPos::new(row, col);
+                                let next = if mods.shift {
+                                    GridSelection::cells(current.anchor, pos)
+                                } else {
+                                    GridSelection::single(row, col)
+                                };
+                                commit_selection(
+                                    s,
+                                    next,
+                                    on_selection,
+                                    &geom_drag,
+                                    &state_drag,
+                                    tx,
+                                );
+                            }
+                            GridHit::RowHeader(row) => {
+                                let anchor = if mods.shift && current.kind == GridSelectionKind::Rows
+                                {
+                                    current.anchor
+                                } else {
+                                    GridCellPos::new(row, 0)
+                                };
+                                let next = GridSelection {
+                                    anchor,
+                                    focus: GridCellPos::new(row, 0),
+                                    kind: GridSelectionKind::Rows,
+                                };
+                                commit_selection(
+                                    s,
+                                    next,
+                                    on_selection,
+                                    &geom_drag,
+                                    &state_drag,
+                                    tx,
+                                );
+                            }
+                            GridHit::ColumnHeader(col) => {
+                                let anchor =
+                                    if mods.shift && current.kind == GridSelectionKind::Columns {
+                                        current.anchor
+                                    } else {
+                                        GridCellPos::new(0, col)
+                                    };
+                                let next = GridSelection {
+                                    anchor,
+                                    focus: GridCellPos::new(0, col),
+                                    kind: GridSelectionKind::Columns,
+                                };
+                                commit_selection(
+                                    s,
+                                    next,
+                                    on_selection,
+                                    &geom_drag,
+                                    &state_drag,
+                                    tx,
+                                );
+                            }
+                            GridHit::Corner => {
+                                let next = GridSelection::cells(
+                                    GridCellPos::new(0, 0),
+                                    GridCellPos::new(
+                                        geom_drag.row_count.saturating_sub(1),
+                                        geom_drag.col_count.saturating_sub(1),
+                                    ),
+                                );
+                                commit_selection(
+                                    s,
+                                    next,
+                                    on_selection,
+                                    &geom_drag,
+                                    &state_drag,
+                                    tx,
+                                );
+                            }
+                        }
+                    }
+                    Phase::Move => {
+                        if d.cancelled() {
+                            return;
+                        }
+                        let pos = geom_drag.cell_at(&state_drag, d.x, d.y);
+                        let next = match current.kind {
+                            GridSelectionKind::Cells => {
+                                let anchor = current.anchor;
+                                GridSelection::cells(anchor, pos)
+                            }
+                            GridSelectionKind::Rows => GridSelection {
+                                anchor: current.anchor,
+                                focus: GridCellPos::new(pos.row, 0),
+                                kind: GridSelectionKind::Rows,
+                            },
+                            GridSelectionKind::Columns => GridSelection {
+                                anchor: current.anchor,
+                                focus: GridCellPos::new(0, pos.col),
+                                kind: GridSelectionKind::Columns,
+                            },
+                        };
+                        if next != current {
+                            commit_selection(s, next, on_selection, &geom_drag, &state_drag, tx);
+                        }
+                    }
+                    Phase::Up => {}
+                }
+            })
             .child(content);
 
+        let geom_apply = Rc::clone(&geom);
+        let state_apply = grid_state.clone();
+        let apply_selection = move |s: &mut S,
+                                    next: GridSelection,
+                                    on_selection: &OnSelectionFn<S>,
+                                    tx: &mut Tx| {
+            commit_selection(s, next, on_selection, &geom_apply, &state_apply, tx);
+        };
+        let geom_key = Rc::clone(&geom);
+        let state_key = grid_state.clone();
         aria_table(
-            col().key(key).w_full().grow(1.0).min_h(0.0).clip_soft(0.0),
+            col()
+                .key(key)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .clip_soft(0.0)
+                .fill(palette.bg),
             TableRole::Grid,
             Some("Sheet"),
             Some(rows.saturating_add(1)),
             Some(cols.saturating_add(1)),
         )
+        .focusable(true)
+        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            let Some(on_selection) = on_selection_key.as_ref() else {
+                return false;
+            };
+            let current = (selection_fn_key)(s);
+            let cols_n = geom_key.col_count.max(1);
+            let rows_n = geom_key.row_count.max(1);
+            let shift = ev.mods.shift;
+            let cmd = ev.mods.cmd;
+            let clamp = |pos: GridCellPos| {
+                GridCellPos::new(
+                    pos.row.min(rows_n - 1),
+                    pos.col.min(cols_n - 1),
+                )
+            };
+            let base = if shift { current.focus } else { current.anchor };
+            let extend_cells = |target: GridCellPos, keep: GridCellPos| {
+                let target = clamp(target);
+                if shift {
+                    GridSelection::cells(keep, target)
+                } else {
+                    GridSelection::single(target.row, target.col)
+                }
+            };
+            let step = |pos: GridCellPos, dr: isize, dc: isize| -> GridCellPos {
+                let row = (pos.row as isize + dr).clamp(0, rows_n as isize - 1) as usize;
+                let col = (pos.col as isize + dc).clamp(0, cols_n as isize - 1) as usize;
+                GridCellPos::new(row, col)
+            };
+            let direction_target = |dir: GridDirection| -> GridCellPos {
+                if cmd {
+                    if let Some(edge) = &data_edge {
+                        clamp(edge(s, base, dir))
+                    } else {
+                        let (dr, dc) = match dir {
+                            GridDirection::Up => (-(base.row as isize), 0),
+                            GridDirection::Down => {
+                                (rows_n as isize - 1 - base.row as isize, 0)
+                            }
+                            GridDirection::Left => (0, -(base.col as isize)),
+                            GridDirection::Right => {
+                                (0, cols_n as isize - 1 - base.col as isize)
+                            }
+                        };
+                        step(base, dr, dc)
+                    }
+                } else {
+                    let (dr, dc) = match dir {
+                        GridDirection::Up => (-1, 0),
+                        GridDirection::Down => (1, 0),
+                        GridDirection::Left => (0, -1),
+                        GridDirection::Right => (0, 1),
+                    };
+                    step(base, dr, dc)
+                }
+            };
+            // Editing (#34) will intercept Enter/F2/typing here before grid navigation.
+            let select_all = ev.is_command('a')
+                || (cmd
+                    && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("a")));
+            let next = if select_all {
+                GridSelection::cells(
+                    GridCellPos::new(0, 0),
+                    GridCellPos::new(rows_n - 1, cols_n - 1),
+                )
+            } else {
+                match &ev.key {
+                    Key::Left => extend_cells(direction_target(GridDirection::Left), current.anchor),
+                    Key::Right => {
+                        extend_cells(direction_target(GridDirection::Right), current.anchor)
+                    }
+                    Key::Up => extend_cells(direction_target(GridDirection::Up), current.anchor),
+                    Key::Down => {
+                        extend_cells(direction_target(GridDirection::Down), current.anchor)
+                    }
+                    Key::Tab => {
+                        let target = step(base, 0, if shift { -1 } else { 1 });
+                        extend_cells(target, current.anchor)
+                    }
+                    Key::Enter => {
+                        let target = step(base, if shift { -1 } else { 1 }, 0);
+                        extend_cells(target, current.anchor)
+                    }
+                    Key::PageUp | Key::PageDown => {
+                        let sticky_top = geom_key.sticky_top_height();
+                        let (_, vp_h) = state_key.viewport_size();
+                        let page = (((vp_h - sticky_top).max(geom_key.row_height)
+                            / geom_key.row_height)
+                            .floor()
+                            .max(1.0)) as usize;
+                        let delta = if matches!(ev.key, Key::PageUp) {
+                            -(page as isize)
+                        } else {
+                            page as isize
+                        };
+                        let target = step(base, delta, 0);
+                        extend_cells(target, current.anchor)
+                    }
+                    Key::Home => {
+                        if cmd {
+                            GridSelection::single(0, 0)
+                        } else {
+                            extend_cells(GridCellPos::new(base.row, 0), current.anchor)
+                        }
+                    }
+                    Key::End => {
+                        let end_col = (used_bounds)(s).map_or(cols_n - 1, |(_, col)| col.min(cols_n - 1));
+                        if cmd {
+                            let (end_row, end_col) = (used_bounds)(s)
+                                .map(|(row, col)| {
+                                    (row.min(rows_n - 1), col.min(cols_n - 1))
+                                })
+                                .unwrap_or((rows_n - 1, cols_n - 1));
+                            let target = if base.row.min(base.col) == 0 && end_row == rows_n - 1 {
+                                GridCellPos::new(end_row, end_col)
+                            } else {
+                                GridCellPos::new(end_row, end_col)
+                            };
+                            extend_cells(target, current.anchor)
+                        } else {
+                            extend_cells(GridCellPos::new(base.row, end_col), current.anchor)
+                        }
+                    }
+                    _ => return false,
+                }
+            };
+            apply_selection(s, next, on_selection, tx);
+            true
+        })
         .child(viewport)
     }
 }
