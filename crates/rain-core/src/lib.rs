@@ -31,8 +31,10 @@ pub use paths::{
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::import::{
-    ImportError, ImportFormat, ImportNotice, ImportPlan, ImportReport, KeptValueInfo, NoticeKind,
-    ResultDifference, SheetRename, free_import_target, plan_import_bytes, plan_import_file,
+    ImportError, ImportFormat, ImportNotice, ImportOptions, ImportPlan, ImportReport,
+    KeptValueInfo, NoticeKind, ResultDifference, SheetRename, free_import_target,
+    plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
+    plan_import_file_with_options,
 };
 pub use spreadsheet::{
     Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,

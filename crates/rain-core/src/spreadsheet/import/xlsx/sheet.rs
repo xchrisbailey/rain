@@ -22,6 +22,7 @@ pub(crate) struct RawCell {
     pub(crate) value: Option<String>,
     pub(crate) inline_text: Option<String>,
     pub(crate) inline_rich: bool,
+    pub(crate) dynamic_array: bool,
     pub(crate) formula: Option<RawFormula>,
 }
 
@@ -73,6 +74,7 @@ struct CellState {
     reference: Option<String>,
     style: i32,
     cell_type: Option<String>,
+    dynamic_array: bool,
     value: Option<String>,
     inline_text: Option<String>,
     inline_rich: bool,
@@ -434,6 +436,9 @@ fn start_cell(start: &XmlStart) -> Result<CellState, ImportError> {
         reference: start.attr("r").map(str::to_owned),
         style,
         cell_type: start.attr("t").map(str::to_owned),
+        dynamic_array: start
+            .attr("cm")
+            .is_some_and(|value| !matches!(value.trim(), "0" | "")),
         value: None,
         inline_text: None,
         inline_rich: false,
@@ -504,6 +509,7 @@ fn finalize_cell(
         value: cell.value.clone(),
         inline_text: cell.inline_text.clone(),
         inline_rich: cell.inline_rich,
+        dynamic_array: cell.dynamic_array,
         formula: cell.formula.take(),
     })
 }

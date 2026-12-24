@@ -58,6 +58,20 @@ const SAFE_RANGE_FUNCTIONS: &[&str] = &[
     "Xmatch",
     "Match",
     "Lookup",
+    "Row",
+    "Column",
+    "Rows",
+    "Columns",
+    "Isref",
+    "Isformula",
+    "Isblank",
+    "Type",
+    "Errortype",
+    "N",
+    "Irr",
+    "Npv",
+    "Xirr",
+    "Xnpv",
 ];
 /// Control functions that choose or wrap values without visiting every cell of a range.
 const NON_ITERATING_FUNCTIONS: &[&str] = &[
@@ -334,6 +348,45 @@ impl Engine {
         }))
     }
 
+    /// Extent of a dynamic array formula anchored at `cell`, when present.
+    pub(super) fn spill_extent(
+        &self,
+        sheet_index: u32,
+        cell: CellRef,
+    ) -> Result<Option<CellRange>, String> {
+        let row = i32::try_from(cell.row).map_err(|_| "invalid cell row".to_owned())?;
+        let column = i32::try_from(cell.column).map_err(|_| "invalid cell column".to_owned())?;
+        let Some(iron_cell) = self
+            .model
+            .workbook
+            .worksheet(sheet_index)?
+            .cell(row, column)
+        else {
+            return Ok(None);
+        };
+        match &*iron_cell {
+            IronCell::ArrayFormula {
+                r: (width, height), ..
+            } => {
+                if *width < 1 || *height < 1 {
+                    return Ok(None);
+                }
+                let end_row = cell
+                    .row
+                    .checked_add(
+                        u32::try_from(*height).map_err(|_| "invalid spill".to_owned())? - 1,
+                    )
+                    .ok_or_else(|| "spill out of range".to_owned())?;
+                let end_column = cell
+                    .column
+                    .checked_add(u32::try_from(*width).map_err(|_| "invalid spill".to_owned())? - 1)
+                    .ok_or_else(|| "spill out of range".to_owned())?;
+                CellRange::new(cell, CellRef::new(end_row, end_column)).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Calculated result at one cell, or `None` for an empty engine cell.
     pub(super) fn result_at(
         &self,
@@ -485,7 +538,8 @@ fn populate_sheet(
         let mut wrote = false;
         if kept {
             if let Some(value) = stored
-                && !matches!(value, CellValue::Formula(_))
+                && (!matches!(value, CellValue::Formula(_))
+                    || matches!(value, CellValue::Formula(text) if is_error_literal_formula(text)))
             {
                 apply_value(model, &sheet.name, sheet_index, cell, value, policy)?;
                 wrote = true;
@@ -569,6 +623,12 @@ fn apply_value(
             }
         }
     }
+}
+
+fn is_error_literal_formula(text: &str) -> bool {
+    text.strip_prefix('=').is_some_and(|name| {
+        ironcalc_base::expressions::token::get_error_by_english_name(name.trim()).is_some()
+    })
 }
 
 fn apply_number_format(
@@ -806,6 +866,16 @@ fn range_violates(
             }
             let child_iterating =
                 iterating || (!function_safe && !NON_ITERATING_FUNCTIONS.contains(&name.as_str()));
+            if name == "Offset"
+                && let Some((base, rest)) = args.split_first()
+            {
+                if range_violates(base, ctx_row, ctx_col, safe_context || function_safe, false) {
+                    return true;
+                }
+                return rest.iter().any(|arg| {
+                    range_violates(arg, ctx_row, ctx_col, function_safe, child_iterating)
+                });
+            }
             args.iter()
                 .any(|arg| range_violates(arg, ctx_row, ctx_col, function_safe, child_iterating))
         }
@@ -822,9 +892,12 @@ fn range_violates(
         Node::OpUnionKind(areas) => areas
             .iter()
             .any(|area| range_violates(area, ctx_row, ctx_col, safe_context, iterating)),
-        Node::UnaryKind { right, .. }
-        | Node::ImplicitIntersection { child: right, .. }
-        | Node::SpillRangeOperator { child: right, .. } => {
+        Node::ImplicitIntersection { child: right, .. } => {
+            // Implicit intersection selects one cell and never visits a whole range.
+            let _ = iterating;
+            range_violates(right, ctx_row, ctx_col, true, false)
+        }
+        Node::UnaryKind { right, .. } | Node::SpillRangeOperator { child: right, .. } => {
             range_violates(right, ctx_row, ctx_col, safe_context, iterating)
         }
         Node::LambdaDefKind { body, .. } => {

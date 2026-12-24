@@ -6,7 +6,10 @@ use ironcalc_base::types::NumFmt;
 use super::super::super::{Alignment, CellFormat, ColorChoice};
 use super::super::xml::XmlNode;
 use super::super::{ImportError, ImportReport, NoticeKind};
-use super::theme::{ThemeColors, format_hex, nearest_named_color, parse_hex};
+use super::theme::{
+    ThemeColors, format_hex, is_automatic_text_color, is_no_fill_color, nearest_named_color,
+    parse_hex,
+};
 use super::{report_changed_once, report_dropped_once};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -368,20 +371,24 @@ impl Styles {
 
         let text_choice = if let Some(spec) = &font.color {
             if let Some(rgb) = self.resolve_color(spec) {
-                let named = nearest_named_color(rgb);
-                report_changed_once(
-                    report,
-                    seen,
-                    NoticeKind::Color,
-                    location,
-                    format!("text {} -> {}", format_hex(rgb), named.as_str()),
-                );
-                Some(ColorChoice::Named(named))
+                if is_automatic_text_color(rgb) {
+                    None
+                } else {
+                    let named = nearest_named_color(rgb);
+                    report_changed_once(
+                        report,
+                        seen,
+                        NoticeKind::Color,
+                        location,
+                        format!("text {} -> {}", format_hex(rgb), named.as_str()),
+                    );
+                    Some(ColorChoice::Named(named))
+                }
             } else {
-                Some(ColorChoice::Auto)
+                None
             }
         } else {
-            Some(ColorChoice::Auto)
+            None
         };
 
         let fill_choice = if fill.gradient {
@@ -392,23 +399,27 @@ impl Styles {
                 location,
                 "gradient fill is not kept",
             );
-            Some(ColorChoice::Auto)
+            None
         } else if let Some(spec) = &fill.color {
             if let Some(rgb) = self.resolve_color(spec) {
-                let named = nearest_named_color(rgb);
-                report_changed_once(
-                    report,
-                    seen,
-                    NoticeKind::Color,
-                    location,
-                    format!("fill {} -> {}", format_hex(rgb), named.as_str()),
-                );
-                Some(ColorChoice::Named(named))
+                if is_no_fill_color(rgb) {
+                    None
+                } else {
+                    let named = nearest_named_color(rgb);
+                    report_changed_once(
+                        report,
+                        seen,
+                        NoticeKind::Color,
+                        location,
+                        format!("fill {} -> {}", format_hex(rgb), named.as_str()),
+                    );
+                    Some(ColorChoice::Named(named))
+                }
             } else {
-                Some(ColorChoice::Auto)
+                None
             }
         } else {
-            Some(ColorChoice::Auto)
+            None
         };
         if let Some(pattern) = &fill.pattern
             && !matches!(pattern.as_str(), "none" | "gray125" | "solid" | "")
@@ -422,9 +433,9 @@ impl Styles {
             );
         }
         let align = match xf.alignment.as_ref().and_then(|a| a.horizontal.as_deref()) {
-            Some("left") => Alignment::Left,
-            Some("center" | "centerContinuous") => Alignment::Center,
-            Some("right") => Alignment::Right,
+            Some("left") => Some(Alignment::Left),
+            Some("center" | "centerContinuous") => Some(Alignment::Center),
+            Some("right") => Some(Alignment::Right),
             Some(other) if other != "general" => {
                 report_dropped_once(
                     report,
@@ -433,9 +444,9 @@ impl Styles {
                     location,
                     format!("horizontal alignment {other} is mapped to automatic"),
                 );
-                Alignment::Auto
+                None
             }
-            _ => Alignment::Auto,
+            _ => None,
         };
         if let Some(alignment) = &xf.alignment {
             if alignment.wrap_text {
@@ -494,20 +505,20 @@ impl Styles {
 
         let code = self.number_format_code(xf_id);
         let number_format = if code.is_empty() || code.eq_ignore_ascii_case("general") {
-            String::new()
+            None
         } else {
-            code
+            Some(code)
         };
 
         CellFormat {
-            bold: Some(font.bold),
-            italic: Some(font.italic),
-            underline: Some(font.underline),
-            strike: Some(font.strike),
-            align: Some(align),
+            bold: if font.bold { Some(true) } else { None },
+            italic: if font.italic { Some(true) } else { None },
+            underline: if font.underline { Some(true) } else { None },
+            strike: if font.strike { Some(true) } else { None },
+            align,
             text: text_choice,
             fill: fill_choice,
-            number_format: Some(number_format),
+            number_format,
         }
     }
 }

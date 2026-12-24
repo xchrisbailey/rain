@@ -292,6 +292,9 @@ pub enum SheetCmd {
         /// Save without asking for confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Keep every CSV cell as text (no number, date or boolean conversion).
+        #[arg(long)]
+        all_text: bool,
     },
     /// Rename or move a Spreadsheet.
     Rename {

@@ -213,13 +213,14 @@ fn xlsx_styles_dates_text_escapes_and_inventory() {
 <sheetData>
 <row r="1"><c r="A1"><v>0.12345678901234568</v></c><c r="B1" s="2"><v>1</v></c><c r="C1" s="3"/><c r="D1" s="5"><v>7</v></c><c r="E1" s="4"><v>1.5</v></c></row>
 <row r="2"><c r="A2" s="1"><v>45292</v></c><c r="B2" s="1"><v>45292.5</v></c><c r="C2" s="1"><v>60</v></c><c r="D2" s="7"><v>0.5</v></c><c r="E2" s="6"><v>1.5</v></c></row>
-<row r="3"><c r="A3" t="s"><v>0</v></c><c r="A4" t="s"><v>1</v></c><c r="A5" t="s"><v>2</v></c><c r="A6" t="s"><v>3</v></c><c r="A7" t="s"><v>4</v></c><c r="A8" t="s"><v>5</v></c><c r="A9" t="s"><v>6</v></c><c r="A10" t="inlineStr"><is><t>inline</t></is></c><c r="A11" t="b"><v>1</v></c><c r="A12" t="e"><v>#DIV/0!</v></c></row>
+<row r="3"><c r="A3" t="s"><v>0</v></c><c r="E3"><f>SUBTOTAL(109,$B$8:$B$8)</f><v>0</v></c><c r="A4" t="s"><v>1</v></c><c r="A5" t="s"><v>2</v></c><c r="A6" t="s"><v>3</v></c><c r="A7" t="s"><v>4</v></c><c r="A8" t="s"><v>5</v></c><c r="A9" t="s"><v>6</v></c><c r="A10" t="inlineStr"><is><t>inline</t></is></c><c r="A11" t="b"><v>1</v></c><c r="A12" t="e"><v>#DIV/0!</v></c></row>
 <row r="8" hidden="1"><c r="B8"><v>8</v></c></row>
 </sheetData>
 <mergeCells count="1"><mergeCell ref="F1:G2"/></mergeCells>
 <sheetProtection sheet="1" objects="1"/>
-<autoFilter ref="A1:E2"/>
+<autoFilter ref="A1:E2"><customFilters and="1"><customFilter operator="equal" val="x"/></customFilters></autoFilter>
 <conditionalFormatting sqref="A1:A2"><cfRule type="cellIs" dxfId="0" priority="1" operator="equal"><formula>1</formula></cfRule></conditionalFormatting>
+<sortState ref="A1:A2"><sortCondition ref="A1:A2" sortBy="ascending"/></sortState>
 <dataValidations count="1"><dataValidation type="list" sqref="A1"><formula1>"a,b"</formula1></dataValidation></dataValidations>
 <hyperlinks><hyperlink ref="A1" r:id="rId1"/></hyperlinks>
 <pageSetup orientation="landscape"/>
@@ -266,7 +267,7 @@ fn xlsx_styles_dates_text_escapes_and_inventory() {
     assert_eq!(cell("A9"), Some(CellValue::Text("Rich Text".into())));
     assert_eq!(cell("A10"), Some(CellValue::Text("inline".into())));
     assert_eq!(cell("A11"), Some(CellValue::Bool(true)));
-    assert_eq!(cell("A12"), Some(CellValue::Text("#DIV/0!".into())));
+    assert_eq!(cell("A12"), Some(CellValue::Formula("=#DIV/0!".into())));
     assert_eq!(sheet.column_widths.get(&2), Some(&180));
     assert_eq!(sheet.column_widths.get(&5), Some(&108));
     assert_eq!(sheet.frozen.rows, 1);
@@ -294,11 +295,26 @@ fn xlsx_styles_dates_text_escapes_and_inventory() {
     assert!(dropped.contains(&NoticeKind::ConditionalFormatting));
     assert!(dropped.contains(&NoticeKind::DataValidation));
     assert!(dropped.contains(&NoticeKind::Hyperlink));
-    assert!(dropped.contains(&NoticeKind::PrintSettings));
     assert!(dropped.contains(&NoticeKind::Image));
     assert!(dropped.contains(&NoticeKind::Style));
     assert!(unknown.contains(&NoticeKind::UnknownElement));
     assert!(unknown.contains(&NoticeKind::UnknownAttribute));
+    assert!(
+        plan.report
+            .unknown
+            .iter()
+            .all(|u| !u.detail.contains("customFilters") && !u.detail.contains("sortCondition")),
+        "{:?}",
+        plan.report.unknown
+    );
+    assert!(
+        plan.report
+            .result_differences
+            .iter()
+            .any(|d| d.reason.as_deref() == Some("hidden rows are visible now")),
+        "{:?}",
+        plan.report.result_differences
+    );
     let reparsed = rain_core::spreadsheet::Spreadsheet::parse(&plan.to_text()).unwrap();
     assert_eq!(reparsed, plan.spreadsheet);
 }
@@ -309,7 +325,7 @@ fn xlsx_shared_formulas_prefixes_names_ranges_and_kept_values() {
 <sheetData>
 <row r="1"><c r="A1"><v>2</v></c><c r="B1"><f t="shared" ref="B1:B2" si="0">A1*2</f><v>4</v></c><c r="C1"><f>SUM(Rates)</f><v>5</v></c></row>
 <row r="2"><c r="A2"><v>3</v></c><c r="B2"><f t="shared" si="0"/><v>6</v></c><c r="C2"><f>_xlfn.SOMETHINGNEW(1)</f><v>3</v></c><c r="D2"><f>LocalRate</f><v>2</v></c></row>
-<row r="3"><c r="C3"><f>FOOBAR(A1)</f><v>7</v></c><c r="C5"><f>1+1</f><v>999</v></c><c r="C6"><f>TODAY()</f><v>45292</v></c></row>
+<row r="3"><c r="C3"><f>FOOBAR(A1)</f><v>7</v></c><c r="D3"><f>C3+1</f><v>8</v></c><c r="H1"><f>Sheet1!LocalRate</f><v>2</v></c><c r="C5"><f>1+1</f><v>999</v></c><c r="C6"><f>TODAY()</f><v>45292</v></c></row>
 <row r="4"><c r="C7"><f t="array" ref="C7:C8">A1+A2</f><v>5</v></c><c r="C8"><v>99</v></c></row>
 <row r="2"><c r="E2" t="inlineStr"><is><t>Item</t></is></c><c r="F2" t="inlineStr"><is><t>Amount</t></is></c><c r="G2"><f>Sales[@Amount]</f><v>10</v></c></row>
 <row r="3"><c r="E3" t="inlineStr"><is><t>a</t></is></c><c r="F3"><v>10</v></c></row>
@@ -353,6 +369,17 @@ fn xlsx_shared_formulas_prefixes_names_ranges_and_kept_values() {
         Some(CellValue::Formula("=Sheet1!$A$1".into()))
     );
     assert_eq!(contents("C3"), Some(CellValue::Number(7.0)));
+    assert_eq!(contents("D3"), Some(CellValue::Formula("=C3+1".into())));
+    assert_eq!(
+        contents("H1"),
+        Some(CellValue::Formula("=Sheet1!$A$1".into()))
+    );
+    assert!(
+        plan.report
+            .kept_values
+            .iter()
+            .all(|k| k.cell != CellRef::parse_a1("D3").unwrap())
+    );
     assert_eq!(
         sheet
             .kept_values
@@ -550,7 +577,6 @@ fn xlsx_1904_sheet_renames_missing_r_attributes_and_dropped_parts() {
     assert!(dropped.contains(&NoticeKind::PivotTable));
     assert!(dropped.contains(&NoticeKind::Comment));
     assert!(dropped.contains(&NoticeKind::ExternalLink));
-    assert!(dropped.contains(&NoticeKind::PrintSettings));
     assert!(
         plan.report
             .unknown
@@ -841,4 +867,352 @@ fn xlsx_shared_absolute_refs_tolerance_kept_types_and_vault_save() {
     ));
     let overview = vault.read_spreadsheet_overview(&path).unwrap();
     assert_eq!(overview.sheets[0].name, "Sheet1");
+}
+
+#[test]
+fn csv_bank_amounts_dates_ambiguity_ids_and_unclosed_quote() {
+    use rain_core::spreadsheet::import::{ImportOptions, plan_import_bytes_with_options};
+    let csv = "Name,Amount,Date,ID,Code\nA,\"$5.00\",12/24/2026,123456,00123\nB,\"(45.00)\",01/02/2027,654321,00456\n";
+    let plan = plan_import_bytes("bank.csv", csv.as_bytes()).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    let cell = |a: &str| sheet.cells.get(&CellRef::parse_a1(a).unwrap()).cloned();
+    assert_eq!(cell("B2"), Some(CellValue::Number(5.0)));
+    assert_eq!(cell("B3"), Some(CellValue::Number(-45.0)));
+    assert_eq!(
+        cell("C2"),
+        Some(CellValue::Date(SpreadsheetDate {
+            date: NaiveDate::from_ymd_opt(2026, 12, 24).unwrap(),
+            time: None
+        }))
+    );
+    assert_eq!(
+        cell("C3"),
+        Some(CellValue::Date(SpreadsheetDate {
+            date: NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+            time: None
+        }))
+    );
+    assert_eq!(cell("D2"), Some(CellValue::Text("123456".into())));
+    assert_eq!(cell("E2"), Some(CellValue::Text("00123".into())));
+    let fmt = sheet.cell_format(CellRef::parse_a1("B2").unwrap());
+    assert_eq!(fmt.number_format.as_deref(), Some("$#,##0.00;($#,##0.00)"));
+    let date_fmt = sheet.cell_format(CellRef::parse_a1("C2").unwrap());
+    assert_eq!(date_fmt.number_format.as_deref(), Some("yyyy-mm-dd"));
+    let notes = plan.report.notes.join("\n");
+    assert!(
+        notes.contains("column B (\"Amount\") to amounts"),
+        "{notes}"
+    );
+    assert!(notes.contains("month-first"), "{notes}");
+    assert!(
+        notes.contains("kept as text because its header looks like an identifier column"),
+        "{notes}"
+    );
+
+    let text_plan = plan_import_bytes_with_options(
+        "bank.csv",
+        csv.as_bytes(),
+        &ImportOptions { csv_all_text: true },
+    )
+    .unwrap();
+    let text_sheet = &text_plan.spreadsheet.sheets[0];
+    assert_eq!(
+        text_sheet.cells.get(&CellRef::parse_a1("B2").unwrap()),
+        Some(&CellValue::Text("$5.00".into()))
+    );
+    assert_eq!(
+        text_sheet.cells.get(&CellRef::parse_a1("C2").unwrap()),
+        Some(&CellValue::Text("12/24/2026".into()))
+    );
+
+    let bank = "Item;Amount;Date\nA;-12,50;24.12.2026\nB;-1.234,56;01.01.2027\n";
+    let plan = plan_import_bytes("bank2.csv", bank.as_bytes()).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B2").unwrap()),
+        Some(&CellValue::Number(-12.5))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B3").unwrap()),
+        Some(&CellValue::Number(-1234.56))
+    );
+    assert_eq!(
+        sheet
+            .cell_format(CellRef::parse_a1("B2").unwrap())
+            .number_format
+            .as_deref(),
+        Some("#,##0.00")
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C3").unwrap()),
+        Some(&CellValue::Date(SpreadsheetDate {
+            date: NaiveDate::from_ymd_opt(2027, 1, 1).unwrap(),
+            time: None
+        }))
+    );
+    assert!(plan.report.notes.join("\n").contains("day-first"));
+
+    let ambiguous = "Name,Date,Amount\nA,01/02/2026,\"1,234\"\nB,02/03/2026,\"2,345\"\n";
+    let plan = plan_import_bytes("amb.csv", ambiguous.as_bytes()).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B2").unwrap()),
+        Some(&CellValue::Text("01/02/2026".into()))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C2").unwrap()),
+        Some(&CellValue::Text("1,234".into()))
+    );
+    let notes = plan.report.notes.join("\n");
+    assert!(notes.contains("date order is ambiguous"), "{notes}");
+    assert!(notes.contains("amount format is ambiguous"), "{notes}");
+
+    let unclosed = "a,b\n1,\"oops\n2,3\n";
+    let err = plan_import_bytes("bad.csv", unclosed.as_bytes()).unwrap_err();
+    assert!(err.message.contains("line 2"), "{}", err.message);
+    assert!(err.message.contains("unclosed quote"), "{}", err.message);
+}
+
+#[test]
+fn xlsx_whole_ranges_errors_let_lambda_and_implicit_intersection() {
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1"><v>10</v></c><c r="B1"><f>SUM(A:A)</f><v>60</v></c><c r="C1"><f>COUNTIF($A:$A,20)</f><v>1</v></c><c r="D1"><f>SUM(3:3)</f><v>36</v></c><c r="E1"><f>LET(x,5,SUM(x,1))</f><v>6</v></c><c r="F1" t="e"><f>#DIV/0!</f><v>#DIV/0!</v></c><c r="G1"><f>LAMBDA(x,x*2)(3)</f><v>6</v></c><c r="K1"><f>OFFSET(INDIRECT("A"&amp;1),1,0)</f><v>20</v></c></row>
+<row r="2"><c r="A2"><v>20</v></c><c r="B2"><f>A1:A3</f><v>20</v></c><c r="H2" t="e"><v>#N/A</v></c><c r="I2" t="b"><f>ISERROR(H2)</f><v>1</v></c><c r="J2" t="b"><f>NOT({0,1})</f><v>1</v></c></row>
+<row r="3"><c r="A3"><v>30</v></c><c r="C3"><v>1</v></c><c r="D3"><v>2</v></c><c r="E3"><v>3</v></c></row>
+<row r="4"><c r="B4" t="e"><f>A1:A3</f><v>#VALUE!</v></c><c r="H4" t="str"><f>NA()</f><v>#N/A</v></c></row>
+</sheetData></worksheet>"#;
+    let bytes = minimal_xlsx(
+        "S",
+        sheet,
+        Some(base_styles()),
+        Some("<sst/>"),
+        &[],
+        "",
+        None,
+    );
+    let plan = plan_import_bytes("ranges.xlsx", &bytes).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    let contents = |a: &str| sheet.cells.get(&CellRef::parse_a1(a).unwrap()).cloned();
+    assert_eq!(contents("B1"), Some(CellValue::Formula("=SUM(A:A)".into())));
+    assert_eq!(
+        contents("C1"),
+        Some(CellValue::Formula("=COUNTIF($A:$A,20)".into()))
+    );
+    assert_eq!(contents("D1"), Some(CellValue::Formula("=SUM(3:3)".into())));
+    assert!(matches!(contents("E1"), Some(CellValue::Formula(text)) if text.starts_with("=LET(")));
+    assert_eq!(contents("F1"), Some(CellValue::Formula("=#DIV/0!".into())));
+    assert!(matches!(contents("G1"), Some(CellValue::Formula(text)) if text.contains("LAMBDA")));
+    assert_eq!(contents("H2"), Some(CellValue::Formula("=#N/A".into())));
+    assert_eq!(
+        contents("I2"),
+        Some(CellValue::Formula("=ISERROR(H2)".into()))
+    );
+    assert!(matches!(contents("J2"), Some(CellValue::Formula(_))));
+    assert!(
+        matches!(contents("B2"), Some(CellValue::Formula(text)) if text.contains("SINGLE") || text.contains("A1:A3"))
+    );
+    assert!(matches!(contents("B4"), Some(CellValue::Formula(_))));
+    assert!(matches!(contents("K1"), Some(CellValue::Formula(_))));
+    assert!(
+        sheet.kept_values.is_empty(),
+        "{:?}",
+        plan.report.kept_values
+    );
+    assert!(
+        plan.report.result_differences.is_empty(),
+        "{:?}",
+        plan.report.result_differences
+    );
+    assert!(
+        plan.report
+            .result_differences
+            .iter()
+            .all(|d| d.cell != CellRef::parse_a1("H4").unwrap())
+    );
+    let reparsed = rain_core::spreadsheet::Spreadsheet::parse(&plan.to_text()).unwrap();
+    assert_eq!(reparsed, plan.spreadsheet);
+}
+
+#[test]
+fn xlsx_dynamic_arrays_and_cse_arrays() {
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1"><v>1</v></c><c r="D1" cm="1"><f t="array" ref="D1:D3">A1:A3*2</f><v>2</v></c><c r="E1"><f t="array" ref="E1:E3">A1:A3+1</f><v>2</v></c></row>
+<row r="2"><c r="A2"><v>2</v></c><c r="D2"><v>4</v></c><c r="E2"><v>3</v></c></row>
+<row r="3"><c r="A3"><v>3</v></c><c r="D3"><v>6</v></c><c r="E3"><v>4</v></c><c r="F1"><f t="array" ref="F1:F2">A1:A3*3</f><v>3</v></c></row>
+<row r="4"><c r="F2"><v>6</v></c></row>
+</sheetData></worksheet>"#;
+    let bytes = minimal_xlsx(
+        "S",
+        sheet,
+        Some(base_styles()),
+        Some("<sst/>"),
+        &[],
+        "",
+        None,
+    );
+    let plan = plan_import_bytes("arrays.xlsx", &bytes).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    let contents = |a: &str| sheet.cells.get(&CellRef::parse_a1(a).unwrap()).cloned();
+    assert_eq!(contents("D1"), Some(CellValue::Formula("=A1:A3*2".into())));
+    assert!(contents("D2").is_none());
+    assert!(contents("E1").is_some());
+    assert!(
+        sheet
+            .kept_values
+            .get(&CellRef::parse_a1("E1").unwrap())
+            .is_none()
+    );
+    let kept = plan
+        .report
+        .kept_values
+        .iter()
+        .find(|k| k.cell == CellRef::parse_a1("F1").unwrap())
+        .expect("F1 kept");
+    assert!(
+        kept.reason.contains("array formula differs")
+            || kept.reason.contains("array formula result differs"),
+        "{}",
+        kept.reason
+    );
+    assert_eq!(contents("F1"), Some(CellValue::Number(3.0)));
+    assert_eq!(contents("F2"), Some(CellValue::Number(6.0)));
+    assert!(
+        plan.report.result_differences.is_empty(),
+        "{:?}",
+        plan.report.result_differences
+    );
+}
+
+#[test]
+fn xlsx_tables_combined_sections_totals_and_escaped_names() {
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c><c r="C1" t="inlineStr"><is><t>Double</t></is></c>
+<c r="E1"><f>SUM(Table1[[#Headers],[#Data],[Amount]])</f><v>60</v></c>
+<c r="E2"><f>SUM(Table1[[#Data],[#Totals],[Amount]])</f><v>120</v></c>
+<c r="E3"><f>COUNTA(Table1[[#Headers],[#Data],[Item]:[Amount]])</f><v>8</v></c>
+<c r="E4"><f>SUM(Table1[[#Totals],[Amount]])</f><v>60</v></c>
+<c r="E5"><f>SUM(Table1[#All])</f><v>360</v></c>
+<c r="E6"><f>SUM(Table1[#Data])</f><v>180</v></c>
+<c r="E7"><f>SUM(Table1[#Headers])</f><v>0</v></c>
+<c r="E8"><f>SUM(Table1[[#Data],[#Totals],[Amount]:[Double]])</f><v>360</v></c></row>
+<row r="2"><c r="A2" t="inlineStr"><is><t>a</t></is></c><c r="B2"><v>10</v></c><c r="C2"><v>20</v></c></row>
+<row r="3"><c r="A3" t="inlineStr"><is><t>b</t></is></c><c r="B3"><v>20</v></c><c r="C3"><v>40</v></c></row>
+<row r="4"><c r="A4" t="inlineStr"><is><t>c</t></is></c><c r="B4"><v>30</v></c><c r="C4"><v>60</v></c></row>
+<row r="5"><c r="A5" t="inlineStr"><is><t>Total</t></is></c><c r="B5"><f>SUBTOTAL(109,Table1[Amount])</f><v>60</v></c><c r="C5"><f>SUBTOTAL(109,Table1[Double])</f><v>120</v></c></row>
+<row r="7"><c r="A7" t="inlineStr"><is><t>Hi, 'This</t></is></c><c r="B7" t="inlineStr"><is><t>[Not me]</t></is></c></row>
+<row r="8"><c r="A8"><v>5</v></c><c r="B8"><v>7</v></c></row>
+<row r="9"><c r="A9"><v>6</v></c><c r="B9"><v>8</v></c></row>
+<row r="2"><c r="G2"><f>SUM(Table2[Hi, ''This])</f><v>11</v></c><c r="G3"><f>SUM(Table2['[Not me']])</f><v>15</v></c><c r="G4" t="e"><f>SUM(Table2[#Totals])</f><v>#REF!</v></c></row>
+</sheetData></worksheet>"#;
+    let table1 = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" name="Table1" displayName="Table1" ref="A1:C5" totalsRowCount="1"><tableColumns count="3"><tableColumn id="1" name="Item"/><tableColumn id="2" name="Amount"/><tableColumn id="3" name="Double"/></tableColumns></table>"#;
+    let table2 = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="2" name="Table2" displayName="Table2" ref="A7:B9"><tableColumns count="2"><tableColumn id="1" name="Hi, 'This"/><tableColumn id="2" name="[Not me]"/></tableColumns></table>"#;
+    let rels = r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/table" Target="../tables/table2.xml"/></Relationships>"#;
+    let bytes = minimal_xlsx(
+        "S",
+        sheet,
+        Some(base_styles()),
+        Some("<sst/>"),
+        &[
+            ("xl/tables/table1.xml", table1.as_bytes()),
+            ("xl/tables/table2.xml", table2.as_bytes()),
+        ],
+        "",
+        Some(rels),
+    );
+    let plan = plan_import_bytes("tables.xlsx", &bytes).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    assert!(
+        sheet.kept_values.is_empty(),
+        "{:?}",
+        plan.report.kept_values
+    );
+    assert!(
+        plan.report.result_differences.is_empty(),
+        "{:?}",
+        plan.report.result_differences
+    );
+    assert!(matches!(
+        sheet.cells.get(&CellRef::parse_a1("E1").unwrap()),
+        Some(CellValue::Formula(_))
+    ));
+    assert!(matches!(
+        sheet.cells.get(&CellRef::parse_a1("G4").unwrap()),
+        Some(CellValue::Formula(_))
+    ));
+}
+
+#[test]
+fn xlsx_colors_black_white_and_format_defaults_merge() {
+    let styles = r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="5"><font><sz val="11"/><name val="Calibri"/></font><font><color rgb="FF000000"/></font><font><color rgb="FF202020"/></font><font><color rgb="FF333333"/></font><font><color rgb="FF00B050"/></font></fonts>
+<fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF5F5F5"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF0000FF"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FF00FF00"/></patternFill></fill></fills>
+<borders count="1"><border/></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="9"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0"/><xf numFmtId="0" fontId="3" fillId="0" borderId="0"/><xf numFmtId="0" fontId="0" fillId="2" borderId="0"/><xf numFmtId="0" fontId="0" fillId="3" borderId="0"/><xf numFmtId="0" fontId="0" fillId="4" borderId="0"/><xf numFmtId="0" fontId="4" fillId="0" borderId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0"/></cellXfs>
+</styleSheet>"#;
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+<row r="1"><c r="B1" s="1"><v>1</v></c><c r="C1" s="4"><v>2</v></c><c r="D1" s="7"><v>3</v></c><c r="E1" s="8"><v>4</v></c></row>
+<row r="2"><c r="B2" s="2"><v>1</v></c><c r="C2" s="5"><v>2</v></c></row>
+<row r="3"><c r="B3" s="3"><v>1</v></c><c r="C3" s="6"><v>2</v></c><c r="D3" s="6"><v>3</v></c></row>
+</sheetData></worksheet>"#;
+    let bytes = minimal_xlsx("S", sheet, Some(styles), Some("<sst/>"), &[], "", None);
+    let plan = plan_import_bytes("colors.xlsx", &bytes).unwrap();
+    let sheet = &plan.spreadsheet.sheets[0];
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("B1").unwrap()).text,
+        None
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("B2").unwrap()).text,
+        None
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("C1").unwrap()).fill,
+        None
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("C2").unwrap()).fill,
+        None
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("E1").unwrap()).text,
+        None
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("E1").unwrap()).fill,
+        None
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("B3").unwrap()).text,
+        Some(rain_core::NamedColor::Grey)
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("D1").unwrap()).text,
+        Some(rain_core::NamedColor::Green)
+    );
+    assert_eq!(
+        sheet.cell_format(CellRef::parse_a1("C3").unwrap()).fill,
+        Some(rain_core::NamedColor::Blue)
+    );
+    let colors: Vec<_> = plan
+        .report
+        .changed
+        .iter()
+        .filter(|n| n.kind == NoticeKind::Color)
+        .collect();
+    assert_eq!(colors.len(), 3, "{colors:?}");
+    let text = plan.to_text();
+    assert!(!text.contains("bold=off"), "{text}");
+    assert!(!text.contains("italic=off"), "{text}");
+    assert!(!text.contains("align=auto"), "{text}");
+    assert!(!text.contains("fill=none"), "{text}");
+    let blue_rules: Vec<_> = sheet
+        .formats
+        .iter()
+        .filter(|rule| {
+            rule.format.fill == Some(rain_core::ColorChoice::Named(rain_core::NamedColor::Blue))
+        })
+        .collect();
+    assert_eq!(blue_rules.len(), 1);
+    assert_eq!(blue_rules[0].target.to_string(), "C3:D3");
 }

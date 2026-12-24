@@ -49,7 +49,7 @@ pub enum ImportFormat {
 }
 
 /// Why something appeared in the import report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeKind {
     /// Merged cells were split apart.
@@ -209,6 +209,9 @@ pub struct ResultDifference {
     pub saved: String,
     /// Result Rain calculated.
     pub calculated: String,
+    /// Why this difference is expected, when known (for example hidden rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Everything imported or left behind, before anything is saved.
@@ -323,6 +326,14 @@ impl ImportReport {
     }
 }
 
+/// Options that change how an import is read.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportOptions {
+    /// Keep every CSV cell as text, with no number, date or boolean conversion.
+    #[serde(default)]
+    pub csv_all_text: bool,
+}
+
 /// A refusal to import a file, with a reason a person can act on.
 #[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("{message}")]
@@ -411,6 +422,14 @@ pub fn free_import_target(
 ///
 /// The file is opened read-only and never modified.
 pub fn plan_import_file(path: &Path) -> Result<ImportPlan, ImportError> {
+    plan_import_file_with_options(path, &ImportOptions::default())
+}
+
+/// Reads a source file with options and returns a plan without saving anything.
+pub fn plan_import_file_with_options(
+    path: &Path,
+    options: &ImportOptions,
+) -> Result<ImportPlan, ImportError> {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -441,11 +460,20 @@ pub fn plan_import_file(path: &Path) -> Result<ImportPlan, ImportError> {
             "file exceeds the import limit of {MAX_IMPORT_FILE_BYTES} bytes"
         )));
     }
-    plan_import_bytes(&file_name, &bytes)
+    plan_import_bytes_with_options(&file_name, &bytes, options)
 }
 
 /// Reads bytes with a source file name and returns a plan without touching the vault.
 pub fn plan_import_bytes(file_name: &str, bytes: &[u8]) -> Result<ImportPlan, ImportError> {
+    plan_import_bytes_with_options(file_name, bytes, &ImportOptions::default())
+}
+
+/// Reads bytes with options and returns a plan without touching the vault.
+pub fn plan_import_bytes_with_options(
+    file_name: &str,
+    bytes: &[u8],
+    options: &ImportOptions,
+) -> Result<ImportPlan, ImportError> {
     if bytes.len() > MAX_IMPORT_FILE_BYTES {
         return Err(ImportError::new(format!(
             "file is {} bytes; the import limit is {MAX_IMPORT_FILE_BYTES} bytes",
@@ -468,7 +496,7 @@ pub fn plan_import_bytes(file_name: &str, bytes: &[u8]) -> Result<ImportPlan, Im
         )));
     };
     let result = catch_unwind(AssertUnwindSafe(|| match format {
-        ImportFormat::Csv => csv::plan(file_name, bytes),
+        ImportFormat::Csv => csv::plan(file_name, bytes, options),
         ImportFormat::Xlsx => xlsx::plan(file_name, bytes),
     }));
     match result {
@@ -506,7 +534,14 @@ pub(crate) fn literal_for_cached(
         }
         CachedValue::Text(text) => CellValue::Text(text.clone()),
         CachedValue::Bool(value) => CellValue::Bool(*value),
-        CachedValue::Error(error) => CellValue::Text(error.clone()),
+        CachedValue::Error(error) => {
+            if ironcalc_base::expressions::token::get_error_by_english_name(error.trim()).is_some()
+            {
+                CellValue::Formula(format!("={}", error.trim()))
+            } else {
+                CellValue::Text(error.clone())
+            }
+        }
     }
 }
 

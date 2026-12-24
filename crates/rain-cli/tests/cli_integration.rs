@@ -1640,6 +1640,25 @@ fn cli_sheet_import_local_csv_xlsx_names_and_confirmation() {
     assert!(err["error"].as_str().unwrap().contains("terminal"));
     assert!(!vault.join("Budget.sheet").exists());
 
+    // Human output still shows the report before the no-terminal refusal.
+    let refused = rain_cmd()
+        .args(["--vault", vault_s, "sheet", "import", source_s])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let report_out = String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        report_out.contains("Import Budget.csv (csv)"),
+        "{report_out}"
+    );
+    assert!(
+        report_out.contains("Nothing was changed or dropped."),
+        "{report_out}"
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("terminal"));
+    assert!(!vault.join("Budget.sheet").exists());
+
     // --yes saves and --json returns only the report envelope.
     let (ok, val) = run_json(
         &[
@@ -1728,8 +1747,40 @@ fn cli_sheet_import_local_csv_xlsx_names_and_confirmation() {
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("Import Budget.csv (csv)"));
+    assert!(stdout.contains("Nothing was changed or dropped."));
     assert!(stdout.contains("Notes:"));
     assert!(stdout.contains("Imported Human.sheet at revision"));
+
+    // --all-text keeps typed CSV cells as text.
+    let typed = tmp.path().join("Typed.csv");
+    fs::write(&typed, "Date,Amount\n2024-01-02,1234.50\n").unwrap();
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            vault_s,
+            "--json",
+            "sheet",
+            "import",
+            typed.to_str().unwrap(),
+            "--all-text",
+            "--yes",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Typed.sheet");
+    assert!(
+        val["data"]["report"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("--all-text"))
+    );
+    let typed_sheet = fs::read_to_string(vault.join("Typed.sheet")).unwrap();
+    assert!(
+        typed_sheet.contains("'2024-01-02\t'1234.50"),
+        "{typed_sheet}"
+    );
 }
 
 #[tokio::test]

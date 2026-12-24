@@ -6,30 +6,44 @@ use std::collections::{BTreeSet, HashMap};
 use super::super::{CellRef, MAX_COLUMNS, MAX_ROWS};
 use super::xml::decode_xlsx_escapes;
 
+#[derive(Clone, Debug)]
+pub(crate) struct DefinedNameEntry {
+    /// Replacement text: a plain range or a formula expression.
+    pub(crate) text: String,
+    /// True when `text` is a plain range that needs no parentheses.
+    pub(crate) range: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DefinedNames {
-    /// Lower-case name -> range replacement text (already sheet-qualified).
-    pub(crate) global: HashMap<String, String>,
-    /// (lower-case sheet name, lower-case name) -> range replacement text.
-    pub(crate) local: HashMap<(String, String), String>,
+    /// Lower-case name -> replacement.
+    pub(crate) global: HashMap<String, DefinedNameEntry>,
+    /// (lower-case sheet name, lower-case name) -> replacement.
+    pub(crate) local: HashMap<(String, String), DefinedNameEntry>,
 }
 
 impl DefinedNames {
-    fn lookup(&self, sheet: &str, name: &str) -> Option<String> {
+    fn lookup(&self, sheet: &str, name: &str) -> Option<(DefinedNameEntry, String)> {
         let lower_name = name.to_ascii_lowercase();
         if let Some(found) = self
             .local
             .get(&(sheet.to_ascii_lowercase(), lower_name.clone()))
         {
-            return Some(found.clone());
+            return Some((
+                found.clone(),
+                format!("local|{}|{lower_name}", sheet.to_ascii_lowercase()),
+            ));
         }
-        self.global.get(&lower_name).cloned()
+        self.global
+            .get(&lower_name)
+            .map(|found| (found.clone(), format!("global|{lower_name}")))
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct TableDef {
     pub(crate) name: String,
+    pub(crate) aliases: Vec<String>,
     pub(crate) sheet: String,
     pub(crate) first_row: u32,
     pub(crate) first_column: u32,
@@ -142,6 +156,13 @@ fn copy_brackets(chars: &[char], index: &mut usize, out: &mut String) {
         let ch = chars[*index];
         out.push(ch);
         *index += 1;
+        // Inside structured references an apostrophe escapes the next character,
+        // including escape sequences for brackets.
+        if ch == '\'' && *index < chars.len() {
+            out.push(chars[*index]);
+            *index += 1;
+            continue;
+        }
         if ch == '[' {
             depth += 1;
         } else if ch == ']' {
@@ -554,15 +575,18 @@ pub(crate) fn strip_xlfn_prefixes(formula: &str) -> String {
         }
         if let Some(end) = read_identifier(&chars, index) {
             let mut token: String = chars[index..end].iter().collect();
-            loop {
-                let lower = token.to_ascii_lowercase();
-                let Some(prefix) = XLFN_PREFIXES
-                    .iter()
-                    .find(|prefix| lower.starts_with(**prefix))
-                else {
-                    break;
-                };
-                token = token[prefix.len()..].to_owned();
+            let lower = token.to_ascii_lowercase();
+            if lower != "_xlfn.single" && lower != "_xlfn.anchorarray" {
+                loop {
+                    let lower = token.to_ascii_lowercase();
+                    let Some(prefix) = XLFN_PREFIXES
+                        .iter()
+                        .find(|prefix| lower.starts_with(**prefix))
+                    else {
+                        break;
+                    };
+                    token = token[prefix.len()..].to_owned();
+                }
             }
             out.push_str(&token);
             index = end;
@@ -574,44 +598,60 @@ pub(crate) fn strip_xlfn_prefixes(formula: &str) -> String {
     out
 }
 
-fn strip_outer_brackets(item: &str) -> &str {
-    let mut value = item.trim();
-    loop {
-        if value.starts_with('[') && value.ends_with(']') {
-            let chars: Vec<char> = value.chars().collect();
-            let mut depth = 0usize;
-            let mut wraps = true;
-            for (idx, ch) in chars.iter().enumerate() {
-                match ch {
-                    '[' => depth += 1,
-                    ']' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 && idx != chars.len() - 1 {
-                            wraps = false;
-                            break;
-                        }
-                    }
-                    _ => {}
+fn find_structured_close(chars: &[char], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' {
+            index += 2;
+            continue;
+        }
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
                 }
             }
-            if wraps && depth == 0 {
-                let start = value.find('[').unwrap_or(0) + 1;
-                let end = value.rfind(']').unwrap_or(value.len());
-                value = value[start..end].trim();
-                continue;
-            }
+            _ => {}
         }
-        break;
+        index += 1;
     }
-    value
+    None
 }
 
-fn split_top_level(value: &str, separator: char) -> Vec<String> {
+fn decode_structured_escapes(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] == '\'' && index + 1 < chars.len() {
+            out.push(chars[index + 1]);
+            index += 2;
+        } else {
+            out.push(chars[index]);
+            index += 1;
+        }
+    }
+    out
+}
+
+fn split_top_level_structured(value: &str, separator: char) -> Vec<String> {
     let chars: Vec<char> = value.chars().collect();
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut depth = 0usize;
-    for ch in chars {
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '\'' && index + 1 < chars.len() {
+            current.push(ch);
+            current.push(chars[index + 1]);
+            index += 2;
+            continue;
+        }
         match ch {
             '[' => {
                 depth += 1;
@@ -627,6 +667,7 @@ fn split_top_level(value: &str, separator: char) -> Vec<String> {
             }
             other => current.push(other),
         }
+        index += 1;
     }
     if !current.trim().is_empty() || !parts.is_empty() {
         parts.push(current.trim().to_owned());
@@ -634,30 +675,85 @@ fn split_top_level(value: &str, separator: char) -> Vec<String> {
     parts
 }
 
-fn table_column_range(
-    table: &TableDef,
-    from: Option<&str>,
-    to: Option<&str>,
-) -> Option<(u32, u32)> {
-    let find = |name: &str| {
-        table
-            .columns
-            .iter()
-            .position(|col| col.eq_ignore_ascii_case(name))
-            .map(|idx| table.first_column + idx as u32)
-    };
-    match (from, to) {
-        (None, None) => Some((table.first_column, table.last_column)),
-        (Some(one), None) | (None, Some(one)) => {
-            let col = find(one)?;
-            Some((col, col))
+fn unwrap_bracket_item(segment: &str) -> Option<&str> {
+    let trimmed = segment.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.first() != Some(&'[') {
+        return None;
+    }
+    let close = find_structured_close(&chars, 0)?;
+    if close != chars.len() - 1 {
+        return None;
+    }
+    Some(&trimmed[1..trimmed.len() - 1])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TableRowMode {
+    All,
+    Headers,
+    Data,
+    Totals,
+    ThisRow,
+}
+
+enum TableItem {
+    Row(TableRowMode),
+    Column(String),
+    ThisRowColumn(String),
+}
+
+fn parse_table_item_content(content: &str) -> Option<TableItem> {
+    if let Some(rest) = content.trim().strip_prefix('@') {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Some(TableItem::Row(TableRowMode::ThisRow));
         }
-        (Some(left), Some(right)) => {
-            let a = find(left)?;
-            let b = find(right)?;
-            Some((a.min(b), a.max(b)))
+        let column = if let Some(inner) = unwrap_bracket_item(rest) {
+            decode_structured_escapes(inner)
+        } else {
+            decode_structured_escapes(rest)
+        };
+        return Some(TableItem::ThisRowColumn(column));
+    }
+    let trimmed = content.trim();
+    if !trimmed.starts_with('\'') {
+        match trimmed.to_ascii_lowercase().as_str() {
+            "#all" => return Some(TableItem::Row(TableRowMode::All)),
+            "#headers" => return Some(TableItem::Row(TableRowMode::Headers)),
+            "#data" => return Some(TableItem::Row(TableRowMode::Data)),
+            "#totals" => return Some(TableItem::Row(TableRowMode::Totals)),
+            "#this row" => return Some(TableItem::Row(TableRowMode::ThisRow)),
+            _ => {}
         }
     }
+    Some(TableItem::Column(decode_structured_escapes(content)))
+}
+
+fn parse_table_column_item(segment: &str) -> Option<String> {
+    let trimmed = segment.trim();
+    if let Some(inner) = unwrap_bracket_item(trimmed) {
+        Some(decode_structured_escapes(inner))
+    } else if !trimmed.is_empty() {
+        Some(decode_structured_escapes(trimmed))
+    } else {
+        None
+    }
+}
+
+fn merge_row_intervals(mut intervals: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 fn parse_table_reference(
@@ -666,118 +762,152 @@ fn parse_table_reference(
     cell: CellRef,
     current_sheet: &str,
 ) -> Option<String> {
-    let items = split_top_level(inner, ',');
-    let mut row_mode: Option<&'static str> = None;
-    let mut column_parts: Option<(Option<String>, Option<String>)> = None;
-    for raw_item in items {
-        let mut item = strip_outer_brackets(&raw_item).trim().to_owned();
-        if item.is_empty() {
-            continue;
-        }
-        let lower = item.to_ascii_lowercase();
-        match lower.as_str() {
-            "#all" => {
-                row_mode = Some("all");
-                continue;
-            }
-            "#data" => {
-                row_mode = Some("data");
-                continue;
-            }
-            "#headers" => {
-                row_mode = Some("headers");
-                continue;
-            }
-            "#totals" => {
-                row_mode = Some("totals");
-                continue;
-            }
-            "#this row" => {
-                row_mode = Some("this_row");
-                continue;
-            }
-            _ => {}
-        }
-        if let Some(rest) = item.strip_prefix('@') {
-            row_mode = Some("this_row");
-            item = strip_outer_brackets(rest).trim().to_owned();
-            if item.is_empty() {
-                continue;
+    let content = inner;
+    let trimmed = content.trim();
+    let mut row_modes: Vec<TableRowMode> = Vec::new();
+    let mut column_spec: Option<(String, Option<String>)> = None;
+
+    if trimmed.is_empty() {
+        // Table[] refers to the data body of every column.
+    } else if trimmed.starts_with('@') {
+        match parse_table_item_content(trimmed)? {
+            TableItem::Row(mode) => row_modes.push(mode),
+            TableItem::Column(column) => column_spec = Some((column, None)),
+            TableItem::ThisRowColumn(column) => {
+                row_modes.push(TableRowMode::ThisRow);
+                column_spec = Some((column, None));
             }
         }
-        let parts = split_top_level(&item, ':');
-        match parts.as_slice() {
-            [one] => {
-                let one = strip_outer_brackets(one).trim().to_owned();
-                if !one.is_empty() {
-                    column_parts = Some((Some(one), None));
+    } else if trimmed.starts_with('[') {
+        let segments = split_top_level_structured(trimmed, ',');
+        for segment in segments {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            let colon_parts = split_top_level_structured(segment, ':');
+            if colon_parts.len() == 2 {
+                let left = parse_table_column_item(&colon_parts[0])?;
+                let right = parse_table_column_item(&colon_parts[1])?;
+                column_spec = Some((left, Some(right)));
+                continue;
+            }
+            let item_content = unwrap_bracket_item(segment)?;
+            match parse_table_item_content(item_content)? {
+                TableItem::Row(mode) => row_modes.push(mode),
+                TableItem::Column(column) => column_spec = Some((column, None)),
+                TableItem::ThisRowColumn(column) => {
+                    row_modes.push(TableRowMode::ThisRow);
+                    column_spec = Some((column, None));
                 }
             }
-            [left, right] => {
-                let left = strip_outer_brackets(left).trim().to_owned();
-                let right = strip_outer_brackets(right).trim().to_owned();
-                if !left.is_empty() && !right.is_empty() {
-                    column_parts = Some((Some(left), Some(right)));
-                }
+        }
+    } else {
+        match parse_table_item_content(content)? {
+            TableItem::Row(mode) => row_modes.push(mode),
+            TableItem::Column(column) => column_spec = Some((column, None)),
+            TableItem::ThisRowColumn(column) => {
+                row_modes.push(TableRowMode::ThisRow);
+                column_spec = Some((column, None));
             }
-            _ => return None,
         }
     }
-    let data_start = table.first_row + table.header_rows;
-    let data_end = table.last_row.saturating_sub(table.totals_rows);
-    let (row_start, row_end) = match row_mode.unwrap_or("data") {
-        "all" => (table.first_row, table.last_row),
-        "data" => {
-            if data_start > data_end {
-                return None;
-            }
-            (data_start, data_end)
-        }
-        "headers" => {
-            if table.header_rows == 0 {
-                return None;
-            }
-            (table.first_row, table.first_row + table.header_rows - 1)
-        }
-        "totals" => {
-            if table.totals_rows == 0 {
-                return None;
-            }
-            (table.last_row - table.totals_rows + 1, table.last_row)
-        }
-        "this_row" => {
-            if cell.row < table.first_row || cell.row > table.last_row {
-                return None;
-            }
-            (cell.row, cell.row)
-        }
-        _ => return None,
-    };
-    let (from, to) = match &column_parts {
-        Some((from, to)) => table_column_range(table, from.as_deref(), to.as_deref())?,
-        None => (table.first_column, table.last_column),
-    };
-    let start = CellRef::new(row_start, from);
-    let end = CellRef::new(row_end, to);
-    let range = if start == end {
-        format!("${}${}", column_letters(start.column), start.row)
+
+    let first_row = table.first_row;
+    let last_row = table.last_row;
+    let row_count = last_row - first_row + 1;
+    let header_rows = table.header_rows.min(row_count);
+    let totals_rows = table.totals_rows.min(row_count);
+    let header_end = if header_rows > 0 {
+        first_row + header_rows - 1
     } else {
-        format!(
-            "${}${}:${}${}",
-            column_letters(start.column),
-            start.row,
-            column_letters(end.column),
-            end.row
-        )
+        0
     };
+    let data_start = first_row + header_rows;
+    let data_end = last_row.saturating_sub(totals_rows);
+    let totals_start = if totals_rows > 0 {
+        last_row - totals_rows + 1
+    } else {
+        0
+    };
+
+    let mut intervals: Vec<(u32, u32)> = Vec::new();
+    if row_modes.contains(&TableRowMode::All) {
+        intervals.push((first_row, last_row));
+    } else if row_modes.contains(&TableRowMode::ThisRow) {
+        if cell.row < first_row || cell.row > last_row {
+            return Some("#REF!".to_owned());
+        }
+        intervals.push((cell.row, cell.row));
+    } else {
+        if row_modes.is_empty() {
+            row_modes.push(TableRowMode::Data);
+        }
+        if row_modes.contains(&TableRowMode::Headers) && header_rows > 0 {
+            intervals.push((first_row, header_end));
+        }
+        if row_modes.contains(&TableRowMode::Data) && data_start <= data_end {
+            intervals.push((data_start, data_end));
+        }
+        if row_modes.contains(&TableRowMode::Totals) && totals_rows > 0 {
+            intervals.push((totals_start, last_row));
+        }
+    }
+    let intervals = merge_row_intervals(intervals);
+    if intervals.is_empty() {
+        return Some("#REF!".to_owned());
+    }
+
+    let (first_column, last_column) = match &column_spec {
+        None => (table.first_column, table.last_column),
+        Some((left, right)) => {
+            let find = |name: &str| {
+                table
+                    .columns
+                    .iter()
+                    .position(|column| column.eq_ignore_ascii_case(name))
+                    .map(|index| table.first_column + index as u32)
+            };
+            let left_col = find(left)?;
+            let right_col = match right {
+                Some(right) => find(right)?,
+                None => left_col,
+            };
+            if left_col > table.last_column || right_col > table.last_column {
+                return None;
+            }
+            (left_col.min(right_col), left_col.max(right_col))
+        }
+    };
+
     let sheet_prefix = if table.sheet == current_sheet {
         String::new()
     } else {
         format!("{}!", encode_sheet_name(&table.sheet))
     };
-    Some(format!("{sheet_prefix}{range}"))
+    let mut ranges = Vec::new();
+    for (row_start, row_end) in intervals {
+        let start = CellRef::new(row_start, first_column);
+        let end = CellRef::new(row_end, last_column);
+        let range = if start == end {
+            format!("${}${}", column_letters(start.column), start.row)
+        } else {
+            format!(
+                "${}${}:${}${}",
+                column_letters(start.column),
+                start.row,
+                column_letters(end.column),
+                end.row
+            )
+        };
+        ranges.push(format!("{sheet_prefix}{range}"));
+    }
+    if ranges.len() == 1 {
+        Some(ranges.remove(0))
+    } else {
+        Some(format!("({})", ranges.join(",")))
+    }
 }
-
 pub(crate) fn expand_names_and_tables(
     formula: &str,
     sheet: &str,
@@ -787,13 +917,39 @@ pub(crate) fn expand_names_and_tables(
     tables: &[TableDef],
     usage: &mut FormulaUsage,
 ) -> String {
+    let mut stack: Vec<String> = Vec::new();
+    expand_names_and_tables_inner(
+        formula,
+        sheet,
+        cell,
+        sheet_names,
+        names,
+        tables,
+        usage,
+        &mut stack,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_names_and_tables_inner(
+    formula: &str,
+    sheet: &str,
+    cell: CellRef,
+    sheet_names: &[String],
+    names: &DefinedNames,
+    tables: &[TableDef],
+    usage: &mut FormulaUsage,
+    stack: &mut Vec<String>,
+) -> String {
     let chars: Vec<char> = formula.chars().collect();
     let mut out = String::with_capacity(formula.len());
     let mut index = 0usize;
     let mut context_sheet: Option<String> = None;
+    let mut pending_prefix: Option<String> = None;
     while index < chars.len() {
         let ch = chars[index];
         if ch == '"' {
+            flush_prefix(&mut out, &mut pending_prefix);
             copy_double_quoted(&chars, &mut index, &mut out);
             context_sheet = None;
             continue;
@@ -802,9 +958,8 @@ pub(crate) fn expand_names_and_tables(
             let start = index;
             if let Some((after, original)) = decode_quoted_sheet(&chars, index) {
                 if after < chars.len() && chars[after] == '!' {
-                    for &c in &chars[start..=after] {
-                        out.push(c);
-                    }
+                    flush_prefix(&mut out, &mut pending_prefix);
+                    pending_prefix = Some(chars[start..=after].iter().collect());
                     context_sheet = sheet_names
                         .iter()
                         .find(|name| name.eq_ignore_ascii_case(&original))
@@ -813,6 +968,7 @@ pub(crate) fn expand_names_and_tables(
                     continue;
                 }
                 if after >= chars.len() || chars[after] != '!' {
+                    flush_prefix(&mut out, &mut pending_prefix);
                     for &c in &chars[start..after] {
                         out.push(c);
                     }
@@ -821,20 +977,36 @@ pub(crate) fn expand_names_and_tables(
                     continue;
                 }
             }
+            flush_prefix(&mut out, &mut pending_prefix);
             copy_single_quoted(&chars, &mut index, &mut out);
             context_sheet = None;
             continue;
         }
         if ch == '[' {
+            flush_prefix(&mut out, &mut pending_prefix);
             copy_brackets(&chars, &mut index, &mut out);
+            context_sheet = None;
+            continue;
+        }
+        if ch == '#' {
+            flush_prefix(&mut out, &mut pending_prefix);
+            out.push(ch);
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || matches!(chars[index], '/' | '!' | '_' | '?'))
+            {
+                out.push(chars[index]);
+                index += 1;
+            }
             context_sheet = None;
             continue;
         }
         if let Some(end) = read_identifier(&chars, index) {
             let token: String = chars[index..end].iter().collect();
             if end < chars.len() && chars[end] == '!' {
-                out.push_str(&token);
-                out.push('!');
+                flush_prefix(&mut out, &mut pending_prefix);
+                pending_prefix = Some(format!("{token}!"));
                 context_sheet = sheet_names
                     .iter()
                     .find(|name| name.eq_ignore_ascii_case(&token))
@@ -842,28 +1014,16 @@ pub(crate) fn expand_names_and_tables(
                 index = end + 1;
                 continue;
             }
-            if end < chars.len()
-                && chars[end] == '['
-                && let Some(table) = tables
-                    .iter()
-                    .find(|table| table.name.eq_ignore_ascii_case(&token))
-            {
-                let mut close = end;
-                let mut depth = 0usize;
-                let mut found = false;
-                while close < chars.len() {
-                    if chars[close] == '[' {
-                        depth += 1;
-                    } else if chars[close] == ']' {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            found = true;
-                            break;
-                        }
-                    }
-                    close += 1;
-                }
-                if found {
+            if end < chars.len() && chars[end] == '[' {
+                if let Some(table) = tables.iter().find(|table| {
+                    table.name.eq_ignore_ascii_case(&token)
+                        || table
+                            .aliases
+                            .iter()
+                            .any(|alias| alias.eq_ignore_ascii_case(&token))
+                }) && let Some(close) = find_structured_close(&chars, end)
+                {
+                    flush_prefix(&mut out, &mut pending_prefix);
                     let inner: String = chars[end + 1..close].iter().collect();
                     if let Some(replacement) = parse_table_reference(&inner, table, cell, sheet) {
                         usage.tables.insert(table.name.clone());
@@ -881,18 +1041,45 @@ pub(crate) fn expand_names_and_tables(
                     continue;
                 }
             }
+            let scope = context_sheet.as_deref().unwrap_or(sheet);
+            if let Some((entry, key)) = names.lookup(scope, &token) {
+                if !stack.contains(&key) {
+                    // A sheet-qualified defined name resolves to a replacement
+                    // that already names its sheet; drop the written prefix.
+                    pending_prefix = None;
+                    let replacement = if entry.range {
+                        entry.text.clone()
+                    } else {
+                        stack.push(key.clone());
+                        let expanded = expand_names_and_tables_inner(
+                            &entry.text,
+                            scope,
+                            cell,
+                            sheet_names,
+                            names,
+                            tables,
+                            usage,
+                            stack,
+                        );
+                        stack.pop();
+                        if end < chars.len() && chars[end] == '(' {
+                            expanded
+                        } else {
+                            format!("({expanded})")
+                        }
+                    };
+                    usage
+                        .named_ranges
+                        .insert((scope.to_ascii_lowercase(), token.to_ascii_lowercase()));
+                    out.push_str(&replacement);
+                    index = end;
+                    context_sheet = None;
+                    continue;
+                }
+            }
+            flush_prefix(&mut out, &mut pending_prefix);
             if end < chars.len() && chars[end] == '(' {
                 out.push_str(&token);
-                index = end;
-                context_sheet = None;
-                continue;
-            }
-            let scope = context_sheet.as_deref().unwrap_or(sheet);
-            if let Some(replacement) = names.lookup(scope, &token) {
-                usage
-                    .named_ranges
-                    .insert((scope.to_ascii_lowercase(), token.to_ascii_lowercase()));
-                out.push_str(&replacement);
                 index = end;
                 context_sheet = None;
                 continue;
@@ -903,42 +1090,26 @@ pub(crate) fn expand_names_and_tables(
                 context_sheet = None;
                 continue;
             }
-            if looks_like_unknown_name(&token, &chars, end) {
-                usage.unknown_names.insert(token.clone());
-            }
             out.push_str(&token);
             index = end;
             context_sheet = None;
             continue;
         }
+        flush_prefix(&mut out, &mut pending_prefix);
         out.push(ch);
         index += 1;
         if !ch.is_whitespace() {
             context_sheet = None;
         }
     }
+    flush_prefix(&mut out, &mut pending_prefix);
     out
 }
 
-fn looks_like_unknown_name(token: &str, chars: &[char], end: usize) -> bool {
-    if parse_absolute_ref(token).is_some()
-        || parse_absolute_columns(token).is_some()
-        || parse_absolute_rows(token).is_some()
-        || token.contains('$')
-    {
-        return false;
+fn flush_prefix(out: &mut String, pending_prefix: &mut Option<String>) {
+    if let Some(prefix) = pending_prefix.take() {
+        out.push_str(&prefix);
     }
-    if end >= chars.len() {
-        return false;
-    }
-    let next = chars[end];
-    if matches!(next, '(' | '!' | '[') {
-        return false;
-    }
-    if next.is_alphanumeric() || matches!(next, '_' | '.' | '$') {
-        return false;
-    }
-    true
 }
 
 fn parse_absolute_ref(text: &str) -> Option<(bool, u32, u32)> {

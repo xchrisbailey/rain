@@ -9,7 +9,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironcalc_base::expressions::parser::{Node, new_parser_english};
+use ironcalc_base::expressions::parser::static_analysis::add_implicit_intersection;
+use ironcalc_base::expressions::parser::{
+    Node, new_parser_english, stringify::to_excel_array_formula_string,
+};
+use ironcalc_base::expressions::token::get_error_by_english_name;
 use ironcalc_base::expressions::types::CellReferenceRC;
 use ironcalc_base::language::get_default_language;
 
@@ -18,9 +22,9 @@ use super::super::super::{
     MAX_ROWS, Sheet, Spreadsheet, SpreadsheetDate,
 };
 use super::formula::{
-    DefinedNames, FormulaUsage, TableDef, called_functions, expand_names_and_tables,
-    has_external_reference, plain_range_replacement, rename_sheets_in_formula,
-    shift_shared_formula, strip_xlfn_prefixes,
+    DefinedNameEntry, DefinedNames, FormulaUsage, TableDef, called_functions,
+    expand_names_and_tables, has_external_reference, plain_range_replacement,
+    rename_sheets_in_formula, shift_shared_formula, strip_xlfn_prefixes,
 };
 use super::package::{Package, resolve_target};
 use super::xml::{XmlNode, decode_xlsx_escapes, parse_tree};
@@ -35,6 +39,7 @@ use crate::spreadsheet::CellValueType;
 use crate::spreadsheet::engine::{
     Engine, EngineResult, imported_formula_supported, imported_formula_volatile,
 };
+use crate::spreadsheet::import::MAX_IMPORT_CELLS;
 use shared::SharedString;
 use sheet::{ParsedWorksheet, RawCell, parse_range};
 use styles::{FormatKind, Styles};
@@ -61,12 +66,19 @@ struct WorksheetPart {
     part_path: String,
 }
 
+struct ArrayRecord {
+    range: CellRange,
+    dynamic: bool,
+    saved: BTreeMap<CellRef, CachedValue>,
+}
+
 struct FormulaRecord {
     sheet: String,
     cell: CellRef,
     formula: String,
     cached: Option<CachedValue>,
     date_format: bool,
+    array: Option<ArrayRecord>,
 }
 
 pub(crate) fn plan(source: &str, bytes: &[u8]) -> Result<ImportPlan, ImportError> {
@@ -332,7 +344,6 @@ pub(crate) fn plan(source: &str, bytes: &[u8]) -> Result<ImportPlan, ImportError
     let theme = if let Some(path) = &theme_path {
         let data = package.read_required(path)?;
         let tree = parse_tree(&data, path, MAX_TREE_NODES, MAX_TREE_TEXT)?;
-        inventory::check_theme(&tree, path, &mut report, &mut seen);
         ThemeColors::parse(&tree)
     } else {
         ThemeColors::default()
@@ -407,45 +418,52 @@ pub(crate) fn plan(source: &str, bytes: &[u8]) -> Result<ImportPlan, ImportError
             );
             continue;
         }
-        if let Some(range) =
-            plain_range_replacement(&stripped, &default_sheet, &worksheet_names, &renames)
-        {
-            if let Some(index) = local_index {
-                let sheet = all_final_names
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_else(|| default_sheet.clone());
-                defined_names.local.insert(
-                    (sheet.to_ascii_lowercase(), name.to_ascii_lowercase()),
-                    range.clone(),
-                );
-                report.changed(
-                    NoticeKind::NamedRange,
-                    sheet,
-                    format!("defined name {name} = {range} became an ordinary range"),
-                );
-            } else {
-                defined_names
-                    .global
-                    .insert(name.to_ascii_lowercase(), range.clone());
-                report.changed(
-                    NoticeKind::NamedRange,
-                    "workbook",
-                    format!("defined name {name} = {range} became an ordinary range"),
-                );
-            }
+        let range_replacement =
+            plain_range_replacement(&stripped, &default_sheet, &worksheet_names, &renames);
+        let (entry, description) = if let Some(range) = range_replacement {
+            (
+                DefinedNameEntry {
+                    text: range.clone(),
+                    range: true,
+                },
+                format!("defined name {name} = {range} became an ordinary range"),
+            )
         } else {
-            report.unknown(
-                NoticeKind::UnknownContent,
-                "workbook",
-                format!("defined name {name} is not a plain range and was not imported"),
+            let expression = stripped
+                .strip_prefix('=')
+                .unwrap_or(&stripped)
+                .trim()
+                .to_owned();
+            (
+                DefinedNameEntry {
+                    text: expression.clone(),
+                    range: false,
+                },
+                format!("defined name {name} = {expression} became an ordinary formula"),
+            )
+        };
+        if let Some(index) = local_index {
+            let sheet = all_final_names
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| default_sheet.clone());
+            defined_names.local.insert(
+                (sheet.to_ascii_lowercase(), name.to_ascii_lowercase()),
+                entry,
             );
+            report.changed(NoticeKind::NamedRange, sheet, description);
+        } else {
+            defined_names
+                .global
+                .insert(name.to_ascii_lowercase(), entry);
+            report.changed(NoticeKind::NamedRange, "workbook", description);
         }
     }
 
     let mut global_usage = FormulaUsage::default();
     let mut formula_records: Vec<FormulaRecord> = Vec::new();
     let mut sheets: Vec<Sheet> = Vec::new();
+    let mut hidden_rows_sheets: HashSet<String> = HashSet::new();
     for part in &worksheet_parts {
         let worksheet_bytes = package.read_required(&part.part_path)?;
         let parsed = sheet::parse_worksheet(&worksheet_bytes, &part.final_name)?;
@@ -509,14 +527,16 @@ pub(crate) fn plan(source: &str, bytes: &[u8]) -> Result<ImportPlan, ImportError
         }
 
         let mut sheet = Sheet::new(part.final_name.clone());
-        apply_worksheet_metadata(
+        if apply_worksheet_metadata(
             &mut sheet,
             &parsed,
             &styles,
             &part.final_name,
             &mut report,
             &mut seen,
-        )?;
+        )? {
+            hidden_rows_sheets.insert(part.final_name.clone());
+        }
         process_raw_cells(
             &mut sheet,
             &parsed.cells,
@@ -561,6 +581,8 @@ pub(crate) fn plan(source: &str, bytes: &[u8]) -> Result<ImportPlan, ImportError
         &mut formula_records,
         &mut report,
         date_system,
+        &hidden_rows_sheets,
+        &worksheet_names,
     )?;
 
     drain_unread_parts(&mut package, &mut report, &mut seen)?;
@@ -657,7 +679,16 @@ fn handle_relationship(
         | "custom-properties"
         | "metadata"
         | "customXml"
-        | "image" => {}
+        | "image"
+        | "sheetMetadata"
+        | "printerSettings"
+        | "customProperty"
+        | "workbookmetadata"
+        | "webextensiontaskpanes"
+        | "webextension"
+        | "rdRichValueTypes"
+        | "rdRichValueStructure"
+        | "rdRichValue" => {}
         "chartsheet" | "chart" => {
             report_dropped_once(
                 report,
@@ -713,15 +744,6 @@ fn handle_relationship(
                 NoticeKind::Image,
                 location,
                 format!("drawing or image part {} was dropped", rel.target),
-            );
-        }
-        "printerSettings" => {
-            report_dropped_once(
-                report,
-                seen,
-                NoticeKind::PrintSettings,
-                location,
-                "printer settings were dropped",
             );
         }
         "queryTable" | "connections" => {
@@ -808,9 +830,15 @@ fn parse_table(
     let display_name = tree
         .attr("displayName")
         .or_else(|| tree.attr("name"))
-        .unwrap_or("Table");
-    let name = tree.attr("name").unwrap_or(display_name).to_owned();
-    let display_name = display_name.to_owned();
+        .unwrap_or("Table")
+        .to_owned();
+    let name_attr = tree.attr("name").unwrap_or(&display_name).to_owned();
+    let name = display_name.clone();
+    let aliases = if name_attr != display_name {
+        vec![name_attr]
+    } else {
+        Vec::new()
+    };
     let Some(reference) = tree.attr("ref") else {
         report.unknown(
             NoticeKind::UnknownContent,
@@ -842,10 +870,10 @@ fn parse_table(
         .attr("headerRowCount")
         .and_then(|value| value.parse::<u32>().ok())
         .unwrap_or(1);
-    let totals_rows = tree
-        .attr("totalsRowCount")
-        .and_then(|value| value.parse::<u32>().ok())
-        .unwrap_or(0);
+    let totals_rows = match tree.attr("totalsRowCount") {
+        Some(value) => value.parse::<u32>().unwrap_or(0),
+        None => u32::from(tree.bool_attr("totalsRowShown", false)),
+    };
     let mut columns = Vec::new();
     if let Some(columns_node) = tree.child("tableColumns") {
         for column in columns_node.children_named("tableColumn") {
@@ -856,6 +884,7 @@ fn parse_table(
     }
     let table_def = TableDef {
         name: name.clone(),
+        aliases,
         sheet: sheet_name.to_owned(),
         first_row,
         first_column,
@@ -865,15 +894,6 @@ fn parse_table(
         totals_rows,
         columns,
     };
-    if display_name != name {
-        report_dropped_once(
-            report,
-            seen,
-            NoticeKind::TableStyle,
-            sheet_name.to_owned(),
-            format!("table alias {display_name} was dropped; references to {name} were kept"),
-        );
-    }
     report_changed_once(
         report,
         seen,
@@ -924,9 +944,11 @@ fn apply_worksheet_metadata(
     sheet_name: &str,
     report: &mut ImportReport,
     seen: &mut HashSet<String>,
-) -> Result<(), ImportError> {
+) -> Result<bool, ImportError> {
     let tree = &parsed.tree;
     let mut rule_count = 0usize;
+    let mut format_list: Vec<CellFormat> = Vec::new();
+    let mut format_cache: HashMap<i32, usize> = HashMap::new();
 
     if let Some(sheet_views) = tree.child("sheetViews") {
         for view in sheet_views.children_named("sheetView") {
@@ -1128,6 +1150,7 @@ fn apply_worksheet_metadata(
 
     if let Some(cols) = tree.child("cols") {
         let mut col_work = 0usize;
+        let mut col_rules: Vec<(u32, u32, usize)> = Vec::new();
         for col in cols.children_named("col") {
             let min = col
                 .attr("min")
@@ -1176,21 +1199,46 @@ fn apply_worksheet_metadata(
                 .and_then(|value| value.trim().parse::<i32>().ok())
                 .unwrap_or(0);
             if style_id != 0 {
-                let target = FormatRange::Columns { from: min, to: max };
-                let format = styles.build_format(
+                let format_idx = resolve_format_index(
                     style_id,
+                    styles,
+                    &mut format_list,
+                    &mut format_cache,
                     report,
                     seen,
-                    &format!("{sheet_name}!{}:{}", column_letter(min), column_letter(max)),
+                    sheet_name,
                 );
-                push_format_rule(sheet, target, format, &mut rule_count, sheet_name)?;
+                if !format_list[format_idx].is_empty() {
+                    col_rules.push((min, max, format_idx));
+                }
             }
+        }
+        col_rules.sort_unstable();
+        let mut merged: Vec<(u32, u32, usize)> = Vec::new();
+        for (min, max, format_idx) in col_rules {
+            if let Some(last) = merged.last_mut()
+                && last.2 == format_idx
+                && min <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(max);
+                continue;
+            }
+            merged.push((min, max, format_idx));
+        }
+        for (min, max, format_idx) in merged {
+            push_format_rule(
+                sheet,
+                FormatRange::Columns { from: min, to: max },
+                format_list[format_idx].clone(),
+                &mut rule_count,
+                sheet_name,
+            )?;
         }
     }
 
     let mut hidden_rows: BTreeSet<u32> = BTreeSet::new();
     let mut custom_height_seen = false;
-    let mut row_rules: BTreeMap<i32, (u32, u32)> = BTreeMap::new();
+    let mut row_rules: Vec<(u32, usize)> = Vec::new();
     for row in &parsed.rows {
         if row.hidden {
             hidden_rows.insert(row.row);
@@ -1199,41 +1247,37 @@ fn apply_worksheet_metadata(
             custom_height_seen = true;
         }
         if row.custom_format && row.style != 0 {
-            let entry = row_rules.entry(row.style).or_insert((row.row, row.row));
-            if row.row <= entry.1.saturating_add(1) {
-                entry.1 = entry.1.max(row.row);
-            } else {
-                let format = styles.build_format(
-                    row.style,
-                    report,
-                    seen,
-                    &format!("{sheet_name}!rows {}:{}", entry.0, entry.1),
-                );
-                push_format_rule(
-                    sheet,
-                    FormatRange::Rows {
-                        from: entry.0,
-                        to: entry.1,
-                    },
-                    format,
-                    &mut rule_count,
-                    sheet_name,
-                )?;
-                *entry = (row.row, row.row);
+            let format_idx = resolve_format_index(
+                row.style,
+                styles,
+                &mut format_list,
+                &mut format_cache,
+                report,
+                seen,
+                sheet_name,
+            );
+            if !format_list[format_idx].is_empty() {
+                row_rules.push((row.row, format_idx));
             }
         }
     }
-    for (style_id, (from, to)) in row_rules {
-        let format = styles.build_format(
-            style_id,
-            report,
-            seen,
-            &format!("{sheet_name}!rows {from}:{to}"),
-        );
+    row_rules.sort_unstable();
+    let mut merged_rows: Vec<(u32, u32, usize)> = Vec::new();
+    for (row, format_idx) in row_rules {
+        if let Some(last) = merged_rows.last_mut()
+            && last.2 == format_idx
+            && row <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(row);
+            continue;
+        }
+        merged_rows.push((row, row, format_idx));
+    }
+    for (from, to, format_idx) in merged_rows {
         push_format_rule(
             sheet,
             FormatRange::Rows { from, to },
-            format,
+            format_list[format_idx].clone(),
             &mut rule_count,
             sheet_name,
         )?;
@@ -1247,6 +1291,7 @@ fn apply_worksheet_metadata(
             "custom row heights are not kept",
         );
     }
+    let had_hidden_rows = !hidden_rows.is_empty();
     if !hidden_rows.is_empty() {
         let mut run_start: Option<u32> = None;
         let mut previous = 0u32;
@@ -1277,30 +1322,42 @@ fn apply_worksheet_metadata(
         }
     }
 
-    let mut style_map: BTreeMap<u32, BTreeMap<u32, i32>> = BTreeMap::new();
+    let mut style_map: BTreeMap<u32, BTreeMap<u32, usize>> = BTreeMap::new();
     for raw in &parsed.cells {
         if raw.style != 0 {
+            let format_idx = resolve_format_index(
+                raw.style,
+                styles,
+                &mut format_list,
+                &mut format_cache,
+                report,
+                seen,
+                sheet_name,
+            );
+            if format_list[format_idx].is_empty() {
+                continue;
+            }
             style_map
                 .entry(raw.cell.row)
                 .or_default()
-                .insert(raw.cell.column, raw.style);
+                .insert(raw.cell.column, format_idx);
         }
     }
-    let mut rectangles: BTreeMap<(u32, u32, i32), Vec<(u32, u32)>> = BTreeMap::new();
+    let mut rectangles: BTreeMap<(u32, u32, usize), Vec<(u32, u32)>> = BTreeMap::new();
     for (row, columns) in style_map {
         let mut iter = columns.into_iter().peekable();
-        while let Some((column, style)) = iter.next() {
+        while let Some((column, format_idx)) = iter.next() {
             let start = column;
             let mut end = column;
-            while let Some((next_col, next_style)) = iter.peek().copied() {
-                if next_col == end.saturating_add(1) && next_style == style {
+            while let Some((next_col, next_format)) = iter.peek().copied() {
+                if next_col == end.saturating_add(1) && next_format == format_idx {
                     end = next_col;
                     iter.next();
                 } else {
                     break;
                 }
             }
-            let key = (start, end, style);
+            let key = (start, end, format_idx);
             let spans = rectangles.entry(key).or_default();
             if let Some(last) = spans.last_mut()
                 && last.1.saturating_add(1) >= row
@@ -1311,29 +1368,43 @@ fn apply_worksheet_metadata(
             }
         }
     }
-    for ((start_col, end_col, style_id), spans) in rectangles {
+    for ((start_col, end_col, format_idx), spans) in rectangles {
         for (row_start, row_end) in spans {
             let start = CellRef::new(row_start, start_col);
             let end = CellRef::new(row_end, end_col);
             let target_range = CellRange::new(start, end).map_err(|message| {
                 ImportError::new(format!("worksheet {sheet_name}: {message}"))
             })?;
-            let format = styles.build_format(
-                style_id,
-                report,
-                seen,
-                &format!("{sheet_name}!{target_range}"),
-            );
             push_format_rule(
                 sheet,
                 FormatRange::Cells(target_range),
-                format,
+                format_list[format_idx].clone(),
                 &mut rule_count,
                 sheet_name,
             )?;
         }
     }
-    Ok(())
+    Ok(had_hidden_rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_format_index(
+    style_id: i32,
+    styles: &Styles,
+    format_list: &mut Vec<CellFormat>,
+    format_cache: &mut HashMap<i32, usize>,
+    report: &mut ImportReport,
+    seen: &mut HashSet<String>,
+    sheet_name: &str,
+) -> usize {
+    if let Some(&index) = format_cache.get(&style_id) {
+        return index;
+    }
+    let format = styles.build_format(style_id, report, seen, sheet_name);
+    let index = format_list.len();
+    format_list.push(format);
+    format_cache.insert(style_id, index);
+    index
 }
 
 fn parse_split(value: Option<&str>) -> u32 {
@@ -1343,16 +1414,6 @@ fn parse_split(value: Option<&str>) -> u32 {
         .map_or(0, |value| {
             value.round().clamp(0.0, f64::from(MAX_ROWS)) as u32
         })
-}
-
-fn column_letter(mut column: u32) -> String {
-    let mut letters = Vec::new();
-    while column > 0 {
-        let rem = (column - 1) % 26;
-        letters.push((b'A' + rem as u8) as char);
-        column = (column - 1) / 26;
-    }
-    letters.iter().rev().collect()
 }
 
 fn push_format_rule(
@@ -1373,6 +1434,89 @@ fn push_format_rule(
     }
     sheet.formats.push(FormatRule { target, format });
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_formula(
+    raw_body: &str,
+    cell: CellRef,
+    sheet_name: &str,
+    worksheet_names: &[String],
+    defined_names: &DefinedNames,
+    tables: &[TableDef],
+    renames: &[(String, String)],
+    usage: &mut FormulaUsage,
+    is_array_formula: bool,
+) -> String {
+    let body = raw_body.strip_prefix('=').unwrap_or(raw_body);
+    let renamed = rename_sheets_in_formula(body, renames);
+    let stripped = strip_xlfn_prefixes(&renamed);
+    let mut local_usage = FormulaUsage::default();
+    let expanded = expand_names_and_tables(
+        &stripped,
+        sheet_name,
+        cell,
+        worksheet_names,
+        defined_names,
+        tables,
+        &mut local_usage,
+    );
+    usage.named_ranges.extend(local_usage.named_ranges);
+    usage.tables.extend(local_usage.tables);
+    usage
+        .unknown_tables
+        .extend(local_usage.unknown_tables.iter().cloned());
+    usage
+        .unknown_names
+        .extend(local_usage.unknown_names.iter().cloned());
+    if !is_array_formula {
+        let mut parser = new_parser_english(worksheet_names.to_vec(), Vec::new(), HashMap::new());
+        let context = CellReferenceRC {
+            sheet: sheet_name.to_owned(),
+            row: cell.row as i32,
+            column: cell.column as i32,
+        };
+        let mut node = parser.parse(&expanded, &context);
+        if !matches!(node, Node::ParseErrorKind(_)) {
+            add_implicit_intersection(&mut node, true);
+            if has_automatic_intersection(&node) {
+                let text = to_excel_array_formula_string(&node, &context);
+                return format!("={text}");
+            }
+        }
+    }
+    format!("={expanded}")
+}
+
+fn has_automatic_intersection(node: &Node) -> bool {
+    match node {
+        Node::ImplicitIntersection { automatic, child } => {
+            *automatic || has_automatic_intersection(child)
+        }
+        Node::OpRangeKind { left, right }
+        | Node::OpIntersectKind { left, right }
+        | Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right }
+        | Node::CompareKind { left, right, .. } => {
+            has_automatic_intersection(left) || has_automatic_intersection(right)
+        }
+        Node::OpUnionKind(areas) => areas.iter().any(has_automatic_intersection),
+        Node::FunctionKind { args, .. }
+        | Node::NamedFunctionKind { args, .. }
+        | Node::LambdaCallKind { args, .. } => args.iter().any(has_automatic_intersection),
+        Node::LambdaDefKind { body, .. } => has_automatic_intersection(body),
+        Node::UnaryKind { right, .. } | Node::SpillRangeOperator { child: right } => {
+            has_automatic_intersection(right)
+        }
+        _ => false,
+    }
+}
+
+struct ArrayInfo {
+    range: CellRange,
+    dynamic: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,11 +1565,82 @@ fn process_raw_cells(
         }
     }
 
+    let mut array_infos: Vec<ArrayInfo> = Vec::new();
+    let mut array_anchor_index: HashMap<CellRef, usize> = HashMap::new();
+    let mut covered_owner: HashMap<CellRef, usize> = HashMap::new();
+    for raw in raw_cells {
+        let Some(formula) = &raw.formula else {
+            continue;
+        };
+        if formula.kind.as_deref() != Some("array") {
+            continue;
+        }
+        let range = match formula.reference.as_deref().and_then(parse_range) {
+            Some((r1, c1, r2, c2)) => CellRange::new(CellRef::new(r1, c1), CellRef::new(r2, c2))
+                .map_err(|error| ImportError::new(format!("worksheet {sheet_name}: {error}")))?,
+            None => CellRange::single(raw.cell),
+        };
+        if !range.contains(raw.cell) {
+            return Err(ImportError::new(format!(
+                "worksheet {sheet_name}: array formula at {} is outside its range {range}",
+                raw.cell
+            )));
+        }
+        let cell_count = u64::from(range.end.row - range.start.row + 1)
+            * u64::from(range.end.column - range.start.column + 1);
+        if cell_count > MAX_IMPORT_CELLS as u64 {
+            return Err(ImportError::new(format!(
+                "worksheet {sheet_name}: array formula range {range} is too large"
+            )));
+        }
+        let index = array_infos.len();
+        for row in range.start.row..=range.end.row {
+            for column in range.start.column..=range.end.column {
+                let cell = CellRef::new(row, column);
+                if let Some(existing) = covered_owner.insert(cell, index) {
+                    if existing != index {
+                        return Err(ImportError::new(format!(
+                            "worksheet {sheet_name}: overlapping array formula ranges at {cell}"
+                        )));
+                    }
+                }
+            }
+        }
+        array_infos.push(ArrayInfo {
+            range,
+            dynamic: raw.dynamic_array,
+        });
+        array_anchor_index.insert(raw.cell, index);
+    }
+
+    let mut array_saved: Vec<BTreeMap<CellRef, CachedValue>> =
+        vec![BTreeMap::new(); array_infos.len()];
+    if !array_infos.is_empty() {
+        for raw in raw_cells {
+            let Some(&owner) = covered_owner.get(&raw.cell) else {
+                continue;
+            };
+            if let Some(cached) = parse_cached_value(raw, shared_strings)? {
+                array_saved[owner].insert(raw.cell, cached);
+            }
+        }
+    }
+
     let mut text_bytes = 0usize;
     for raw in raw_cells {
         let format_kind = styles.format_kind(raw.style);
         let date_format = format_kind == FormatKind::Date;
-        let mut formula_info: Option<(String, Option<String>)> = None;
+        let array_anchor = raw
+            .formula
+            .as_ref()
+            .is_some_and(|formula| formula.kind.as_deref() == Some("array"))
+            .then(|| array_anchor_index.get(&raw.cell).copied())
+            .flatten();
+        if array_anchor.is_none() && covered_owner.contains_key(&raw.cell) {
+            // Cached values of a spilled array are recreated by the formula.
+            continue;
+        }
+        let mut formula_info: Option<(String, Option<String>, Option<usize>)> = None;
         if let Some(formula) = &raw.formula {
             let kind = formula.kind.as_deref().unwrap_or("normal");
             match kind {
@@ -1449,23 +1664,11 @@ fn process_raw_cells(
                         };
                         shift_shared_formula(anchor_text, *anchor_cell, raw.cell)
                     };
-                    formula_info = Some((body, None));
+                    formula_info = Some((body, None, None));
                 }
                 "array" => {
                     let body = formula.text.clone().unwrap_or_default();
-                    formula_info = Some((body, Some("array formula is not supported".to_owned())));
-                    let range = formula
-                        .reference
-                        .as_deref()
-                        .map_or_else(|| raw.cell.to_a1(), str::to_owned);
-                    report.changed(
-                        NoticeKind::ArrayFormula,
-                        format!("{sheet_name}!{range}"),
-                        format!(
-                            "array formula at {} was kept with its saved result",
-                            raw.cell
-                        ),
-                    );
+                    formula_info = Some((body, None, array_anchor));
                 }
                 "dataTable" => {
                     let body = formula
@@ -1473,90 +1676,105 @@ fn process_raw_cells(
                         .clone()
                         .filter(|text| !text.is_empty())
                         .unwrap_or_else(|| "TABLE()".to_owned());
-                    formula_info =
-                        Some((body, Some("data table formula is not supported".to_owned())));
+                    formula_info = Some((
+                        body,
+                        Some("data table formula is not supported".to_owned()),
+                        None,
+                    ));
                 }
                 _ => {
                     if let Some(text) = &formula.text
                         && !text.trim().is_empty()
                     {
-                        formula_info = Some((text.clone(), None));
+                        formula_info = Some((text.clone(), None, None));
                     }
                 }
             }
         }
 
-        if let Some((raw_body, mut keep_reason)) = formula_info {
-            let body = raw_body.strip_prefix('=').unwrap_or(&raw_body);
-            let renamed = rename_sheets_in_formula(body, renames);
-            let stripped = strip_xlfn_prefixes(&renamed);
-            let mut local_usage = FormulaUsage::default();
-            let expanded = expand_names_and_tables(
-                &stripped,
-                sheet_name,
+        if let Some((raw_body, mut keep_reason, array_index)) = formula_info {
+            let is_array_formula = array_index.is_some();
+            let formula_text = normalize_formula(
+                &raw_body,
                 raw.cell,
+                sheet_name,
                 worksheet_names,
                 defined_names,
                 tables,
-                &mut local_usage,
+                renames,
+                usage,
+                is_array_formula,
             );
-            usage.named_ranges.extend(local_usage.named_ranges);
-            usage.tables.extend(local_usage.tables);
-            usage
-                .unknown_tables
-                .extend(local_usage.unknown_tables.iter().cloned());
-            usage
-                .unknown_names
-                .extend(local_usage.unknown_names.iter().cloned());
             if keep_reason.is_none() {
-                if has_external_reference(&stripped) {
+                if has_external_reference(&formula_text) {
                     keep_reason = Some("external workbook reference is not supported".to_owned());
-                } else if !local_usage.unknown_tables.is_empty() {
-                    keep_reason = Some("unknown table reference".to_owned());
-                } else if !local_usage.unknown_names.is_empty() {
-                    keep_reason = Some(format!(
-                        "unknown name {}",
-                        local_usage
-                            .unknown_names
-                            .iter()
-                            .next()
-                            .cloned()
-                            .unwrap_or_default()
-                    ));
-                } else if let Some(function) = called_functions(&expanded)
-                    .into_iter()
-                    .find(|name| get_default_language().functions.lookup(name).is_none())
+                } else if !is_array_formula
+                    && !imported_formula_supported(
+                        worksheet_names,
+                        sheet_name,
+                        raw.cell,
+                        &formula_text,
+                    )
                 {
-                    keep_reason = Some(format!("unsupported function {function}"));
-                } else if formula_does_not_parse(&expanded, sheet_name, raw.cell, worksheet_names) {
-                    keep_reason = Some("formula cannot be parsed".to_owned());
+                    keep_reason = Some("formula is outside Rain's calculation limits".to_owned());
                 }
-            }
-            let formula_text = format!("={expanded}");
-            if keep_reason.is_none()
-                && !imported_formula_supported(worksheet_names, sheet_name, raw.cell, &formula_text)
-            {
-                keep_reason = Some("formula is outside Rain's calculation limits".to_owned());
             }
             if let Some(reason) = keep_reason {
-                let cached = parse_cached_value(raw, shared_strings)?;
-                let saved = cached.as_ref().map(describe_cached);
-                if let Some(cached) = &cached {
-                    let literal = literal_for_cached(cached, date_format, date_system);
-                    sheet.cells.insert(raw.cell, literal);
+                if let Some(index) = array_index {
+                    let info = &array_infos[index];
+                    for (cell, cached) in &array_saved[index] {
+                        sheet
+                            .cells
+                            .insert(*cell, literal_for_cached(cached, date_format, date_system));
+                    }
+                    if !array_saved[index].contains_key(&raw.cell) {
+                        sheet.cells.remove(&raw.cell);
+                    }
+                    let saved = array_saved[index].get(&raw.cell).map(describe_cached);
+                    sheet.kept_values.insert(raw.cell, formula_text.clone());
+                    report.kept_values.push(KeptValueInfo {
+                        sheet: sheet_name.to_owned(),
+                        cell: raw.cell,
+                        formula: formula_text,
+                        saved,
+                        reason,
+                    });
+                    report.changed(
+                        NoticeKind::ArrayFormula,
+                        format!("{sheet_name}!{}", info.range),
+                        format!(
+                            "array formula at {} was kept with its saved result",
+                            raw.cell
+                        ),
+                    );
                 } else {
-                    sheet.cells.remove(&raw.cell);
+                    let cached = parse_cached_value(raw, shared_strings)?;
+                    let saved = cached.as_ref().map(describe_cached);
+                    if let Some(cached) = &cached {
+                        let literal = literal_for_cached(cached, date_format, date_system);
+                        sheet.cells.insert(raw.cell, literal);
+                    } else {
+                        sheet.cells.remove(&raw.cell);
+                    }
+                    sheet.kept_values.insert(raw.cell, formula_text.clone());
+                    report.kept_values.push(KeptValueInfo {
+                        sheet: sheet_name.to_owned(),
+                        cell: raw.cell,
+                        formula: formula_text,
+                        saved,
+                        reason,
+                    });
                 }
-                sheet.kept_values.insert(raw.cell, formula_text.clone());
-                report.kept_values.push(KeptValueInfo {
-                    sheet: sheet_name.to_owned(),
-                    cell: raw.cell,
-                    formula: formula_text,
-                    saved,
-                    reason,
-                });
             } else {
                 let cached = parse_cached_value(raw, shared_strings)?;
+                let array = array_index.map(|index| {
+                    let info = &array_infos[index];
+                    ArrayRecord {
+                        range: info.range,
+                        dynamic: info.dynamic,
+                        saved: array_saved[index].clone(),
+                    }
+                });
                 sheet
                     .cells
                     .insert(raw.cell, CellValue::Formula(formula_text.clone()));
@@ -1566,6 +1784,7 @@ fn process_raw_cells(
                     formula: formula_text,
                     cached,
                     date_format,
+                    array,
                 });
             }
             continue;
@@ -1612,7 +1831,6 @@ fn process_raw_cells(
     }
     Ok(())
 }
-
 fn parse_cached_value(
     raw: &RawCell,
     shared_strings: &[SharedString],
@@ -1746,8 +1964,17 @@ fn literal_cell_value(
             let Some(text) = raw.value.as_deref() else {
                 return Ok(None);
             };
-            report.note("Error cell values are stored as text");
-            Ok(Some(CellValue::Text(text.trim().to_owned())))
+            let error = text.trim();
+            if get_error_by_english_name(error).is_some() {
+                Ok(Some(CellValue::Formula(format!("={error}"))))
+            } else {
+                report.unknown(
+                    NoticeKind::UnknownContent,
+                    location,
+                    format!("error value '{error}' is not known and was kept as text"),
+                );
+                Ok(Some(CellValue::Text(error.to_owned())))
+            }
         }
         "d" => {
             let Some(text) = raw.value.as_deref() else {
@@ -1831,19 +2058,28 @@ fn literal_cell_value(
     }
 }
 
-fn formula_does_not_parse(
-    body: &str,
-    sheet_name: &str,
-    cell: CellRef,
-    worksheet_names: &[String],
-) -> bool {
-    let mut parser = new_parser_english(worksheet_names.to_vec(), Vec::new(), HashMap::new());
-    let context = CellReferenceRC {
-        sheet: sheet_name.to_owned(),
-        row: cell.row as i32,
-        column: cell.column as i32,
-    };
-    matches!(parser.parse(body, &context), Node::ParseErrorKind(_))
+struct CalcSnapshot {
+    results: HashMap<(String, CellRef), EngineResult>,
+    extents: HashMap<(String, CellRef), CellRange>,
+}
+
+fn build_needed(records: &[FormulaRecord]) -> HashMap<String, BTreeSet<CellRef>> {
+    let mut needed: HashMap<String, BTreeSet<CellRef>> = HashMap::new();
+    for record in records {
+        needed
+            .entry(record.sheet.clone())
+            .or_default()
+            .insert(record.cell);
+        if let Some(array) = &record.array {
+            let entry = needed.entry(record.sheet.clone()).or_default();
+            for row in array.range.start.row..=array.range.end.row {
+                for column in array.range.start.column..=array.range.end.column {
+                    entry.insert(CellRef::new(row, column));
+                }
+            }
+        }
+    }
+    needed
 }
 
 fn finalize_formulas(
@@ -1851,55 +2087,165 @@ fn finalize_formulas(
     formula_records: &mut Vec<FormulaRecord>,
     report: &mut ImportReport,
     date_system: DateSystem,
+    hidden_rows_sheets: &HashSet<String>,
+    worksheet_names: &[String],
 ) -> Result<(), ImportError> {
+    let mut kept_cells: HashSet<(String, CellRef)> = HashSet::new();
     for _pass in 0..5 {
-        let snapshot = calculate_all(Arc::new(spreadsheet.clone()), Duration::from_secs(5))?;
+        let prior_kept_cells = kept_cells.clone();
+        let needed = build_needed(formula_records);
+        let snapshot = calculate_all(
+            Arc::new(spreadsheet.clone()),
+            &needed,
+            Duration::from_secs(5),
+        )?;
         let mut converted = false;
         let mut remaining = Vec::new();
-        for record in formula_records.drain(..) {
-            let result = snapshot.get(&(record.sheet.clone(), record.cell));
-            let unsupported = result.is_some_and(result_is_unsupported);
+        // Keep roots of error chains first: a dependent evaluated against an
+        // unsupported formula sees the propagated error and must wait for the
+        // next pass, after its input has become the saved literal.
+        let mut unsupported_cells: HashSet<(String, CellRef)> = HashSet::new();
+        for record in formula_records.iter() {
+            let result = snapshot.results.get(&(record.sheet.clone(), record.cell));
+            let unsupported = result.is_some_and(result_is_unsupported)
+                && !record.cached.as_ref().is_some_and(|cached| {
+                    !values_differ(cached, result.unwrap(), record.date_format, date_system)
+                });
             if unsupported {
-                converted = true;
-                if let Some(sheet) = spreadsheet
-                    .sheets
-                    .iter_mut()
-                    .find(|sheet| sheet.name == record.sheet)
-                {
-                    if let Some(cached) = &record.cached {
-                        let literal = literal_for_cached(cached, record.date_format, date_system);
-                        sheet.cells.insert(record.cell, literal);
-                    } else {
-                        sheet.cells.remove(&record.cell);
+                if let Some(array) = &record.array {
+                    for row in array.range.start.row..=array.range.end.row {
+                        for column in array.range.start.column..=array.range.end.column {
+                            unsupported_cells
+                                .insert((record.sheet.clone(), CellRef::new(row, column)));
+                        }
                     }
-                    sheet
-                        .kept_values
-                        .insert(record.cell, record.formula.clone());
-                    report.kept_values.push(KeptValueInfo {
-                        sheet: record.sheet.clone(),
-                        cell: record.cell,
-                        formula: record.formula.clone(),
-                        saved: record.cached.as_ref().map(describe_cached),
-                        reason: "formula is not supported by the calculation engine".to_owned(),
-                    });
+                } else {
+                    unsupported_cells.insert((record.sheet.clone(), record.cell));
                 }
+            }
+        }
+        for record in formula_records.drain(..) {
+            let result = snapshot.results.get(&(record.sheet.clone(), record.cell));
+            let mut keep_reason = None;
+            if let Some(result) = result
+                && result_is_unsupported(result)
+            {
+                let matches_saved = record.cached.as_ref().is_some_and(|cached| {
+                    !values_differ(cached, result, record.date_format, date_system)
+                });
+                if !matches_saved {
+                    let mut own_cells: HashSet<(String, CellRef)> = HashSet::new();
+                    if let Some(array) = &record.array {
+                        for row in array.range.start.row..=array.range.end.row {
+                            for column in array.range.start.column..=array.range.end.column {
+                                own_cells.insert((record.sheet.clone(), CellRef::new(row, column)));
+                            }
+                        }
+                    } else {
+                        own_cells.insert((record.sheet.clone(), record.cell));
+                    }
+                    let mut dependencies = unsupported_cells.clone();
+                    for own in &own_cells {
+                        dependencies.remove(own);
+                    }
+                    if !formula_references_any(&record, worksheet_names, &dependencies) {
+                        keep_reason = Some(kept_reason_for_result(result, &record.formula));
+                    }
+                }
+            }
+            if keep_reason.is_none()
+                && let Some(array) = &record.array
+                && !array.dynamic
+                && !cse_array_matches(&record, array, &snapshot, date_system)
+            {
+                keep_reason = Some("array formula result differs from the saved range".to_owned());
+            }
+            if keep_reason.is_none()
+                && !imported_formula_volatile(&record.formula)
+                && let Some(cached) = &record.cached
+                && let Some(result) = result
+                && values_differ(cached, result, record.date_format, date_system)
+                && (hidden_rows_sheets.is_empty()
+                    || !formula_has_hidden_row_function(&record.formula))
+                && formula_references_any(&record, worksheet_names, &prior_kept_cells)
+            {
+                keep_reason = Some("formula depends on a Kept Value".to_owned());
+            }
+            if let Some(reason) = keep_reason {
+                converted = true;
+                if let Some(array) = &record.array {
+                    for row in array.range.start.row..=array.range.end.row {
+                        for column in array.range.start.column..=array.range.end.column {
+                            kept_cells.insert((record.sheet.clone(), CellRef::new(row, column)));
+                        }
+                    }
+                } else {
+                    kept_cells.insert((record.sheet.clone(), record.cell));
+                }
+                convert_to_kept(spreadsheet, &record, report, date_system, reason);
             } else {
                 remaining.push(record);
             }
         }
         *formula_records = remaining;
         if !converted {
+            let mut direct_volatile: HashSet<(String, CellRef)> = HashSet::new();
+            let mut direct_hidden: HashSet<(String, CellRef)> = HashSet::new();
             for record in formula_records.iter() {
+                let cells = if let Some(array) = &record.array {
+                    let mut cells = Vec::new();
+                    for row in array.range.start.row..=array.range.end.row {
+                        for column in array.range.start.column..=array.range.end.column {
+                            cells.push(CellRef::new(row, column));
+                        }
+                    }
+                    cells
+                } else {
+                    vec![record.cell]
+                };
                 if imported_formula_volatile(&record.formula) {
+                    for cell in &cells {
+                        direct_volatile.insert((record.sheet.clone(), *cell));
+                    }
+                }
+                if !hidden_rows_sheets.is_empty()
+                    && formula_has_hidden_row_function(&record.formula)
+                {
+                    for cell in &cells {
+                        direct_hidden.insert((record.sheet.clone(), *cell));
+                    }
+                }
+            }
+            let volatile = dependency_closure(formula_records, worksheet_names, direct_volatile);
+            let hidden_affected =
+                dependency_closure(formula_records, worksheet_names, direct_hidden);
+            for record in formula_records.iter() {
+                if volatile.contains(&(record.sheet.clone(), record.cell)) {
+                    continue;
+                }
+                if let Some(array) = &record.array {
+                    if array.dynamic {
+                        compare_array_record(
+                            record,
+                            array,
+                            &snapshot,
+                            date_system,
+                            &hidden_affected,
+                            report,
+                        );
+                    }
                     continue;
                 }
                 let Some(cached) = &record.cached else {
                     continue;
                 };
-                let Some(result) = snapshot.get(&(record.sheet.clone(), record.cell)) else {
+                let Some(result) = snapshot.results.get(&(record.sheet.clone(), record.cell))
+                else {
                     continue;
                 };
-                if let Some(difference) = compare_result(record, cached, result, date_system) {
+                if let Some(difference) =
+                    compare_result(record, cached, result, date_system, &hidden_affected)
+                {
                     report.result_differences.push(difference);
                 }
             }
@@ -1911,10 +2257,184 @@ fn finalize_formulas(
     ))
 }
 
+fn convert_to_kept(
+    spreadsheet: &mut Spreadsheet,
+    record: &FormulaRecord,
+    report: &mut ImportReport,
+    date_system: DateSystem,
+    reason: String,
+) {
+    let Some(sheet) = spreadsheet
+        .sheets
+        .iter_mut()
+        .find(|sheet| sheet.name == record.sheet)
+    else {
+        return;
+    };
+    if let Some(array) = &record.array {
+        for (cell, cached) in &array.saved {
+            let literal = literal_for_cached(cached, record.date_format, date_system);
+            sheet.cells.insert(*cell, literal);
+        }
+        if !array.saved.contains_key(&record.cell) {
+            sheet.cells.remove(&record.cell);
+        }
+        let saved = array.saved.get(&record.cell).map(describe_cached);
+        sheet
+            .kept_values
+            .insert(record.cell, record.formula.clone());
+        report.kept_values.push(KeptValueInfo {
+            sheet: record.sheet.clone(),
+            cell: record.cell,
+            formula: record.formula.clone(),
+            saved,
+            reason: reason.clone(),
+        });
+        report.changed(
+            NoticeKind::ArrayFormula,
+            format!("{}!{}", record.sheet, array.range),
+            format!(
+                "array formula at {} was kept with its saved result",
+                record.cell
+            ),
+        );
+    } else {
+        if let Some(cached) = &record.cached {
+            let literal = literal_for_cached(cached, record.date_format, date_system);
+            sheet.cells.insert(record.cell, literal);
+        } else {
+            sheet.cells.remove(&record.cell);
+        }
+        sheet
+            .kept_values
+            .insert(record.cell, record.formula.clone());
+        report.kept_values.push(KeptValueInfo {
+            sheet: record.sheet.clone(),
+            cell: record.cell,
+            formula: record.formula.clone(),
+            saved: record.cached.as_ref().map(describe_cached),
+            reason,
+        });
+    }
+}
+
+fn kept_reason_for_result(result: &EngineResult, formula: &str) -> String {
+    let error = result
+        .error
+        .as_deref()
+        .unwrap_or(result.displayed.as_str())
+        .trim()
+        .to_ascii_uppercase();
+    match error.as_str() {
+        "#ERROR!" => "formula cannot be parsed".to_owned(),
+        "#NAME?" => {
+            if let Some(function) = called_functions(formula)
+                .into_iter()
+                .find(|name| get_default_language().functions.lookup(name).is_none())
+            {
+                format!("unsupported function {function}")
+            } else {
+                "formula is not supported by the calculation engine".to_owned()
+            }
+        }
+        "#N/IMPL!" => "formula is not supported by the calculation engine".to_owned(),
+        _ => "formula could not be calculated".to_owned(),
+    }
+}
+
+fn cse_array_matches(
+    record: &FormulaRecord,
+    array: &ArrayRecord,
+    snapshot: &CalcSnapshot,
+    date_system: DateSystem,
+) -> bool {
+    let extent = snapshot
+        .extents
+        .get(&(record.sheet.clone(), record.cell))
+        .copied();
+    if array.range.start == array.range.end {
+        if let Some(extent) = extent
+            && extent != array.range
+        {
+            return false;
+        }
+    } else if extent != Some(array.range) {
+        return false;
+    }
+    for row in array.range.start.row..=array.range.end.row {
+        for column in array.range.start.column..=array.range.end.column {
+            let cell = CellRef::new(row, column);
+            let saved = array.saved.get(&cell);
+            let result = snapshot.results.get(&(record.sheet.clone(), cell));
+            match (saved, result) {
+                (None, None) => {}
+                (Some(saved), Some(result)) => {
+                    if values_differ(saved, result, record.date_format, date_system) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn compare_array_record(
+    record: &FormulaRecord,
+    array: &ArrayRecord,
+    snapshot: &CalcSnapshot,
+    date_system: DateSystem,
+    hidden_affected: &HashSet<(String, CellRef)>,
+    report: &mut ImportReport,
+) {
+    let reason = difference_reason(record, hidden_affected);
+    let extent = snapshot
+        .extents
+        .get(&(record.sheet.clone(), record.cell))
+        .copied();
+    let mut cells: BTreeSet<CellRef> = BTreeSet::new();
+    for row in array.range.start.row..=array.range.end.row {
+        for column in array.range.start.column..=array.range.end.column {
+            cells.insert(CellRef::new(row, column));
+        }
+    }
+    if let Some(extent) = extent {
+        for row in extent.start.row..=extent.end.row {
+            for column in extent.start.column..=extent.end.column {
+                cells.insert(CellRef::new(row, column));
+            }
+        }
+    }
+    for cell in cells {
+        let saved = array.saved.get(&cell);
+        let result = snapshot.results.get(&(record.sheet.clone(), cell));
+        let differs = match (saved, result) {
+            (None, None) => false,
+            (Some(saved), Some(result)) => {
+                values_differ(saved, result, record.date_format, date_system)
+            }
+            _ => true,
+        };
+        if differs {
+            report.result_differences.push(ResultDifference {
+                sheet: record.sheet.clone(),
+                cell,
+                formula: record.formula.clone(),
+                saved: saved.map(describe_cached).unwrap_or_default(),
+                calculated: result.map(describe_result).unwrap_or_default(),
+                reason: reason.clone(),
+            });
+        }
+    }
+}
+
 fn calculate_all(
     spreadsheet: Arc<Spreadsheet>,
+    needed: &HashMap<String, BTreeSet<CellRef>>,
     timeout: Duration,
-) -> Result<HashMap<(String, CellRef), EngineResult>, ImportError> {
+) -> Result<CalcSnapshot, ImportError> {
+    let needed = needed.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let worker_spreadsheet = Arc::clone(&spreadsheet);
     std::thread::Builder::new()
@@ -1925,19 +2445,21 @@ fn calculate_all(
                 let engine = Engine::new(Arc::clone(&worker_spreadsheet), "UTC")
                     .map_err(|error| error.message())?;
                 let mut results = HashMap::new();
-                for (index, sheet) in worker_spreadsheet.sheets.iter().enumerate() {
-                    for (cell, value) in &sheet.cells {
-                        if !matches!(value, CellValue::Formula(_))
-                            || sheet.kept_values.contains_key(cell)
-                        {
-                            continue;
-                        }
-                        if let Some(result) = engine.result_at(index as u32, *cell)? {
+                let mut extents = HashMap::new();
+                for (sheet_index, sheet) in worker_spreadsheet.sheets.iter().enumerate() {
+                    let Some(cells) = needed.get(&sheet.name) else {
+                        continue;
+                    };
+                    for cell in cells {
+                        if let Some(result) = engine.result_at(sheet_index as u32, *cell)? {
                             results.insert((sheet.name.clone(), *cell), result);
+                        }
+                        if let Some(extent) = engine.spill_extent(sheet_index as u32, *cell)? {
+                            extents.insert((sheet.name.clone(), *cell), extent);
                         }
                     }
                 }
-                Ok::<_, String>(results)
+                Ok::<_, String>(CalcSnapshot { results, extents })
             }));
             let outcome = match outcome {
                 Ok(result) => result,
@@ -1954,7 +2476,7 @@ fn calculate_all(
             ))
         })?;
     match rx.recv_timeout(timeout) {
-        Ok(Ok(results)) => Ok(results),
+        Ok(Ok(snapshot)) => Ok(snapshot),
         Ok(Err(message)) => Err(ImportError::new(format!(
             "cannot calculate imported formulas: {message}"
         ))),
@@ -1967,34 +2489,218 @@ fn calculate_all(
     }
 }
 
-fn result_is_unsupported(result: &EngineResult) -> bool {
-    if result.value_type != CellValueType::Error {
-        return false;
+fn dependency_closure(
+    records: &[FormulaRecord],
+    worksheet_names: &[String],
+    mut volatile: HashSet<(String, CellRef)>,
+) -> HashSet<(String, CellRef)> {
+    if volatile.is_empty() {
+        return volatile;
     }
-    let error = result
-        .error
-        .as_deref()
-        .unwrap_or(result.displayed.as_str())
-        .trim()
-        .to_ascii_uppercase();
-    matches!(error.as_str(), "#NAME?" | "#N/IMPL!" | "#ERROR!")
+    let mut parser = new_parser_english(worksheet_names.to_vec(), Vec::new(), HashMap::new());
+    for _round in 0..100 {
+        let mut changed = false;
+        for record in records {
+            if volatile.contains(&(record.sheet.clone(), record.cell)) {
+                continue;
+            }
+            let body = record.formula.strip_prefix('=').unwrap_or(&record.formula);
+            let context = CellReferenceRC {
+                sheet: record.sheet.clone(),
+                row: record.cell.row as i32,
+                column: record.cell.column as i32,
+            };
+            let node = parser.parse(body, &context);
+            if node_references_volatile(&node, &context, worksheet_names, &volatile) {
+                if let Some(array) = &record.array {
+                    for row in array.range.start.row..=array.range.end.row {
+                        for column in array.range.start.column..=array.range.end.column {
+                            changed |=
+                                volatile.insert((record.sheet.clone(), CellRef::new(row, column)));
+                        }
+                    }
+                } else {
+                    changed |= volatile.insert((record.sheet.clone(), record.cell));
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    volatile
 }
 
-fn compare_result(
+fn formula_references_any(
     record: &FormulaRecord,
+    worksheet_names: &[String],
+    cells: &HashSet<(String, CellRef)>,
+) -> bool {
+    if cells.is_empty() {
+        return false;
+    }
+    let body = record.formula.strip_prefix('=').unwrap_or(&record.formula);
+    let context = CellReferenceRC {
+        sheet: record.sheet.clone(),
+        row: record.cell.row as i32,
+        column: record.cell.column as i32,
+    };
+    let mut parser = new_parser_english(worksheet_names.to_vec(), Vec::new(), HashMap::new());
+    let node = parser.parse(body, &context);
+    node_references_volatile(&node, &context, worksheet_names, cells)
+}
+
+fn node_references_volatile(
+    node: &Node,
+    context: &CellReferenceRC,
+    worksheet_names: &[String],
+    volatile: &HashSet<(String, CellRef)>,
+) -> bool {
+    let sheet_name = |sheet_index: u32, given: &Option<String>| -> Option<String> {
+        given
+            .clone()
+            .or_else(|| worksheet_names.get(sheet_index as usize).cloned())
+            .or_else(|| Some(context.sheet.clone()))
+    };
+    match node {
+        Node::ReferenceKind {
+            sheet_name: given,
+            sheet_index,
+            absolute_row,
+            absolute_column,
+            row,
+            column,
+        } => {
+            let Some(sheet) = sheet_name(*sheet_index, given) else {
+                return false;
+            };
+            let row = if *absolute_row {
+                *row
+            } else {
+                *row + context.row
+            };
+            let column = if *absolute_column {
+                *column
+            } else {
+                *column + context.column
+            };
+            if row < 1 || column < 1 {
+                return false;
+            }
+            volatile.contains(&(sheet, CellRef::new(row as u32, column as u32)))
+        }
+        Node::RangeKind {
+            sheet_name: given,
+            sheet_index,
+            absolute_row1,
+            absolute_column1,
+            row1,
+            column1,
+            absolute_row2,
+            absolute_column2,
+            row2,
+            column2,
+        } => {
+            let Some(sheet) = sheet_name(*sheet_index, given) else {
+                return false;
+            };
+            let r1 = if *absolute_row1 {
+                *row1
+            } else {
+                *row1 + context.row
+            };
+            let r2 = if *absolute_row2 {
+                *row2
+            } else {
+                *row2 + context.row
+            };
+            let c1 = if *absolute_column1 {
+                *column1
+            } else {
+                *column1 + context.column
+            };
+            let c2 = if *absolute_column2 {
+                *column2
+            } else {
+                *column2 + context.column
+            };
+            let (r1, r2) = (r1.min(r2), r1.max(r2));
+            let (c1, c2) = (c1.min(c2), c1.max(c2));
+            volatile.iter().any(|(volatile_sheet, cell)| {
+                *volatile_sheet == sheet
+                    && i64::from(cell.row) >= i64::from(r1)
+                    && i64::from(cell.row) <= i64::from(r2)
+                    && i64::from(cell.column) >= i64::from(c1)
+                    && i64::from(cell.column) <= i64::from(c2)
+            })
+        }
+        Node::OpRangeKind { left, right }
+        | Node::OpIntersectKind { left, right }
+        | Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right }
+        | Node::CompareKind { left, right, .. } => {
+            node_references_volatile(left, context, worksheet_names, volatile)
+                || node_references_volatile(right, context, worksheet_names, volatile)
+        }
+        Node::OpUnionKind(areas) => areas
+            .iter()
+            .any(|area| node_references_volatile(area, context, worksheet_names, volatile)),
+        Node::FunctionKind { args, .. }
+        | Node::NamedFunctionKind { args, .. }
+        | Node::LambdaCallKind { args, .. } => args
+            .iter()
+            .any(|arg| node_references_volatile(arg, context, worksheet_names, volatile)),
+        Node::LambdaDefKind { body, .. } => {
+            node_references_volatile(body, context, worksheet_names, volatile)
+        }
+        Node::UnaryKind { right, .. }
+        | Node::ImplicitIntersection { child: right, .. }
+        | Node::SpillRangeOperator { child: right } => {
+            node_references_volatile(right, context, worksheet_names, volatile)
+        }
+        _ => false,
+    }
+}
+
+fn result_error_code(result: &EngineResult) -> Option<String> {
+    if let Some(error) = &result.error {
+        return Some(error.clone());
+    }
+    if result.value_type == CellValueType::Error {
+        return Some(match &result.value {
+            CellValue::Text(text) => text.clone(),
+            _ => result.displayed.clone(),
+        });
+    }
+    None
+}
+
+fn result_is_unsupported(result: &EngineResult) -> bool {
+    let Some(error) = result_error_code(result) else {
+        return false;
+    };
+    matches!(
+        error.trim().to_ascii_uppercase().as_str(),
+        "#NAME?" | "#N/IMPL!" | "#ERROR!"
+    )
+}
+
+fn values_differ(
     cached: &CachedValue,
     result: &EngineResult,
+    date_format: bool,
     date_system: DateSystem,
-) -> Option<ResultDifference> {
-    let calculated = describe_result(result);
-    let differs = match cached {
+) -> bool {
+    match cached {
         CachedValue::Number(saved) => {
-            if result.error.is_some() {
+            if result_error_code(result).is_some() {
                 true
             } else {
                 match result.value {
                     CellValue::Number(computed) => {
-                        let saved = if date_system == DateSystem::Excel1904 && record.date_format {
+                        let saved = if date_system == DateSystem::Excel1904 && date_format {
                             *saved + 1462.0
                         } else {
                             *saved
@@ -2006,8 +2712,8 @@ fn compare_result(
             }
         }
         CachedValue::Text(saved) => {
-            if result.error.is_some() {
-                true
+            if let Some(computed) = result_error_code(result) {
+                normalize_error(&computed) != normalize_error(saved)
             } else {
                 match &result.value {
                     CellValue::Text(text) => text != saved,
@@ -2016,7 +2722,7 @@ fn compare_result(
             }
         }
         CachedValue::Bool(saved) => {
-            if result.error.is_some() {
+            if result_error_code(result).is_some() {
                 true
             } else {
                 match result.value {
@@ -2025,29 +2731,48 @@ fn compare_result(
                 }
             }
         }
-        CachedValue::Error(saved) => {
-            if result.value_type != CellValueType::Error {
-                true
-            } else {
-                let computed = result
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| result.displayed.clone());
-                normalize_error(&computed) != normalize_error(saved)
-            }
-        }
-    };
-    if differs {
-        Some(ResultDifference {
-            sheet: record.sheet.clone(),
-            cell: record.cell,
-            formula: record.formula.clone(),
-            saved: describe_cached(cached),
-            calculated,
-        })
+        CachedValue::Error(saved) => match result_error_code(result) {
+            Some(computed) => normalize_error(&computed) != normalize_error(saved),
+            None => true,
+        },
+    }
+}
+
+fn formula_has_hidden_row_function(formula: &str) -> bool {
+    called_functions(formula)
+        .into_iter()
+        .any(|name| name.eq_ignore_ascii_case("SUBTOTAL") || name.eq_ignore_ascii_case("AGGREGATE"))
+}
+
+fn difference_reason(
+    record: &FormulaRecord,
+    hidden_affected: &HashSet<(String, CellRef)>,
+) -> Option<String> {
+    if hidden_affected.contains(&(record.sheet.clone(), record.cell)) {
+        Some("hidden rows are visible now".to_owned())
     } else {
         None
     }
+}
+
+fn compare_result(
+    record: &FormulaRecord,
+    cached: &CachedValue,
+    result: &EngineResult,
+    date_system: DateSystem,
+    hidden_affected: &HashSet<(String, CellRef)>,
+) -> Option<ResultDifference> {
+    if !values_differ(cached, result, record.date_format, date_system) {
+        return None;
+    }
+    Some(ResultDifference {
+        sheet: record.sheet.clone(),
+        cell: record.cell,
+        formula: record.formula.clone(),
+        saved: describe_cached(cached),
+        calculated: describe_result(result),
+        reason: difference_reason(record, hidden_affected),
+    })
 }
 
 fn describe_result(result: &EngineResult) -> String {
@@ -2076,7 +2801,6 @@ fn approx_equal(a: f64, b: f64) -> bool {
     let scale = a.abs().max(b.abs());
     diff <= 1e-9 + 1e-12 * scale
 }
-
 fn drain_unread_parts(
     package: &mut Package,
     report: &mut ImportReport,
@@ -2088,12 +2812,19 @@ fn drain_unread_parts(
             continue;
         }
         let lower = name.to_ascii_lowercase();
+        if lower.ends_with('/') {
+            package.drain(&name)?;
+            continue;
+        }
         let kind = if lower == "[content_types].xml"
-            || lower.ends_with(".xml") && lower.starts_with("docprops/")
-            || lower == "docprops/thumbnail.jpeg"
+            || lower.starts_with("docprops/")
             || lower == "xl/calcchain.xml"
             || lower.starts_with("xl/theme/")
             || lower.starts_with("xl/metadata")
+            || lower.starts_with("xl/webextensions/")
+            || lower.starts_with("xl/richdata/")
+            || lower.starts_with("xl/customproperty")
+            || lower.starts_with("xl/printersettings/")
         {
             None
         } else if lower.starts_with("xl/worksheets/") && !lower.contains("/_rels/") {
@@ -2131,11 +2862,6 @@ fn drain_unread_parts(
             || lower.starts_with("xl/persons/")
         {
             Some((NoticeKind::Comment, "comments part was dropped".to_owned()))
-        } else if lower.starts_with("xl/printersettings/") {
-            Some((
-                NoticeKind::PrintSettings,
-                "print settings were dropped".to_owned(),
-            ))
         } else {
             Some((
                 NoticeKind::UnknownPart,
