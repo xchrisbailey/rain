@@ -52,6 +52,8 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 tempfile = "3"
 
+# Spreadsheet parsing and calculation catch panics with catch_unwind,
+# so every profile has to unwind rather than abort.
 [profile.dev]
 debug = "line-tables-only"
 panic = "unwind"
