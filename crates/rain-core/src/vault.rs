@@ -169,13 +169,18 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
 struct RevisionRecord {
     digest: [u8; 32],
     rev: SpreadsheetRevision,
-    history: VecDeque<(SpreadsheetRevision, Touched)>,
+    history: VecDeque<(SpreadsheetRevision, Touched, Option<String>)>,
     reported_outside_rev: Option<SpreadsheetRevision>,
 }
 
 impl RevisionRecord {
-    fn push_history(&mut self, rev: SpreadsheetRevision, touched: Touched) {
-        self.history.push_back((rev, touched));
+    fn push_history(
+        &mut self,
+        rev: SpreadsheetRevision,
+        touched: Touched,
+        origin: Option<String>,
+    ) {
+        self.history.push_back((rev, touched, origin));
         while self.history.len() > MAX_REVISION_HISTORY {
             self.history.pop_front();
         }
@@ -186,9 +191,9 @@ impl RevisionRecord {
         base_rev: SpreadsheetRevision,
         cells: &[SheetCellRef],
         regions: &[ConflictRegion],
-        own_revs: &[SpreadsheetRevision],
+        origin: Option<&str>,
     ) -> Result<(), ConflictInfo> {
-        let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
+        let Some(index) = self.history.iter().position(|(rev, _, _)| *rev == base_rev) else {
             return Err(ConflictInfo {
                 cells: cells.to_vec(),
                 reason: "the base revision is older than the server's recorded history".to_owned(),
@@ -196,10 +201,14 @@ impl RevisionRecord {
         };
         let wanted: BTreeSet<&SheetCellRef> = cells.iter().collect();
         let mut conflicts = BTreeSet::new();
-        for (changed_rev, touched) in self.history.iter().skip(index + 1) {
-            // Own cell edits from this window may be stepped over; outside edits and any
-            // structural change always conflict.
-            if matches!(touched, Touched::Cells(_)) && own_revs.contains(changed_rev) {
+        let origin = origin.filter(|origin| !origin.is_empty());
+        for (_, touched, changed_origin) in self.history.iter().skip(index + 1) {
+            // Only this window's own cell edits may be stepped over; outside edits,
+            // revisions from another origin and any structural change always conflict.
+            if matches!(touched, Touched::Cells(_))
+                && origin.is_some()
+                && changed_origin.as_deref() == origin
+            {
                 continue;
             }
             match touched {
@@ -329,14 +338,14 @@ impl SpreadsheetStore {
                 let record = self.revisions.get_mut(path).expect("record exists");
                 record.digest = digest;
                 record.rev = rev;
-                record.push_history(rev, Touched::All);
+                record.push_history(rev, Touched::All, None);
                 record.reported_outside_rev = None;
                 rev
             }
             None => {
                 let rev = self.allocate_rev()?;
                 let mut history = VecDeque::new();
-                history.push_back((rev, Touched::All));
+                history.push_back((rev, Touched::All, None));
                 self.revisions.insert(
                     path.clone(),
                     RevisionRecord {
@@ -795,6 +804,7 @@ pub struct PreparedEditSnapshot {
     old_digest: CalcDigest,
     old_spreadsheet: Arc<Spreadsheet>,
     calculations: Arc<SpreadsheetCalculations>,
+    origin: Option<String>,
 }
 
 /// An edit whose reference and result checks have run and that is ready to commit.
@@ -803,6 +813,7 @@ pub struct CheckedSpreadsheetEdit {
     old_rev: SpreadsheetRevision,
     old_digest: CalcDigest,
     old_spreadsheet: Arc<Spreadsheet>,
+    origin: Option<String>,
     updated: Spreadsheet,
     applied: AppliedEdit,
     new_bytes: Vec<u8>,
@@ -947,6 +958,7 @@ impl PreparedEditSnapshot {
             old_rev: self.old_rev,
             old_digest: self.old_digest,
             old_spreadsheet: self.old_spreadsheet,
+            origin: self.origin,
             updated,
             applied,
             new_bytes,
@@ -1566,7 +1578,7 @@ impl Vault {
             let rev = store.allocate_rev()?;
             let tick = store.next_tick();
             let mut history = VecDeque::new();
-            history.push_back((rev, Touched::All));
+            history.push_back((rev, Touched::All, None));
             store.revisions.insert(
                 path.clone(),
                 RevisionRecord {
@@ -1625,7 +1637,7 @@ impl Vault {
                     batch.base_rev,
                     &touched_raw,
                     &conflict_regions,
-                    &batch.own_revs,
+                    batch.origin.as_deref(),
                 )
             {
                 return Err(VaultError::SpreadsheetConflict {
@@ -1653,6 +1665,7 @@ impl Vault {
             old_digest,
             old_spreadsheet,
             calculations: Arc::clone(&self.calculations),
+            origin: batch.origin.clone(),
         })
     }
 
@@ -1702,10 +1715,10 @@ impl Vault {
             if let Some(record) = store.revisions.get_mut(&checked.path) {
                 record.digest = checked.new_digest;
                 record.rev = rev;
-                record.push_history(rev, history_entry);
+                record.push_history(rev, history_entry, checked.origin);
             } else {
                 let mut history = VecDeque::new();
-                history.push_back((rev, history_entry));
+                history.push_back((rev, history_entry, checked.origin));
                 store.revisions.insert(
                     checked.path.clone(),
                     RevisionRecord {
@@ -2425,7 +2438,7 @@ impl Vault {
                         let unreported_outside = store.revisions.get(path).is_some_and(|record| {
                             record.rev == outcome.rev
                                 && record.reported_outside_rev != Some(outcome.rev)
-                                && record.history.back().is_some_and(|(rev, touched)| {
+                                && record.history.back().is_some_and(|(rev, touched, _)| {
                                     *rev == outcome.rev && matches!(touched, Touched::All)
                                 })
                         });

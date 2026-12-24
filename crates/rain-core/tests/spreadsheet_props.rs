@@ -1029,7 +1029,7 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                 base_rev: rain_core::SpreadsheetRevision::new(0),
                 ops,
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             };
             let applied = match apply_batch_allowing_result_changes(&mut before, &initial_batch) {
                 Ok(applied) => applied,

@@ -983,7 +983,7 @@ fn deleting_filtered_column_clears_filter_switching_sheets_keeps_each_and_others
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&path, &batch))
@@ -1178,7 +1178,7 @@ fn a_row_being_edited_does_not_vanish_when_it_stops_matching() {
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&path, &batch))

@@ -60,7 +60,7 @@ async fn sort_is_one_batch_with_two_events_reversal_conflict_and_indexing() {
             base_rev: rev,
             ops: vec![sort_op()],
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         })
         .send()
         .await
@@ -174,7 +174,7 @@ async fn sort_is_one_batch_with_two_events_reversal_conflict_and_indexing() {
                 cells: serde_json::from_value(json!({"A2": "Changed"})).unwrap(),
             }],
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         })
         .send()
         .await
@@ -227,7 +227,7 @@ async fn sort_refuses_when_calculated_results_are_unavailable_in_time() {
                 restore: None,
             }],
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         })
         .send()
         .await

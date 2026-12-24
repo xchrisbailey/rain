@@ -819,7 +819,7 @@ async fn spreadsheet_spill_formats_update_through_server_and_csv_export() {
             base_rev: rev,
             ops: vec![format_op("A1", "$#,##0.00"), format_op("B1", "0.0%")],
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         })
         .send()
         .await
@@ -878,7 +878,7 @@ async fn spreadsheet_spill_formats_update_through_server_and_csv_export() {
             base_rev: rev2,
             ops: vec![format_op("A1", "#,##0")],
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         })
         .send()
         .await
@@ -911,4 +911,92 @@ async fn spreadsheet_spill_formats_update_through_server_and_csv_export() {
         csv,
         "\"1,000\",200000.0%,\"3,000\"\r\n\"4,000\",\"5,000\",\"6,000\"\r\n"
     );
+}
+
+#[tokio::test]
+async fn a_client_cannot_list_revisions_as_own_to_skip_another_writers_edit() {
+    use rain_core::{CellAssignment, CellAssignments, CellRef, EditBatch, EditOp, SpreadsheetRevision};
+    let tmp = TempDir::new().unwrap();
+    let path = "co.sheet";
+    fs::write(
+        tmp.path().join(path),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+    let overview: serde_json::Value = client
+        .get(format!("{base}/v1/spreadsheets/{path}"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev = SpreadsheetRevision::new(overview["rev"].as_u64().unwrap());
+    let edit = |base_rev, raw: &str, origin: Option<&str>| EditBatch {
+        base_rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Sheet1".into(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: raw.to_owned().into(),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+        origin: origin.map(str::to_owned),
+    };
+    let first: serde_json::Value = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&edit(rev, "10", Some("window-a")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev_after_first = first["rev"].as_u64().unwrap();
+    // A raw body that names the first revision as `own_revs` gets no special treatment.
+    let body = serde_json::json!({
+        "base_rev": rev.value(),
+        "ops": [{ "op": "set_cells", "sheet": "Sheet1", "cells": { "A1": 99 } }],
+        "own_revs": [rev_after_first],
+    });
+    let reply = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    let conflict: serde_json::Value = reply.json().await.unwrap();
+    assert_eq!(conflict["cells"][0]["cell"], "A1", "{conflict}");
+    // Another origin at the same old base is refused too.
+    let reply = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&edit(rev, "99", Some("window-b")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    // The same window's own cell edit is skipped, and origins stay out of the reply.
+    let reply = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&edit(rev, "20", Some("window-a")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let text = reply.text().await.unwrap();
+    assert!(!text.contains("window-a") && !text.contains("origin"), "{text}");
+    let cells = fs::read_to_string(tmp.path().join(path)).unwrap();
+    assert!(cells.contains("20"), "{cells}");
 }

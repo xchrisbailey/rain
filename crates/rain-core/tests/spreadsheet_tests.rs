@@ -1963,7 +1963,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev1,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "1"), ("B1", "=A1+1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -1993,7 +1993,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "10")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap()
@@ -2005,7 +2005,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("D1", "11")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap()
@@ -2018,7 +2018,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "12")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2045,7 +2045,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_d,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap()
@@ -2057,7 +2057,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_d,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2077,7 +2077,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_e,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -2089,7 +2089,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_e,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2102,7 +2102,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: SpreadsheetRevision::new(999_999),
                 ops: vec![set_cells_op("Sheet1", &[("F1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2132,7 +2132,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                     set_cells_op("Sheet1", &[("H1", "'02139")]),
                 ],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -2156,7 +2156,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: old_rev,
                 ops: vec![set_cells_op("Sheet1", &[("G1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2192,7 +2192,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: fail_created.rev,
                 ops: vec![set_cells_op("Data", &[("A1", "blocked")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         );
         fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2210,7 +2210,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                     base_rev: fail_created.rev,
                     ops: vec![set_cells_op("Data", &[("A1", "ok")])],
                     allow_changed_results: false,
-                    own_revs: Vec::new(),
+                    origin: None,
                 },
             )
             .unwrap();
@@ -2267,7 +2267,7 @@ fn slow_formula_timeout_edit_replaces_formula_and_saves_without_waiting() {
                 base_rev: rev,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "=1+1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -2301,7 +2301,7 @@ fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
                     base_rev: current,
                     ops: vec![set_cells_op("Sheet1", &[("A1", &index.to_string())])],
                     allow_changed_results: false,
-                    own_revs: Vec::new(),
+                    origin: None,
                 },
             )
             .unwrap();
@@ -2314,7 +2314,7 @@ fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
                 base_rev: created.rev,
                 ops: vec![set_cells_op("Sheet1", &[("B1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2356,7 +2356,7 @@ fn listing_many_spreadsheets_keeps_revisions_after_content_cache_eviction() {
                 base_rev: rev_before,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "99")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3091,7 +3091,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                     set_cells_op("Second", &[("A1", "=Sheet1!B1")]),
                 ],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3105,7 +3105,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: second_rev,
                 ops: vec![insert_rows_op("Sheet1", 1, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3140,7 +3140,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: second_rev,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -3164,7 +3164,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: inserted.rev,
                 ops: reverse.ops.clone(),
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3185,7 +3185,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                     index: 0,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3196,7 +3196,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: before_move,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -3234,7 +3234,7 @@ fn vault_undoes_deleting_rows_with_more_than_edit_cell_limit() {
                 base_rev: base,
                 ops: vec![delete_rows_op("Sheet1", 1, 10_001)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3250,7 +3250,7 @@ fn vault_undoes_deleting_rows_with_more_than_edit_cell_limit() {
                 base_rev: deleted.rev,
                 ops: deleted.reverse.ops.clone(),
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3339,7 +3339,7 @@ fn spilled_results_move_and_changed_ranges_cover_them() {
                 base_rev: overview.rev,
                 ops: vec![insert_rows_op("S", 1, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3383,7 +3383,7 @@ fn spilled_results_move_and_changed_ranges_cover_them() {
                 base_rev: edited.rev,
                 ops: edited.reverse.ops.clone(),
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3513,7 +3513,7 @@ Total\t=SUM(B2:B5)\t
                 base_rev: overview.rev,
                 ops: vec![delete_rows_op("Budget", 4, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3541,7 +3541,7 @@ Total\t=SUM(B2:B5)\t
                 base_rev: overview.rev,
                 ops: vec![insert_rows_op("List", 2, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3893,7 +3893,7 @@ fn delete_rows_and_columns_undo_and_redo_cycle_restores_each_state_exactly() {
 }
 
 #[test]
-fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure() {
+fn origin_skips_only_its_own_cell_revisions_never_other_origins_outside_or_structure() {
     use rain_core::{CellAssignment, CellAssignments, EditOp, StructureMove};
     let tmp = TempDir::new().unwrap();
     fs::write(
@@ -3906,10 +3906,10 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
 ",
     )
     .unwrap();
-    let path = SpreadsheetPath::new("Own.sheet").unwrap();
+    let sheet_path = SpreadsheetPath::new("Own.sheet").unwrap();
     let mut vault = Vault::open(tmp.path()).unwrap();
-    let base = vault.read_spreadsheet_overview(&path).unwrap().rev;
-    let set = |base_rev, raw: &str, own_revs: Vec<rain_core::SpreadsheetRevision>| EditBatch {
+    let base = vault.read_spreadsheet_overview(&sheet_path).unwrap().rev;
+    let set = |base_rev, raw: &str, origin: Option<&str>| EditBatch {
         base_rev,
         ops: vec![EditOp::SetCells {
             sheet: "Data".into(),
@@ -3920,18 +3920,18 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
             }]),
         }],
         allow_changed_results: false,
-        own_revs,
+        origin: origin.map(str::to_owned),
     };
     let first = vault
-        .edit_spreadsheet(&path, &set(base, "10", Vec::new()))
+        .edit_spreadsheet(&sheet_path, &set(base, "10", Some("window-a")))
         .unwrap();
-    // Retrying from the old base while listing our own accepted revision succeeds.
+    // The same window retrying from its earlier base skips its own cell revision.
     let second = vault
-        .edit_spreadsheet(&path, &set(base, "20", vec![first.rev]))
+        .edit_spreadsheet(&sheet_path, &set(base, "20", Some("window-a")))
         .unwrap();
     assert_eq!(
         vault
-            .read_spreadsheet_cells(&path, Some("Data"), None, None, 2000)
+            .read_spreadsheet_cells(&sheet_path, Some("Data"), None, None, 2000)
             .unwrap()
             .cells
             .iter()
@@ -3940,36 +3940,39 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
             .displayed,
         "20"
     );
-    // An outside cell edit between base and now is never skipped by listing our own rev.
-    let _outside = vault
-        .edit_spreadsheet(
-            &path,
-            &EditBatch {
-                base_rev: second.rev,
-                ops: vec![EditOp::SetCells {
+    // Another window cannot claim the first window's revision, and no origin is strict.
+    for origin in [Some("window-b"), None] {
+        let conflict = vault
+            .edit_spreadsheet(&sheet_path, &set(base, "99", origin))
+            .unwrap_err();
+        match conflict {
+            VaultError::SpreadsheetConflict { cells, .. } => {
+                assert_eq!(cells, vec![rain_core::SheetCellRef {
                     sheet: "Data".into(),
-                    cells: CellAssignments(vec![CellAssignment {
-                        cell: CellRef::parse_a1("A1").unwrap(),
-                        value: "other".into(),
-                        kept: None,
-                    }]),
-                }],
-                allow_changed_results: false,
-                own_revs: Vec::new(),
-            },
-        )
-        .unwrap();
+                    cell: CellRef::parse_a1("A1").unwrap(),
+                }]);
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+    }
+    assert!(first.rev.0 < second.rev.0);
+    // A window's own cell revision never hides an outside edit.
+    let outside_rev = {
+        let file = tmp.path().join("Own.sheet");
+        let text = fs::read_to_string(&file).unwrap().replace("20", "other");
+        fs::write(&file, text).unwrap();
+        vault.read_spreadsheet_overview(&sheet_path).unwrap().rev
+    };
     let conflict = vault
-        .edit_spreadsheet(&path, &set(second.rev, "30", vec![first.rev]))
+        .edit_spreadsheet(&sheet_path, &set(second.rev, "30", Some("window-a")))
         .unwrap_err();
     assert!(matches!(conflict, VaultError::SpreadsheetConflict { .. }));
-    // A structural revision listed as own still conflicts.
-    let base_before_insert = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    // A structural revision from the same origin still conflicts.
     let inserted = vault
         .edit_spreadsheet(
-            &path,
+            &sheet_path,
             &EditBatch {
-                base_rev: base_before_insert,
+                base_rev: outside_rev,
                 ops: vec![EditOp::InsertRows {
                     sheet: "Data".into(),
                     row: 1,
@@ -3977,7 +3980,7 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: Some("window-a".into()),
             },
         )
         .unwrap();
@@ -3990,7 +3993,7 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
         }])
     ));
     let conflict = vault
-        .edit_spreadsheet(&path, &set(base_before_insert, "40", vec![inserted.rev]))
+        .edit_spreadsheet(&sheet_path, &set(outside_rev, "40", Some("window-a")))
         .unwrap_err();
     assert!(matches!(conflict, VaultError::SpreadsheetConflict { .. }));
 }
@@ -4175,7 +4178,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                 base_rev: created.rev,
                 ops: vec![set("Sheet1", &[("A1", "5")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4199,7 +4202,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                 base_rev: first.rev,
                 ops: vec![set("Sheet1", &[("B1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4218,7 +4221,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                     },
                 )],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4255,7 +4258,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                 base_rev: typed_elsewhere.rev,
                 ops: vec![set("Sheet1", &[("C1", "7")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4273,7 +4276,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                     restore: None,
                 }],
                 allow_changed_results: true,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4290,7 +4293,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                     },
                 )],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -4479,7 +4482,7 @@ fn spilled_cells_use_destination_number_format_then_anchor_format_and_style_only
                     ),
                 ],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4521,7 +4524,7 @@ fn spilled_cells_use_destination_number_format_then_anchor_format_and_style_only
                     "#,##0",
                 )],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();

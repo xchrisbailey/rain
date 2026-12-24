@@ -242,7 +242,7 @@ fn external_set(
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .unwrap();
@@ -263,7 +263,7 @@ fn external_op(
                 base_rev: overview.rev,
                 ops: vec![op],
                 allow_changed_results: true,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .unwrap();
@@ -1847,7 +1847,7 @@ fn percent_conflict_banner_failed_save_and_keep_mine() {
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&path, &external))

@@ -1999,7 +1999,7 @@ fn build_edit_batch(kind: &PreparedKind) -> Option<EditBatch> {
             base_rev: SpreadsheetRevision::new(*base_rev),
             ops: ops.iter().map(|op| spec_op_to_editop(op, token)).collect(),
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         }),
         PreparedKind::Reverse { batch, .. } => Some(batch.clone()),
         _ => None,

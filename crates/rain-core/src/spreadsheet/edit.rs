@@ -1111,9 +1111,12 @@ pub struct EditBatch {
         skip_serializing_if = "is_false"
     )]
     pub allow_changed_results: bool,
-    /// Revisions written by this same window that conflict checks may skip for touched cells.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub own_revs: Vec<SpreadsheetRevision>,
+    /// Random origin token of the editing window that sent this batch.
+    ///
+    /// Conflict checks skip only earlier cell revisions the server recorded
+    /// under this same origin. Without one, every later revision is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1177,7 +1180,7 @@ impl AppliedEdit {
             base_rev: new_rev,
             ops: self.reverse_ops.clone(),
             allow_changed_results: true,
-            own_revs: Vec::new(),
+            origin: None,
         }
     }
 }

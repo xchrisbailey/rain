@@ -2032,7 +2032,7 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
             base_rev: SpreadsheetRevision::new(base_rev),
             ops,
             allow_changed_results,
-            own_revs: Vec::new(),
+            origin: None,
         },
         include_reverse,
     })

@@ -60,7 +60,7 @@ async fn edit_batch(
         base_rev,
         ops,
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     match client.edit_spreadsheet(path, &batch).await {
         Ok(response) => response,

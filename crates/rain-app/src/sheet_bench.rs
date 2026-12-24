@@ -261,7 +261,7 @@ pub fn run_edit_bench() -> Result<(), String> {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             };
             let start = Instant::now();
             let response = tokio_rt

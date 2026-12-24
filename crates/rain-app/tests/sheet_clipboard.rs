@@ -650,7 +650,7 @@ fn cut_from_a_changed_source_is_refused_with_a_message() {
                 }]),
             }],
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         };
         client.edit_spreadsheet(&path, &batch).await.unwrap();
     });
@@ -1105,7 +1105,7 @@ fn two_fills_over_the_combined_limit_are_refused_over_rest() {
             },
         ],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let result = tokio_rt.block_on(client.edit_spreadsheet(&path, &batch));
     let err = result.expect_err("combined fills must be refused");

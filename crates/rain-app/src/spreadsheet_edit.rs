@@ -735,6 +735,8 @@ pub struct SheetEditState {
     pub draft_path: Option<SpreadsheetPath>,
     /// True when a structural change deleted the cell being edited.
     pub edit_deleted: bool,
+    /// Random token identifying this window's edits to the server.
+    pub window_origin: String,
     /// Revisions accepted in this window, per path, for own-edit conflict skipping.
     pub own_revs: HashMap<SpreadsheetPath, Vec<SpreadsheetRevision>>,
     /// Last revision whose structural moves were applied to pending cells.
@@ -775,6 +777,7 @@ impl Default for SheetEditState {
             edit_base_rev: None,
             draft_path: None,
             edit_deleted: false,
+            window_origin: rain_core::new_edit_origin(),
             own_revs: HashMap::new(),
             applied_structure_revs: HashMap::new(),
             overlays: HashMap::new(),
@@ -2008,7 +2011,7 @@ fn build_user_batch(base_rev: SpreadsheetRevision, cells: &[PendingCell]) -> Opt
         base_rev,
         ops,
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     })
 }
 
@@ -3392,22 +3395,11 @@ impl RainApp {
                         base_rev,
                         ops,
                         allow_changed_results: false,
-                        own_revs: Vec::new(),
+                        origin: None,
                     }
                 }
             };
-            batch.own_revs = self
-                .spreadsheet
-                .edit
-                .own_revs
-                .get(&entry.path)
-                .map(|revs| {
-                    revs.iter()
-                        .copied()
-                        .filter(|rev| rev.0 > batch.base_rev.0)
-                        .collect()
-                })
-                .unwrap_or_default();
+            batch.origin = Some(self.spreadsheet.edit.window_origin.clone());
             if !crate::sheet_clipboard::ops_contain_cut_paste(&batch.ops) {
                 self.cancel_sheet_cut();
             }
@@ -3517,7 +3509,7 @@ impl RainApp {
                         base_rev: current_rev,
                         ops: filtered,
                         allow_changed_results: sent_batch.allow_changed_results,
-                        own_revs: Vec::new(),
+                        origin: None,
                     });
                     retry.base_rev = Some(current_rev);
                     self.spreadsheet

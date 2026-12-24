@@ -1126,7 +1126,7 @@ impl RainApp {
         let mut batch = refusal.batch;
         batch.base_rev = base_rev;
         batch.allow_changed_results = true;
-        batch.own_revs.clear();
+        batch.origin = Some(self.spreadsheet.edit.window_origin.clone());
         let mut entry = refusal.entry;
         entry.id = self.spreadsheet.edit.next_id();
         entry.base_rev = Some(base_rev);
