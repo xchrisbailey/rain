@@ -753,7 +753,11 @@ fn shift_text(text: &str, rows: i64, cols: i64) -> String {
     rewrite_formula(text, "", &ReferenceEdit::Shift { rows, cols }).text
 }
 
-fn visible_fill_offset(source_start: u32, row: u32, skipped: &std::collections::BTreeSet<u32>) -> i64 {
+fn visible_fill_offset(
+    source_start: u32,
+    row: u32,
+    skipped: &std::collections::BTreeSet<u32>,
+) -> i64 {
     if row == source_start {
         return 0;
     }
@@ -892,7 +896,8 @@ pub(crate) fn apply_fill_with_skipped_rows(
                     let offset = visible_fill_offset(source.start.row, row, &skipped);
                     let position = offset.rem_euclid(vertical_src_len);
                     for clip in &clipped {
-                        let covers = (clip.start_row as i64..=clip.end_row as i64).contains(&position);
+                        let covers =
+                            (clip.start_row as i64..=clip.end_row as i64).contains(&position);
                         if !covers {
                             continue;
                         }
@@ -966,7 +971,8 @@ pub(crate) fn apply_fill_with_skipped_rows(
                     for clip in &clipped {
                         let c0 = clip.start_column as i64;
                         let c1 = clip.end_column as i64;
-                        let off_start = i64::from(target.start.column) - i64::from(source.start.column);
+                        let off_start =
+                            i64::from(target.start.column) - i64::from(source.start.column);
                         let off_end = i64::from(target.end.column) - i64::from(source.start.column);
                         if c0 == 0 && c1 + 1 == src_len {
                             new_rules.push(FormatRule {

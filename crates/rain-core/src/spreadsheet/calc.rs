@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use crate::domain::SpreadsheetPath;
 
+use super::edit::EditOp;
 use super::engine::{
     ChangedCell, ReferenceMove, RestoredCheck, ResultCheckFailure, check_structural_results,
     diff_engines,
 };
 use super::sort::{SortPlan, collect_sort_inputs, plan_sort};
 use super::structure::RewriteRecord;
-use super::edit::EditOp;
 use super::{
     CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, ClipboardBlock,
     EdgeDirection, EditBatch, EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS,
@@ -1131,7 +1131,8 @@ impl SpreadsheetCalculations {
             .sheets
             .iter()
             .position(|entry| entry.name == *sheet)
-            .ok_or_else(|| super::EditError(format!("sheet '{sheet}' not found")))? as u32;
+            .ok_or_else(|| super::EditError(format!("sheet '{sheet}' not found")))?
+            as u32;
         let (timezone, timeout) = {
             let mut state = self
                 .inner
@@ -1170,15 +1171,8 @@ impl SpreadsheetCalculations {
                         &columns,
                     )
                     .map_err(|error| error.0)?;
-                    plan_sort(
-                        &spreadsheet,
-                        &sheet,
-                        range,
-                        &columns,
-                        heading_row,
-                        &inputs,
-                    )
-                    .map_err(|error| error.0)
+                    plan_sort(&spreadsheet, &sheet, range, &columns, heading_row, &inputs)
+                        .map_err(|error| error.0)
                 }));
                 finish_check_worker(&inner);
                 let _ = tx.send(outcome);

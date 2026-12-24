@@ -60,6 +60,11 @@ enum Shot {
     ImportTakenName,
     ImportDropTarget,
     ExportDone,
+    SortMenu,
+    SortDialog,
+    SortRefused,
+    FilterList,
+    FilteredTable,
 }
 
 /// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
@@ -127,6 +132,15 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
             (Shot::ImportTakenName, None, "import-taken-name"),
             (Shot::ImportDropTarget, None, "import-drop-target"),
             (Shot::ExportDone, Some("Budget.sheet"), "export-done"),
+            (Shot::SortMenu, Some("SortFilter.sheet"), "sort-menu"),
+            (Shot::SortDialog, Some("SortFilter.sheet"), "sort-dialog"),
+            (Shot::SortRefused, Some("RefusedSort.sheet"), "sort-refused"),
+            (Shot::FilterList, Some("SortFilter.sheet"), "filter-list"),
+            (
+                Shot::FilteredTable,
+                Some("SortFilter.sheet"),
+                "filtered-table",
+            ),
         ] {
             capture(out, mode, label, file, name, shot)
                 .map_err(|e| format!("{name}-{label}: {e}"))?;
@@ -177,8 +191,20 @@ fn capture(
             | Shot::ColorMenu
             | Shot::NarrowWindow
             | Shot::ExportDone
+            | Shot::SortMenu
+            | Shot::SortDialog
+            | Shot::FilterList
+            | Shot::FilteredTable
+            | Shot::SortRefused
     ) {
         crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
+    }
+    if matches!(shot, Shot::SortRefused) {
+        fs::write(
+            tmp.path().join("RefusedSort.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tCalc\nBeta\t20\t=A3\nAlpha\t5\t=1\nGamma\t10\t=1\n",
+        )
+        .map_err(|e| format!("screenshot fixture RefusedSort.sheet: {e}"))?;
     }
     if matches!(shot, Shot::PercentEdit) {
         fs::write(
@@ -795,6 +821,102 @@ fn capture(
                 _ => {}
             }
             for _ in 0..2 {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+        }
+        Shot::SortMenu
+        | Shot::SortDialog
+        | Shot::SortRefused
+        | Shot::FilterList
+        | Shot::FilteredTable => {
+            wait_for(&mut stepper, "sort/filter sheet loaded", |app| {
+                app.active_view == ActiveView::Spreadsheet
+                    && app.spreadsheet.active_sheet_name() == Some("Data")
+                    && app
+                        .spreadsheet
+                        .cells
+                        .get(&CellRef::parse_a1("A1").unwrap())
+                        .is_some_and(|cell| cell.displayed == "Name")
+                    && app.spreadsheet.chrome.grid_rect.is_some()
+            })?;
+            for _ in 0..2 {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+            match shot {
+                Shot::SortMenu => {
+                    stepper.update(|app, tx| {
+                        let rect = app
+                            .spreadsheet
+                            .chrome
+                            .grid_rect
+                            .unwrap_or([40.0, 140.0, 1200.0, 560.0]);
+                        app.open_column_heading_menu(1, [rect[0] + 160.0, rect[1] + 12.0], tx);
+                    });
+                }
+                Shot::SortDialog => {
+                    stepper.update(|app, tx| {
+                        app.open_sort_dialog(1, rain_core::SortDirection::Asc, true, tx);
+                        if let Some(dialog) = app.spreadsheet.sort_dialog.as_mut() {
+                            dialog.cycle_column(3);
+                            dialog.cycle_column(3);
+                        }
+                    });
+                }
+                Shot::SortRefused => {
+                    stepper.update(|app, tx| {
+                        app.open_sort_dialog(1, rain_core::SortDirection::Asc, false, tx);
+                    });
+                    stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+                    stepper.update(|app, tx| app.apply_sort_dialog(tx));
+                    wait_for(&mut stepper, "sort refusal notice", |app| {
+                        app.spreadsheet
+                            .edit
+                            .notice
+                            .as_deref()
+                            .is_some_and(|notice| notice.contains("Cannot sort"))
+                    })?;
+                }
+                Shot::FilterList => {
+                    stepper.update(|app, tx| app.open_filter_panel(0, tx));
+                    wait_for(&mut stepper, "filter values", |app| {
+                        app.spreadsheet
+                            .filters
+                            .panel
+                            .as_ref()
+                            .is_some_and(|panel| panel.selection_initialized)
+                    })?;
+                }
+                Shot::FilteredTable => {
+                    stepper.update(|app, tx| app.open_filter_panel(1, tx));
+                    wait_for(&mut stepper, "filter values", |app| {
+                        app.spreadsheet
+                            .filters
+                            .panel
+                            .as_ref()
+                            .is_some_and(|panel| panel.selection_initialized)
+                    })?;
+                    stepper.update(|app, tx| {
+                        app.filter_panel_set_condition(
+                            crate::sheet_filter::FilterCondition::Number {
+                                op: crate::sheet_filter::NumberOp::MoreThan,
+                                a: String::new(),
+                                b: String::new(),
+                            },
+                        );
+                        if let Some(panel) = app.spreadsheet.filters.panel.as_mut() {
+                            panel.condition_a.replace_text("15".to_owned());
+                        }
+                        app.filter_panel_apply(tx);
+                    });
+                    wait_for(&mut stepper, "filter applied", |app| {
+                        app.spreadsheet
+                            .active_sheet_filter()
+                            .is_some_and(|filter| filter.shown_table_rows() == 1)
+                    })?;
+                }
+                _ => {}
+            }
+            for _ in 0..3 {
                 stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
             }
         }

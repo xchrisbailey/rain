@@ -1897,7 +1897,6 @@ impl SortReferenceMap<'_> {
             && column >= self.range.start.column
             && column <= self.range.end.column
     }
-
 }
 
 /// Rewrites a formula in a moved row so references to its own row inside the
@@ -2025,7 +2024,11 @@ fn sort_rows_text(first: &RowEndpoint, second: &RowEndpoint) -> String {
 }
 
 fn sort_cols_text(first: &ColEndpoint, second: &ColEndpoint) -> String {
-    format!("{}:{}", column_letters(first.col), column_letters(second.col))
+    format!(
+        "{}:{}",
+        column_letters(first.col),
+        column_letters(second.col)
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2139,8 +2142,10 @@ fn handle_sort_token(
                 return Ok(());
             }
             if low != high {
-                let hits_other_row =
-                    moved_low < formula_row || moved_high > formula_row || low != moved_low || high != moved_high;
+                let hits_other_row = moved_low < formula_row
+                    || moved_high > formula_row
+                    || low != moved_low
+                    || high != moved_high;
                 if hits_other_row {
                     return Err(format!(
                         "refers to rows {} which include another row of the sort range",

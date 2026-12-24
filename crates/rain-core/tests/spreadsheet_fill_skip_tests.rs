@@ -1,7 +1,11 @@
 use rain_core::{CellRange, CellRef, CellValue, EditOp, Sheet, Spreadsheet};
 
-fn range(a1: &str) -> CellRange { CellRange::parse_a1(a1).unwrap() }
-fn cell(a1: &str) -> CellRef { CellRef::parse_a1(a1).unwrap() }
+fn range(a1: &str) -> CellRange {
+    CellRange::parse_a1(a1).unwrap()
+}
+fn cell(a1: &str) -> CellRef {
+    CellRef::parse_a1(a1).unwrap()
+}
 
 #[test]
 fn fill_with_skipped_rows_leaves_hidden_rows_untouched_and_continues_visible_series() {
@@ -10,7 +14,9 @@ fn fill_with_skipped_rows_leaves_hidden_rows_untouched_and_continues_visible_ser
     sheet.cells.insert(cell("A2"), CellValue::Number(2.0));
     sheet.cells.insert(cell("A3"), CellValue::Number(99.0));
     sheet.cells.insert(cell("A4"), CellValue::Number(98.0));
-    sheet.cells.insert(cell("B1"), CellValue::Formula("=A1*10".into()));
+    sheet
+        .cells
+        .insert(cell("B1"), CellValue::Formula("=A1*10".into()));
     let mut book = Spreadsheet::new(vec![sheet]);
     let applied = book
         .apply_edit(&[
@@ -37,7 +43,7 @@ fn fill_with_skipped_rows_leaves_hidden_rows_untouched_and_continues_visible_ser
         sheet.cells.get(&cell("B2")),
         Some(&CellValue::Formula("=A2*10".into()))
     );
-    assert!(sheet.cells.get(&cell("B3")).is_none());
+    assert!(!sheet.cells.contains_key(&cell("B3")));
     assert_eq!(
         sheet.cells.get(&cell("B4")),
         Some(&CellValue::Formula("=A4*10".into()))
@@ -50,8 +56,50 @@ fn fill_with_skipped_rows_leaves_hidden_rows_untouched_and_continues_visible_ser
     original.cells.insert(cell("A2"), CellValue::Number(2.0));
     original.cells.insert(cell("A3"), CellValue::Number(99.0));
     original.cells.insert(cell("A4"), CellValue::Number(98.0));
-    original.cells.insert(cell("B1"), CellValue::Formula("=A1*10".into()));
+    original
+        .cells
+        .insert(cell("B1"), CellValue::Formula("=A1*10".into()));
     let original_text = Spreadsheet::new(vec![original]).to_text();
     assert_ne!(before, original_text);
     assert_eq!(book.to_text(), original_text);
+}
+
+#[test]
+fn fill_skipping_rows_leaves_hidden_row_formatting_and_values_alone_horizontally_too() {
+    let mut sheet = Sheet::new("S");
+    sheet.cells.insert(cell("A1"), CellValue::Number(1.0));
+    sheet.cells.insert(cell("A2"), CellValue::Number(2.0));
+    sheet
+        .cells
+        .insert(cell("B1"), CellValue::Formula("=A1".into()));
+    sheet.formats = vec![rain_core::FormatRule {
+        target: unsupported_target(),
+        format: rain_core::CellFormat {
+            bold: Some(true),
+            ..Default::default()
+        },
+    }];
+    fn unsupported_target() -> rain_core::FormatRange {
+        rain_core::FormatRange::Cells(range("A1"))
+    }
+    // Give hidden row 2 and target range row 2 a distinct format that must survive.
+    sheet.formats.push(rain_core::FormatRule {
+        target: rain_core::FormatRange::Cells(range("A2")),
+        format: rain_core::CellFormat {
+            italic: Some(true),
+            ..Default::default()
+        },
+    });
+    let mut book = Spreadsheet::new(vec![sheet]);
+    book.apply_edit(&[EditOp::Fill {
+        sheet: "S".into(),
+        source: range("A1"),
+        target: range("A2:A3"),
+        skip_rows: vec![2],
+    }])
+    .unwrap();
+    let sheet = book.sheet("S").unwrap();
+    assert_eq!(sheet.cells.get(&cell("A3")), Some(&CellValue::Number(1.0)));
+    assert_eq!(sheet.cells.get(&cell("A2")), Some(&CellValue::Number(2.0)));
+    assert!(sheet.cell_format(cell("A2")).italic);
 }

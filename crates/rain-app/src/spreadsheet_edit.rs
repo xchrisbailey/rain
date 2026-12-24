@@ -2561,8 +2561,8 @@ impl RainApp {
             .display_selection(GridSelection::single(anchor.row, anchor.col))
             .anchor;
         let display_rows = self.spreadsheet.display_row_count().max(1);
-        let display_row = (display_anchor.row as isize + dr)
-            .clamp(0, display_rows as isize - 1) as usize;
+        let display_row =
+            (display_anchor.row as isize + dr).clamp(0, display_rows as isize - 1) as usize;
         let row = self.spreadsheet.display_to_sheet_row(display_row);
         let col = (anchor.col as isize + dc).clamp(0, MAX_COLUMNS as isize - 1) as usize;
         let next = GridSelection::single(row, col);

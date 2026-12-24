@@ -69,7 +69,11 @@ async fn sort_is_one_batch_with_two_events_reversal_conflict_and_indexing() {
         .await
         .unwrap();
     assert_eq!(response["calculated"], true, "{response}");
-    assert!(response["changed_ranges"].as_array().is_some_and(|r| !r.is_empty()));
+    assert!(
+        response["changed_ranges"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty())
+    );
     let new_rev = SpreadsheetRevision::new(response["rev"].as_u64().unwrap());
     assert!(new_rev.value() > rev.value());
 
@@ -82,8 +86,12 @@ async fn sort_is_one_batch_with_two_events_reversal_conflict_and_indexing() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(first, rain_core::VaultEvent::SpreadsheetUpdated { rev: r, .. } if r == new_rev));
-    assert!(matches!(second, rain_core::VaultEvent::SpreadsheetUpdated { rev: r, .. } if r == new_rev));
+    assert!(
+        matches!(first, rain_core::VaultEvent::SpreadsheetUpdated { rev: r, .. } if r == new_rev)
+    );
+    assert!(
+        matches!(second, rain_core::VaultEvent::SpreadsheetUpdated { rev: r, .. } if r == new_rev)
+    );
 
     let after = fs::read_to_string(tmp.path().join(path)).unwrap();
     assert!(after.contains("Alpha\t5"), "{after}");
@@ -91,7 +99,9 @@ async fn sort_is_one_batch_with_two_events_reversal_conflict_and_indexing() {
     assert!(after.contains("Gamma\t10"), "{after}");
     // Sorting moved rows, so the displayed formats moved too.
     let cells: Value = client
-        .get(format!("{base}/v1/spreadsheets/{path}/read?sheet=Data&range=A1:B4"))
+        .get(format!(
+            "{base}/v1/spreadsheets/{path}/read?sheet=Data&range=A1:B4"
+        ))
         .bearer_auth(tok)
         .send()
         .await
@@ -110,6 +120,33 @@ async fn sort_is_one_batch_with_two_events_reversal_conflict_and_indexing() {
     };
     assert_eq!(displayed("A2"), "Alpha");
     assert_eq!(displayed("B2"), "$5.00");
+
+    // Indexing and search pick up the sorted order.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let search: Value = client
+            .get(format!("{base}/v1/search?q=Gamma&limit=10"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if search["indexing"] == false {
+            let hits = search["hits"].as_array().cloned().unwrap_or_default();
+            if let Some(hit) = hits.iter().find(|hit| hit["kind"] == "spreadsheet") {
+                assert_eq!(hit["cell"], "A3", "{hit}");
+                assert_eq!(hit["sheet"], "Data", "{hit}");
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "search did not index the sorted order: {search}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     // Undo from the reversal restores the file byte for byte.
     let reverse = response["reverse"].clone();
@@ -143,16 +180,15 @@ async fn sort_is_one_batch_with_two_events_reversal_conflict_and_indexing() {
         .await
         .unwrap();
     assert_eq!(stale.status(), StatusCode::CONFLICT);
-
-    // Indexing and search pick up the sorted order.
-    handle.shutdown().await;
 }
 
 #[tokio::test]
 async fn sort_refuses_when_calculated_results_are_unavailable_in_time() {
     let tmp = TempDir::new().unwrap();
     let path = "Slow.sheet";
-    let mut text = String::from("# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nItem\tAmount\tWork\nB\t2\t=1+1\nA\t1\t=1+1\n");
+    let mut text = String::from(
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nItem\tAmount\tWork\nB\t2\t=1+1\nA\t1\t=1+1\n",
+    );
     for row in 4..=3000 {
         let _ = row;
         text.push_str(&format!("R{row}\t{row}\t=SUM(1,2,3,4,5)*ROW()\n"));

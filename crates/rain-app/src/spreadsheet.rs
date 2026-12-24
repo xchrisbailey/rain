@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::sheet_filter::{
-    FilterState, FilteredStatsRequest, FilteredValue, FilterValuesRequest, SheetFilter,
+    FilterState, FilterValuesRequest, FilteredStatsRequest, FilteredValue, SheetFilter,
     selection_from_display, selection_to_display, stats_run_range,
 };
 use crate::spreadsheet_edit::{EditMode, OverlayKind, SheetEditState};
@@ -393,6 +393,19 @@ impl SpreadsheetState {
         }
     }
 
+    /// Moves a 1-based Sheet row by displayed rows, skipping hidden rows when filtered.
+    #[must_use]
+    pub fn shift_visible_row(&self, sheet: &str, row1: u32, delta: i64) -> u32 {
+        let Some(filter) = self.filters.active_filter(sheet) else {
+            return (i64::from(row1) + delta).clamp(1, i64::from(MAX_ROWS)) as u32;
+        };
+        let row0 = row1.saturating_sub(1) as usize;
+        let display_row = filter.to_display_row(row0).unwrap_or(0);
+        let display_rows = filter.display_row_count(MAX_ROWS_USIZE).max(1);
+        let next = (display_row as i64 + delta).clamp(0, display_rows as i64 - 1) as usize;
+        (filter.to_sheet_row(next, MAX_ROWS_USIZE) + 1) as u32
+    }
+
     pub fn selection_from_display(&self, selection: GridSelection) -> GridSelection {
         match self.active_sheet_filter() {
             Some(filter) => selection_from_display(filter, MAX_ROWS_USIZE, selection),
@@ -463,9 +476,7 @@ impl SpreadsheetState {
     }
 
     pub fn plan_filtered_stats(&mut self) -> Option<FilteredStatsRequest> {
-        if self.active_sheet_filter().is_none() {
-            return None;
-        }
+        self.active_sheet_filter()?;
         let path = self.path.clone()?;
         let sheet = self.active_sheet_name()?.to_owned();
         let rev = self.rev.map(|r| r.0).unwrap_or(0);
@@ -478,6 +489,31 @@ impl SpreadsheetState {
             .stats_retry_at
             .is_some_and(|retry_at| Instant::now() < retry_at)
         {
+            return None;
+        }
+        if self
+            .filtered_stats_inflight
+            .as_ref()
+            .is_some_and(|request| {
+                request.path == path
+                    && request.epoch == self.epoch
+                    && request.sheet == sheet
+                    && request.rev == rev
+                    && request.selection == range
+            })
+        {
+            self.stats_pending_since = None;
+            return None;
+        }
+        if self
+            .stats
+            .as_ref()
+            .is_some_and(|stats| stats.range == range && stats.sheet == sheet)
+        {
+            self.stats_pending_since = None;
+            self.stats_failed = false;
+            self.stats_retry_delay = Duration::ZERO;
+            self.stats_retry_at = None;
             return None;
         }
         let runs: Vec<CellRange> = self
@@ -493,19 +529,6 @@ impl SpreadsheetState {
             selection: range,
             runs,
         };
-        let already = self
-            .stats
-            .as_ref()
-            .is_some_and(|stats| stats.range == range && stats.sheet == request.sheet);
-        if already || self.filtered_stats_inflight.as_ref() == Some(&request) {
-            self.stats_pending_since = None;
-            if already {
-                self.stats_failed = false;
-                self.stats_retry_delay = Duration::ZERO;
-                self.stats_retry_at = None;
-            }
-            return None;
-        }
         self.filtered_stats_inflight = Some(request.clone());
         self.stats_pending_since = None;
         self.stats_retry_at = None;
@@ -1338,11 +1361,9 @@ impl SpreadsheetState {
             .col_offsets
             .last()
             .map_or(0.0, |value| f64::from(*value));
-        let Some(display_row) = self.sheet_to_display_row(cell.row) else {
-            return None;
-        };
-        let total_height = f64::from(HEADING_HEIGHT)
-            + self.display_row_count() as f64 * f64::from(ROW_HEIGHT);
+        let display_row = self.sheet_to_display_row(cell.row)?;
+        let total_height =
+            f64::from(HEADING_HEIGHT) + MAX_ROWS_USIZE as f64 * f64::from(ROW_HEIGHT);
         let mut nx = ox;
         let mut ny = oy;
         if cell.col >= frozen_cols {
@@ -2346,7 +2367,8 @@ impl RainApp {
         extend: bool,
     ) -> GridEdge {
         let local = if self.spreadsheet.has_active_filter() {
-            self.spreadsheet.loaded_edge_target_filtered(from, direction)
+            self.spreadsheet
+                .loaded_edge_target_filtered(from, direction)
         } else {
             self.spreadsheet.loaded_edge_target(from, direction)
         };
@@ -2604,9 +2626,7 @@ impl RainApp {
                     let chunk_rows = 2000u32;
                     let mut start = req.data_start_row;
                     while start <= req.data_end_row {
-                        let end = start
-                            .saturating_add(chunk_rows - 1)
-                            .min(req.data_end_row);
+                        let end = start.saturating_add(chunk_rows - 1).min(req.data_end_row);
                         let chunk = CellRange::new(
                             CellRef::new(start + 1, req.column + 1),
                             CellRef::new(end + 1, req.column + 1),
@@ -2687,8 +2707,7 @@ impl RainApp {
                         sheet: req.sheet.clone(),
                         range: req.selection,
                         sum,
-                        average: (numeric_count > 0)
-                            .then(|| sum / numeric_count as f64),
+                        average: (numeric_count > 0).then(|| sum / numeric_count as f64),
                         count,
                         numeric_count,
                         problem: None,
@@ -2758,23 +2777,24 @@ impl RainApp {
     pub(crate) fn build_spreadsheet_grid(&self, palette: &ThemePalette) -> rune::El {
         let frozen = self.spreadsheet.frozen();
         let palette_copy = *palette;
-        let display_rows = self.spreadsheet.display_row_count();
-        Grid::new(SHEET_GRID_KEY, display_rows, MAX_COLS_USIZE, palette_copy)
+        Grid::new(SHEET_GRID_KEY, MAX_ROWS_USIZE, MAX_COLS_USIZE, palette_copy)
             .heading_width(HEADING_WIDTH)
             .heading_height(HEADING_HEIGHT)
             .row_height(ROW_HEIGHT)
             .frozen_rows(frozen.rows as usize)
             .frozen_cols(frozen.columns as usize)
             .row_label(|app: &RainApp, row| app.spreadsheet.grid_row_label(row))
+            .row_hidden(|app: &RainApp, row| row >= app.spreadsheet.display_row_count())
             .column_badge(|app: &RainApp, col| app.spreadsheet.filter_column_badge(col))
             .col_width(|app: &RainApp, col| app.spreadsheet.column_width(col).max(1.0))
             .cell(move |app: &RainApp, row, col| {
+                if row >= app.spreadsheet.display_row_count() {
+                    return GridCell::default();
+                }
                 let sheet_row = app.spreadsheet.display_to_sheet_row(row);
                 app.spreadsheet.grid_cell(sheet_row, col, &palette_copy)
             })
-            .selection(|app: &RainApp| {
-                app.spreadsheet.display_selection(app.spreadsheet.selection)
-            })
+            .selection(|app: &RainApp| app.spreadsheet.display_selection(app.spreadsheet.selection))
             .on_selection(|app: &mut RainApp, selection, tx| {
                 let sheet_selection = app.spreadsheet.selection_from_display(selection);
                 app.on_sheet_selection(sheet_selection, tx);
@@ -2798,7 +2818,10 @@ impl RainApp {
             .keyboard_when(|app: &RainApp| {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
             })
-            .on_pointer_pick(|app: &mut RainApp, pick, tx| app.handle_grid_pointer_pick(pick, tx))
+            .on_pointer_pick(|app: &mut RainApp, mut pick, tx| {
+                pick.selection = app.spreadsheet.selection_from_display(pick.selection);
+                app.handle_grid_pointer_pick(pick, tx)
+            })
             .hide_selection(|app: &RainApp| app.spreadsheet.editing_on_other_sheet())
             .reference_layer(move |app: &RainApp| {
                 crate::ui::formula_outline::reference_layer(app, &palette_copy)
@@ -2808,10 +2831,8 @@ impl RainApp {
             })
             .used_bounds(|app: &RainApp| app.spreadsheet.display_used_bounds())
             .data_edge(|app: &mut RainApp, from, dir, extend| {
-                let sheet_from = GridCellPos::new(
-                    app.spreadsheet.display_to_sheet_row(from.row),
-                    from.col,
-                );
+                let sheet_from =
+                    GridCellPos::new(app.spreadsheet.display_to_sheet_row(from.row), from.col);
                 match app.spreadsheet_edge_decision(sheet_from, dir, extend) {
                     GridEdge::Move(target) => {
                         let display_row = app

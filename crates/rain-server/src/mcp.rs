@@ -1954,6 +1954,7 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
         "format",
         "set_column_widths",
         "set_frozen",
+        "sort",
         "insert_rows",
         "delete_rows",
         "insert_columns",

@@ -145,6 +145,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 15: Copy/fill/cut/paste and undo both through the memory clipboard.
     scenario_13_sheet_clipboard(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
+    // Scenario 16: Sort a table with formulas, undo it, filter it, and clear the filter.
+    scenario_14_sheet_sort_filter(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -673,8 +676,12 @@ pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), 
         .map_err(|e| format!("scenario 13: write Picking.sheet: {e}"))?;
     fs::write(vault.join("Clipboard.sheet"), CLIPBOARD_SHEET)
         .map_err(|e| format!("scenario 13: write Clipboard.sheet: {e}"))?;
+    fs::write(vault.join("SortFilter.sheet"), SORT_FILTER_SHEET)
+        .map_err(|e| format!("scenario 14: write SortFilter.sheet: {e}"))?;
     Ok(())
 }
+
+const SORT_FILTER_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:C1 bold\n@rows 1\nName\tAmount\tDouble\nBeta\t20\t=B2*2\nAlpha\t5\t=B3*2\nGamma\t10\t=B4*2\n";
 
 const CLIPBOARD_SHEET: &str = "# rain-spreadsheet 1
 
@@ -3501,6 +3508,127 @@ fn scenario_13_sheet_clipboard(
         return Err("scenario 13: undo cut paste did not restore bytes".into());
     }
     assert_no_overflows(rt, "scenario 13 (after clipboard actions)")?;
+    Ok(())
+}
+
+fn scenario_14_sheet_sort_filter(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    _tokio_rt: &Arc<tokio::runtime::Runtime>,
+    _client: &RainClient,
+) -> Result<(), String> {
+    let path = SpreadsheetPath::new("SortFilter.sheet").map_err(|e| e.to_string())?;
+    let original = fs::read_to_string(vault.join("SortFilter.sheet")).map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(rt, "scenario 14: SortFilter open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B2").unwrap())
+                .is_some_and(|cell| cell.displayed == "20")
+            && app.spreadsheet.chrome.grid_rect.is_some()
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 14 (open SortFilter.sheet)")?;
+
+    // Sort by Amount ascending through the column menu; the dialog outlines the range.
+    rt.update(|app, tx| {
+        app.open_column_heading_menu(1, [200.0, 120.0], tx);
+        app.run_sheet_menu_action(crate::sheet_actions::SheetMenuAction::SortAscending, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.sort_dialog.is_none()
+        || !rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-sort-outline"))
+    {
+        return Err("scenario 14: sort dialog or outline missing".into());
+    }
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 14: sorted", |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A2").unwrap())
+                .is_some_and(|cell| cell.displayed == "Alpha")
+    })?;
+    let sorted = fs::read_to_string(vault.join("SortFilter.sheet")).map_err(|e| e.to_string())?;
+    if !sorted.contains("Name\tAmount\tDouble\nAlpha\t5\t=B2*2\nGamma\t10\t=B3*2\nBeta\t20\t=B4*2")
+    {
+        return Err(format!(
+            "scenario 14: sorted rows or formulas wrong:\n{sorted}"
+        ));
+    }
+    assert_no_overflows(rt, "scenario 14 (sorted)")?;
+
+    // Undo restores the exact bytes.
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 14: undo sort", |app| {
+        app.spreadsheet.edit.in_flight.is_none() && app.spreadsheet.edit.queue.is_empty()
+    })?;
+    if fs::read_to_string(vault.join("SortFilter.sheet")).map_err(|e| e.to_string())? != original {
+        return Err("scenario 14: undo sort did not restore bytes".into());
+    }
+
+    // Filter Amount to the single value 5, check the status sign, then clear in one step.
+    rt.update(|app, tx| {
+        app.open_column_heading_menu(1, [200.0, 120.0], tx);
+        app.run_sheet_menu_action(crate::sheet_actions::SheetMenuAction::FilterColumn, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 14: filter values", |app| {
+        app.spreadsheet
+            .filters
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.selection_initialized)
+    })?;
+    rt.update(|app, tx| {
+        if let Some(panel) = app.spreadsheet.filters.panel.as_mut() {
+            // Sorted distinct amounts: 5, 10, 20.
+            panel.set_all(false);
+            if let Some(key) = app
+                .spreadsheet
+                .filters
+                .sheets
+                .get(&panel.sheet)
+                .and_then(|entry| entry.caches.get(&panel.column))
+                .and_then(|cache| cache.distinct.first())
+                .map(|(key, _)| key.clone())
+            {
+                panel.selected_keys.insert(key);
+            }
+        }
+        app.filter_panel_apply(tx);
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 14: filter applied", |app| {
+        app.spreadsheet
+            .active_sheet_filter()
+            .is_some_and(|filter| filter.shown_table_rows() == 1)
+    })?;
+    if fs::read_to_string(vault.join("SortFilter.sheet")).map_err(|e| e.to_string())? != original {
+        return Err("scenario 14: filter changed the file".into());
+    }
+    if !rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("sheet-filter-status"))
+    {
+        return Err("scenario 14: filter status sign missing".into());
+    }
+    assert_no_overflows(rt, "scenario 14 (filtered)")?;
+    rt.update(|app, _tx| app.clear_filter_all());
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.has_active_filter() {
+        return Err("scenario 14: clear filter did not clear".into());
+    }
+    assert_no_overflows(rt, "scenario 14 (cleared)")?;
     Ok(())
 }
 

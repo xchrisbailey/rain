@@ -96,8 +96,17 @@ fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&Rain
             rt.state.spreadsheet.rev,
             rt.state.spreadsheet.edit.notice,
             rt.state.spreadsheet.edit.failure,
-            rt.state.spreadsheet.sort_dialog.as_ref().map(|d| d.error.clone()),
-            rt.state.spreadsheet.filters.panel.as_ref().map(|p| p.error.clone()),
+            rt.state
+                .spreadsheet
+                .sort_dialog
+                .as_ref()
+                .map(|d| d.error.clone()),
+            rt.state
+                .spreadsheet
+                .filters
+                .panel
+                .as_ref()
+                .map(|p| p.error.clone()),
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -112,7 +121,9 @@ fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
             && app.spreadsheet.overview.is_some()
             && app.spreadsheet.active_sheet_name().is_some()
     });
-    pump_until(rt, "blocks", |app| app.spreadsheet.cells.contains_key(&CellRef::new(1, 1)));
+    pump_until(rt, "blocks", |app| {
+        app.spreadsheet.cells.contains_key(&CellRef::new(1, 1))
+    });
     rt.frame(1.0 / 60.0);
 }
 
@@ -169,7 +180,11 @@ fn right_click_key(rt: &mut Runtime<RainApp>, key: &str) {
 fn menu_labels(rt: &Runtime<RainApp>) -> Vec<String> {
     rt.elements()
         .into_iter()
-        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sheet-menu-")))
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sheet-menu-"))
+        })
         .filter_map(|e| e.label.or(e.text))
         .collect()
 }
@@ -198,15 +213,24 @@ fn sort_menu_dialog_outline_applies_and_undoes_with_formulas() {
     send_key(&mut rt, Key::Enter, Mods::default());
     wait_idle(&mut rt, "sorted");
     let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
-    assert!(text.contains("Name\tAmount\tDouble\nAlpha\t5\t=B2*2\nGamma\t10\t=B3*2\nBeta\t20\t=B4*2"), "{text}");
+    assert!(
+        text.contains("Name\tAmount\tDouble\nAlpha\t5\t=B2*2\nGamma\t10\t=B3*2\nBeta\t20\t=B4*2"),
+        "{text}"
+    );
     // Undo restores the exact bytes.
     rt.key(KeyEvent {
         key: Key::Command('z'),
-        mods: Mods { cmd: true, ..Mods::default() },
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
     });
     rt.frame(1.0 / 60.0);
     wait_idle(&mut rt, "undo sort");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), TABLE);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        TABLE
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -241,10 +265,6 @@ fn filter_open_and_load(rt: &mut Runtime<RainApp>, col0: usize) {
             .is_some_and(|p| p.selection_initialized)
     });
     rt.frame(1.0 / 60.0);
-    if let Some(panel) = rt.state.spreadsheet.filters.panel.as_ref() {
-        let distinct = rt.state.spreadsheet.filters.sheets.get(&panel.sheet).and_then(|e| e.caches.get(&panel.column)).map(|c| c.distinct.len());
-        eprintln!("panel visible={} distinct={:?} keys={:?}", panel.visible_indices.len(), distinct, rt.elements().into_iter().filter_map(|e| e.key).filter(|k| k.starts_with("sheet-filter-value")).collect::<Vec<_>>());
-    }
 }
 
 fn filter_apply_panel(rt: &mut Runtime<RainApp>, label: &str) {
@@ -275,18 +295,25 @@ fn filter_panel_list_hides_rows_and_clears_in_one_step() {
     click_key(&mut rt, "sheet-filter-none");
     click_key(&mut rt, "sheet-filter-value-0");
     click_key(&mut rt, "sheet-filter-apply");
-    pump_until(&mut rt, "filter applied", |app| app.spreadsheet.has_active_filter());
+    pump_until(&mut rt, "filter applied", |app| {
+        app.spreadsheet.has_active_filter()
+    });
     rt.frame(1.0 / 60.0);
     let filter = rt.state.spreadsheet.active_sheet_filter().unwrap();
     assert_eq!(filter.shown_table_rows(), 1);
     assert_eq!(filter.total_table_rows(), 3);
-    assert_eq!(rt.state.spreadsheet.display_row_count(), rain_core::MAX_ROWS as usize - 2);
+    assert_eq!(
+        rt.state.spreadsheet.display_row_count(),
+        rain_core::MAX_ROWS as usize - 2
+    );
     // Status bar signs and one clear action.
     assert!(
         rt.elements()
             .iter()
             .any(|e| e.key.as_deref() == Some("sheet-filter-status")
-                && e.text.as_deref().is_some_and(|t| t.contains("Filtered: 1 of 3 rows"))),
+                && e.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("Filtered: 1 of 3 rows"))),
         "{:?}",
         rt.elements()
             .into_iter()
@@ -294,9 +321,16 @@ fn filter_panel_list_hides_rows_and_clears_in_one_step() {
             .map(|e| e.text)
             .collect::<Vec<_>>()
     );
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet-grid-col-badge-1")));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-grid-col-badge-1"))
+    );
     // File unchanged and rev unchanged.
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), TABLE);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        TABLE
+    );
     // Grid row 1 displays Alpha (real row 3) and row 2 displays Gamma (real row 4), row 3 Beta.
     let grid_text = |row: usize| -> String {
         rt.elements()
@@ -322,16 +356,37 @@ fn filter_panel_list_hides_rows_and_clears_in_one_step() {
         app.open_spreadsheet_at(path.clone(), Some("Data"), Some(CellRef::new(2, 1)));
     });
     pump_until(&mut rt, "hidden jump notice", |app| {
-        app.spreadsheet.edit.notice.as_deref().is_some_and(|n| n.contains("hidden by the filter"))
+        app.spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .is_some_and(|n| n.contains("hidden by the filter"))
     });
     // Clear all filters in one action.
     click_key(&mut rt, "sheet-filter-clear-all");
     rt.frame(1.0 / 60.0);
-    assert!(!rt.state.spreadsheet.has_active_filter());
-    assert_eq!(rt.state.spreadsheet.display_row_count(), rain_core::MAX_ROWS as usize);
+    assert!(
+        !rt.state.spreadsheet.has_active_filter(),
+        "filter still {:?} notice={:?} elements={:?}",
+        rt.state
+            .spreadsheet
+            .filters
+            .sheets
+            .get("Data")
+            .map(|f| f.columns.keys().collect::<Vec<_>>()),
+        rt.state.spreadsheet.edit.notice,
+        rt.elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("sheet-filter-clear-all"))
+            .map(|e| (e.rect, e.visible))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rt.state.spreadsheet.display_row_count(),
+        rain_core::MAX_ROWS as usize
+    );
     stop(rt, &tokio_rt);
 }
-
 
 const TYPES: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tWhen\tStatus\na\t5\t2026-01-01\t=1/0\nb\t15\t2026-02-01\tok\nc\t5\t2026-03-01\tok\n";
 
@@ -346,10 +401,17 @@ fn conditions_on_several_columns_and_value_lists_show_dates_and_errors() {
     let labels: Vec<String> = rt
         .elements()
         .into_iter()
-        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sheet-filter-value-")))
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sheet-filter-value-"))
+        })
         .filter_map(|e| e.label)
         .collect();
-    assert!(labels.iter().any(|l| l.contains("2026-01-01")), "{labels:?}");
+    assert!(
+        labels.iter().any(|l| l.contains("2026-01-01")),
+        "{labels:?}"
+    );
     send_key(&mut rt, Key::Escape, Mods::default());
     rt.frame(1.0 / 60.0);
     assert!(rt.state.spreadsheet.filters.panel.is_none());
@@ -359,7 +421,11 @@ fn conditions_on_several_columns_and_value_lists_show_dates_and_errors() {
     let labels: Vec<String> = rt
         .elements()
         .into_iter()
-        .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sheet-filter-value-")))
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sheet-filter-value-"))
+        })
         .filter_map(|e| e.label)
         .collect();
     assert!(labels.iter().any(|l| l.contains("#DIV/0!")), "{labels:?}");
@@ -377,7 +443,14 @@ fn conditions_on_several_columns_and_value_lists_show_dates_and_errors() {
     });
     rt.frame(1.0 / 60.0);
     filter_apply_panel(&mut rt, "amount between");
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 2);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        2
+    );
 
     // Add a text condition on Name: starts with "c" leaves only row c.
     filter_open_and_load(&mut rt, 0);
@@ -390,15 +463,26 @@ fn conditions_on_several_columns_and_value_lists_show_dates_and_errors() {
     });
     rt.frame(1.0 / 60.0);
     filter_apply_panel(&mut rt, "name condition");
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 1);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        1
+    );
     let file = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
-    assert!(file.contains("c\t5\t2026-03-01\tok"), "file changed: {file}");
+    assert!(
+        file.contains("c\t5\t2026-03-01\tok"),
+        "file changed: {file}"
+    );
     stop(rt, &tokio_rt);
 }
 
 #[test]
 fn filtered_stats_use_only_shown_rows_and_say_so() {
-    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
     let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -417,14 +501,22 @@ fn filtered_stats_use_only_shown_rows_and_say_so() {
     });
     rt.frame(1.0 / 60.0);
     filter_apply_panel(&mut rt, "amount more");
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 2);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        2
+    );
 
     // Select B2:B4 in Sheet coordinates across the hidden row 2.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::cells(
-            rain_app::ui::grid::GridCellPos::new(1, 1),
-            rain_app::ui::grid::GridCellPos::new(3, 1),
-        ));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::cells(
+                rain_app::ui::grid::GridCellPos::new(1, 1),
+                rain_app::ui::grid::GridCellPos::new(3, 1),
+            ));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -435,20 +527,20 @@ fn filtered_stats_use_only_shown_rows_and_say_so() {
     assert_eq!(stats.sum, 50.0, "{stats:?}");
     assert_eq!(stats.average, Some(25.0), "{stats:?}");
     assert_eq!(stats.count, 2, "{stats:?}");
-    let texts: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| e.text)
-        .collect();
-    assert!(texts.iter().any(|t| t == "Sum 50"), "{texts:?}");
-    assert!(texts.iter().any(|t| t.contains("Shown rows only")), "{texts:?}");
-    assert!(texts.iter().any(|t| t.contains("Filtered: 2 of 3 rows")), "{texts:?}");
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t == "Sum (shown) 50"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Count (shown) 2"), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.contains("Filtered: 2 of 3 rows")),
+        "{texts:?}"
+    );
     stop(rt, &tokio_rt);
 }
 
 #[test]
 fn selecting_across_hidden_rows_warns_before_delete_format_and_delete_rows() {
-    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -457,28 +549,45 @@ fn selecting_across_hidden_rows_warns_before_delete_format_and_delete_rows() {
     click_key(&mut rt, "sheet-filter-tab-conditions");
     click_key(&mut rt, "sheet-filter-cond-more");
     rt.update(|app, _tx| {
-        app.spreadsheet.filters.panel.as_mut().unwrap().condition_a.replace_text("15".to_owned());
+        app.spreadsheet
+            .filters
+            .panel
+            .as_mut()
+            .unwrap()
+            .condition_a
+            .replace_text("15".to_owned());
     });
     rt.frame(1.0 / 60.0);
     filter_apply_panel(&mut rt, "amount more");
 
     // Clear across hidden row 2.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::cells(
-            rain_app::ui::grid::GridCellPos::new(1, 0),
-            rain_app::ui::grid::GridCellPos::new(3, 0),
-        ));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::cells(
+                rain_app::ui::grid::GridCellPos::new(1, 0),
+                rain_app::ui::grid::GridCellPos::new(3, 0),
+            ));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
     send_key(&mut rt, Key::Delete, Mods::default());
     assert!(rt.state.spreadsheet.filters.pending_hidden.is_some());
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet-hidden-warning")));
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-hidden-warning"))
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     rt.click("sheet-hidden-cancel");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.spreadsheet.filters.pending_hidden.is_none());
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
 
     send_key(&mut rt, Key::Delete, Mods::default());
     rt.click("sheet-hidden-confirm");
@@ -491,35 +600,45 @@ fn selecting_across_hidden_rows_warns_before_delete_format_and_delete_rows() {
     // Undo restores the cleared cells.
     send_cmd(&mut rt, 'z', false);
     wait_idle(&mut rt, "clear undo");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
 
     // Formatting across hidden rows warns first.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::cells(
-            rain_app::ui::grid::GridCellPos::new(1, 0),
-            rain_app::ui::grid::GridCellPos::new(3, 0),
-        ));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::cells(
+                rain_app::ui::grid::GridCellPos::new(1, 0),
+                rain_app::ui::grid::GridCellPos::new(3, 0),
+            ));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
     send_cmd(&mut rt, 'b', false);
     assert!(rt.state.spreadsheet.filters.pending_hidden.is_some());
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet-stats-filtered-note")) || true);
     rt.click("sheet-hidden-confirm");
     wait_idle(&mut rt, "format including hidden");
     let formatted = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&formatted).unwrap();
     let sheet = parsed.sheet("Data").unwrap();
-    assert!(sheet.cell_format(CellRef::parse_a1("A2").unwrap()).bold, "{formatted}");
-    assert!(sheet.cell_format(CellRef::parse_a1("A4").unwrap()).bold, "{formatted}");
+    assert!(
+        sheet.cell_format(CellRef::parse_a1("A2").unwrap()).bold,
+        "{formatted}"
+    );
+    assert!(
+        sheet.cell_format(CellRef::parse_a1("A4").unwrap()).bold,
+        "{formatted}"
+    );
 
     // Deleting rows across the hidden row warns first.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection {
-            anchor: rain_app::ui::grid::GridCellPos::new(1, 0),
-            focus: rain_app::ui::grid::GridCellPos::new(3, 0),
-            kind: rain_app::ui::grid::GridSelectionKind::Rows,
-        });
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection {
+                anchor: rain_app::ui::grid::GridCellPos::new(1, 0),
+                focus: rain_app::ui::grid::GridCellPos::new(3, 0),
+                kind: rain_app::ui::grid::GridSelectionKind::Rows,
+            });
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -541,7 +660,8 @@ fn selecting_across_hidden_rows_warns_before_delete_format_and_delete_rows() {
 
 #[test]
 fn sort_is_refused_while_a_filter_is_on_and_server_refusals_show_plain_reasons() {
-    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -564,7 +684,10 @@ fn sort_is_refused_while_a_filter_is_on_and_server_refusals_show_plain_reasons()
         .and_then(|d| d.error.clone())
         .unwrap_or_default();
     assert!(error.contains("Clear the filter"), "{error}");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     send_key(&mut rt, Key::Escape, Mods::default());
     click_key(&mut rt, "sheet-filter-clear-all");
     rt.frame(1.0 / 60.0);
@@ -574,7 +697,8 @@ fn sort_is_refused_while_a_filter_is_on_and_server_refusals_show_plain_reasons()
 
 #[test]
 fn server_sort_refusal_shows_plain_reason() {
-    let bad = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tCalc\nb\t2\t=A3\na\t1\t=1\n";
+    let bad =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tCalc\nb\t2\t=A3\na\t1\t=1\n";
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", bad)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -594,7 +718,6 @@ fn server_sort_refusal_shows_plain_reason() {
     assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), bad);
     stop(rt, &tokio_rt);
 }
-
 
 const LIST: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:B1 bold\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\nD\t40\n";
 
@@ -630,12 +753,20 @@ fn copy_filtered_selection_copies_only_shown_rows_and_cut_is_refused() {
     open_sheet(&mut rt, &path);
     // Hide rows 2 and 3 (Amount 10 and 20); shown rows are C 30 and D 40.
     apply_more_filter(&mut rt, 1, "20");
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 2);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        2
+    );
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::cells(
-            rain_app::ui::grid::GridCellPos::new(1, 0),
-            rain_app::ui::grid::GridCellPos::new(4, 1),
-        ));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::cells(
+                rain_app::ui::grid::GridCellPos::new(1, 0),
+                rain_app::ui::grid::GridCellPos::new(4, 1),
+            ));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -653,8 +784,14 @@ fn copy_filtered_selection_copies_only_shown_rows_and_cut_is_refused() {
     send_cmd(&mut rt, 'x', false);
     rt.frame(1.0 / 60.0);
     let notice = rt.state.spreadsheet.edit.notice.clone().unwrap_or_default();
-    assert!(notice.contains("Cannot cut while rows are hidden"), "{notice}");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), LIST);
+    assert!(
+        notice.contains("Cannot cut while rows are hidden"),
+        "{notice}"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        LIST
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -667,7 +804,8 @@ fn pasting_into_hidden_rows_warns_first_and_fill_skips_hidden_rows() {
     apply_more_filter(&mut rt, 1, "20");
     // Copy one visible cell (C30).
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::single(3, 0));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(3, 0));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -678,25 +816,32 @@ fn pasting_into_hidden_rows_warns_first_and_fill_skips_hidden_rows() {
     });
     // Select A2:A5 in Sheet coordinates, which covers hidden rows 2 and 3.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::cells(
-            rain_app::ui::grid::GridCellPos::new(1, 0),
-            rain_app::ui::grid::GridCellPos::new(4, 0),
-        ));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::cells(
+                rain_app::ui::grid::GridCellPos::new(1, 0),
+                rain_app::ui::grid::GridCellPos::new(4, 0),
+            ));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
     send_cmd(&mut rt, 'v', false);
     pump_until(&mut rt, "paste warning", |app| {
-        app.spreadsheet.filters.pending_hidden.is_some()
-            || app.spreadsheet.edit.notice.is_some()
+        app.spreadsheet.filters.pending_hidden.is_some() || app.spreadsheet.edit.notice.is_some()
     });
     assert!(
         rt.state.spreadsheet.filters.pending_hidden.is_some(),
         "notice: {:?}",
         rt.state.spreadsheet.edit.notice
     );
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet-hidden-warning")));
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), LIST);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-hidden-warning"))
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        LIST
+    );
     rt.click("sheet-hidden-confirm");
     wait_idle(&mut rt, "paste including hidden");
     let pasted = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
@@ -720,10 +865,11 @@ fn pasting_into_hidden_rows_warns_first_and_fill_skips_hidden_rows() {
     filter_apply_panel(&mut rt, "flag keep");
     // Row 4 (99) is hidden.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::cells(
-            rain_app::ui::grid::GridCellPos::new(1, 0),
-            rain_app::ui::grid::GridCellPos::new(5, 0),
-        ));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::cells(
+                rain_app::ui::grid::GridCellPos::new(1, 0),
+                rain_app::ui::grid::GridCellPos::new(5, 0),
+            ));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -732,10 +878,26 @@ fn pasting_into_hidden_rows_warns_first_and_fill_skips_hidden_rows() {
     let filled = fs::read_to_string(tmp.path().join("Fill.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&filled).unwrap();
     let sheet = parsed.sheet("Data").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A3").unwrap()), Some(&rain_core::CellValue::Number(5.0)), "{filled}");
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A4").unwrap()), Some(&rain_core::CellValue::Number(99.0)), "{filled}");
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A5").unwrap()), Some(&rain_core::CellValue::Number(5.0)), "{filled}");
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A6").unwrap()), Some(&rain_core::CellValue::Number(5.0)), "{filled}");
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A3").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0)),
+        "{filled}"
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A4").unwrap()),
+        Some(&rain_core::CellValue::Number(99.0)),
+        "{filled}"
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A5").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0)),
+        "{filled}"
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A6").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0)),
+        "{filled}"
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -746,27 +908,63 @@ fn deleting_filtered_column_clears_filter_switching_sheets_keeps_each_and_others
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
     apply_more_filter(&mut rt, 1, "15");
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 2);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        2
+    );
 
     // Filter Other too, then switch back and forth; each Sheet keeps its own filter.
     rt.update(|app, _tx| app.switch_sheet(1));
     rt.frame(1.0 / 60.0);
-    pump_until(&mut rt, "other open", |app| app.spreadsheet.active_sheet_name() == Some("Other"));
+    pump_until(&mut rt, "other open", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Other")
+    });
     apply_more_filter(&mut rt, 1, "50");
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 1);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        1
+    );
     rt.update(|app, _tx| app.switch_sheet(0));
     rt.frame(1.0 / 60.0);
-    pump_until(&mut rt, "data again", |app| app.spreadsheet.active_sheet_name() == Some("Data"));
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 2);
+    pump_until(&mut rt, "data again", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data")
+    });
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        2
+    );
     rt.update(|app, _tx| app.switch_sheet(1));
     rt.frame(1.0 / 60.0);
-    pump_until(&mut rt, "other again", |app| app.spreadsheet.active_sheet_name() == Some("Other"));
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 1);
+    pump_until(&mut rt, "other again", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Other")
+    });
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        1
+    );
 
     // An edit by another window while a filter is on updates the view.
     rt.update(|app, _tx| app.switch_sheet(0));
     rt.frame(1.0 / 60.0);
-    pump_until(&mut rt, "data for external edit", |app| app.spreadsheet.active_sheet_name() == Some("Data"));
+    pump_until(&mut rt, "data for external edit", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data")
+    });
     let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
     let batch = rain_core::EditBatch {
         base_rev: overview.rev,
@@ -781,7 +979,9 @@ fn deleting_filtered_column_clears_filter_switching_sheets_keeps_each_and_others
         allow_changed_results: false,
         own_revs: Vec::new(),
     };
-    tokio_rt.block_on(client.edit_spreadsheet(&path, &batch)).unwrap();
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&path, &batch))
+        .unwrap();
     pump_until(&mut rt, "external edit shown", |app| {
         app.spreadsheet
             .active_sheet_filter()
@@ -806,13 +1006,17 @@ fn deleting_filtered_column_clears_filter_switching_sheets_keeps_each_and_others
     assert!(
         !rt.state.spreadsheet.has_active_filter(),
         "still filtered: {:?} notice={:?} file={disk}",
-        rt.state.spreadsheet.filters.sheets.get("Data").map(|f| f.columns.keys().collect::<Vec<_>>()),
+        rt.state
+            .spreadsheet
+            .filters
+            .sheets
+            .get("Data")
+            .map(|f| f.columns.keys().collect::<Vec<_>>()),
         rt.state.spreadsheet.edit.notice
     );
     assert!(disk.contains("Name\nA\nB\nC"), "{disk}");
     stop(rt, &tokio_rt);
 }
-
 
 #[test]
 fn keyboard_typing_cmd_arrows_and_frozen_rows_skip_hidden_rows() {
@@ -823,7 +1027,8 @@ fn keyboard_typing_cmd_arrows_and_frozen_rows_skip_hidden_rows() {
     apply_more_filter(&mut rt, 1, "15");
     // Display rows: 0->sheet 0 (heading), 1->sheet 2 (B/20), 2->sheet 3 (C/30), 3->sheet 4 (D/40).
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::single(0, 0));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(0, 0));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -832,7 +1037,8 @@ fn keyboard_typing_cmd_arrows_and_frozen_rows_skip_hidden_rows() {
     assert_eq!(rt.state.spreadsheet.selection.anchor.row, 2);
     // Shift+Down selects across the hidden row.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::single(0, 0));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(0, 0));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -850,7 +1056,8 @@ fn keyboard_typing_cmd_arrows_and_frozen_rows_skip_hidden_rows() {
     assert!(rt.state.spreadsheet.row_is_hidden(1));
     // Cmd+Down walks visible filled rows and lands on D40 (real row 5).
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::single(0, 0));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(0, 0));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -862,10 +1069,15 @@ fn keyboard_typing_cmd_arrows_and_frozen_rows_skip_hidden_rows() {
         },
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 4, "selection {:?}", rt.state.spreadsheet.selection);
+    assert_eq!(
+        rt.state.spreadsheet.selection.anchor.row, 4,
+        "selection {:?}",
+        rt.state.spreadsheet.selection
+    );
     // Typing in a visible cell and Return moves to the next visible row.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::single(2, 0));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(2, 0));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
@@ -897,14 +1109,18 @@ fn keyboard_typing_cmd_arrows_and_frozen_rows_skip_hidden_rows() {
         .and_then(|e| e.label.or(e.text))
         .unwrap_or_default();
     assert_eq!(row_heading, "1");
-    assert!(rt.overflow_warnings().is_empty(), "{:?}", rt.overflow_warnings());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
     stop(rt, &tokio_rt);
 }
 
-
 #[test]
 fn a_row_being_edited_does_not_vanish_when_it_stops_matching() {
-    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n";
     let (_tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -913,19 +1129,36 @@ fn a_row_being_edited_does_not_vanish_when_it_stops_matching() {
     click_key(&mut rt, "sheet-filter-tab-conditions");
     click_key(&mut rt, "sheet-filter-cond-is");
     rt.update(|app, _tx| {
-        app.spreadsheet.filters.panel.as_mut().unwrap().condition_a.replace_text("C".to_owned());
+        app.spreadsheet
+            .filters
+            .panel
+            .as_mut()
+            .unwrap()
+            .condition_a
+            .replace_text("C".to_owned());
     });
     rt.frame(1.0 / 60.0);
     filter_apply_panel(&mut rt, "name is C");
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 1);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        1
+    );
     // Start editing A4.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(rain_app::ui::grid::GridSelection::single(3, 0));
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(3, 0));
         app.spreadsheet.sync_edit_to_selection();
     });
     rt.frame(1.0 / 60.0);
     send_key(&mut rt, Key::Enter, Mods::default());
-    assert_ne!(rt.state.spreadsheet.edit.mode, rain_app::spreadsheet_edit::EditMode::Select);
+    assert_ne!(
+        rt.state.spreadsheet.edit.mode,
+        rain_app::spreadsheet_edit::EditMode::Select
+    );
     // Another window changes A4 so it no longer matches; the edited row stays shown.
     let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
     let batch = rain_core::EditBatch {
@@ -941,22 +1174,41 @@ fn a_row_being_edited_does_not_vanish_when_it_stops_matching() {
         allow_changed_results: false,
         own_revs: Vec::new(),
     };
-    tokio_rt.block_on(client.edit_spreadsheet(&path, &batch)).unwrap();
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&path, &batch))
+        .unwrap();
     pump_until(&mut rt, "edited row stays", |app| {
         app.spreadsheet
             .cells
             .get(&CellRef::new(4, 1))
             .is_some_and(|cell| cell.displayed == "Z")
-            && app.spreadsheet.active_sheet_filter().is_some_and(|f| f.pinned.contains(&3))
+            && app
+                .spreadsheet
+                .active_sheet_filter()
+                .is_some_and(|f| f.pinned.contains(&3))
     });
     assert!(!rt.state.spreadsheet.row_is_hidden(3));
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 1);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        1
+    );
     // Leaving the edit lets the row disappear.
     send_key(&mut rt, Key::Escape, Mods::default());
     pump_until(&mut rt, "row leaves after edit", |app| {
         app.spreadsheet.row_is_hidden(3)
     });
-    assert_eq!(rt.state.spreadsheet.active_sheet_filter().unwrap().shown_table_rows(), 0);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_sheet_filter()
+            .unwrap()
+            .shown_table_rows(),
+        0
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -976,19 +1228,80 @@ fn sort_dialog_keyboard_path_changes_heading_and_columns() {
     let last_col = *dialog.range_columns().last().unwrap();
     let before = dialog.direction_for(last_col);
     send_key(&mut rt, Key::Text(" ".into()), Mods::default());
-    let after = rt.state.spreadsheet.sort_dialog.as_ref().unwrap().direction_for(last_col);
+    let after = rt
+        .state
+        .spreadsheet
+        .sort_dialog
+        .as_ref()
+        .unwrap()
+        .direction_for(last_col);
     assert_ne!(before, after);
     // Move down to Cancel; Enter closes without sorting.
     send_key(&mut rt, Key::Down, Mods::default());
     send_key(&mut rt, Key::Down, Mods::default());
     let focus = rt.state.spreadsheet.sort_dialog.as_ref().unwrap().focus;
-    assert_eq!(focus, rt.state.spreadsheet.sort_dialog.as_ref().unwrap().cancel_index());
+    assert_eq!(
+        focus,
+        rt.state
+            .spreadsheet
+            .sort_dialog
+            .as_ref()
+            .unwrap()
+            .cancel_index()
+    );
     send_key(&mut rt, Key::Enter, Mods::default());
     assert!(rt.state.spreadsheet.sort_dialog.is_none());
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), TABLE);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        TABLE
+    );
     stop(rt, &tokio_rt);
 }
 
+#[test]
+fn sort_and_filter_leave_a_total_row_directly_under_the_data_in_place() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nBeta\t20\nAlpha\t5\nGamma\t10\nTotal\t=SUM(B2:B4)\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|app, tx| {
+        app.open_column_heading_menu(1, [200.0, 100.0], tx);
+        app.run_sheet_menu_action(rain_app::sheet_actions::SheetMenuAction::SortAscending, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let range = rt.state.spreadsheet.sort_dialog.as_ref().unwrap().range;
+    assert_eq!(range.to_string(), "A1:B4");
+    send_key(&mut rt, Key::Enter, Mods::default());
+    wait_idle(&mut rt, "sorted without total");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        disk.contains("Name\tAmount\nAlpha\t5\nGamma\t10\nBeta\t20\nTotal\t=SUM(B2:B4)"),
+        "{disk}"
+    );
+    // Filtering hides only data rows; the total row stays visible.
+    filter_open_and_load(&mut rt, 1);
+    click_key(&mut rt, "sheet-filter-tab-conditions");
+    click_key(&mut rt, "sheet-filter-cond-more");
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .filters
+            .panel
+            .as_mut()
+            .unwrap()
+            .condition_a
+            .replace_text("15".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+    filter_apply_panel(&mut rt, "filter data only");
+    let filter = rt.state.spreadsheet.active_sheet_filter().unwrap();
+    assert_eq!(filter.total_table_rows(), 3);
+    assert_eq!(filter.shown_table_rows(), 1);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        disk
+    );
+    stop(rt, &tokio_rt);
+}
 
 #[test]
 #[ignore]
@@ -1010,44 +1323,47 @@ fn filter_100k_rows_frame_times_and_time_to_apply() {
     rt.click("sheet-menu-col-filter");
     rt.frame(1.0 / 60.0);
     let panel_ms = open_start.elapsed().as_secs_f64() * 1000.0;
-    let mut frame_times = Vec::new();
+    let mut load_frames = Vec::new();
     let values_start = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut max_update_ms = 0.0f64;
     loop {
         let update_start = Instant::now();
         rt.update(|state, _tx| {
             state.drain_messages();
             state.pump_sheet_edits();
         });
-        max_update_ms = max_update_ms.max(update_start.elapsed().as_secs_f64() * 1000.0);
         let frame_start = Instant::now();
         rt.frame(1.0 / 60.0);
-        let frame_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
-        frame_times.push(frame_ms);
-        let loaded = rt.state.spreadsheet.filters.panel.as_ref().is_some_and(|p| p.selection_initialized);
-
+        load_frames.push(frame_start.elapsed().as_secs_f64() * 1000.0);
+        let _ = update_start;
+        let loaded = rt
+            .state
+            .spreadsheet
+            .filters
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.selection_initialized);
         if loaded || Instant::now() >= deadline {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    println!("max_update_ms={max_update_ms:.1}");
     let values_ms = values_start.elapsed().as_secs_f64() * 1000.0;
-    eprintln!("value elements={}", rt.elements().into_iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("sheet-filter-value-"))).count());
     assert!(
-        rt.state.spreadsheet.filters.panel.as_ref().is_some_and(|p| p.selection_initialized),
+        rt.state
+            .spreadsheet
+            .filters
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.selection_initialized),
         "values did not load"
     );
-    // Render a few frames with the value list open.
-    for _ in 0..5 {
+    for _ in 0..3 {
         let frame_start = Instant::now();
         rt.frame(1.0 / 60.0);
-        frame_times.push(frame_start.elapsed().as_secs_f64() * 1000.0);
+        load_frames.push(frame_start.elapsed().as_secs_f64() * 1000.0);
     }
-
-    // Set Amount more than 99900, then measure until the filter applies.
-    let values_count = rt
+    let distinct = rt
         .state
         .spreadsheet
         .filters
@@ -1056,57 +1372,80 @@ fn filter_100k_rows_frame_times_and_time_to_apply() {
         .and_then(|entry| entry.caches.get(&1))
         .map(|cache| cache.distinct.len())
         .unwrap_or(0);
+
+    // Set Amount more than 99900, then measure the frame that applies the filter.
     click_key(&mut rt, "sheet-filter-tab-conditions");
     click_key(&mut rt, "sheet-filter-cond-more");
     rt.update(|app, _tx| {
-        app.spreadsheet.filters.panel.as_mut().unwrap().condition_a.replace_text("99900".to_owned());
+        app.spreadsheet
+            .filters
+            .panel
+            .as_mut()
+            .unwrap()
+            .condition_a
+            .replace_text("99900".to_owned());
     });
     rt.frame(1.0 / 60.0);
     let apply_start = Instant::now();
-    let r = element_rect(&rt, "sheet-filter-apply");
-    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    let rect = element_rect(&rt, "sheet-filter-apply");
+    let (cx, cy) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
     rt.pointer_move(cx, cy);
     rt.frame(1.0 / 60.0);
-    let down_start = Instant::now();
     rt.pointer_down(cx, cy);
-    let down_ms = down_start.elapsed().as_secs_f64() * 1000.0;
-    let up_start = Instant::now();
     rt.pointer_up(cx, cy);
-    let up_ms = up_start.elapsed().as_secs_f64() * 1000.0;
     let frame_start = Instant::now();
     rt.frame(1.0 / 60.0);
     let apply_frame_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
-    println!("apply down_ms={down_ms:.1} up_ms={up_ms:.1} frame_ms={apply_frame_ms:.1}");
-    loop {
+    let apply_click_ms = apply_start.elapsed().as_secs_f64() * 1000.0;
+    let mut apply_frames = vec![apply_frame_ms];
+    let check_start = Instant::now();
+    while !rt.state.spreadsheet.has_active_filter()
+        && check_start.elapsed() < Duration::from_secs(5)
+    {
         rt.update(|state, _tx| {
             state.drain_messages();
             state.pump_sheet_edits();
         });
         let frame_start = Instant::now();
         rt.frame(1.0 / 60.0);
-        frame_times.push(frame_start.elapsed().as_secs_f64() * 1000.0);
-        if rt.state.spreadsheet.has_active_filter() && rt.overflow_warnings().is_empty() {
-            break;
-        }
+        apply_frames.push(frame_start.elapsed().as_secs_f64() * 1000.0);
         if rt.state.spreadsheet.has_active_filter() {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
     let apply_ms = apply_start.elapsed().as_secs_f64() * 1000.0;
-    let filter = rt.state.spreadsheet.active_sheet_filter().unwrap();
+    for _ in 0..3 {
+        let frame_start = Instant::now();
+        rt.frame(1.0 / 60.0);
+        apply_frames.push(frame_start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let filter = rt
+        .state
+        .spreadsheet
+        .active_sheet_filter()
+        .expect("filter active");
     let shown = filter.shown_table_rows();
     let total = filter.total_table_rows();
-    frame_times.sort_by(|a, b| a.total_cmp(b));
-    let p50 = frame_times[frame_times.len() / 2];
-    let p95 = frame_times[(frame_times.len() * 95 / 100).min(frame_times.len() - 1)];
-    let worst = *frame_times.last().unwrap();
+    let summarize = |frames: &mut Vec<f64>| -> (f64, f64, f64) {
+        frames.sort_by(|a, b| a.total_cmp(b));
+        let p50 = frames[frames.len() / 2];
+        let p95 = frames[(frames.len() * 95 / 100).min(frames.len() - 1)];
+        let worst = *frames.last().unwrap();
+        (p50, p95, worst)
+    };
+    let (load_p50, load_p95, load_worst) = summarize(&mut load_frames);
+    let (apply_p50, apply_p95, apply_worst) = summarize(&mut apply_frames);
     println!(
-        "FILTER100K open_sheet_ms={open_ms:.1} blocks={blocks_loaded} panel_open_ms={panel_ms:.1} values_load_ms={values_ms:.1} distinct={values_count} frames={} p50_ms={p50:.2} p95_ms={p95:.2} worst_ms={worst:.2} apply_click_ms={apply_frame_ms:.2} apply_ms={apply_ms:.2} shown={shown}/{total}",
-        frame_times.len()
+        "FILTER100K open_sheet_ms={open_ms:.1} blocks={blocks_loaded} panel_open_ms={panel_ms:.1} values_ready_ms={values_ms:.1} distinct={distinct} load_frames={} load_p50_ms={load_p50:.2} load_p95_ms={load_p95:.2} load_worst_ms={load_worst:.2} apply_click_ms={apply_click_ms:.2} apply_ready_ms={apply_ms:.2} apply_frames={} apply_p50_ms={apply_p50:.2} apply_p95_ms={apply_p95:.2} apply_worst_ms={apply_worst:.2} shown={shown}/{total}",
+        load_frames.len(),
+        apply_frames.len(),
     );
     assert_eq!(shown, 100);
     assert_eq!(total, 100_000);
-    assert!(frame_times[frame_times.len() - 1] < 500.0);
+    assert!(load_p95 < 50.0, "load p95 frame {load_p95}ms");
+    assert!(apply_p95 < 50.0, "apply p95 frame {apply_p95}ms");
+    assert!(load_worst < 500.0, "load worst frame {load_worst}ms");
+    assert!(apply_worst < 500.0, "apply worst frame {apply_worst}ms");
     stop(rt, &tokio_rt);
 }

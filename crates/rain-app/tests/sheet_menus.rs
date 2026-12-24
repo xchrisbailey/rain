@@ -1565,6 +1565,11 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
             }
             return;
         }
+        if rt.state.spreadsheet.filters.pending_hidden.is_some() {
+            rt.click("sheet-hidden-confirm");
+            rt.frame(1.0 / 60.0);
+            continue;
+        }
         assert!(
             Instant::now() < deadline,
             "settle timed out for {label}: mode={:?} notice={:?} failure={:?} refusal={:?} conflicts={} failed={} queue={} inflight={} rev={:?} overview_rev={:?} pending_open={:?}",
@@ -1632,7 +1637,7 @@ fn run_random_round(seed: u64) {
     let mut step = 0usize;
     for _ in 0..36 {
         step += 1;
-        let kind = rng.range(132);
+        let kind = rng.range(142);
         if kind < 14 {
             let sheet_count = rt
                 .state
@@ -1660,7 +1665,11 @@ fn run_random_round(seed: u64) {
                 _ => format!("note {step}"),
             };
             start_typing(&mut rt, &text);
-            commit_edit(&mut rt);
+            if rt.state.spreadsheet.edit.mode == rain_app::spreadsheet_edit::EditMode::Select {
+                rt.update(|app, _tx| app.spreadsheet.edit.notice = None);
+            } else {
+                commit_edit(&mut rt);
+            }
             settle(&mut rt, &format!("step {step} typed {text}"));
         } else if kind < 18 {
             let sheet_count = rt
@@ -2077,11 +2086,146 @@ fn run_random_round(seed: u64) {
         } else if kind < 122 {
             rt.update(|app, _tx| app.request_sheet_history(false));
             settle(&mut rt, &format!("step {step} undo"));
-        } else {
+        } else if kind < 125 {
             rt.update(|app, _tx| app.request_sheet_history(true));
             settle(&mut rt, &format!("step {step} redo"));
+        } else if kind < 135 {
+            let target = rng.range(2).min(
+                rt.state
+                    .spreadsheet
+                    .overview
+                    .as_ref()
+                    .map(|o| o.sheets.len())
+                    .unwrap_or(1)
+                    - 1,
+            );
+            let col = rng.range(3);
+            let ascending = rng.range(2) == 0;
+            rt.update(move |app, tx| {
+                app.spreadsheet.filters.sheets.clear();
+                app.spreadsheet.filters.panel = None;
+                app.spreadsheet.filters.pending_hidden = None;
+                app.spreadsheet.sort_dialog = None;
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet.set_selection(GridSelection::single(0, col));
+                app.spreadsheet.sync_edit_to_selection();
+                app.open_column_heading_menu(col, [200.0, 100.0], tx);
+                app.run_sheet_menu_action(
+                    if ascending {
+                        SheetMenuAction::SortAscending
+                    } else {
+                        SheetMenuAction::SortDescending
+                    },
+                    tx,
+                );
+            });
+            rt.frame(1.0 / 60.0);
+            send_key(&mut rt, Key::Enter, Mods::default());
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                rt.update(|state, _tx| {
+                    state.drain_messages();
+                    state.pump_sheet_edits();
+                });
+                rt.frame(1.0 / 60.0);
+                let idle = rt.state.spreadsheet.edit.in_flight.is_none()
+                    && rt.state.spreadsheet.edit.queue.is_empty();
+                if idle || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rt.update(|app, _tx| {
+                app.spreadsheet.edit.notice = None;
+                app.spreadsheet.sort_dialog = None;
+                app.spreadsheet.edit.failed_edits.clear();
+                app.spreadsheet.edit.failure = None;
+                app.spreadsheet.edit.failed_path = None;
+            });
+            settle(&mut rt, &format!("step {step} sort"));
+        } else {
+            let target = rng.range(2).min(
+                rt.state
+                    .spreadsheet
+                    .overview
+                    .as_ref()
+                    .map(|o| o.sheets.len())
+                    .unwrap_or(1)
+                    - 1,
+            );
+            let col = rng.range(2);
+            rt.update(move |app, tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet.set_selection(GridSelection::single(0, col));
+                app.spreadsheet.sync_edit_to_selection();
+                app.open_column_heading_menu(col, [200.0, 100.0], tx);
+                app.run_sheet_menu_action(SheetMenuAction::FilterColumn, tx);
+            });
+            rt.frame(1.0 / 60.0);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                rt.update(|state, _tx| {
+                    state.drain_messages();
+                    state.pump_sheet_edits();
+                });
+                rt.frame(1.0 / 60.0);
+                let panel_ready = rt
+                    .state
+                    .spreadsheet
+                    .filters
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.selection_initialized);
+                let no_panel = rt.state.spreadsheet.filters.panel.is_none();
+                if panel_ready || no_panel || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rt.update(|app, _tx| {
+                if let Some(panel) = app.spreadsheet.filters.panel.as_mut() {
+                    let key = app
+                        .spreadsheet
+                        .filters
+                        .sheets
+                        .get(&panel.sheet)
+                        .and_then(|entry| entry.caches.get(&panel.column))
+                        .and_then(|cache| cache.distinct.first())
+                        .map(|(key, _)| key.clone());
+                    panel.set_all(false);
+                    if let Some(key) = key {
+                        panel.selected_keys.insert(key);
+                    }
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            if rt
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("sheet-filter-apply"))
+            {
+                rt.click("sheet-filter-apply");
+                rt.frame(1.0 / 60.0);
+            }
+            rt.update(|app, _tx| {
+                app.spreadsheet.filters.panel = None;
+                app.spreadsheet.edit.notice = None;
+            });
+            settle(&mut rt, &format!("step {step} filter"));
         }
     }
+    rt.update(|app, _tx| {
+        app.spreadsheet.filters.sheets.clear();
+        app.spreadsheet.filters.panel = None;
+        app.spreadsheet.filters.pending_hidden = None;
+        app.spreadsheet.sort_dialog = None;
+        app.spreadsheet.normalize_selection_for_filter();
+    });
+    rt.frame(1.0 / 60.0);
 
     // Undo everything left; the file must equal the original bytes.
     let mut undos = 0;

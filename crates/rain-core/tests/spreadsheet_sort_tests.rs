@@ -1,4 +1,6 @@
-use rain_core::{CellRange, CellRef, CellValue, EditOp, Sheet, SortColumn, SortDirection, Spreadsheet};
+use rain_core::{
+    CellRange, CellRef, CellValue, EditOp, Sheet, SortColumn, SortDirection, Spreadsheet,
+};
 
 fn put(sheet: &mut Sheet, a1: &str, value: CellValue) {
     sheet.cells.insert(CellRef::parse_a1(a1).unwrap(), value);
@@ -112,8 +114,18 @@ fn sort_orders_types_dates_accents_naturals_and_blanks_last_both_ways() {
     assert_eq!(
         shown,
         [
-            "Item", "-2", "5", "2020-01-02", "Beta 2", "beta 10", "éclair", "eclair", "FALSE",
-            "TRUE", "=1/0", "<blank>"
+            "Item",
+            "-2",
+            "5",
+            "2020-01-02",
+            "Beta 2",
+            "beta 10",
+            "éclair",
+            "eclair",
+            "FALSE",
+            "TRUE",
+            "=1/0",
+            "<blank>"
         ]
     );
 
@@ -151,19 +163,31 @@ fn sort_moves_formats_kept_values_rows_and_leaves_whole_columns_tidy() {
     ] {
         put(&mut sheet, cell, value);
     }
-    sheet.kept_values.insert(CellRef::parse_a1("A3").unwrap(), "=WEBSERVICE(\"x\")".into());
+    sheet.kept_values.insert(
+        CellRef::parse_a1("A3").unwrap(),
+        "=WEBSERVICE(\"x\")".into(),
+    );
     sheet.formats = vec![
         rain_core::FormatRule {
             target: rain_core::FormatRange::Columns { from: 2, to: 2 },
-            format: rain_core::CellFormat { fill: Some(rain_core::ColorChoice::Named(rain_core::NamedColor::Blue)), ..Default::default() },
+            format: rain_core::CellFormat {
+                fill: Some(rain_core::ColorChoice::Named(rain_core::NamedColor::Blue)),
+                ..Default::default()
+            },
         },
         rain_core::FormatRule {
             target: rain_core::FormatRange::Rows { from: 3, to: 3 },
-            format: rain_core::CellFormat { bold: Some(true), ..Default::default() },
+            format: rain_core::CellFormat {
+                bold: Some(true),
+                ..Default::default()
+            },
         },
         rain_core::FormatRule {
-            target: rain_core::FormatRange::Cells(CellRange::parse_a1("A4").unwrap()),
-            format: rain_core::CellFormat { italic: Some(true), ..Default::default() },
+            target: rain_core::FormatRange::Cells(CellRange::parse_a1("A3").unwrap()),
+            format: rain_core::CellFormat {
+                italic: Some(true),
+                ..Default::default()
+            },
         },
     ];
     let before = book_text(&sheet);
@@ -173,17 +197,31 @@ fn sort_moves_formats_kept_values_rows_and_leaves_whole_columns_tidy() {
         .unwrap();
     let sheet = book.sheet("Data").unwrap();
     // Row with value 1 ("two", old row 3) moved to row 2; its kept value and row format followed.
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A2").unwrap()), Some(&text("two")));
-    assert!(sheet.kept_values.contains_key(&CellRef::parse_a1("A2").unwrap()));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A2").unwrap()),
+        Some(&text("two"))
+    );
+    assert!(
+        sheet
+            .kept_values
+            .contains_key(&CellRef::parse_a1("A2").unwrap())
+    );
     assert!(sheet.cell_format(CellRef::parse_a1("A2").unwrap()).bold);
     assert!(!sheet.cell_format(CellRef::parse_a1("A3").unwrap()).bold);
-    // Old row 4 (italic A4, value 3) moved to row 4, still italic.
-    assert!(sheet.cell_format(CellRef::parse_a1("A4").unwrap()).italic);
+    // The partial cell rule on A3 followed old row 3 (value 1) to row 2.
+    assert!(sheet.cell_format(CellRef::parse_a1("A2").unwrap()).italic);
+    assert!(!sheet.cell_format(CellRef::parse_a1("A3").unwrap()).italic);
+    assert!(!sheet.cell_format(CellRef::parse_a1("A4").unwrap()).italic);
     // Whole-column rule stays one column rule.
     let column_rules = sheet
         .formats
         .iter()
-        .filter(|rule| matches!(rule.target, rain_core::FormatRange::Columns { from: 2, to: 2 }))
+        .filter(|rule| {
+            matches!(
+                rule.target,
+                rain_core::FormatRange::Columns { from: 2, to: 2 }
+            )
+        })
         .count();
     assert_eq!(column_rules, 1);
     // Every cell in column B still has the blue fill.
@@ -196,7 +234,7 @@ fn sort_moves_formats_kept_values_rows_and_leaves_whole_columns_tidy() {
     let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
     let mut undo = book.clone();
     undo.apply_edit(&reverse.ops).unwrap();
-    assert_eq!(book_text(&undo.sheet("Data").unwrap()), before);
+    assert_eq!(book_text(undo.sheet("Data").unwrap()), before);
 }
 
 fn book_text(sheet: &Sheet) -> String {
@@ -224,7 +262,10 @@ fn sort_moves_own_row_reference_and_refuses_cross_row_formula() {
     book.apply_edit(&[sort_op("A1:C3", vec![(2, SortDirection::Asc)], true)])
         .unwrap();
     let sheet = book.sheet("Data").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A2").unwrap()), Some(&text("a")));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A2").unwrap()),
+        Some(&text("a"))
+    );
     let moved_formula = match sheet.cells.get(&CellRef::parse_a1("C3").unwrap()) {
         Some(CellValue::Formula(text)) => text.clone(),
         other => panic!("{other:?}"),
@@ -267,4 +308,73 @@ fn sort_refuses_range_that_cuts_through_a_spill() {
         .unwrap_err();
     assert!(err.0.contains("spill"), "{}", err.0);
     assert!(err.0.contains("cuts through"), "{}", err.0);
+}
+
+#[test]
+fn sort_moves_preserved_lines_with_their_rows_and_keeps_format_anchors() {
+    let source = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:B1 bold\n@future after one format\n@rows 1\nName\tValue\nc\t3\n# about b\n@future about b\n@rows 3\nb\t1\n@rows 4\na\t2\n";
+    let mut book = Spreadsheet::parse(source).unwrap();
+    let applied = book
+        .apply_edit(&[sort_op("A1:B4", vec![(2, SortDirection::Asc)], true)])
+        .unwrap();
+    let after = book.to_text();
+    assert!(after.contains("@future after one format"), "{after}");
+    assert!(after.contains("# about b\n@future about b"), "{after}");
+    // Rows sorted: a/2, b/1, c/3; the preserved line that was before old row 3
+    // follows that row to row 2.
+    let parsed_after = Spreadsheet::parse(&after).unwrap();
+    let sheet = parsed_after.sheet("Data").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A2").unwrap()),
+        Some(&text("b"))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A3").unwrap()),
+        Some(&text("a"))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A4").unwrap()),
+        Some(&text("c"))
+    );
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    book.apply_edit(&reverse.ops).unwrap();
+    assert_eq!(
+        book.to_text(),
+        Spreadsheet::parse(source).unwrap().to_text()
+    );
+}
+
+#[test]
+fn sort_keeps_whole_row_references_and_rejects_partial_row_overlap_plainly() {
+    let mut sheet = Sheet::new("Data");
+    for (cell, value) in [
+        ("A1", num(2.0)),
+        ("B1", CellValue::Formula("=SUM($1:$1)".into())),
+        ("A2", num(1.0)),
+        ("B2", CellValue::Formula("=SUM($2:$2)".into())),
+    ] {
+        put(&mut sheet, cell, value);
+    }
+    let mut book = Spreadsheet::new(vec![sheet]);
+    book.apply_edit(&[sort_op("A1:B2", vec![(1, SortDirection::Asc)], false)])
+        .unwrap();
+    let sheet = book.sheet("Data").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&CellValue::Formula("=SUM($1:$1)".into()))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B2").unwrap()),
+        Some(&CellValue::Formula("=SUM($2:$2)".into()))
+    );
+    let mut bad = Sheet::new("Data");
+    put(&mut bad, "A1", num(2.0));
+    put(&mut bad, "B1", CellValue::Formula("=SUM(B1:B2)".into()));
+    put(&mut bad, "A2", num(1.0));
+    let mut book = Spreadsheet::new(vec![bad]);
+    let err = book
+        .apply_edit(&[sort_op("A1:B2", vec![(1, SortDirection::Asc)], false)])
+        .unwrap_err();
+    assert!(err.0.contains("B1"), "{}", err.0);
+    assert!(err.0.contains("another row"), "{}", err.0);
 }

@@ -2,9 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rain_core::{
-    CellRange, CellRef, CellValueType, SpreadsheetPath,
-};
+use rain_core::{CellRange, CellRef, CellValueType, SpreadsheetPath};
 use rune::TextEdit;
 
 use crate::app::RainApp;
@@ -49,16 +47,22 @@ impl TableBounds {
 
 /// Finds the surrounding table around a selected column or cell and whether
 /// its first row looks like a heading row.
-pub fn detect_table(state: &SpreadsheetState, column0: usize) -> Option<TableBounds> {
+pub fn detect_table(state: &SpreadsheetState, _column0: usize) -> Option<TableBounds> {
     let used = state.active_sheet_overview()?.used_range?;
     let start_row = used.start.row - 1;
-    let end_row = used.end.row - 1;
+    let mut end_row = used.end.row - 1;
     let start_col = used.start.column - 1;
     let end_col = used.end.column - 1;
-    if column0 as u32 >= rain_core::MAX_COLUMNS {
+    if _column0 as u32 >= rain_core::MAX_COLUMNS {
         return None;
     }
     let heading_row = detect_heading_row(state, start_row, end_row, start_col, end_col);
+    // A total row directly under the data normally stays in place.
+    while end_row > start_row + u32::from(heading_row)
+        && row_looks_like_total(state, end_row, start_col, end_col)
+    {
+        end_row -= 1;
+    }
     Some(TableBounds {
         start_row,
         end_row,
@@ -66,6 +70,35 @@ pub fn detect_table(state: &SpreadsheetState, column0: usize) -> Option<TableBou
         end_col,
         heading_row,
     })
+}
+
+fn row_looks_like_total(state: &SpreadsheetState, row: u32, start_col: u32, end_col: u32) -> bool {
+    let mut first = None;
+    let mut has_formula = false;
+    for col in start_col..=end_col {
+        if let Some(cell) = state.cells.get(&CellRef::new(row + 1, col + 1)) {
+            if first.is_none() && !cell.displayed.trim().is_empty() {
+                first = Some(cell);
+            }
+            if matches!(cell.contents, rain_core::CellValue::Formula(_)) {
+                has_formula = true;
+            }
+        }
+    }
+    let label = first
+        .map(|cell| match &cell.contents {
+            rain_core::CellValue::Text(text) => text.trim().to_lowercase(),
+            _ => cell.displayed.trim().to_lowercase(),
+        })
+        .unwrap_or_default();
+    label == "total"
+        || label == "totals"
+        || label == "subtotal"
+        || label == "subtotals"
+        || label == "sum"
+        || label.starts_with("total ")
+        || label.starts_with("grand total")
+        || (has_formula && label.is_empty())
 }
 
 /// Recognises a heading row from cell types and bold formatting in the loaded blocks.
@@ -124,8 +157,7 @@ pub fn detect_heading_row(
             .resolve(CellRef::new(start_row + 2, col + 1))
             .bold;
     }
-    (first_non_empty > 0 && first_all_text && below_has_non_text)
-        || (first_bold && !second_bold)
+    (first_non_empty > 0 && first_all_text && below_has_non_text) || (first_bold && !second_bold)
 }
 
 /// Whether a table column mostly holds numbers or dates, for labels and conditions.
@@ -136,20 +168,13 @@ pub enum ColumnKind {
     Text,
 }
 
-pub fn column_kind(
-    state: &SpreadsheetState,
-    table: TableBounds,
-    column0: u32,
-) -> ColumnKind {
+pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -> ColumnKind {
     let mut numbers = 0usize;
     let mut dates = 0usize;
     let mut others = 0usize;
     let data_start = table.data_start_row();
     for row in data_start..=table.data_end_row().min(data_start.saturating_add(120)) {
-        if let Some(cell) = state
-            .cells
-            .get(&CellRef::new(row + 1, column0 + 1))
-        {
+        if let Some(cell) = state.cells.get(&CellRef::new(row + 1, column0 + 1)) {
             match cell.value_type {
                 CellValueType::Number => numbers += 1,
                 CellValueType::Date => dates += 1,
@@ -161,8 +186,6 @@ pub fn column_kind(
     if numbers > 0 && others == 0 && dates == 0 {
         ColumnKind::Number
     } else if dates > 0 && others == 0 && numbers == 0 {
-        ColumnKind::Date
-    } else if dates > 0 && numbers == 0 && others == 0 {
         ColumnKind::Date
     } else {
         ColumnKind::Text
@@ -186,15 +209,8 @@ pub enum TextOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilterCondition {
-    Number {
-        op: NumberOp,
-        a: String,
-        b: String,
-    },
-    Text {
-        op: TextOp,
-        text: String,
-    },
+    Number { op: NumberOp, a: String, b: String },
+    Text { op: TextOp, text: String },
     Empty,
     NotEmpty,
 }
@@ -203,8 +219,13 @@ pub enum FilterCondition {
 pub enum ColumnFilter {
     /// Value list filter. `all` means every value is shown except the keys in
     /// `keys`; otherwise only the keys in `keys` are shown.
-    Values { all: bool, keys: BTreeSet<String> },
-    Conditions { rule: FilterCondition },
+    Values {
+        all: bool,
+        keys: BTreeSet<String>,
+    },
+    Conditions {
+        rule: FilterCondition,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,15 +321,21 @@ impl SheetFilter {
         }
         let max_display = total_rows.saturating_sub(self.effective_hidden.len());
         let display_row = display_row.min(max_display.saturating_sub(1));
-        let mut sheet = display_row;
-        loop {
-            let count = self.effective_hidden.partition_point(|&h| h <= sheet);
-            let next = display_row + count;
-            if next == sheet {
-                return sheet.min(total_rows.saturating_sub(1));
+        // Find the smallest Sheet row whose visible rank (1-based) reaches display_row + 1.
+        let target = display_row + 1;
+        let mut low = 0usize;
+        let mut high = total_rows.saturating_sub(1);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let hidden_le = self.effective_hidden.partition_point(|&h| h <= mid);
+            let rank = (mid + 1).saturating_sub(hidden_le);
+            if rank >= target {
+                high = mid;
+            } else {
+                low = mid + 1;
             }
-            sheet = next;
         }
+        low.min(total_rows.saturating_sub(1))
     }
 
     /// Maps a real 0-based Sheet row to its displayed row, or None when hidden.
@@ -373,16 +400,17 @@ impl SheetFilter {
             .map(|(_, filter, _)| CompiledFilter::from_filter(filter))
             .collect();
         for row in data_start..=data_end {
-            let matches = ready_columns
-                .iter()
-                .zip(compiled.iter())
-                .all(|((_, _, cache), filter)| {
-                    let value = cache
-                        .values
-                        .get(row.saturating_sub(data_start))
-                        .unwrap_or(&empty);
-                    filter.matches(value)
-                });
+            let matches =
+                ready_columns
+                    .iter()
+                    .zip(compiled.iter())
+                    .all(|((_, _, cache), filter)| {
+                        let value = cache
+                            .values
+                            .get(row.saturating_sub(data_start))
+                            .unwrap_or(&empty);
+                        filter.matches(value)
+                    });
             if !matches {
                 hidden.push(row);
             }
@@ -415,7 +443,9 @@ impl SheetFilter {
     pub fn visible_runs(&self, top0: u32, bottom0: u32) -> Vec<(u32, u32)> {
         let mut runs = Vec::new();
         let mut start = top0;
-        let first = self.effective_hidden.partition_point(|&h| h < top0 as usize);
+        let first = self
+            .effective_hidden
+            .partition_point(|&h| h < top0 as usize);
         for &hidden in &self.effective_hidden[first..] {
             if hidden > bottom0 as usize {
                 break;
@@ -433,7 +463,9 @@ impl SheetFilter {
     }
 
     pub fn hidden_rows_in_span(&self, top0: u32, bottom0: u32) -> Vec<u32> {
-        let first = self.effective_hidden.partition_point(|&h| h < top0 as usize);
+        let first = self
+            .effective_hidden
+            .partition_point(|&h| h < top0 as usize);
         self.effective_hidden[first..]
             .iter()
             .take_while(|&&h| h <= bottom0 as usize)
@@ -492,7 +524,11 @@ pub fn condition_matches(value: &FilteredValue, rule: &FilterCondition) -> bool 
                     let Some(right) = parse_displayed_number(b) else {
                         return false;
                     };
-                    let (low, high) = if left <= right { (left, right) } else { (right, left) };
+                    let (low, high) = if left <= right {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
                     number >= low && number <= high
                 }
             }
@@ -521,9 +557,20 @@ pub fn condition_matches(value: &FilteredValue, rule: &FilterCondition) -> bool 
 }
 
 enum CompiledFilter {
-    Values { all: bool, keys: BTreeSet<String> },
-    Number { op: NumberOp, left: Option<f64>, right: Option<f64> },
-    Text { op: TextOp, text: String, lower: String },
+    Values {
+        all: bool,
+        keys: BTreeSet<String>,
+    },
+    Number {
+        op: NumberOp,
+        left: Option<f64>,
+        right: Option<f64>,
+    },
+    Text {
+        op: TextOp,
+        text: String,
+        lower: String,
+    },
     Empty,
     NotEmpty,
 }
@@ -586,7 +633,11 @@ impl CompiledFilter {
                         let Some(right) = *right else {
                             return false;
                         };
-                        let (low, high) = if left <= right { (left, right) } else { (right, left) };
+                        let (low, high) = if left <= right {
+                            (left, right)
+                        } else {
+                            (right, left)
+                        };
                         number >= low && number <= high
                     }
                 }
@@ -594,9 +645,7 @@ impl CompiledFilter {
             Self::Text { op, text, lower } => {
                 if value.displayed.is_ascii() && text.is_ascii() {
                     match op {
-                        TextOp::Contains => {
-                            contains_ascii_case_insensitive(&value.displayed, text)
-                        }
+                        TextOp::Contains => contains_ascii_case_insensitive(&value.displayed, text),
                         TextOp::StartsWith => value
                             .displayed
                             .get(..text.len())
@@ -814,7 +863,9 @@ impl FilterState {
     }
 
     pub fn active(&self, sheet: &str) -> Option<&SheetFilter> {
-        self.sheets.get(sheet).filter(|filter| filter.is_active() || !filter.caches.is_empty())
+        self.sheets
+            .get(sheet)
+            .filter(|filter| filter.is_active() || !filter.caches.is_empty())
     }
 
     pub fn active_filter(&self, sheet: &str) -> Option<&SheetFilter> {
@@ -822,7 +873,9 @@ impl FilterState {
     }
 
     pub fn active_filter_mut(&mut self, sheet: &str) -> Option<&mut SheetFilter> {
-        self.sheets.get_mut(sheet).filter(|filter| filter.is_active())
+        self.sheets
+            .get_mut(sheet)
+            .filter(|filter| filter.is_active())
     }
 
     pub fn has_filter(&self, sheet: &str) -> bool {
@@ -884,7 +937,11 @@ impl FilterState {
                 self.sheets.remove(sheet);
             }
         }
-        if self.panel.as_ref().is_some_and(|panel| panel.sheet == sheet) {
+        if self
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.sheet == sheet)
+        {
             self.panel = None;
         }
     }
@@ -912,10 +969,7 @@ impl FilterState {
     }
 
     /// Applies a structure change to the filter columns and table bounds.
-    pub fn apply_structure(
-        &mut self,
-        structure: &rain_core::StructureChange,
-    ) {
+    pub fn apply_structure(&mut self, structure: &rain_core::StructureChange) {
         for movement in &structure.moves {
             match movement {
                 rain_core::StructureMove::RenameSheet { sheet, name } => {
@@ -930,7 +984,11 @@ impl FilterState {
                 }
                 rain_core::StructureMove::DeleteSheet { sheet } => {
                     self.sheets.remove(sheet);
-                    if self.panel.as_ref().is_some_and(|panel| panel.sheet == *sheet) {
+                    if self
+                        .panel
+                        .as_ref()
+                        .is_some_and(|panel| panel.sheet == *sheet)
+                    {
                         self.panel = None;
                     }
                 }
@@ -948,8 +1006,11 @@ impl FilterState {
                         if panel.column + 1 >= *column {
                             panel.column += *count;
                         }
-                        panel.table.start_col = shift_col(panel.table.start_col, *column, *count, true).unwrap_or(panel.table.start_col);
-                        panel.table.end_col = shift_col(panel.table.end_col, *column, *count, true).unwrap_or(panel.table.end_col);
+                        panel.table.start_col =
+                            shift_col(panel.table.start_col, *column, *count, true)
+                                .unwrap_or(panel.table.start_col);
+                        panel.table.end_col = shift_col(panel.table.end_col, *column, *count, true)
+                            .unwrap_or(panel.table.end_col);
                     }
                 }
                 rain_core::StructureMove::DeleteColumns {
@@ -972,11 +1033,7 @@ impl FilterState {
                         }
                     }
                 }
-                rain_core::StructureMove::InsertRows {
-                    sheet,
-                    row,
-                    count,
-                } => {
+                rain_core::StructureMove::InsertRows { sheet, row, count } => {
                     if let Some(entry) = self.sheets.get_mut(sheet)
                         && entry.table.start_row + 1 >= *row
                     {
@@ -996,20 +1053,20 @@ impl FilterState {
                         panel.table.end_row += *count;
                     }
                 }
-                rain_core::StructureMove::DeleteRows {
-                    sheet,
-                    row,
-                    count,
-                } => {
+                rain_core::StructureMove::DeleteRows { sheet, row, count } => {
                     if let Some(entry) = self.sheets.get_mut(sheet) {
                         let end = row.saturating_add(*count - 1);
                         if entry.table.start_row + 1 >= *row {
                             entry.table.start_row = entry.table.start_row.saturating_sub(*count);
-                        } else if entry.table.start_row + 1 <= end {
+                        } else if entry.table.start_row < end {
                             entry.table.start_row = row.saturating_sub(1);
                         }
                         if entry.table.end_row + 1 > end {
-                            entry.table.end_row = entry.table.end_row.saturating_sub(*count).max(entry.table.start_row);
+                            entry.table.end_row = entry
+                                .table
+                                .end_row
+                                .saturating_sub(*count)
+                                .max(entry.table.start_row);
                         }
                         entry.mark_dirty();
                     }
@@ -1021,7 +1078,11 @@ impl FilterState {
                             panel.table.start_row = panel.table.start_row.saturating_sub(*count);
                         }
                         if panel.table.end_row + 1 > end {
-                            panel.table.end_row = panel.table.end_row.saturating_sub(*count).max(panel.table.start_row);
+                            panel.table.end_row = panel
+                                .table
+                                .end_row
+                                .saturating_sub(*count)
+                                .max(panel.table.start_row);
                         }
                     }
                 }
@@ -1384,20 +1445,14 @@ pub fn format_row_span(
     _column0: u32,
 ) -> (u32, u32) {
     match range {
-        rain_core::FormatRange::Cells(cells) => {
-            (cells.start.row - 1, cells.end.row - 1)
-        }
+        rain_core::FormatRange::Cells(cells) => (cells.start.row - 1, cells.end.row - 1),
         rain_core::FormatRange::Rows { from, to } => (*from - 1, *to - 1),
         rain_core::FormatRange::Columns { .. } => (0, rain_core::MAX_ROWS - 1),
     }
 }
 
 /// Builds a server stats range for one visible run.
-pub fn stats_run_range(
-    selection: CellRange,
-    run_top0: u32,
-    run_bottom0: u32,
-) -> Option<CellRange> {
+pub fn stats_run_range(selection: CellRange, run_top0: u32, run_bottom0: u32) -> Option<CellRange> {
     CellRange::new(
         CellRef::new(run_top0 + 1, selection.start.column),
         CellRef::new(run_bottom0 + 1, selection.end.column),
@@ -1504,16 +1559,18 @@ impl RainApp {
             .map(|filter| filter.table)
             .unwrap_or(detected);
         let kind = column_kind(&self.spreadsheet, table, col0 as u32);
-        let mut panel = FilterPanelState::new(path.clone(), sheet.clone(), col0 as u32, table, kind);
+        let mut panel =
+            FilterPanelState::new(path.clone(), sheet.clone(), col0 as u32, table, kind);
         self.spreadsheet
             .filters
             .ensure_cache(&sheet, table, col0 as u32);
-        if let Some(entry) = self.spreadsheet.filters.sheets.get(&sheet) {
-            if let Some(cache) = entry.caches.get(&(col0 as u32)) {
-                if cache.loaded {
-                    initialize_panel_selection(&mut panel, entry);
-                }
-            }
+        if let Some(entry) = self.spreadsheet.filters.sheets.get(&sheet)
+            && entry
+                .caches
+                .get(&(col0 as u32))
+                .is_some_and(|cache| cache.loaded)
+        {
+            initialize_panel_selection(&mut panel, entry);
         }
         panel.focus = FilterFocus::Search;
         self.spreadsheet.chrome.menu = None;
@@ -1603,11 +1660,7 @@ impl RainApp {
                         return;
                     }
                     ColumnFilter::Conditions {
-                        rule: FilterCondition::Number {
-                            op: *op,
-                            a,
-                            b,
-                        },
+                        rule: FilterCondition::Number { op: *op, a, b },
                     }
                 }
                 FilterCondition::Text { op, .. } => ColumnFilter::Conditions {
@@ -1628,12 +1681,7 @@ impl RainApp {
         self.spreadsheet.reset_stats_schedule();
         self.spreadsheet.filters.pending_hidden = None;
         self.focus_sheet_surface(tx);
-        // Keep fetching values in case this column's cache was not ready yet.
-        self.tick_spreadsheet_placeholder();
     }
-
-    /// Schedules filter value fetches on the next frame without needing a deadline.
-    pub(crate) fn tick_spreadsheet_placeholder(&mut self) {}
 
     pub(crate) fn clear_filter_all(&mut self) {
         let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
@@ -1700,15 +1748,61 @@ pub fn condition_choices(kind: ColumnKind) -> Vec<(&'static str, FilterCondition
     let mut out = Vec::new();
     match kind {
         ColumnKind::Number => {
-            out.push(("Equals", FilterCondition::Number { op: NumberOp::Equals, a: String::new(), b: String::new() }));
-            out.push(("More than", FilterCondition::Number { op: NumberOp::MoreThan, a: String::new(), b: String::new() }));
-            out.push(("Less than", FilterCondition::Number { op: NumberOp::LessThan, a: String::new(), b: String::new() }));
-            out.push(("Between", FilterCondition::Number { op: NumberOp::Between, a: String::new(), b: String::new() }));
+            out.push((
+                "Equals",
+                FilterCondition::Number {
+                    op: NumberOp::Equals,
+                    a: String::new(),
+                    b: String::new(),
+                },
+            ));
+            out.push((
+                "More than",
+                FilterCondition::Number {
+                    op: NumberOp::MoreThan,
+                    a: String::new(),
+                    b: String::new(),
+                },
+            ));
+            out.push((
+                "Less than",
+                FilterCondition::Number {
+                    op: NumberOp::LessThan,
+                    a: String::new(),
+                    b: String::new(),
+                },
+            ));
+            out.push((
+                "Between",
+                FilterCondition::Number {
+                    op: NumberOp::Between,
+                    a: String::new(),
+                    b: String::new(),
+                },
+            ));
         }
         ColumnKind::Date | ColumnKind::Text => {
-            out.push(("Contains", FilterCondition::Text { op: TextOp::Contains, text: String::new() }));
-            out.push(("Starts with", FilterCondition::Text { op: TextOp::StartsWith, text: String::new() }));
-            out.push(("Is", FilterCondition::Text { op: TextOp::Is, text: String::new() }));
+            out.push((
+                "Contains",
+                FilterCondition::Text {
+                    op: TextOp::Contains,
+                    text: String::new(),
+                },
+            ));
+            out.push((
+                "Starts with",
+                FilterCondition::Text {
+                    op: TextOp::StartsWith,
+                    text: String::new(),
+                },
+            ));
+            out.push((
+                "Is",
+                FilterCondition::Text {
+                    op: TextOp::Is,
+                    text: String::new(),
+                },
+            ));
         }
     }
     out.push(("Empty", FilterCondition::Empty));

@@ -61,8 +61,8 @@ pub mod export;
 mod fill;
 mod format;
 mod formula;
-mod sort;
 pub mod import;
+mod sort;
 pub use export::{
     ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
     ExportResults, ExportedSpreadsheet, export_csv, export_csv_with_options, export_xlsx,

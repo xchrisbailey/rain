@@ -56,11 +56,7 @@ impl SortDialogState {
     }
 
     pub fn cycle_column(&mut self, column: u32) {
-        if let Some(index) = self
-            .order
-            .iter()
-            .position(|entry| entry.column == column)
-        {
+        if let Some(index) = self.order.iter().position(|entry| entry.column == column) {
             match self.order[index].direction {
                 SortDirection::Asc => {
                     self.order[index].direction = SortDirection::Desc;
@@ -257,7 +253,9 @@ impl RainApp {
             Key::Text(text) if text == " " => {
                 self.activate_sort_control(dialog.focus, tx);
             }
-            Key::Right | Key::Left if dialog.focus >= 1 && dialog.focus <= dialog.range_columns().len() => {
+            Key::Right | Key::Left
+                if dialog.focus >= 1 && dialog.focus <= dialog.range_columns().len() =>
+            {
                 let columns = dialog.range_columns();
                 let column = columns[dialog.focus - 1];
                 if let Some(active) = self.spreadsheet.sort_dialog.as_mut() {

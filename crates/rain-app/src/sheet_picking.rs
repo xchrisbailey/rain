@@ -293,10 +293,31 @@ impl RainApp {
                     let end = end.unwrap_or(*start);
                     let (row1, col1) = (i64::from(start.row), i64::from(start.column));
                     let (row2, col2) = (i64::from(end.row), i64::from(end.column));
+                    let move_row_a = |delta: i64| {
+                        if delta == 0 {
+                            row1 as u32
+                        } else {
+                            self.spreadsheet
+                                .shift_visible_row(&visible_sheet, row1 as u32, delta)
+                        }
+                    };
+                    let move_row_b = |delta: i64| {
+                        if delta == 0 {
+                            row2 as u32
+                        } else {
+                            self.spreadsheet
+                                .shift_visible_row(&visible_sheet, row2 as u32, delta)
+                        }
+                    };
                     let (a_row, a_col, b_row, b_col) = if shift {
-                        (row1, col1, row2 + dr, col2 + dc)
+                        (row1, col1, i64::from(move_row_b(dr)), col2 + dc)
                     } else {
-                        (row1 + dr, col1 + dc, row2 + dr, col2 + dc)
+                        (
+                            i64::from(move_row_a(dr)),
+                            col1 + dc,
+                            i64::from(move_row_b(dr)),
+                            col2 + dc,
+                        )
                     };
                     let (a, b) = Self::cell_from_target(a_row, a_col, b_row, b_col);
                     let range = CellRange {
@@ -330,9 +351,19 @@ impl RainApp {
                         return false;
                     }
                     let (a, b) = if shift {
-                        (i64::from(*start), i64::from(*end) + dr)
+                        (
+                            i64::from(*start),
+                            i64::from(self.spreadsheet.shift_visible_row(&visible_sheet, *end, dr)),
+                        )
                     } else {
-                        (i64::from(*start) + dr, i64::from(*end) + dr)
+                        (
+                            i64::from(self.spreadsheet.shift_visible_row(
+                                &visible_sheet,
+                                *start,
+                                dr,
+                            )),
+                            i64::from(self.spreadsheet.shift_visible_row(&visible_sheet, *end, dr)),
+                        )
                     };
                     let clamp = |v: i64| v.clamp(1, MAX_ROWS as i64) as u32;
                     let (a, b) = (clamp(a), clamp(b));
@@ -373,15 +404,23 @@ impl RainApp {
             )
         };
         let (row, column) = (i64::from(base.row), i64::from(base.column));
+        let moved_row = if dr == 0 {
+            row
+        } else {
+            i64::from(
+                self.spreadsheet
+                    .shift_visible_row(&visible_sheet, base.row, dr),
+            )
+        };
         let range = if shift {
-            let (a, b) = Self::cell_from_target(row, column, row + dr, column + dc);
+            let (a, b) = Self::cell_from_target(row, column, moved_row, column + dc);
             CellRange {
                 start: CellRef::new(a.row.min(b.row), a.column.min(b.column)),
                 end: CellRef::new(a.row.max(b.row), a.column.max(b.column)),
             }
         } else {
             let cell = CellRef::new(
-                (row + dr).clamp(1, MAX_ROWS as i64) as u32,
+                moved_row.clamp(1, MAX_ROWS as i64) as u32,
                 (column + dc).clamp(1, MAX_COLUMNS as i64) as u32,
             );
             CellRange {

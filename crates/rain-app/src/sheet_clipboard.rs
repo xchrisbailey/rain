@@ -147,9 +147,12 @@ impl RainApp {
         };
         let top0 = range.start.row - 1;
         let bottom0 = range.end.row - 1;
-        let hidden_rows = self.spreadsheet.filters.active_filter(&sheet).map(|filter| {
-            filter.hidden_rows_in_span(top0, bottom0)
-        }).unwrap_or_default();
+        let hidden_rows = self
+            .spreadsheet
+            .filters
+            .active_filter(&sheet)
+            .map(|filter| filter.hidden_rows_in_span(top0, bottom0))
+            .unwrap_or_default();
         if cut && !hidden_rows.is_empty() {
             self.spreadsheet.edit.notice = Some(
                 "Cannot cut while rows are hidden by a filter. Copy the shown rows instead."
@@ -499,7 +502,9 @@ impl RainApp {
                 } = op
                 {
                     let end_row = at.row
-                        + tiles_rows.saturating_mul(block.rows.max(1)).saturating_sub(1);
+                        + tiles_rows
+                            .saturating_mul(block.rows.max(1))
+                            .saturating_sub(1);
                     hidden_rows.extend(self.hidden_rows_in_span(
                         sheet,
                         at.row.saturating_sub(1),

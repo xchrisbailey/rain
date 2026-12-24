@@ -123,7 +123,10 @@ pub(crate) fn validate_sort_op(
     Ok(())
 }
 
-fn validate_sheet_snapshot(snapshot: &SheetSnapshot, expected_sheet: &str) -> Result<(), EditError> {
+fn validate_sheet_snapshot(
+    snapshot: &SheetSnapshot,
+    expected_sheet: &str,
+) -> Result<(), EditError> {
     if !snapshot.name.is_empty() && snapshot.name != expected_sheet {
         return Err(EditError(
             "sort restore Sheet name does not match the sorted Sheet".to_owned(),
@@ -213,11 +216,7 @@ pub(crate) fn collect_sort_inputs(
             let value = match result {
                 Some(result) => {
                     if result.error.is_some() || result.value_type == super::CellValueType::Error {
-                        SortValue::Error(
-                            result
-                                .error
-                                .unwrap_or_else(|| result.displayed.clone()),
-                        )
+                        SortValue::Error(result.error.unwrap_or_else(|| result.displayed.clone()))
                     } else if result.value_type == super::CellValueType::Empty {
                         SortValue::Empty
                     } else {
@@ -310,7 +309,10 @@ pub(crate) fn plan_sort(
 }
 
 /// Plans a sort synchronously for in-memory callers such as tests.
-pub(crate) fn plan_sort_sync(spreadsheet: &Spreadsheet, op: &EditOp) -> Result<SortPlan, EditError> {
+pub(crate) fn plan_sort_sync(
+    spreadsheet: &Spreadsheet,
+    op: &EditOp,
+) -> Result<SortPlan, EditError> {
     let EditOp::Sort {
         sheet,
         range,
@@ -326,7 +328,8 @@ pub(crate) fn plan_sort_sync(spreadsheet: &Spreadsheet, op: &EditOp) -> Result<S
         .sheets
         .iter()
         .position(|entry| entry.name == *sheet)
-        .ok_or_else(|| EditError(format!("sheet '{sheet}' not found")))? as u32;
+        .ok_or_else(|| EditError(format!("sheet '{sheet}' not found")))?
+        as u32;
     let engine = Engine::new(std::sync::Arc::new(spreadsheet.clone()), "UTC").map_err(|error| {
         EditError(format!(
             "Cannot sort: calculated results are not available ({}).",
@@ -611,7 +614,8 @@ pub(crate) fn apply_sort(
         kept_values.insert(target, rewritten);
     }
 
-    let new_formats = move_formats_through_sort(&working.formats, range, heading_row, &plan.row_map);
+    let new_formats =
+        move_formats_through_sort(&working.formats, range, heading_row, &plan.row_map);
     let mut preserved = working.preserved.clone();
     move_preserved_through_sort(
         &mut preserved,
@@ -650,15 +654,11 @@ fn rewrite_sorted_formula(
 }
 
 fn split_rect_outside(
-    r1: u32,
-    r2: u32,
-    c1: u32,
-    c2: u32,
-    ir1: u32,
-    ir2: u32,
-    ic1: u32,
-    ic2: u32,
+    outer: (u32, u32, u32, u32),
+    inner: (u32, u32, u32, u32),
 ) -> Vec<(u32, u32, u32, u32)> {
+    let (r1, r2, c1, c2) = outer;
+    let (ir1, ir2, ic1, ic2) = inner;
     let mut out = Vec::new();
     if r1 < ir1 {
         out.push((r1, ir1 - 1, c1, c2));
@@ -772,7 +772,9 @@ fn move_formats_through_sort(
                     out.push(rule.clone());
                     continue;
                 }
-                for (pr1, pr2, pc1, pc2) in split_rect_outside(r1, r2, c1, c2, ir1, ir2, ic1, ic2) {
+                for (pr1, pr2, pc1, pc2) in
+                    split_rect_outside((r1, r2, c1, c2), (ir1, ir2, ic1, ic2))
+                {
                     out.push(FormatRule {
                         target: cells_target(pr1, pr2, pc1, pc2),
                         format: rule.format.clone(),
@@ -876,8 +878,7 @@ fn rule_piece_count(
             if ir1 > ir2 || ic1 > ic2 {
                 return 1;
             }
-            let outside =
-                split_rect_outside(r1, r2, c1, c2, ir1, ir2, ic1, ic2).len();
+            let outside = split_rect_outside((r1, r2, c1, c2), (ir1, ir2, ic1, ic2)).len();
             let rows: Vec<u32> = (ir1..=ir2).collect();
             outside + map_rows_to_runs(&rows, row_map).len()
         }

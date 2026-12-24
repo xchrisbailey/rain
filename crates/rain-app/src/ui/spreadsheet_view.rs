@@ -673,9 +673,11 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     // Sheet tabs and selection statistics
     let tabs = crate::ui::sheet_chrome::tabs_strip(state, palette);
 
+    let filter_active = state.spreadsheet.has_active_filter();
+    let shown_note = if filter_active { " (shown)" } else { "" };
     let sum_text = match &state.spreadsheet.stats {
-        Some(stats) => format!("Sum {}", format_stat_number(stats.sum)),
-        None => "Sum —".to_owned(),
+        Some(stats) => format!("Sum{shown_note} {}", format_stat_number(stats.sum)),
+        None => format!("Sum{shown_note} —"),
     };
     let average_text = match state
         .spreadsheet
@@ -683,87 +685,101 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .as_ref()
         .and_then(|stats| stats.average)
     {
-        Some(average) => format!("Average {}", format_stat_number(average)),
-        None => "Average —".to_owned(),
+        Some(average) => format!("Average{shown_note} {}", format_stat_number(average)),
+        None => format!("Average{shown_note} —"),
     };
     let count_text = match &state.spreadsheet.stats {
-        Some(stats) => format!("Count {}", stats.count),
-        None => "Count —".to_owned(),
+        Some(stats) => format!("Count{shown_note} {}", stats.count),
+        None => format!("Count{shown_note} —"),
     };
     let stat_style = palette.ui_font(12.0, 450.0).features("'tnum' 1");
-    let mut stats_row = row()
+    let stats_row = row()
         .key("sheet-stats")
         .label(format!("{sum_text}, {average_text}, {count_text}"))
-        .gap(14.0)
+        .gap(8.0)
+        .shrink()
+        .min_w(0.0)
         .center_y()
         .child(
             text(sum_text)
                 .key("sheet-stat-sum")
                 .font(stat_style)
-                .color(palette.fg_muted),
+                .color(palette.fg_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(
             text(average_text)
                 .key("sheet-stat-average")
                 .font(stat_style)
-                .color(palette.fg_muted),
+                .color(palette.fg_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(
             text(count_text)
                 .key("sheet-stat-count")
                 .font(stat_style)
-                .color(palette.fg_muted),
+                .color(palette.fg_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         );
-    if let Some((status, _)) = crate::ui::sheet_tools::filter_status(state) {
-        stats_row = stats_row
-            .child(
-                text("Shown rows only")
-                    .key("sheet-stats-filtered-note")
-                    .font(palette.ui_font(11.0, 450.0))
-                    .color(palette.fg_subtle),
-            )
-            .child(
-                text(status)
-                    .key(crate::sheet_filter::FILTER_STATUS_KEY)
-                    .font(palette.ui_font(12.0, 600.0))
-                    .color(palette.accent),
-            )
-            .child(
-                el()
-                    .key(crate::sheet_filter::FILTER_CLEAR_ALL_KEY)
-                    .role("button")
-                    .label("Clear all filters")
-                    .press_on_return()
-                    .focusable(true)
-                    .px(8.0)
-                    .py(3.0)
-                    .radius(5.0)
-                    .fill(palette.surface)
-                    .border(1.0, palette.border)
-                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                        app.clear_filter_all();
-                    })
-                    .child(
-                        text("Clear filters")
-                            .font(palette.ui_font(11.5, 550.0))
-                            .color(palette.accent),
-                    ),
-            );
-    }
+    let filter_controls = if let Some((status, _)) = crate::ui::sheet_tools::filter_status(state) {
+        Some(
+            row()
+                .key("sheet-filter-controls")
+                .gap(6.0)
+                .shrink()
+                .center_y()
+                .child(
+                    text(status)
+                        .key(crate::sheet_filter::FILTER_STATUS_KEY)
+                        .font(palette.ui_font(11.5, 600.0))
+                        .color(palette.accent),
+                )
+                .child(
+                    el().key(crate::sheet_filter::FILTER_CLEAR_ALL_KEY)
+                        .role("button")
+                        .label("Clear all filters")
+                        .press_on_return()
+                        .focusable(true)
+                        .px(7.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.clear_filter_all();
+                        })
+                        .child(
+                            text("Clear")
+                                .font(palette.ui_font(11.5, 550.0))
+                                .color(palette.accent),
+                        ),
+                ),
+        )
+    } else {
+        None
+    };
 
-    let footer = row()
+    let mut footer = row()
         .key("sheet-footer")
         .w_full()
         .min_h(38.0)
         .px(12.0)
         .py(6.0)
-        .gap(12.0)
+        .gap(10.0)
         .fill(palette.sidebar_bg)
         .border(1.0, palette.border)
-        .justify_between()
         .center_y()
-        .child(tabs)
-        .child(stats_row);
+        .child(tabs);
+    if let Some(controls) = filter_controls {
+        footer = footer.child(controls);
+    }
+    footer = footer.child(stats_row);
     shell = shell.child(footer);
     if let Some(panel) = crate::ui::spreadsheet_toolbar::menu_panel(state, palette) {
         shell = shell

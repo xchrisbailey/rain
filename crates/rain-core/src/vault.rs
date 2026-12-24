@@ -85,10 +85,23 @@ fn structure_reason(structure: &StructureChange) -> String {
 
 #[derive(Clone, Debug)]
 enum ConflictRegion {
-    Rows { sheet: String, start: u32, end: u32 },
-    Columns { sheet: String, start: u32, end: u32 },
-    Rect { sheet: String, range: crate::spreadsheet::CellRange },
-    Sheet { sheet: String },
+    Rows {
+        sheet: String,
+        start: u32,
+        end: u32,
+    },
+    Columns {
+        sheet: String,
+        start: u32,
+        end: u32,
+    },
+    Rect {
+        sheet: String,
+        range: crate::spreadsheet::CellRange,
+    },
+    Sheet {
+        sheet: String,
+    },
 }
 
 impl ConflictRegion {

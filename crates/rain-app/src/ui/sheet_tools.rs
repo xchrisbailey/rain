@@ -1,16 +1,16 @@
 //! Sort dialog, filter panel, their banner and the sort range outline.
 
 use rain_core::SortDirection;
-use rune::{El, Color, Tx, col, el, row, text, text_input};
+use rune::{Color, El, Tx, col, el, row, text, text_input};
 
 use crate::app::RainApp;
 use crate::sheet_filter::{
-    ColumnKind, FilterCondition, FilterTab, FILTER_ALL_KEY, FILTER_APPLY_KEY, FILTER_BACKDROP_KEY,
-    FILTER_CANCEL_KEY, FILTER_CLEAR_COLUMN_KEY, FILTER_COND_A_KEY, FILTER_COND_B_KEY,
-    FILTER_NONE_KEY, FILTER_PANEL_KEY, FILTER_SEARCH_KEY, FILTER_TAB_CONDITIONS_KEY,
-    FILTER_TAB_VALUES_KEY, FilterFocus, condition_choices, filter_value_key, filter_value_label,
-    FILTER_CLEAR_ALL_KEY, FILTER_STATUS_KEY, HIDDEN_CANCEL_KEY,
-    HIDDEN_CONFIRM_KEY, HIDDEN_WARNING_KEY,
+    ColumnKind, FILTER_ALL_KEY, FILTER_APPLY_KEY, FILTER_BACKDROP_KEY, FILTER_CANCEL_KEY,
+    FILTER_CLEAR_ALL_KEY, FILTER_CLEAR_COLUMN_KEY, FILTER_COND_A_KEY, FILTER_COND_B_KEY,
+    FILTER_NONE_KEY, FILTER_PANEL_KEY, FILTER_SEARCH_KEY, FILTER_STATUS_KEY,
+    FILTER_TAB_CONDITIONS_KEY, FILTER_TAB_VALUES_KEY, FilterCondition, FilterFocus, FilterTab,
+    HIDDEN_CANCEL_KEY, HIDDEN_CONFIRM_KEY, HIDDEN_WARNING_KEY, condition_choices, filter_value_key,
+    filter_value_label,
 };
 use crate::sheet_sort::{
     SORT_APPLY_KEY, SORT_CANCEL_KEY, SORT_DIALOG_KEY, SORT_ERROR_KEY, SORT_HEADING_KEY,
@@ -53,8 +53,7 @@ pub fn sort_dialog(state: &RainApp, palette: &ThemePalette) -> Option<El> {
         if dialog.heading_row { "On" } else { "Off" }
     );
     content = content.child(
-        el()
-            .key(SORT_HEADING_KEY)
+        el().key(SORT_HEADING_KEY)
             .role("button")
             .label(heading_label.clone())
             .press_on_return()
@@ -100,7 +99,9 @@ pub fn sort_dialog(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                     .spreadsheet
                     .active_sheet_overview()
                     .and_then(|_| crate::sheet_sort::sort_table_around(&state.spreadsheet, col0))
-                    .map(|table| crate::sheet_filter::column_kind(&state.spreadsheet, table, *column))
+                    .map(|table| {
+                        crate::sheet_filter::column_kind(&state.spreadsheet, table, *column)
+                    })
                     .unwrap_or(ColumnKind::Text);
                 sort_action_label(kind, SortDirection::Asc).to_owned()
             }
@@ -109,7 +110,9 @@ pub fn sort_dialog(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                     .spreadsheet
                     .active_sheet_overview()
                     .and_then(|_| crate::sheet_sort::sort_table_around(&state.spreadsheet, col0))
-                    .map(|table| crate::sheet_filter::column_kind(&state.spreadsheet, table, *column))
+                    .map(|table| {
+                        crate::sheet_filter::column_kind(&state.spreadsheet, table, *column)
+                    })
                     .unwrap_or(ColumnKind::Text);
                 sort_action_label(kind, SortDirection::Desc).to_owned()
             }
@@ -119,8 +122,7 @@ pub fn sort_dialog(state: &RainApp, palette: &ThemePalette) -> Option<El> {
         let selected = dialog.focus == index;
         let active = direction.is_some();
         content = content.child(
-            el()
-                .key(sort_column_key(col0))
+            el().key(sort_column_key(col0))
                 .role("button")
                 .label(label.clone())
                 .press_on_return()
@@ -167,8 +169,7 @@ pub fn sort_dialog(state: &RainApp, palette: &ThemePalette) -> Option<El> {
             .gap(8.0)
             .justify_end()
             .child(
-                el()
-                    .key(SORT_CANCEL_KEY)
+                el().key(SORT_CANCEL_KEY)
                     .role("button")
                     .label("Cancel")
                     .focusable(true)
@@ -188,8 +189,7 @@ pub fn sort_dialog(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                     ),
             )
             .child(
-                el()
-                    .key(SORT_APPLY_KEY)
+                el().key(SORT_APPLY_KEY)
                     .role("button")
                     .label("Sort")
                     .focusable(true)
@@ -212,8 +212,7 @@ pub fn sort_dialog(state: &RainApp, palette: &ThemePalette) -> Option<El> {
     let width = 340.0;
     let (x, y) = panel_position(*palette, width, 320.0);
     Some(
-        el()
-            .key("sheet-sort-panel")
+        el().key("sheet-sort-panel")
             .absolute(x, y)
             .w(width)
             .child(palette.style_modal(content.padding(12.0).w_full().min_w(0.0))),
@@ -247,8 +246,7 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
     ] {
         let active = panel.tab == tab;
         tabs = tabs.child(
-            el()
-                .key(key)
+            el().key(key)
                 .role("button")
                 .label(label)
                 .press_on_return()
@@ -261,7 +259,14 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                 } else {
                     palette.surface
                 })
-                .border(1.0, if active { palette.accent } else { palette.border })
+                .border(
+                    1.0,
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                )
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                     if let Some(panel) = app.spreadsheet.filters.panel.as_mut() {
                         panel.tab = match tab {
@@ -274,7 +279,11 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                 .child(
                     text(label)
                         .font(palette.ui_font(12.0, if active { 600.0 } else { 500.0 }))
-                        .color(if active { palette.accent } else { palette.fg_muted }),
+                        .color(if active {
+                            palette.accent
+                        } else {
+                            palette.fg_muted
+                        }),
                 ),
         );
     }
@@ -311,8 +320,7 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                 row()
                     .gap(6.0)
                     .child(
-                        el()
-                            .key(FILTER_ALL_KEY)
+                        el().key(FILTER_ALL_KEY)
                             .role("button")
                             .label("All")
                             .press_on_return()
@@ -332,8 +340,7 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                             ),
                     )
                     .child(
-                        el()
-                            .key(FILTER_NONE_KEY)
+                        el().key(FILTER_NONE_KEY)
                             .role("button")
                             .label("None")
                             .press_on_return()
@@ -403,8 +410,7 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                     )
                     .virtual_rows_version(visible_version);
                 content = content.child(
-                    el()
-                        .key("sheet-filter-values-wrap")
+                    el().key("sheet-filter-values-wrap")
                         .w_full()
                         .h(220.0)
                         .scroll(rune::ScrollSpec::default())
@@ -439,8 +445,7 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                 let selected = condition_kind_matches(&panel.condition, &condition);
                 let slug = condition_slug(&condition);
                 choice_col = choice_col.child(
-                    el()
-                        .key(format!("sheet-filter-cond-{slug}"))
+                    el().key(format!("sheet-filter-cond-{slug}"))
                         .role("button")
                         .label(label)
                         .press_on_return()
@@ -468,7 +473,11 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                         .child(
                             text(label)
                                 .font(palette.ui_font(12.0, if selected { 600.0 } else { 450.0 }))
-                                .color(if selected { palette.fg } else { palette.fg_muted }),
+                                .color(if selected {
+                                    palette.fg
+                                } else {
+                                    palette.fg_muted
+                                }),
                         ),
                 );
             }
@@ -549,47 +558,43 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
             .gap(8.0)
             .center_y()
             .justify_between()
-            .child(
-                if has_filter {
-                    el()
-                        .key(FILTER_CLEAR_COLUMN_KEY)
-                        .role("button")
-                        .label("Clear column filter")
-                        .press_on_return()
-                        .focusable(true)
-                        .px(8.0)
-                        .py(4.0)
-                        .radius(6.0)
-                        .fill(palette.surface)
-                        .border(1.0, palette.border)
-                        .on_press(|app: &mut RainApp, tx: &mut Tx| {
-                            let column = app
-                                .spreadsheet
-                                .filters
-                                .panel
-                                .as_ref()
-                                .map(|panel| panel.column);
-                            app.spreadsheet.filters.panel = None;
-                            if let Some(column) = column {
-                                app.clear_filter_column(column);
-                            }
-                            app.focus_sheet_surface(tx);
-                        })
-                        .child(
-                            text("Clear column filter")
-                                .font(palette.ui_font(11.5, 500.0))
-                                .color(palette.fg_muted),
-                        )
-                } else {
-                    el()
-                },
-            )
+            .child(if has_filter {
+                el().key(FILTER_CLEAR_COLUMN_KEY)
+                    .role("button")
+                    .label("Clear column filter")
+                    .press_on_return()
+                    .focusable(true)
+                    .px(8.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.border)
+                    .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                        let column = app
+                            .spreadsheet
+                            .filters
+                            .panel
+                            .as_ref()
+                            .map(|panel| panel.column);
+                        app.spreadsheet.filters.panel = None;
+                        if let Some(column) = column {
+                            app.clear_filter_column(column);
+                        }
+                        app.focus_sheet_surface(tx);
+                    })
+                    .child(
+                        text("Clear column filter")
+                            .font(palette.ui_font(11.5, 500.0))
+                            .color(palette.fg_muted),
+                    )
+            } else {
+                el()
+            })
             .child(
                 row()
                     .gap(6.0)
                     .child(
-                        el()
-                            .key(FILTER_CANCEL_KEY)
+                        el().key(FILTER_CANCEL_KEY)
                             .role("button")
                             .label("Cancel")
                             .press_on_return()
@@ -609,8 +614,7 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                             ),
                     )
                     .child(
-                        el()
-                            .key(FILTER_APPLY_KEY)
+                        el().key(FILTER_APPLY_KEY)
                             .role("button")
                             .label("Apply filter")
                             .press_on_return()
@@ -634,8 +638,7 @@ pub fn filter_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
     let width = 340.0;
     let (x, y) = panel_position(*palette, width, 460.0);
     Some(
-        el()
-            .key("sheet-filter-panel-wrap")
+        el().key("sheet-filter-panel-wrap")
             .absolute(x, y)
             .w(width)
             .child(palette.style_modal(content.padding(12.0).w_full().min_w(0.0))),
@@ -694,8 +697,7 @@ fn build_filter_value_row(app: &RainApp, palette: &ThemePalette, index: usize) -
         filter_value_label(key)
     );
     let click_key = key.clone();
-    el()
-        .key(filter_value_key(full_index))
+    el().key(filter_value_key(full_index))
         .role("button")
         .label(label.clone())
         .press_on_return()
@@ -716,7 +718,11 @@ fn build_filter_value_row(app: &RainApp, palette: &ThemePalette, index: usize) -
         .child(
             text(label)
                 .font(palette.ui_font(12.0, 450.0))
-                .color(if checked { palette.fg } else { palette.fg_muted })
+                .color(if checked {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                })
                 .truncate()
                 .shrink()
                 .min_w(0.0),
@@ -727,10 +733,7 @@ fn condition_kind_matches(current: &FilterCondition, choice: &FilterCondition) -
     match (current, choice) {
         (FilterCondition::Empty, FilterCondition::Empty) => true,
         (FilterCondition::NotEmpty, FilterCondition::NotEmpty) => true,
-        (
-            FilterCondition::Number { op: a, .. },
-            FilterCondition::Number { op: b, .. },
-        ) => a == b,
+        (FilterCondition::Number { op: a, .. }, FilterCondition::Number { op: b, .. }) => a == b,
         (FilterCondition::Text { op: a, .. }, FilterCondition::Text { op: b, .. }) => a == b,
         _ => false,
     }
@@ -777,8 +780,7 @@ pub fn hidden_warning(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                     .min_w(0.0),
             )
             .child(
-                el()
-                    .key(HIDDEN_CONFIRM_KEY)
+                el().key(HIDDEN_CONFIRM_KEY)
                     .role("button")
                     .label("Change hidden rows")
                     .press_on_return()
@@ -798,8 +800,7 @@ pub fn hidden_warning(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                     ),
             )
             .child(
-                el()
-                    .key(HIDDEN_CANCEL_KEY)
+                el().key(HIDDEN_CANCEL_KEY)
                     .role("button")
                     .label("Cancel")
                     .press_on_return()
@@ -825,8 +826,7 @@ pub fn sort_outline(state: &RainApp, palette: &ThemePalette) -> Option<El> {
     let dialog = state.spreadsheet.sort_dialog.as_ref()?;
     let (x, y, w, h) = state.spreadsheet.grid_range_rect(dialog.range);
     Some(
-        el()
-            .key(SORT_OUTLINE_KEY)
+        el().key(SORT_OUTLINE_KEY)
             .role("presentation")
             .label(format!("Range to sort {}", dialog.range))
             .absolute(x - 1.0, y - 1.0)
@@ -841,8 +841,7 @@ pub fn sort_filter_backdrops(state: &RainApp, palette: &ThemePalette) -> Vec<El>
     let mut out = Vec::new();
     if state.spreadsheet.sort_dialog.is_some() {
         out.push(
-            el()
-                .key("sheet-sort-backdrop")
+            el().key("sheet-sort-backdrop")
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -854,8 +853,7 @@ pub fn sort_filter_backdrops(state: &RainApp, palette: &ThemePalette) -> Vec<El>
     }
     if state.spreadsheet.filters.panel.is_some() {
         out.push(
-            el()
-                .key(FILTER_BACKDROP_KEY)
+            el().key(FILTER_BACKDROP_KEY)
                 .absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
@@ -871,14 +869,9 @@ pub fn sort_filter_backdrops(state: &RainApp, palette: &ThemePalette) -> Vec<El>
 
 pub fn filter_status(state: &RainApp) -> Option<(String, bool)> {
     let filter = state.spreadsheet.active_sheet_filter()?;
-    Some((
-        format!(
-            "Filtered: {} of {} rows",
-            filter.shown_table_rows(),
-            filter.total_table_rows()
-        ),
-        true,
-    ))
+    let shown = filter.shown_table_rows();
+    let total = filter.total_table_rows();
+    Some((format!("Filtered: {shown} of {total} rows"), true))
 }
 
 pub fn filter_status_key() -> &'static str {
