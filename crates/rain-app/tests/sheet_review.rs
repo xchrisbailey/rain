@@ -242,7 +242,7 @@ fn external_set(
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .unwrap();
@@ -263,7 +263,7 @@ fn external_op(
                 base_rev: overview.rev,
                 ops: vec![op],
                 allow_changed_results: true,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .unwrap();
@@ -1847,7 +1847,7 @@ fn percent_conflict_banner_failed_save_and_keep_mine() {
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&path, &external))
@@ -2122,4 +2122,509 @@ fn send_cmd(rt: &mut Runtime<RainApp>, ch: char, shift: bool) {
         },
     });
     rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn revisions_that_change_pending_cells_never_rebase_drafts_queued_or_failed_edits() {
+    use rain_app::spreadsheet_edit::{EditPurpose, PendingCell, PendingEdit};
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na\tb\nc\td\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Pending.sheet", initial)]);
+    let path = SpreadsheetPath::new("Pending.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    let first_rev = rt.state.spreadsheet.rev.unwrap();
+
+    // A draft whose cell another writer changed is not rebased past that change,
+    // even when a later structure event shifts it.
+    select(&mut rt, 1, 1);
+    start_typing(&mut rt, "mine");
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "B2", "theirs");
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "draft shifted without rebase",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+                && app.spreadsheet.edit.edit_cell == Some(CellRef::parse_a1("B3").unwrap())
+        },
+    );
+    assert_eq!(rt.state.spreadsheet.edit.edit_base_rev, Some(first_rev));
+    commit_edit(&mut rt);
+    pump_until(&mut rt, "draft conflict", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+            conflict.cell == CellRef::parse_a1("B3").unwrap() && conflict.raw == "mine"
+        })
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B3"),
+        "theirs"
+    );
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.raw == "mine")
+        .unwrap()
+        .id;
+    rt.update(|app, tx| app.resolve_sheet_conflict_theirs(conflict_id, tx));
+    wait_idle(&mut rt, "draft conflict resolved");
+
+    // A queued edit whose cell changed and then shifted keeps its old base and conflicts.
+    let base = rt.state.spreadsheet.rev.unwrap();
+    let queue_entry = |rt: &mut Runtime<RainApp>, a1: &str, text: &str, id: u64| {
+        let path_for_entry = path.clone();
+        let a1 = a1.to_owned();
+        let text = text.to_owned();
+        rt.update(move |app, _tx| {
+            app.spreadsheet.edit.pending_conflict_check = Some(999);
+            app.spreadsheet
+                .edit
+                .queue
+                .push_back(QueueItem::Edit(PendingEdit {
+                    id,
+                    path: path_for_entry,
+                    purpose: EditPurpose::User,
+                    cells: vec![PendingCell {
+                        sheet: "Data".into(),
+                        cell: CellRef::parse_a1(&a1).unwrap(),
+                        raw: text.clone(),
+                        typed: text,
+                    }],
+                    ops: Vec::new(),
+                    batch: None,
+                    base_rev: Some(base),
+                }));
+        });
+    };
+    use rain_app::spreadsheet_edit::QueueItem;
+    let id = rt.state.spreadsheet.edit.next_id();
+    queue_entry(&mut rt, "B3", "queued", id);
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "B3", "other");
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "queued shifted without rebase",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+            && app.spreadsheet.edit.queue.iter().any(|item| {
+                matches!(item, QueueItem::Edit(entry)
+                    if entry.cells.first().is_some_and(|cell| cell.cell == CellRef::parse_a1("B4").unwrap())
+                        && entry.base_rev == Some(base))
+            })
+        },
+    );
+    rt.update(|app, _tx| {
+        app.spreadsheet.edit.pending_conflict_check = None;
+        app.pump_sheet_edits();
+    });
+    pump_until(&mut rt, "queued conflict", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+            conflict.cell == CellRef::parse_a1("B4").unwrap() && conflict.raw == "queued"
+        })
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B4"),
+        "other"
+    );
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.raw == "queued")
+        .unwrap()
+        .id;
+    rt.update(|app, tx| app.resolve_sheet_conflict_theirs(conflict_id, tx));
+    wait_idle(&mut rt, "queued conflict resolved");
+
+    // A failed edit whose cell changed and then shifted keeps its old base and conflicts on retry.
+    let base = rt.state.spreadsheet.rev.unwrap();
+    let id = rt.state.spreadsheet.edit.next_id();
+    let entry = PendingEdit {
+        id,
+        path: path.clone(),
+        purpose: EditPurpose::User,
+        cells: vec![PendingCell {
+            sheet: "Data".into(),
+            cell: CellRef::parse_a1("B4").unwrap(),
+            raw: "failed".into(),
+            typed: "failed".into(),
+        }],
+        ops: Vec::new(),
+        batch: None,
+        base_rev: Some(base),
+    };
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .edit
+            .add_failed_edit(path.clone(), "Could not save.".into(), entry);
+    });
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "B4", "other2");
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "failed shifted without rebase",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+                && app
+                    .spreadsheet
+                    .edit
+                    .failed_edits
+                    .get(&path)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry
+                                .cells
+                                .first()
+                                .is_some_and(|cell| cell.cell == CellRef::parse_a1("B5").unwrap())
+                                && entry.base_rev == Some(base)
+                        })
+                    })
+        },
+    );
+    rt.update(|app, tx| app.retry_failed_sheet_save(tx));
+    pump_until(&mut rt, "failed conflict", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+            conflict.cell == CellRef::parse_a1("B5").unwrap() && conflict.raw == "failed"
+        })
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B5"),
+        "other2"
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn undo_keeps_each_entry_base_and_refuses_cells_others_changed() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t2\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Undo.sheet", initial)]);
+    let path = SpreadsheetPath::new("Undo.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    select(&mut rt, 0, 0);
+    type_and_commit(&mut rt, "mine-a");
+    wait_idle(&mut rt, "first edit saved");
+    select(&mut rt, 0, 1);
+    type_and_commit(&mut rt, "mine-b");
+    wait_idle(&mut rt, "second edit saved");
+
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "A1", "other");
+    let before_undo_rev = rt.state.spreadsheet.rev.unwrap();
+    // First undo reverses B1 at its own base; the other writer's A1 edit does not block it.
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    pump_until(&mut rt, "first undo", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev > before_undo_rev)
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "other"
+    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "B1"), "2");
+    // Second undo tries A1 at its original base and is refused, saying so, keeping both texts.
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    pump_until(
+        &mut rt,
+        "second undo refused",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.in_flight.is_none()
+                && app.spreadsheet.edit.queue.is_empty()
+                && app
+                    .spreadsheet
+                    .edit
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("A1") && notice.contains("left alone"))
+        },
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "other"
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn undo_after_own_structure_edits_restores_cells_without_others_in_the_way() {
+    use rain_app::sheet_actions::SheetMenuAction;
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\nr2\nr3\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Mixed.sheet", initial)]);
+    let path = SpreadsheetPath::new("Mixed.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    select(&mut rt, 0, 0);
+    type_and_commit(&mut rt, "mine");
+    wait_idle(&mut rt, "edit saved");
+    select(&mut rt, 1, 0);
+    let before_insert = rt.state.spreadsheet.rev.unwrap();
+    rt.update(|app, tx| {
+        app.open_row_heading_menu(1, [300.0, 300.0], tx);
+        app.run_sheet_menu_action(SheetMenuAction::InsertRowsAbove, tx);
+    });
+    pump_until(&mut rt, "insert saved", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev > before_insert)
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "mine"
+    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A3"), "r2");
+    // Undo the insert, then undo the earlier cell edit; own later revisions stay out of the way.
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    wait_idle(&mut rt, "insert undone");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "r2");
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    wait_idle(&mut rt, "edit undone");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A1"), "r1");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "r2");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
+    use rain_app::spreadsheet_edit::{EditPurpose, PendingEdit, QueueItem};
+    use rain_core::{CellFormat, CellRange, CellValue, ClipboardBlock, ClipboardCell, FormatRange};
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na1\na2\na3\na4\na5\na6\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Ops.sheet", initial)]);
+    let path = SpreadsheetPath::new("Ops.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    let queue_op = |rt: &mut Runtime<RainApp>, op: EditOp| {
+        let path_for_entry = path.clone();
+        rt.update(move |app, _tx| {
+            app.spreadsheet.edit.pending_conflict_check = Some(999);
+            let id = app.spreadsheet.edit.next_id();
+            let base = app
+                .spreadsheet
+                .edit
+                .base_revs
+                .get(&path_for_entry)
+                .copied()
+                .or(app.spreadsheet.rev);
+            app.spreadsheet
+                .edit
+                .queue
+                .push_back(QueueItem::Edit(PendingEdit {
+                    id,
+                    path: path_for_entry,
+                    purpose: EditPurpose::User,
+                    cells: Vec::new(),
+                    ops: vec![op],
+                    batch: None,
+                    base_rev: base,
+                }));
+        });
+    };
+
+    // A queued paste follows an inserted row to its new address and still applies.
+    let block = ClipboardBlock {
+        rows: 1,
+        columns: 1,
+        cells: vec![ClipboardCell {
+            row: 0,
+            column: 0,
+            value: Some(CellValue::Text("pasted".into())),
+            kept: None,
+            spilled: false,
+        }],
+        formats: Vec::new(),
+        source: None,
+        carries_formats: false,
+        partial_spill: false,
+    };
+    queue_op(
+        &mut rt,
+        EditOp::Paste {
+            sheet: "Data".into(),
+            at: CellRef::parse_a1("B2").unwrap(),
+            block: block.clone(),
+            tiles_rows: 1,
+            tiles_cols: 1,
+        },
+    );
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "paste mapped", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+            && app.spreadsheet.edit.queue.iter().any(|item| {
+                matches!(item, QueueItem::Edit(entry)
+                    if matches!(&entry.ops[0], EditOp::Paste { at, .. } if *at == CellRef::parse_a1("B3").unwrap()))
+            })
+    });
+    rt.update(|app, _tx| {
+        app.spreadsheet.edit.pending_conflict_check = None;
+        app.pump_sheet_edits();
+    });
+    pump_until(
+        &mut rt,
+        "mapped paste saved",
+        Duration::from_secs(4),
+        |app| app.spreadsheet.edit.queue.is_empty() && app.spreadsheet.edit.in_flight.is_none(),
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B3"),
+        "pasted"
+    );
+
+    // A queued row delete whose anchor was deleted refuses to run on another row and says so.
+    rt.update(move |app, _tx| app.spreadsheet.edit.notice = None);
+    queue_op(
+        &mut rt,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 5,
+            count: 1,
+            restore: None,
+        },
+    );
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 4,
+            count: 2,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "row delete refused",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.queue.is_empty()
+                && app
+                    .spreadsheet
+                    .edit
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("not applied"))
+        },
+    );
+    // Rows a5 and a6 survived; the old fallback would have deleted a5 at row 5.
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A4"), "a5");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A5"), "a6");
+
+    // A queued format whose target was deleted is refused with a message, not dropped silently.
+    rt.update(move |app, _tx| app.spreadsheet.edit.notice = None);
+    queue_op(
+        &mut rt,
+        EditOp::Format {
+            sheet: "Data".into(),
+            range: FormatRange::Cells(CellRange::single(CellRef::parse_a1("A5").unwrap())),
+            format: CellFormat {
+                bold: Some(true),
+                ..CellFormat::default()
+            },
+            restore: None,
+        },
+    );
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 5,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "format refused", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("not applied"))
+    });
+    let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
+    assert!(
+        overview.sheets[0].format_rules.is_empty(),
+        "{:?}",
+        overview.sheets[0].format_rules
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn too_wide_number_aria_label_has_the_full_value_not_hashes() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=60\n@rows 1\n1234567890\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Wide.sheet", initial)]);
+    let path = SpreadsheetPath::new("Wide.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(&mut rt, "cell loaded", Duration::from_secs(4), |app| {
+        app.spreadsheet
+            .cells
+            .contains_key(&CellRef::parse_a1("A1").unwrap())
+    });
+    rt.update(|app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::single(0, 0));
+    });
+    rt.frame(1.0 / 60.0);
+    let cell = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("sheet-grid-cell-0-0"))
+        .expect("grid cell element");
+    let label = cell.label.clone().unwrap_or_default();
+    assert_eq!(label, "A1, 1234567890", "{cell:?}");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("###")),
+        "the drawn cell should still abbreviate the too-wide number"
+    );
+    stop(rt, &tokio_rt);
 }

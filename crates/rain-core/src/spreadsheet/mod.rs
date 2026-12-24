@@ -85,12 +85,12 @@ pub use clipboard::{
 };
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
-    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, MAX_EDIT_CELLS,
-    SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
+    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, FrozenRestore,
+    MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use fill::fill_preview_value;
-pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
+pub use format::{apply_format_rule, restored_formats, simplify_format_rules, whole_sheet_target};
 pub use formula::{
     FormulaReference, ReferenceCell, ReferenceKind, adjust_formula, formula_references,
     quote_sheet_name,
@@ -124,6 +124,26 @@ pub const MAX_READ_CELLS: usize = 2_000;
 pub const MAX_EDIT_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Current on-disk format version.
 pub const FILE_VERSION: u32 = 1;
+
+/// Generates a fresh random origin token for one editing window.
+///
+/// The server uses it only to recognise that window's own earlier cell
+/// revisions; it is never written to a file, event, reply or log.
+#[must_use]
+pub fn new_edit_origin() -> String {
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static FALLBACK: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as u64);
+        let counter = FALLBACK.fetch_add(1, Ordering::Relaxed);
+        bytes[..8].copy_from_slice(&nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes());
+        bytes[8..].copy_from_slice(&counter.to_le_bytes());
+    }
+    hex::encode(bytes)
+}
 
 /// Every formula error code Rain can show in a cell.
 pub const FORMULA_ERROR_CODES: &[&str] = &[

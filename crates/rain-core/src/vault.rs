@@ -102,6 +102,10 @@ enum ConflictRegion {
     Sheet {
         sheet: String,
     },
+    Cell {
+        sheet: String,
+        cell: CellRef,
+    },
 }
 
 impl ConflictRegion {
@@ -115,7 +119,23 @@ impl ConflictRegion {
             }
             Self::Rect { sheet, range } => cell.sheet == *sheet && range.contains(cell.cell),
             Self::Sheet { sheet } => cell.sheet == *sheet,
+            Self::Cell {
+                sheet,
+                cell: region_cell,
+            } => cell.sheet == *sheet && cell.cell == *region_cell,
         }
+    }
+}
+
+fn push_restored_formula_regions(
+    regions: &mut Vec<ConflictRegion>,
+    formulas: &BTreeMap<SheetCellRef, crate::spreadsheet::FormulaOverride>,
+) {
+    for key in formulas.keys() {
+        regions.push(ConflictRegion::Cell {
+            sheet: key.sheet.clone(),
+            cell: key.cell,
+        });
     }
 }
 
@@ -124,37 +144,108 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
     for op in &batch.ops {
         match op {
             EditOp::DeleteRows {
-                sheet, row, count, ..
+                sheet,
+                row,
+                count,
+                restore,
             } => {
                 regions.push(ConflictRegion::Rows {
                     sheet: sheet.clone(),
                     start: *row,
                     end: row.saturating_add(*count).saturating_sub(1),
                 });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                        regions.push(ConflictRegion::Cell {
+                            sheet: sheet.clone(),
+                            cell: *cell,
+                        });
+                    }
+                }
+            }
+            EditOp::InsertRows {
+                sheet,
+                row,
+                count,
+                restore: Some(restore),
+            } => {
+                regions.push(ConflictRegion::Rows {
+                    sheet: sheet.clone(),
+                    start: *row,
+                    end: row.saturating_add(*count).saturating_sub(1),
+                });
+                push_restored_formula_regions(&mut regions, &restore.formulas);
+                for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                    regions.push(ConflictRegion::Cell {
+                        sheet: sheet.clone(),
+                        cell: *cell,
+                    });
+                }
             }
             EditOp::DeleteColumns {
                 sheet,
                 column,
                 count,
-                ..
+                restore,
             } => {
                 regions.push(ConflictRegion::Columns {
                     sheet: sheet.clone(),
                     start: *column,
                     end: column.saturating_add(*count).saturating_sub(1),
                 });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                        regions.push(ConflictRegion::Cell {
+                            sheet: sheet.clone(),
+                            cell: *cell,
+                        });
+                    }
+                }
             }
-            EditOp::DeleteSheet { sheet, .. } => {
+            EditOp::InsertColumns {
+                sheet,
+                column,
+                count,
+                restore: Some(restore),
+            } => {
+                regions.push(ConflictRegion::Columns {
+                    sheet: sheet.clone(),
+                    start: *column,
+                    end: column.saturating_add(*count).saturating_sub(1),
+                });
+                push_restored_formula_regions(&mut regions, &restore.formulas);
+                for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                    regions.push(ConflictRegion::Cell {
+                        sheet: sheet.clone(),
+                        cell: *cell,
+                    });
+                }
+            }
+            EditOp::DeleteSheet { sheet, restore } => {
                 regions.push(ConflictRegion::Sheet {
                     sheet: sheet.clone(),
                 });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                }
             }
-            EditOp::Sort {
-                sheet,
-                range,
-                restore: None,
+            EditOp::AddSheet { name, restore, .. } => {
+                regions.push(ConflictRegion::Sheet {
+                    sheet: name.trim().to_owned(),
+                });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                }
+            }
+            EditOp::RenameSheet {
+                restore: Some(restore),
                 ..
             } => {
+                push_restored_formula_regions(&mut regions, &restore.formulas);
+            }
+            EditOp::Sort { sheet, range, .. } => {
                 regions.push(ConflictRegion::Rect {
                     sheet: sheet.clone(),
                     range: *range,
@@ -169,13 +260,24 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
 struct RevisionRecord {
     digest: [u8; 32],
     rev: SpreadsheetRevision,
-    history: VecDeque<(SpreadsheetRevision, Touched)>,
+    history: VecDeque<(SpreadsheetRevision, Touched, Option<String>)>,
+    /// Latest revision written by each origin, kept even after history trims so
+    /// a window's old base can still be checked against other writers.
+    origin_latest: HashMap<Option<String>, SpreadsheetRevision>,
     reported_outside_rev: Option<SpreadsheetRevision>,
 }
 
 impl RevisionRecord {
-    fn push_history(&mut self, rev: SpreadsheetRevision, touched: Touched) {
-        self.history.push_back((rev, touched));
+    fn note_origin(&mut self, origin: &Option<String>, rev: SpreadsheetRevision) {
+        let entry = self.origin_latest.entry(origin.clone()).or_insert(rev);
+        if rev > *entry {
+            *entry = rev;
+        }
+    }
+
+    fn push_history(&mut self, rev: SpreadsheetRevision, touched: Touched, origin: Option<String>) {
+        self.note_origin(&origin, rev);
+        self.history.push_back((rev, touched, origin));
         while self.history.len() > MAX_REVISION_HISTORY {
             self.history.pop_front();
         }
@@ -186,9 +288,19 @@ impl RevisionRecord {
         base_rev: SpreadsheetRevision,
         cells: &[SheetCellRef],
         regions: &[ConflictRegion],
-        own_revs: &[SpreadsheetRevision],
+        origin: Option<&str>,
     ) -> Result<(), ConflictInfo> {
-        let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
+        let Some(index) = self.history.iter().position(|(rev, _, _)| *rev == base_rev) else {
+            let oldest = self.history.front().map(|(rev, _, _)| *rev);
+            let only_own_later = origin.is_some()
+                && oldest.is_some_and(|oldest| base_rev < oldest)
+                && !self
+                    .origin_latest
+                    .iter()
+                    .any(|(rev_origin, rev)| rev_origin.as_deref() != origin && rev.0 > base_rev.0);
+            if only_own_later {
+                return Ok(());
+            }
             return Err(ConflictInfo {
                 cells: cells.to_vec(),
                 reason: "the base revision is older than the server's recorded history".to_owned(),
@@ -196,10 +308,11 @@ impl RevisionRecord {
         };
         let wanted: BTreeSet<&SheetCellRef> = cells.iter().collect();
         let mut conflicts = BTreeSet::new();
-        for (changed_rev, touched) in self.history.iter().skip(index + 1) {
-            // Own cell edits from this window may be stepped over; outside edits and any
-            // structural change always conflict.
-            if matches!(touched, Touched::Cells(_)) && own_revs.contains(changed_rev) {
+        let origin = origin.filter(|origin| !origin.is_empty());
+        for (_, touched, changed_origin) in self.history.iter().skip(index + 1) {
+            // This window's own later revisions may be stepped over; outside edits
+            // and every other window's revisions still conflict.
+            if origin.is_some() && changed_origin.as_deref() == origin {
                 continue;
             }
             match touched {
@@ -329,20 +442,21 @@ impl SpreadsheetStore {
                 let record = self.revisions.get_mut(path).expect("record exists");
                 record.digest = digest;
                 record.rev = rev;
-                record.push_history(rev, Touched::All);
+                record.push_history(rev, Touched::All, None);
                 record.reported_outside_rev = None;
                 rev
             }
             None => {
                 let rev = self.allocate_rev()?;
                 let mut history = VecDeque::new();
-                history.push_back((rev, Touched::All));
+                history.push_back((rev, Touched::All, None));
                 self.revisions.insert(
                     path.clone(),
                     RevisionRecord {
                         digest,
                         rev,
                         history,
+                        origin_latest: HashMap::from([(None, rev)]),
                         reported_outside_rev: None,
                     },
                 );
@@ -795,6 +909,7 @@ pub struct PreparedEditSnapshot {
     old_digest: CalcDigest,
     old_spreadsheet: Arc<Spreadsheet>,
     calculations: Arc<SpreadsheetCalculations>,
+    origin: Option<String>,
 }
 
 /// An edit whose reference and result checks have run and that is ready to commit.
@@ -803,6 +918,7 @@ pub struct CheckedSpreadsheetEdit {
     old_rev: SpreadsheetRevision,
     old_digest: CalcDigest,
     old_spreadsheet: Arc<Spreadsheet>,
+    origin: Option<String>,
     updated: Spreadsheet,
     applied: AppliedEdit,
     new_bytes: Vec<u8>,
@@ -947,6 +1063,7 @@ impl PreparedEditSnapshot {
             old_rev: self.old_rev,
             old_digest: self.old_digest,
             old_spreadsheet: self.old_spreadsheet,
+            origin: self.origin,
             updated,
             applied,
             new_bytes,
@@ -1524,6 +1641,13 @@ impl Vault {
         path: &SpreadsheetPath,
         text: &str,
     ) -> Result<crate::spreadsheet::CreateSpreadsheetResponse, VaultError> {
+        if text.len() > crate::spreadsheet::import::MAX_IMPORT_TEXT_BYTES {
+            return Err(VaultError::InvalidEdit(format!(
+                "imported text is {} bytes; the import limit is {} bytes",
+                text.len(),
+                crate::spreadsheet::import::MAX_IMPORT_TEXT_BYTES
+            )));
+        }
         let spreadsheet = Spreadsheet::parse(text).map_err(|error| {
             VaultError::InvalidEdit(format!("imported spreadsheet is invalid: {error}"))
         })?;
@@ -1556,7 +1680,6 @@ impl Vault {
                 size_bytes,
             },
             &sheet_names,
-            true,
         )?;
         let rev = {
             let mut store = self
@@ -1566,13 +1689,14 @@ impl Vault {
             let rev = store.allocate_rev()?;
             let tick = store.next_tick();
             let mut history = VecDeque::new();
-            history.push_back((rev, Touched::All));
+            history.push_back((rev, Touched::All, None));
             store.revisions.insert(
                 path.clone(),
                 RevisionRecord {
                     digest,
                     rev,
                     history,
+                    origin_latest: HashMap::from([(None, rev)]),
                     reported_outside_rev: None,
                 },
             );
@@ -1625,7 +1749,7 @@ impl Vault {
                     batch.base_rev,
                     &touched_raw,
                     &conflict_regions,
-                    &batch.own_revs,
+                    batch.origin.as_deref(),
                 )
             {
                 return Err(VaultError::SpreadsheetConflict {
@@ -1653,6 +1777,7 @@ impl Vault {
             old_digest,
             old_spreadsheet,
             calculations: Arc::clone(&self.calculations),
+            origin: batch.origin.clone(),
         })
     }
 
@@ -1702,16 +1827,19 @@ impl Vault {
             if let Some(record) = store.revisions.get_mut(&checked.path) {
                 record.digest = checked.new_digest;
                 record.rev = rev;
-                record.push_history(rev, history_entry);
+                record.push_history(rev, history_entry, checked.origin);
             } else {
+                let origin = checked.origin;
                 let mut history = VecDeque::new();
-                history.push_back((rev, history_entry));
+                history.push_back((rev, history_entry, origin.clone()));
+                let origin_latest = HashMap::from([(origin, rev)]);
                 store.revisions.insert(
                     checked.path.clone(),
                     RevisionRecord {
                         digest: checked.new_digest,
                         rev,
                         history,
+                        origin_latest,
                         reported_outside_rev: Some(rev),
                     },
                 );
@@ -1850,7 +1978,19 @@ impl Vault {
         let meta = fs::metadata(self.root.join(path.to_relative_path()))?;
         let (mtime_ns, size_bytes) = stat_tuple(&meta);
         let digest = hex::encode(snapshot.digest);
-        if full_reindex {
+        let incremental = if full_reindex {
+            false
+        } else {
+            self.index.update_spreadsheet_stored_after_edit(
+                path,
+                &snapshot.spreadsheet,
+                &touched,
+                &digest,
+                mtime_ns,
+                size_bytes,
+            )?
+        };
+        if !incremental {
             self.index
                 .reset_spreadsheet_for_reindex(path, &digest, mtime_ns, size_bytes)?;
             let title = path.file_stem().to_owned();
@@ -1877,15 +2017,7 @@ impl Vault {
             }
             return Ok(report(outcome));
         }
-        let incremental = self.index.update_spreadsheet_stored_after_edit(
-            path,
-            &snapshot.spreadsheet,
-            &touched,
-            &digest,
-            mtime_ns,
-            size_bytes,
-        )?;
-        if incremental && outcome.calculated {
+        if outcome.calculated {
             if outcome.changed_total <= crate::spreadsheet::MAX_CHANGED_RESULTS {
                 let updates: Vec<IndexedDisplayUpdate> = outcome
                     .changed
@@ -2425,7 +2557,7 @@ impl Vault {
                         let unreported_outside = store.revisions.get(path).is_some_and(|record| {
                             record.rev == outcome.rev
                                 && record.reported_outside_rev != Some(outcome.rev)
-                                && record.history.back().is_some_and(|(rev, touched)| {
+                                && record.history.back().is_some_and(|(rev, touched, _)| {
                                     *rev == outcome.rev && matches!(touched, Touched::All)
                                 })
                         });
@@ -2479,6 +2611,7 @@ impl Vault {
                                 rows_or_columns_moved: moved,
                                 sheets_changed: true,
                                 moves: Vec::new(),
+                                rewritten_ranges: Vec::new(),
                             }),
                         });
                     }

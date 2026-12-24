@@ -219,7 +219,7 @@ fn fill_100k_formulas_release_bench() {
             skip_rows: Vec::new(),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let _guard = tokio_rt.enter();
     let mut events = client.subscribe_events().unwrap();

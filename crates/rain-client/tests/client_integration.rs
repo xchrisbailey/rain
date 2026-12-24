@@ -580,7 +580,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "1"), ("B1", "=A1+1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -628,13 +628,13 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
         base_rev: base,
         ops: vec![sheet_set("Sheet1", &[("A1", "left")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let right_batch = EditBatch {
         base_rev: base,
         ops: vec![sheet_set("Sheet1", &[("B1", "right")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let (left, right) = tokio::join!(
         client.edit_spreadsheet(&path, &left_batch),
@@ -649,13 +649,13 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
         base_rev: latest,
         ops: vec![sheet_set("Sheet1", &[("C1", "one")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let two_batch = EditBatch {
         base_rev: latest,
         ops: vec![sheet_set("Sheet1", &[("C1", "two")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let (one, two) = tokio::join!(
         client.edit_spreadsheet(&path, &one_batch),
@@ -689,7 +689,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("D1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -701,7 +701,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("D1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -736,7 +736,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -780,7 +780,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
                 base_rev: edited.rev,
                 ops: vec![sheet_set("Sheet1", &[("B1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -816,7 +816,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
                 base_rev: damaged_rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -883,7 +883,7 @@ async fn client_validates_batch_limits_and_bad_input() {
                 base_rev: created.rev,
                 ops: vec![too_many],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -900,7 +900,7 @@ async fn client_validates_batch_limits_and_bad_input() {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Missing", &[("A1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -924,7 +924,7 @@ async fn client_validates_batch_limits_and_bad_input() {
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -965,7 +965,7 @@ async fn client_validates_batch_limits_and_bad_input() {
             base_rev: created.rev,
             ops: vec![],
             allow_changed_results: false,
-            own_revs: Vec::new(),
+            origin: None,
         })
         .send()
         .await
@@ -1012,7 +1012,7 @@ async fn benchmarks_one_cell_edit_with_100_000_formulas() {
         base_rev: overview.rev,
         ops: vec![sheet_set("Bench", &[("A1", "2")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let started = std::time::Instant::now();
     let response = client.edit_spreadsheet(&path, &batch).await.unwrap();
@@ -1064,7 +1064,7 @@ async fn client_edits_slow_sheet_after_timeout_and_recalculates_repaired_formula
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "=1+1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -1106,7 +1106,7 @@ async fn client_edit_on_seeded_sheet_reports_dependent_formula_result() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "2")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -1171,7 +1171,7 @@ async fn client_edit_right_after_start_reports_unknown_results_and_covers_formul
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Bench", &[("A1", "2")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -1234,7 +1234,7 @@ async fn events_are_sent_when_the_edit_caller_disconnects_before_calculation() {
         base_rev: overview.rev,
         ops: vec![sheet_set("Sheet1", &[("C1", "x")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let url = format!("{}/v1/spreadsheets/Slow.sheet/edit", handle.base_url());
     let token = handle.local_token().to_owned();
@@ -1361,7 +1361,7 @@ async fn timed_out_edit_saves_says_results_unknown_and_covers_formula_sheet() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("C1", "saved")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -1468,7 +1468,7 @@ async fn client_renames_and_deletes_spreadsheets_with_events_trash_and_folder_co
         base_rev: created.rev,
         ops: vec![sheet_set("Sheet1", &[("A1", "7")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let edited = client
         .edit_spreadsheet(&renamed_case, &batch)
@@ -1546,7 +1546,7 @@ async fn client_renames_and_deletes_spreadsheets_with_events_trash_and_folder_co
         base_rev: before_rev,
         ops: vec![sheet_set("Sheet1", &[("A2", "still works")])],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     client
         .edit_spreadsheet(&moved_sheet, &moved_batch)
@@ -1658,7 +1658,7 @@ plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMP
                     base_rev: rev,
                     ops: vec![sheet_set("Slow", &[("F1", "edited")])],
                     allow_changed_results: false,
-                    own_revs: Vec::new(),
+                    origin: None,
                 },
             )
             .await
@@ -1705,7 +1705,7 @@ plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMP
                     base_rev: rev,
                     ops: vec![sheet_set("Slow", &[("G1", "edited")])],
                     allow_changed_results: false,
-                    own_revs: Vec::new(),
+                    origin: None,
                 },
             )
             .await
@@ -1809,7 +1809,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
                     "Spending",
                     &[("A1", "Groceries"), ("B1", "1000"), ("C1", "=B1*2")],
                 )],
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -1881,7 +1881,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
                 base_rev: overview.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Spending", &[("B1", "1500")])],
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2191,7 +2191,7 @@ async fn structural_edits_update_search_hits_and_undo_restores_them() {
                 base_rev,
                 ops,
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             };
             match client.edit_spreadsheet(&path, &batch).await {
                 Ok(response) => response,
@@ -2358,7 +2358,7 @@ async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2412,7 +2412,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                 base_rev: overview.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("A1", "100")])],
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2424,7 +2424,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                 base_rev: first.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("Z9", "5")])],
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2483,7 +2483,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                         ("C1", "=SUMPRODUCT(A100:A900000,B100:B900000)"),
                     ],
                 )],
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2510,7 +2510,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                 base_rev: overview.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("C1", "=1")])],
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2614,7 +2614,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     sheet_set("Other", &[("A1", "=Sheet1!B1")]),
                 ],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2634,7 +2634,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2698,7 +2698,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                 base_rev: initial.rev,
                 ops: vec![sheet_set("Sheet1", &[("C1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2738,7 +2738,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2764,7 +2764,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                 base_rev: reverted.rev,
                 ops: vec![sheet_set("Other", &[("A2", "='Sheet1'!B1+1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2780,7 +2780,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2839,7 +2839,7 @@ async fn benchmarks_structural_edits_through_server() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2894,7 +2894,7 @@ async fn benchmarks_structural_edits_through_server() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2917,7 +2917,7 @@ async fn benchmarks_structural_edits_through_server() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -2954,7 +2954,7 @@ async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sh
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3017,7 +3017,7 @@ async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sh
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3069,7 +3069,7 @@ async fn slow_structural_check_does_not_block_page_reads() {
                         restore: None,
                     }],
                     allow_changed_results: false,
-                    own_revs: Vec::new(),
+                    origin: None,
                 },
             )
             .await
@@ -3110,7 +3110,7 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
             restore: None,
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let refused = client.edit_spreadsheet(&path, &batch).await.unwrap_err();
     match refused {
@@ -3151,7 +3151,7 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
                 base_rev: overview.rev,
                 ops: batch.ops.clone(),
                 allow_changed_results: true,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3221,7 +3221,7 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
                     restore: None,
                 }],
                 allow_changed_results: true,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3315,7 +3315,7 @@ async fn superseded_concurrent_edit_is_still_indexed() {
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let first_batch = batch("S1", "A1", CellInput::from("superseded"));
     let second_batch = batch("S1", "B1", CellInput::Number(2.0));
@@ -3367,7 +3367,7 @@ async fn edit_committed_before_rename_is_indexed_at_new_path() {
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     let editor = client.clone();
     let edit_path = from.clone();
@@ -3424,7 +3424,7 @@ async fn undo_structural_edit_conflicts_with_later_cell_change() {
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3441,7 +3441,7 @@ async fn undo_structural_edit_conflicts_with_later_cell_change() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3460,7 +3460,7 @@ async fn undo_structural_edit_conflicts_with_later_cell_change() {
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3498,7 +3498,7 @@ async fn undo_structural_edit_conflicts_with_later_cell_change() {
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3517,7 +3517,7 @@ async fn undo_structural_edit_conflicts_with_later_cell_change() {
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3567,7 +3567,7 @@ async fn server_restart_reindexes_sheet_when_index_is_stale() {
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .await
@@ -3602,5 +3602,100 @@ async fn server_restart_reindexes_sheet_when_index_is_stale() {
             .any(|hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path)),
         "old rows survived restart reindex: {old:?}"
     );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_imported_and_dropped_spreadsheets_are_indexed_for_search() {
+    use rain_core::{SearchHit, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("Page.md"), "# Page\n\nhello\n").unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let imported = SpreadsheetPath::new("Imported.sheet").unwrap();
+    client
+        .import_spreadsheet(
+            &imported,
+            "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nItem\nWidgetxyz\n",
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let results = client.search_results("Widgetxyz", 10).await.unwrap();
+        let found = results.hits.iter().any(|hit| {
+            matches!(hit, SearchHit::Spreadsheet(hit) if hit.path == imported && hit.cell == "A2")
+        });
+        if found && !results.indexing {
+            break;
+        }
+        assert!(
+            results.indexing,
+            "imported Spreadsheet cells missing while indexing is false: {:?}",
+            results.hits
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "imported cells never indexed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let settled = search_settled(&client, "Widgetxyz", 10).await;
+    assert!(settled.iter().any(
+        |hit| matches!(hit, SearchHit::Spreadsheet(hit) if hit.path == imported && hit.cell == "A2")
+    ));
+
+    // A file dropped into the vault folder becomes searchable soon after.
+    std::fs::write(
+        tmp.path().join("Dropped.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nDroppedcell\n",
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let results = client.search_results("Droppedcell", 10).await.unwrap();
+        let found = results.hits.iter().any(|hit| {
+            matches!(hit, SearchHit::Spreadsheet(hit) if hit.path.as_str() == "Dropped.sheet")
+        });
+        if found && !results.indexing {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dropped Spreadsheet was never indexed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let settled = search_settled(&client, "Droppedcell", 10).await;
+    assert!(settled.iter().any(|hit| {
+        matches!(hit, SearchHit::Spreadsheet(hit) if hit.path.as_str() == "Dropped.sheet")
+    }));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_remote_import_accepts_text_over_the_edit_body_limit() {
+    use rain_core::SpreadsheetPath;
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    // Escaped backslashes make the JSON request body more than 64 MiB while the
+    // imported text itself stays well inside its 200 MB limit.
+    let cell = "\\\\".repeat(10_000);
+    let rows = 1_700u32;
+    let mut text = String::with_capacity(13 + 16 + 9 + (cell.len() + 1) * rows as usize);
+    text.push_str("# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n");
+    for _ in 0..rows {
+        text.push_str(&cell);
+        text.push('\n');
+    }
+    assert!(text.len() < rain_core::MAX_IMPORT_TEXT_BYTES);
+    let path = SpreadsheetPath::new("Big.sheet").unwrap();
+    let created = client.import_spreadsheet(&path, &text).await.unwrap();
+    assert_eq!(created.path, path);
+    assert!(tmp.path().join("Big.sheet").is_file());
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert_eq!(overview.sheets[0].name, "Data");
     handle.shutdown().await;
 }

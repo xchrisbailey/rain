@@ -44,6 +44,9 @@ pub const MAX_EDIT_CELLS: usize = 10_000;
 pub struct FormatsRestore {
     /// Earlier ordered format rules.
     pub formats: Vec<FormatRule>,
+    /// Rules right after the edit, so later changes can be told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_formats: Option<Vec<FormatRule>>,
     /// Earlier preserved lines and anchors when the operation moved them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preserved: Option<Vec<PreservedLine>>,
@@ -63,6 +66,16 @@ pub struct ColumnWidth {
 pub struct ColumnWidthsRestore {
     /// Earlier widths, including `None` for columns that had the default width.
     pub widths: Vec<ColumnWidth>,
+    /// Widths right after the edit, so later changes can be told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_widths: Option<Vec<ColumnWidth>>,
+}
+
+/// Frozen panes right after a SetFrozen operation, so later changes can be told apart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrozenRestore {
+    /// Frozen panes after the operation.
+    pub after: FrozenPanes,
 }
 
 /// A cell address qualified by Sheet name, used in conflicts and touched records.
@@ -520,6 +533,9 @@ pub enum EditOp {
         sheet: String,
         /// Frozen panes.
         frozen: FrozenPanes,
+        /// After state restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<FrozenRestore>>,
     },
     /// Sort a range by one or more columns using calculated results.
     Sort {
@@ -669,6 +685,9 @@ impl EditOp {
                 validate_format_range(range)?;
                 if let Some(restore) = restore.as_deref() {
                     validate_formats(&restore.formats)?;
+                    if let Some(after) = &restore.after_formats {
+                        validate_formats(after)?;
+                    }
                     if let Some(preserved) = &restore.preserved {
                         validate_preserved(preserved)?;
                     }
@@ -681,7 +700,11 @@ impl EditOp {
                 let list = restore
                     .as_deref()
                     .map_or(widths.as_slice(), |restore| restore.widths.as_slice());
-                for change in list {
+                let after_list = restore
+                    .as_deref()
+                    .and_then(|restore| restore.after_widths.as_deref())
+                    .unwrap_or(&[]);
+                for change in list.iter().chain(after_list) {
                     if change.column == 0 || change.column > MAX_COLUMNS {
                         return Err(EditError(format!("column {} out of range", change.column)));
                     }
@@ -699,12 +722,21 @@ impl EditOp {
                     }
                 }
             }
-            Self::SetFrozen { frozen, .. }
-                if frozen.rows > MAX_ROWS || frozen.columns > MAX_COLUMNS =>
-            {
-                return Err(EditError(
-                    "frozen panes are outside spreadsheet limits".to_owned(),
-                ));
+            Self::SetFrozen {
+                frozen, restore, ..
+            } => {
+                if frozen.rows > MAX_ROWS || frozen.columns > MAX_COLUMNS {
+                    return Err(EditError(
+                        "frozen panes are outside spreadsheet limits".to_owned(),
+                    ));
+                }
+                if let Some(restore) = restore
+                    && (restore.after.rows > MAX_ROWS || restore.after.columns > MAX_COLUMNS)
+                {
+                    return Err(EditError(
+                        "restored frozen panes are outside spreadsheet limits".to_owned(),
+                    ));
+                }
             }
             Self::Sort {
                 sheet,
@@ -836,20 +868,26 @@ impl EditOp {
             let sheet = &mut spreadsheet.sheets[sheet_index];
             let before_formats = sheet.formats.clone();
             let before_preserved = sheet.preserved.clone();
-            if let Some(restore) = restore.as_deref() {
-                sheet.formats = restore.formats.clone();
+            let result_formats = if let Some(restore) = restore.as_deref() {
                 if let Some(preserved) = &restore.preserved {
                     sheet.preserved = preserved.clone();
                 }
+                if let Some(after) = &restore.after_formats {
+                    super::restored_formats(&restore.formats, after, &before_formats)
+                } else {
+                    restore.formats.clone()
+                }
             } else {
-                sheet.formats = apply_format_rule(&sheet.formats, range, format);
-            }
+                apply_format_rule(&before_formats, range, format)
+            };
+            sheet.formats = result_formats.clone();
             return Ok(vec![EditOp::Format {
                 sheet: sheet_name,
                 range: range.clone(),
                 format: format.clone(),
                 restore: Some(Box::new(FormatsRestore {
                     formats: before_formats,
+                    after_formats: Some(result_formats),
                     preserved: Some(before_preserved),
                 })),
             }]);
@@ -862,11 +900,42 @@ impl EditOp {
             let changes = restore
                 .as_deref()
                 .map_or(widths.as_slice(), |restore| restore.widths.as_slice());
-            let mut before: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+            let after_map: BTreeMap<u32, Option<u32>> = restore
+                .as_deref()
+                .and_then(|restore| restore.after_widths.as_ref())
+                .map(|list| {
+                    list.iter()
+                        .map(|change| (change.column, change.width))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let restoring = restore.is_some();
+            let mut before_list: Vec<ColumnWidth> = Vec::new();
+            let mut after_list: Vec<ColumnWidth> = Vec::new();
             for change in changes {
-                let old = sheet.column_widths.get(&change.column).copied();
-                before.entry(change.column).or_insert(old);
-                match change.width {
+                let current = sheet.column_widths.get(&change.column).copied();
+                before_list.push(ColumnWidth {
+                    column: change.column,
+                    width: current,
+                });
+                let result = if restoring {
+                    if let Some(after) = after_map.get(&change.column) {
+                        if current != *after {
+                            current
+                        } else {
+                            change.width
+                        }
+                    } else {
+                        change.width
+                    }
+                } else {
+                    change.width
+                };
+                after_list.push(ColumnWidth {
+                    column: change.column,
+                    width: result,
+                });
+                match result {
                     Some(width) => {
                         sheet.column_widths.insert(change.column, width);
                     }
@@ -875,23 +944,35 @@ impl EditOp {
                     }
                 }
             }
-            let reverse = before
-                .into_iter()
-                .map(|(column, width)| ColumnWidth { column, width })
-                .collect();
             return Ok(vec![EditOp::SetColumnWidths {
                 sheet: sheet_name,
                 widths: Vec::new(),
-                restore: Some(Box::new(ColumnWidthsRestore { widths: reverse })),
+                restore: Some(Box::new(ColumnWidthsRestore {
+                    widths: before_list,
+                    after_widths: Some(after_list),
+                })),
             }]);
         }
-        if let Self::SetFrozen { frozen, .. } = self {
+        if let Self::SetFrozen {
+            frozen, restore, ..
+        } = self
+        {
             let sheet = &mut spreadsheet.sheets[sheet_index];
             let before = sheet.frozen;
-            sheet.frozen = *frozen;
+            let result = if let Some(restore) = restore.as_deref() {
+                if before == restore.after {
+                    *frozen
+                } else {
+                    before
+                }
+            } else {
+                *frozen
+            };
+            sheet.frozen = result;
             return Ok(vec![EditOp::SetFrozen {
                 sheet: sheet_name,
                 frozen: before,
+                restore: Some(Box::new(FrozenRestore { after: result })),
             }]);
         }
         let mut resolved: Vec<(CellRef, Option<CellValue>, Option<String>)> = Vec::new();
@@ -1111,9 +1192,12 @@ pub struct EditBatch {
         skip_serializing_if = "is_false"
     )]
     pub allow_changed_results: bool,
-    /// Revisions written by this same window that conflict checks may skip for touched cells.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub own_revs: Vec<SpreadsheetRevision>,
+    /// Random origin token of the editing window that sent this batch.
+    ///
+    /// Conflict checks skip only earlier cell revisions the server recorded
+    /// under this same origin. Without one, every later revision is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1177,7 +1261,7 @@ impl AppliedEdit {
             base_rev: new_rev,
             ops: self.reverse_ops.clone(),
             allow_changed_results: true,
-            own_revs: Vec::new(),
+            origin: None,
         }
     }
 }
@@ -1336,6 +1420,9 @@ impl Spreadsheet {
                 reversals.push(reverse);
             }
             touched.extend(touched_here);
+        }
+        if let Some(structure) = structure.as_mut() {
+            structure.rewritten_ranges = super::compact_changed_ranges(&structure_cells);
         }
         let reverse_ops = reversals.into_iter().rev().flatten().collect();
         Ok(AppliedEdit {

@@ -540,6 +540,148 @@ fn cell_format_schema() -> Value {
     })
 }
 
+fn schema_type_matches(schema: &Value, value: &Value) -> bool {
+    match schema.get("type").and_then(Value::as_str) {
+        Some("object") => value.is_object(),
+        Some("array") => value.is_array(),
+        Some("string") => value.is_string(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some("boolean") => value.is_boolean(),
+        Some("null") => value.is_null(),
+        _ => true,
+    }
+}
+
+/// Checks every object in a value against the documented MCP schema, refusing
+/// unknown fields at every level by name.
+fn validate_documented_fields(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    if let Some(branches) = schema.get("oneOf").and_then(Value::as_array) {
+        if let Some(object) = value.as_object() {
+            for tag in ["op", "kind"] {
+                if let Some(actual) = object.get(tag).and_then(Value::as_str) {
+                    let pointer = format!("/properties/{tag}/const");
+                    if let Some(branch) = branches.iter().find(|branch| {
+                        branch.pointer(&pointer).and_then(Value::as_str) == Some(actual)
+                    }) {
+                        return validate_documented_fields(value, branch, path);
+                    }
+                }
+            }
+        }
+        let mut last_error = None;
+        let mut unknown_error = None;
+        for branch in branches {
+            match validate_documented_fields(value, branch, path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    if error.contains("unknown field") && unknown_error.is_none() {
+                        unknown_error = Some(error.clone());
+                    }
+                    if last_error.is_none() {
+                        last_error = Some(error);
+                    }
+                }
+            }
+        }
+        return Err(unknown_error
+            .or(last_error)
+            .unwrap_or_else(|| format!("invalid value at {path}")));
+    }
+    if !schema_type_matches(schema, value) {
+        return Err(format!(
+            "expected {} at {path}",
+            schema
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("value")
+        ));
+    }
+    if let Some(expected) = schema.get("const")
+        && value != expected
+    {
+        return Err(format!("expected {expected} at {path}"));
+    }
+    if let Some(options) = schema.get("enum").and_then(Value::as_array)
+        && !options.contains(value)
+    {
+        return Err(format!("value at {path} is not documented"));
+    }
+    if let Some(object) = value.as_object() {
+        let properties = schema.get("properties").and_then(Value::as_object);
+        for (key, child) in object {
+            if let Some(property) = properties.and_then(|map| map.get(key)) {
+                validate_documented_fields(child, property, &format!("{path}.{key}"))?;
+            } else {
+                match schema.get("additionalProperties") {
+                    Some(Value::Bool(false)) => {
+                        return Err(format!("unknown field '{key}' at {path}"));
+                    }
+                    Some(additional @ Value::Object(_)) => {
+                        validate_documented_fields(child, additional, &format!("{path}.{key}"))?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(array) = value.as_array()
+        && let Some(items) = schema.get("items")
+    {
+        for (index, item) in array.iter().enumerate() {
+            validate_documented_fields(item, items, &format!("{path}[{index}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn documented_edit_op_names() -> Vec<String> {
+    edit_ops_schema()
+        .pointer("/items/oneOf")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|branch| {
+            branch
+                .pointer("/properties/op/const")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn edit_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string", "description": "Vault-relative Spreadsheet path; .sheet is appended if omitted." },
+            "base_rev": { "type": "integer", "minimum": 1, "description": "Revision you last read (from read_spreadsheet, read_cells or the previous edit_spreadsheet reply). Required so a stale edit is refused with current_rev and changed cells instead of overwriting newer changes." },
+            "ops": edit_ops_schema(),
+            "allow_changed_results": { "type": "boolean", "default": false, "description": "Accept positional-formula (INDEX, OFFSET) result changes after a refusal that lists old and new results; false refuses the batch by default." },
+            "include_reverse": { "type": "boolean", "default": false, "description": "Include the reverse Edit Batch in the reply (default false: it can be huge, such as every cell in deleted rows or cleared ranges)." }
+        },
+        "required": ["path", "base_rev", "ops"],
+        "additionalProperties": false,
+        "examples": [
+            {
+                "path": "Work/Budget.sheet",
+                "base_rev": 1,
+                "ops": [
+                    { "op": "set_cells", "sheet": "Budget", "cells": { "A1": "Rent", "B1": 1200, "C1": "=B1*12" } },
+                    { "op": "format", "sheet": "Budget", "range": "A1:C1", "format": { "bold": true, "fill": "blue" } }
+                ]
+            },
+            {
+                "path": "Work/Budget.sheet",
+                "base_rev": 1,
+                "ops": [
+                    { "op": "fill", "sheet": "Budget", "source": "B1", "target": "B2:B5" }
+                ]
+            }
+        ]
+    })
+}
+
 fn edit_ops_schema() -> Value {
     json!({
         "type": "array",
@@ -1143,35 +1285,7 @@ pub fn tool_specs() -> Vec<Value> {
         json!({
             "name": "edit_spreadsheet",
             "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total; spilled cells show their own number format, or the formula's cell format when they have none) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, sort, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet, delete_sheet and fill. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "Vault-relative Spreadsheet path; .sheet is appended if omitted." },
-                    "base_rev": { "type": "integer", "minimum": 1, "description": "Revision you last read (from read_spreadsheet, read_cells or the previous edit_spreadsheet reply). Required so a stale edit is refused with current_rev and changed cells instead of overwriting newer changes." },
-                    "ops": edit_ops_schema(),
-                    "allow_changed_results": { "type": "boolean", "default": false, "description": "Accept positional-formula (INDEX, OFFSET) result changes after a refusal that lists old and new results; false refuses the batch by default." },
-                    "include_reverse": { "type": "boolean", "default": false, "description": "Include the reverse Edit Batch in the reply (default false: it can be huge, such as every cell in deleted rows or cleared ranges)." }
-                },
-                "required": ["path", "base_rev", "ops"],
-                "additionalProperties": false,
-                "examples": [
-                    {
-                        "path": "Work/Budget.sheet",
-                        "base_rev": 1,
-                        "ops": [
-                            { "op": "set_cells", "sheet": "Budget", "cells": { "A1": "Rent", "B1": 1200, "C1": "=B1*12" } },
-                            { "op": "format", "sheet": "Budget", "range": "A1:C1", "format": { "bold": true, "fill": "blue" } }
-                        ]
-                    },
-                    {
-                        "path": "Work/Budget.sheet",
-                        "base_rev": 1,
-                        "ops": [
-                            { "op": "fill", "sheet": "Budget", "source": "B1", "target": "B2:B5" }
-                        ]
-                    }
-                ]
-            }
+            "inputSchema": edit_input_schema()
         }),
     ]
 }
@@ -1948,23 +2062,7 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
             "Pass an ordered list of operations, for example [{\"op\":\"set_cells\",\"sheet\":\"Sheet1\",\"cells\":{\"A1\":5}}].",
         ));
     };
-    let agent_ops = [
-        "set_cells",
-        "clear_cells",
-        "format",
-        "set_column_widths",
-        "set_frozen",
-        "sort",
-        "insert_rows",
-        "delete_rows",
-        "insert_columns",
-        "delete_columns",
-        "add_sheet",
-        "rename_sheet",
-        "move_sheet",
-        "delete_sheet",
-        "fill",
-    ];
+    let agent_ops = documented_edit_op_names();
     if let Some(list) = ops_value.as_array() {
         for item in list {
             let Some(name) = item.get("op").and_then(Value::as_str) else {
@@ -1986,7 +2084,7 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
                     json!({}),
                 ));
             }
-            if !agent_ops.contains(&name) {
+            if !agent_ops.iter().any(|allowed| allowed == name) {
                 return Err(refusal(
                     "invalid_edit",
                     format!(
@@ -1998,6 +2096,14 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
                 ));
             }
         }
+    }
+    if let Err(message) = validate_documented_fields(args, &edit_input_schema(), "arguments") {
+        return Err(refusal(
+            "invalid_edit",
+            message,
+            "Fix the arguments to match the edit_spreadsheet schema and retry with the same base_rev; nothing was changed.",
+            json!({}),
+        ));
     }
     let ops: Vec<EditOp> = serde_json::from_value(ops_value.clone()).map_err(|error| {
         let message = format!("invalid Edit Batch operations: {error}");
@@ -2032,7 +2138,7 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
             base_rev: SpreadsheetRevision::new(base_rev),
             ops,
             allow_changed_results,
-            own_revs: Vec::new(),
+            origin: None,
         },
         include_reverse,
     })

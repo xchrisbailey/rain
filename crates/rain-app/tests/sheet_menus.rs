@@ -610,7 +610,7 @@ fn external_op(
         base_rev: overview.rev,
         ops: vec![op],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(path, &batch))
@@ -2478,7 +2478,8 @@ fn run_random_round(seed: u64) {
     }
     assert_eq!(
         fs::read_to_string(tmp.path().join("Random.sheet")).unwrap(),
-        original
+        original,
+        "seed={seed} end_steps={end_steps:?}"
     );
 
     // Every cell the app shows matches what the server returns for that Sheet.
@@ -3272,5 +3273,648 @@ fn random_menu_typing_undo_redo_restores_bytes_and_matches_server() {
     }
     for seed in seeds {
         run_random_round(seed);
+    }
+}
+
+fn settle_second_writer(rt: &mut Runtime<RainApp>, label: &str, target_rev: Option<u64>) -> bool {
+    record_random_step(format!("second-writer settle {label}"));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut reported = false;
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if let Some(notice) = rt.state.spreadsheet.edit.notice.clone() {
+            assert!(
+                !notice.starts_with("Could not ") && !notice.to_lowercase().contains("failed"),
+                "unexpected failure during {label}: {notice:?}; steps={:?}",
+                random_steps()
+            );
+            record_random_step(format!("reported during {label}: {notice}"));
+            rt.state.spreadsheet.edit.notice = None;
+            reported = true;
+            continue;
+        }
+        if !rt.state.spreadsheet.edit.conflicts.is_empty() {
+            reported = true;
+            let ids: Vec<u64> = rt
+                .state
+                .spreadsheet
+                .edit
+                .conflicts
+                .iter()
+                .map(|conflict| conflict.id)
+                .collect();
+            for id in ids {
+                rt.update(|app, tx| app.resolve_sheet_conflict_theirs(id, tx));
+            }
+            rt.frame(1.0 / 60.0);
+            continue;
+        }
+        if rt.state.spreadsheet.chrome.result_refusal.is_some() {
+            reported = true;
+            if let Err(err) = rt.try_click("sheet-refusal-cancel") {
+                panic!(
+                    "second-writer result refusal cancel failed: {err}; steps={:?}",
+                    random_steps()
+                );
+            }
+            rt.frame(1.0 / 60.0);
+            continue;
+        }
+        if let Some(pending) = rt.state.spreadsheet.filters.pending_hidden.as_ref() {
+            let _ = pending;
+            reported = true;
+            if let Err(err) = rt.try_click("sheet-hidden-confirm") {
+                panic!(
+                    "second-writer hidden confirm failed: {err}; steps={:?}",
+                    random_steps()
+                );
+            }
+            rt.frame(1.0 / 60.0);
+            continue;
+        }
+        let idle = {
+            let app = &rt.state;
+            let spread = &app.spreadsheet;
+            spread.edit.mode == rain_app::spreadsheet_edit::EditMode::Select
+                && spread.edit.in_flight.is_none()
+                && spread.edit.queue.is_empty()
+                && spread.edit.failed_edits.is_empty()
+                && spread.edit.conflicts.is_empty()
+                && spread.edit.notice.is_none()
+                && spread.chrome.result_refusal.is_none()
+                && spread.filters.pending_hidden.is_none()
+                && target_rev.is_none_or(|target| spread.rev.is_some_and(|rev| rev.0 >= target))
+        };
+        if idle {
+            rt.frame(1.0 / 60.0);
+            for _ in 0..2 {
+                rt.update(|state, _tx| {
+                    state.drain_messages();
+                    state.pump_sheet_edits();
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            return reported;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second-writer settle timed out for {label}: mode={:?} notice={:?} failure={:?} conflicts={} failed={} queue={} inflight={} rev={:?} overview={:?} steps={:?}",
+            rt.state.spreadsheet.edit.mode,
+            rt.state.spreadsheet.edit.notice,
+            rt.state.spreadsheet.edit.failure,
+            rt.state.spreadsheet.edit.conflicts.len(),
+            rt.state.spreadsheet.edit.failed_edits.len(),
+            rt.state.spreadsheet.edit.queue.len(),
+            rt.state.spreadsheet.edit.in_flight.is_some(),
+            rt.state.spreadsheet.rev,
+            rt.state.spreadsheet.overview.as_ref().map(|o| o.rev),
+            random_steps(),
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct OtherToken {
+    value: String,
+    rev: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn other_writer_action(
+    client: &RainClient,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    path: &mut SpreadsheetPath,
+    rng: &mut Rng,
+    sequence: &mut u64,
+    tokens: &mut Vec<OtherToken>,
+    idle: bool,
+    avoid: Option<(String, CellRef)>,
+) -> String {
+    use rain_core::{
+        CellAssignment, CellAssignments, CellFormat, CellRange, CellRef, ColorChoice, ColumnWidth,
+        EditBatch, EditOp, FormatRange, NamedColor,
+    };
+    *sequence += 1;
+    let current = match tokio_rt.block_on(client.read_spreadsheet(path)) {
+        Ok(overview) => overview.rev,
+        Err(_) => return "not found".to_owned(),
+    };
+    let mut ops = Vec::new();
+    let choice = rng.range(7);
+    let mut label = String::new();
+    let mut new_path = None;
+    match choice {
+        0 | 1 => {
+            let sheet = if rng.range(2) == 0 { "Data" } else { "Other" };
+            let row = rng.range(7) as u32 + 1;
+            let mut col = rng.range(4) as u32 + 1;
+            if avoid
+                .as_ref()
+                .is_some_and(|(s, cell)| s == sheet && cell.row == row && cell.column == col)
+            {
+                col = col % 4 + 1;
+            }
+            let value = format!("ox{sequence}");
+            ops.push(EditOp::SetCells {
+                sheet: sheet.into(),
+                cells: CellAssignments(vec![CellAssignment {
+                    cell: CellRef::new(row, col),
+                    value: value.clone().into(),
+                    kept: None,
+                }]),
+            });
+            label = format!(
+                "other set {sheet}!{}={value}",
+                CellRef::new(row, col).to_a1()
+            );
+            // remember pending token after the edit succeeds
+            match tokio_rt.block_on(client.edit_spreadsheet(
+                path,
+                &EditBatch {
+                    base_rev: current,
+                    ops,
+                    allow_changed_results: true,
+                    origin: Some("other-window".into()),
+                },
+            )) {
+                Ok(reply) => {
+                    tokens.push(OtherToken {
+                        value,
+                        rev: reply.rev.0,
+                    });
+                    return label;
+                }
+                Err(_) => return format!("other set conflicted {label}"),
+            }
+        }
+        2 => {
+            let row = rng.range(6) as u32 + 1;
+            ops.push(EditOp::InsertRows {
+                sheet: "Data".into(),
+                row,
+                count: 1,
+                restore: None,
+            });
+            label = format!("other insert row {row}");
+        }
+        3 if !idle => {
+            let column = rng.range(4) as u32 + 1;
+            ops.push(EditOp::SetColumnWidths {
+                sheet: "Data".into(),
+                widths: vec![ColumnWidth {
+                    column,
+                    width: Some(70 + rng.range(120) as u32),
+                }],
+                restore: None,
+            });
+            label = format!("other width col {column}");
+        }
+        3 => {
+            // Avoid deleting rows holding an app change token.
+            let sheet = SpreadsheetPath::new(path.as_str()).unwrap();
+            let _ = sheet;
+            let row = rng.range(5) as u32 + 1;
+            let range = rain_core::CellRange::parse_a1(&format!("A{row}:D{row}")).unwrap();
+            let Ok(cells) = tokio_rt.block_on(client.read_spreadsheet_cells(
+                path,
+                Some("Data"),
+                Some(range),
+                None,
+                Some(10),
+            )) else {
+                return "other skipped delete".to_owned();
+            };
+            if cells
+                .cells
+                .iter()
+                .any(|cell| cell.displayed.starts_with("ap"))
+            {
+                return "other skipped delete".to_owned();
+            }
+            ops.push(EditOp::DeleteRows {
+                sheet: "Data".into(),
+                row,
+                count: 1,
+                restore: None,
+            });
+            label = format!("other delete row {row}");
+        }
+        4 => {
+            let row = rng.range(7) as u32 + 1;
+            let col = rng.range(4) as u32 + 1;
+            ops.push(EditOp::Format {
+                sheet: "Data".into(),
+                range: FormatRange::Cells(CellRange::single(CellRef::new(row, col))),
+                format: CellFormat {
+                    fill: Some(ColorChoice::Named(if rng.range(2) == 0 {
+                        NamedColor::Blue
+                    } else {
+                        NamedColor::Rose
+                    })),
+                    ..CellFormat::default()
+                },
+                restore: None,
+            });
+            label = format!("other format {row}:{col}");
+        }
+        5 => {
+            let column = rng.range(4) as u32 + 1;
+            ops.push(EditOp::SetColumnWidths {
+                sheet: "Data".into(),
+                widths: vec![ColumnWidth {
+                    column,
+                    width: Some(60 + rng.range(150) as u32),
+                }],
+                restore: None,
+            });
+            label = format!("other width col {column}");
+        }
+        _ => {
+            let sequence = *sequence;
+            let _ = sequence;
+            let to = SpreadsheetPath::new(format!("Moved-{sequence}.sheet"))
+                .unwrap_or_else(|_| path.clone());
+            if to != *path {
+                new_path = Some(to);
+            }
+        }
+    }
+    if let Some(to) = new_path {
+        return match tokio_rt.block_on(client.rename_spreadsheet(path, &to, None)) {
+            Ok(_) => {
+                let from = path.clone();
+                *path = to.clone();
+                format!("other rename {} -> {}", from.as_str(), to.as_str())
+            }
+            Err(_) => "other rename failed".to_owned(),
+        };
+    }
+    match tokio_rt.block_on(client.edit_spreadsheet(
+        path,
+        &EditBatch {
+            base_rev: current,
+            ops,
+            allow_changed_results: true,
+            origin: Some("other-window".into()),
+        },
+    )) {
+        Ok(reply) => {
+            let _ = reply;
+            label
+        }
+        Err(_) => format!("conflicted {label}"),
+    }
+}
+
+fn run_second_writer_round(seed: u64) {
+    record_random_step(format!("second-writer seed {seed}"));
+    let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96\n@frozen rows=1\n@format A1:B1 bold\n@rows 1\nh1\th2\n1\t2\n3\t4\n5\t6\n\n@sheet Other\n@rows 1\nhello\tworld\n";
+    let original = rain_core::Spreadsheet::parse(raw).unwrap().to_text();
+    let (tmp, tokio_rt, client, mut rt) = start_app(&[("Random.sheet", original.as_str())]);
+    let mut path = SpreadsheetPath::new("Random.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    let mut rng = Rng(seed);
+    let mut other_tokens: Vec<OtherToken> = Vec::new();
+    let mut allowed_missing: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut sequence = 0u64;
+    let mut app_tokens: Vec<String> = Vec::new();
+    let mut app_token_seq = 0u64;
+
+    let file_text = |path: &SpreadsheetPath| {
+        fs::read_to_string(tmp.path().join(path.as_str())).unwrap_or_default()
+    };
+
+    for step in 0..14usize {
+        record_random_step(format!("second-writer step {step} seed {seed}"));
+        let choice = rng.range(10);
+        let mut app_overwrites = false;
+        let mut app_token: Option<String> = None;
+        let mut reported = false;
+        let mut external_target_rev: Option<u64> = None;
+        let mut ran_external_concurrently = false;
+        let action_label = if choice < 6 {
+            "typing"
+        } else if choice < 8 {
+            "structural op"
+        } else if choice == 8 {
+            "undo"
+        } else {
+            "width"
+        };
+
+        let seen_before = rt
+            .state
+            .spreadsheet
+            .edit
+            .seen_revs
+            .get(&path)
+            .map(|rev| rev.0)
+            .unwrap_or(0);
+        if choice < 6 {
+            let sheet_index = rng.range(2);
+            let row = rng.range(8);
+            let col = rng.range(4);
+            rt.update(move |app, _tx| {
+                if app.spreadsheet.active_sheet != sheet_index {
+                    app.switch_sheet(sheet_index);
+                }
+                app.spreadsheet
+                    .set_selection(GridSelection::single(row, col));
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            let sheet = rt.state.spreadsheet.active_sheet_name().unwrap().to_owned();
+            let cell = CellRef::new(row as u32 + 1, col as u32 + 1);
+            app_token_seq += 1;
+            let token = format!("ap{seed}_{app_token_seq}");
+            app_token = Some(token.clone());
+            start_typing(&mut rt, &token);
+            if rt.state.spreadsheet.edit.mode != rain_app::spreadsheet_edit::EditMode::Select {
+                commit_edit(&mut rt);
+            }
+            record_random_step(format!("app typed {sheet}!{}={token}", cell.to_a1()));
+            app_overwrites = true;
+            // Sometimes let the other writer act while this edit is still in flight.
+            if rng.range(2) == 0 {
+                let outcome = other_writer_action(
+                    &client,
+                    &tokio_rt,
+                    &mut path,
+                    &mut rng,
+                    &mut sequence,
+                    &mut other_tokens,
+                    false,
+                    Some((sheet.clone(), cell)),
+                );
+                record_random_step(&outcome);
+                ran_external_concurrently = true;
+                if outcome.starts_with("other rename") {
+                    let deadline = Instant::now() + Duration::from_secs(4);
+                    loop {
+                        rt.update(|state, _tx| {
+                            state.drain_messages();
+                            state.pump_sheet_edits();
+                        });
+                        rt.frame(1.0 / 60.0);
+                        if rt.state.spreadsheet.path.as_ref() == Some(&path)
+                            && rt.state.spreadsheet.edit.in_flight.is_none()
+                        {
+                            break;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "app did not follow rename; steps={:?}",
+                            random_steps()
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            if ran_external_concurrently {
+                external_target_rev = tokio_rt
+                    .block_on(client.read_spreadsheet(&path))
+                    .ok()
+                    .map(|overview| overview.rev.0);
+            }
+            reported |= settle_second_writer(
+                &mut rt,
+                &format!("app typing step {step}"),
+                external_target_rev,
+            );
+        } else if choice < 8 {
+            let op = if choice == 6 {
+                rain_core::EditOp::Format {
+                    sheet: "Data".into(),
+                    range: rain_core::FormatRange::Cells(rain_core::CellRange::single(
+                        CellRef::new(rng.range(7) as u32 + 1, rng.range(4) as u32 + 1),
+                    )),
+                    format: rain_core::CellFormat {
+                        italic: Some(rng.range(2) == 0),
+                        ..rain_core::CellFormat::default()
+                    },
+                    restore: None,
+                }
+            } else {
+                rain_core::EditOp::InsertRows {
+                    sheet: "Data".into(),
+                    row: rng.range(6) as u32 + 1,
+                    count: 1,
+                    restore: None,
+                }
+            };
+            let path_for_op = path.clone();
+            rt.update(move |app, _tx| app.enqueue_sheet_ops(path_for_op, vec![op]));
+            let outcome = other_writer_action(
+                &client,
+                &tokio_rt,
+                &mut path,
+                &mut rng,
+                &mut sequence,
+                &mut other_tokens,
+                false,
+                None,
+            );
+            record_random_step(outcome);
+            reported |= settle_second_writer(&mut rt, &format!("app op step {step}"), None);
+        } else if choice == 8 {
+            rt.update(|app, _tx| app.request_sheet_history(false));
+            reported |= settle_second_writer(&mut rt, &format!("app undo step {step}"), None);
+        } else {
+            let op = rain_core::EditOp::SetColumnWidths {
+                sheet: "Data".into(),
+                widths: vec![rain_core::ColumnWidth {
+                    column: rng.range(4) as u32 + 1,
+                    width: Some(70 + rng.range(80) as u32),
+                }],
+                restore: None,
+            };
+            let path_for_op = path.clone();
+            rt.update(move |app, _tx| app.enqueue_sheet_ops(path_for_op, vec![op]));
+            reported |= settle_second_writer(&mut rt, &format!("app width step {step}"), None);
+        }
+
+        let text = file_text(&path);
+        if let Some(token) = &app_token {
+            if reported {
+                record_random_step(format!("app change {token} reported"));
+            } else {
+                assert!(
+                    text.contains(token.as_str()),
+                    "seed={seed} step={step}: app change {token} neither in file nor reported; steps={:?}",
+                    random_steps()
+                );
+                app_tokens.push(token.clone());
+            }
+        }
+        // Other writer's changes must still be visible unless this app action could overwrite them.
+        let mut missing: Vec<String> = Vec::new();
+        for item in &other_tokens {
+            if !text.contains(item.value.as_str()) {
+                missing.push(item.value.clone());
+            }
+        }
+        if !missing.is_empty() {
+            let unseen = other_tokens
+                .iter()
+                .filter(|item| missing.contains(&item.value) && item.rev > seen_before)
+                .map(|item| item.value.clone())
+                .collect::<Vec<_>>();
+            assert!(
+                unseen.is_empty(),
+                "seed={seed} step={step}: other writer changes {unseen:?} changed during app {action_label} before the app saw them (reported={reported}); steps={:?}",
+                random_steps()
+            );
+            assert!(
+                app_overwrites || action_label == "structural op",
+                "seed={seed} step={step}: other writer changes {missing:?} disappeared during app {action_label} (reported={reported}); steps={:?}",
+                random_steps()
+            );
+            for token in missing {
+                allowed_missing.insert(token.clone());
+                other_tokens.retain(|item| item.value != token);
+            }
+        }
+
+        // Act again on the other side when it did not act while the app was busy.
+        if choice >= 6 || rng.range(2) == 1 {
+            let idle = rt.state.spreadsheet.edit.in_flight.is_none()
+                && rt.state.spreadsheet.edit.queue.is_empty();
+            let outcome = other_writer_action(
+                &client,
+                &tokio_rt,
+                &mut path,
+                &mut rng,
+                &mut sequence,
+                &mut other_tokens,
+                idle,
+                None,
+            );
+            record_random_step(outcome.clone());
+            let renamed = outcome.starts_with("other rename");
+            if renamed {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    rt.update(|state, _tx| {
+                        state.drain_messages();
+                        state.pump_sheet_edits();
+                    });
+                    rt.frame(1.0 / 60.0);
+                    if rt.state.spreadsheet.path.as_ref() == Some(&path) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "app did not follow other rename; steps={:?}",
+                        random_steps()
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let target = tokio_rt
+                .block_on(client.read_spreadsheet(&path))
+                .ok()
+                .map(|overview| overview.rev.0);
+            settle_second_writer(&mut rt, &format!("other action step {step}"), target);
+            let text = file_text(&path);
+            // The other writer may overwrite or delete its own earlier tokens intentionally.
+            if outcome.contains("delete row") || outcome.starts_with("other set") {
+                other_tokens.retain(|item| text.contains(item.value.as_str()));
+            } else {
+                let missing: Vec<&OtherToken> = other_tokens
+                    .iter()
+                    .filter(|item| {
+                        !allowed_missing.contains(&item.value)
+                            && !text.contains(item.value.as_str())
+                    })
+                    .collect();
+                // A DeleteRows can remove a token even though the action label was not accepted? it is accepted only if outcome starts "other delete".
+                if outcome.contains("delete row") {
+                    for item in missing {
+                        allowed_missing.insert(item.value.clone());
+                    }
+                    other_tokens.retain(|item| !allowed_missing.contains(&item.value));
+                } else {
+                    assert!(
+                        missing.is_empty(),
+                        "seed={seed} step={step}: other writer changes {:?} disappeared after {}; file={text:?}; steps={:?}",
+                        missing
+                            .iter()
+                            .map(|item| item.value.clone())
+                            .collect::<Vec<_>>(),
+                        outcome,
+                        random_steps()
+                    );
+                }
+            }
+        }
+        // Check the other writer's newest accepted cell tokens survived.
+        let text = file_text(&path);
+        for item in &other_tokens {
+            if !allowed_missing.contains(&item.value) {
+                assert!(
+                    text.contains(item.value.as_str()),
+                    "seed={seed} step={step}: other writer change {} (rev {}) lost; steps={:?}",
+                    item.value,
+                    item.rev,
+                    random_steps()
+                );
+            }
+        }
+    }
+
+    settle_second_writer(&mut rt, "final settle", None);
+    assert!(rt.state.spreadsheet.edit.queue.is_empty());
+    assert!(rt.state.spreadsheet.edit.in_flight.is_none());
+    assert!(rt.state.spreadsheet.edit.failed_edits.is_empty());
+    assert!(rt.state.spreadsheet.edit.conflicts.is_empty());
+    let final_text = file_text(&path);
+    for item in &other_tokens {
+        if !allowed_missing.contains(&item.value) {
+            assert!(
+                final_text.contains(item.value.as_str()),
+                "seed={seed}: final file lost other writer change {}; steps={:?}",
+                item.value,
+                random_steps()
+            );
+        }
+    }
+    let _ = app_tokens;
+    let name = path.as_str();
+    assert!(tmp.path().join(name).is_file());
+}
+
+#[test]
+fn random_menu_with_a_second_writer_never_loses_changes_or_stalls() {
+    let seed_env = std::env::var("RAIN_SHEET_SECOND_WRITER_SEED").ok();
+    let runs_env = std::env::var("RAIN_SHEET_SECOND_WRITER_RUNS").ok();
+    let parsed_seed = seed_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_random_seed(raw).unwrap_or_else(|err| panic!("{err}")));
+    let runs = runs_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            raw.parse::<usize>().unwrap_or_else(|err| {
+                panic!("invalid RAIN_SHEET_SECOND_WRITER_RUNS {raw:?}: {err}")
+            })
+        })
+        .unwrap_or_else(|| if parsed_seed.is_some() { 1 } else { 2 })
+        .max(1);
+    let base_seed = parsed_seed.unwrap_or(0x51a7_3c0d_9e37_79b9);
+    let mut mix_state = base_seed;
+    for index in 0..runs {
+        let seed = if index == 0 {
+            base_seed
+        } else {
+            splitmix64(&mut mix_state)
+        };
+        run_second_writer_round(seed);
     }
 }

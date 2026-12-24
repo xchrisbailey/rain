@@ -32,8 +32,11 @@ pub const MAX_ZIP_ENTRIES: usize = 4_096;
 pub const MAX_XML_DEPTH: usize = 128;
 /// Maximum non-empty/styled/shared cells imported from one file.
 pub const MAX_IMPORT_CELLS: usize = 1_000_000;
-/// Maximum characters of cell text held in total while importing.
+/// Maximum bytes of imported `.sheet` text a server accepts.
 pub const MAX_IMPORT_TEXT_BYTES: usize = 200 * 1024 * 1024;
+/// Maximum JSON body for an import request, allowing for JSON escaping of the
+/// whole imported text limit (worst case six bytes per input byte).
+pub const MAX_IMPORT_BODY_BYTES: usize = MAX_IMPORT_TEXT_BYTES * 6 + 1024 * 1024;
 /// Maximum format rules produced by one import.
 pub const MAX_IMPORT_FORMAT_RULES: usize = 200_000;
 /// Maximum notices stored in each report list before the rest are summarised.

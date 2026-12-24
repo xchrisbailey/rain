@@ -325,3 +325,262 @@ fn hundred_quick_edits_with_slow_server_save_in_order() {
         tokio_rt.block_on(server.shutdown());
     }
 }
+
+fn start_slow_app(
+    files: &[(&str, &str)],
+    delay: Duration,
+) -> (
+    TempDir,
+    Arc<tokio::runtime::Runtime>,
+    RainClient,
+    Runtime<RainApp>,
+) {
+    let tmp = TempDir::new().unwrap();
+    for (path, contents) in files {
+        fs::write(tmp.path().join(path), contents).unwrap();
+    }
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    cfg.seed_if_empty = false;
+    cfg.enable_watcher = true;
+    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
+    let target: SocketAddr = handle
+        .base_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let direct = RainClient::new(handle.base_url(), handle.local_token());
+    let log = Arc::new(std::sync::Mutex::new(ProxyLog::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let proxy_addr = tokio_rt
+        .block_on(slow_proxy(
+            target,
+            delay,
+            Arc::clone(&log),
+            Arc::clone(&stop),
+        ))
+        .unwrap();
+    let proxy_url = format!("http://{proxy_addr}");
+    let client = RainClient::new(&proxy_url, handle.local_token());
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Local,
+        server_url: proxy_url,
+        ws_connected: false,
+        embedded_server: Some(handle),
+    };
+    let app_state = RainApp::from_existing_client(
+        Arc::clone(&tokio_rt),
+        client.clone(),
+        conn,
+        AppSettings::default(),
+        tmp.path().join(".rain/settings.json"),
+    )
+    .unwrap();
+    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    std::thread::sleep(Duration::from_millis(100));
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
+    });
+    (tmp, tokio_rt, direct, rt)
+}
+
+fn open_slow_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
+    let p = path.clone();
+    rt.update(move |app, _tx| app.open_spreadsheet(p));
+    pump_until(rt, "sheet open", Duration::from_secs(4), |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(path)
+            && app.spreadsheet.active_sheet_name().is_some()
+            && app.spreadsheet.cell(0, 0).is_some()
+    });
+}
+
+fn type_cell_and_enter(rt: &mut Runtime<RainApp>, text: &str) {
+    let text = text.to_owned();
+    rt.update(move |app, tx| {
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(1, 0));
+        let first = text.chars().next().unwrap().to_string();
+        app.handle_sheet_key_preview(
+            &KeyEvent {
+                key: Key::Text(first),
+                mods: Mods::default(),
+            },
+            tx,
+        );
+        app.spreadsheet.edit.buffer.replace_text(text.clone());
+        app.spreadsheet.edit.formula_buffer.replace_text(text);
+        app.handle_sheet_editor_changed_from(rain_app::spreadsheet_edit::EditOrigin::Cell);
+        app.handle_sheet_key_preview(
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn wait_sheet_idle(rt: &mut Runtime<RainApp>, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        let edit = &rt.state.spreadsheet.edit;
+        if edit.queue.is_empty()
+            && edit.in_flight.is_none()
+            && edit.failed_edits.is_empty()
+            && edit.conflicts.is_empty()
+        {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn rename_while_saving_never_wedges_the_queue_and_saves_once() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Grid\n@rows 1\nHeader\n\n";
+    let (tmp, tokio_rt, _direct, mut rt) = start_slow_app(
+        &[
+            ("Old.sheet", initial),
+            (
+                "Taken.sheet",
+                "# rain-spreadsheet 1\n\n@sheet Grid\n@rows 1\nx\n",
+            ),
+        ],
+        Duration::from_millis(180),
+    );
+    let old = SpreadsheetPath::new("Old.sheet").unwrap();
+    let new = SpreadsheetPath::new("New.sheet").unwrap();
+    open_slow_sheet(&mut rt, &old);
+    type_cell_and_enter(&mut rt, "saved");
+    // Rename while the edit request is still delayed on the wire.
+    let from = old.clone();
+    let to = new.clone();
+    rt.update(move |app, _tx| app.rename_spreadsheet(from, to));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.spreadsheet.path.as_ref() == Some(&new)
+            && rt.state.spreadsheet.edit.queue.is_empty()
+            && rt.state.spreadsheet.edit.in_flight.is_none()
+            && rt.state.spreadsheet.edit.failed_edits.is_empty()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rename while saving wedged the queue"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The queued edit follows the rename and arrives once.
+    let text = fs::read_to_string(tmp.path().join("New.sheet")).unwrap();
+    assert!(text.contains("saved"), "{text}");
+    assert!(!tmp.path().join("Old.sheet").exists());
+    let history = rt.state.spreadsheet.edit.histories.get(&new).unwrap();
+    assert_eq!(history.undo.len(), 1);
+    let _ = tokio_rt;
+
+    // A failed rename leaves the edit saved in the original file exactly once.
+    let (tmp, tokio_rt, _direct, mut rt) = start_slow_app(
+        &[
+            ("Stay.sheet", initial),
+            (
+                "Busy.sheet",
+                "# rain-spreadsheet 1\n\n@sheet Grid\n@rows 1\nx\n",
+            ),
+        ],
+        Duration::from_millis(120),
+    );
+    let stay = SpreadsheetPath::new("Stay.sheet").unwrap();
+    let busy = SpreadsheetPath::new("Busy.sheet").unwrap();
+    open_slow_sheet(&mut rt, &stay);
+    type_cell_and_enter(&mut rt, "kept");
+    let from = stay.clone();
+    let to = busy.clone();
+    rt.update(move |app, _tx| app.rename_spreadsheet(from, to));
+    wait_sheet_idle(&mut rt, "failed rename edit saved");
+    assert_eq!(rt.state.spreadsheet.path.as_ref(), Some(&stay));
+    let text = fs::read_to_string(tmp.path().join("Stay.sheet")).unwrap();
+    assert!(text.contains("kept"), "{text}");
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .edit
+            .histories
+            .get(&stay)
+            .unwrap()
+            .undo
+            .len(),
+        1
+    );
+    let _ = tokio_rt;
+
+    // Somebody else renames the file: the edit reaches the new path once.
+    let (tmp, tokio_rt, direct, mut rt) =
+        start_slow_app(&[("Mine.sheet", initial)], Duration::from_millis(180));
+    let mine = SpreadsheetPath::new("Mine.sheet").unwrap();
+    let theirs = SpreadsheetPath::new("Theirs.sheet").unwrap();
+    open_slow_sheet(&mut rt, &mine);
+    type_cell_and_enter(&mut rt, "pushed");
+    tokio_rt
+        .block_on(direct.rename_spreadsheet(&mine, &theirs, None))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.spreadsheet.path.as_ref() == Some(&theirs)
+            && rt.state.spreadsheet.edit.queue.is_empty()
+            && rt.state.spreadsheet.edit.in_flight.is_none()
+            && rt.state.spreadsheet.edit.failed_edits.is_empty()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "external rename while saving wedged the queue"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let text = fs::read_to_string(tmp.path().join("Theirs.sheet")).unwrap();
+    assert!(text.contains("pushed"), "{text}");
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .edit
+            .histories
+            .get(&theirs)
+            .unwrap()
+            .undo
+            .len(),
+        1
+    );
+}

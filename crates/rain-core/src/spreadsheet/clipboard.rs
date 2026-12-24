@@ -948,6 +948,7 @@ pub(crate) fn apply_paste(
             name.clone(),
             FormatsRestore {
                 formats: sheet.formats.clone(),
+                after_formats: None,
                 preserved: Some(sheet.preserved.clone()),
             },
         );
@@ -1004,6 +1005,9 @@ pub(crate) fn apply_paste(
         }
         let simplified = super::simplify_format_rules(&rules);
         spreadsheet.sheets[sheet_idx].formats = simplified;
+        if let Some(entry) = formats_before.get_mut(name) {
+            entry.after_formats = Some(spreadsheet.sheets[sheet_idx].formats.clone());
+        }
     }
 
     // Apply cell changes.
@@ -1083,6 +1087,9 @@ pub(crate) fn validate_restore(
         }
         if let Some(formats) = &sheet_restore.formats {
             validate_formats(&formats.formats)?;
+            if let Some(after) = &formats.after_formats {
+                validate_formats(after)?;
+            }
             if let Some(preserved) = &formats.preserved {
                 validate_preserved(preserved)?;
             }
@@ -1120,6 +1127,7 @@ pub(crate) fn apply_restore(
         if sheet_restore.formats.is_some() {
             entry.formats = Some(FormatsRestore {
                 formats: sheet.formats.clone(),
+                after_formats: None,
                 preserved: Some(sheet.preserved.clone()),
             });
         }
@@ -1135,10 +1143,19 @@ pub(crate) fn apply_restore(
             write_cell(sheet, cell.cell, cell.value.clone(), cell.kept.clone());
         }
         if let Some(formats) = &sheet_restore.formats {
-            sheet.formats = formats.formats.clone();
+            sheet.formats = if let Some(after) = &formats.after_formats {
+                super::restored_formats(&formats.formats, after, &sheet.formats)
+            } else {
+                formats.formats.clone()
+            };
             if let Some(preserved) = &formats.preserved {
                 sheet.preserved = preserved.clone();
             }
+        }
+        if let Some(entry) = after_sheets.get_mut(&sheet_restore.sheet)
+            && entry.formats.is_some()
+        {
+            entry.formats.as_mut().expect("checked").after_formats = Some(sheet.formats.clone());
         }
     }
 

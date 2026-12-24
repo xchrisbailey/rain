@@ -40,8 +40,9 @@ pub use spreadsheet::import::report_text::{
 };
 pub use spreadsheet::import::{
     CsvColumnOutcome, CsvColumnSummary, ImportError, ImportFormat, ImportNotice, ImportOptions,
-    ImportPlan, ImportReport, KeptValueInfo, NoticeKind, ResultDifference, SheetRename,
-    free_import_target, plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
+    ImportPlan, ImportReport, KeptValueInfo, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_FILE_BYTES,
+    MAX_IMPORT_TEXT_BYTES, NoticeKind, ResultDifference, SheetRename, free_import_target,
+    plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
     plan_import_file_with_options,
 };
 pub use spreadsheet::{
@@ -60,8 +61,8 @@ pub use spreadsheet::{
     SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError, SpreadsheetStats,
     SpreadsheetSummary, StructureChange, StructureMove, adjust_formula, apply_format_rule,
     block_from_tsv, copy_block, decode_tsv, encode_tsv, encode_typed_cell, fill_preview_value,
-    formula_references, move_decimal_point, parse_typed_cell, quote_sheet_name, resolve_format,
-    simplify_format_rules, typed_cell_text, whole_sheet_target,
+    formula_references, move_decimal_point, new_edit_origin, parse_typed_cell, quote_sheet_name,
+    resolve_format, simplify_format_rules, typed_cell_text, whole_sheet_target,
 };
 pub use vault::{
     PreparedSpreadsheetExport, PreparedSpreadsheetExportOutcome, SelfWriteCache,

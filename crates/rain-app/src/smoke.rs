@@ -1115,7 +1115,7 @@ fn scenario_8_spreadsheet(
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&budget, &batch))
@@ -1154,7 +1154,7 @@ fn scenario_8_spreadsheet(
                     }]),
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             };
             let response = second
                 .edit_spreadsheet(&budget_for_task, &batch)
@@ -1242,7 +1242,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .map_err(|e| format!("scenario 8: insert column failed: {e}"))?;
@@ -1288,7 +1288,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .map_err(|e| format!("scenario 8: insert row failed: {e}"))?;
@@ -1319,7 +1319,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .map_err(|e| format!("scenario 8: rename sheet failed: {e}"))?;
@@ -1372,7 +1372,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         ))
         .map_err(|e| format!("scenario 8: delete sheet failed: {e}"))?;
@@ -1898,7 +1898,7 @@ fn scenario_9_sheet_editing(
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&edit_path, &external))
@@ -1967,7 +1967,7 @@ fn scenario_9_sheet_editing(
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&edit_path, &external))
@@ -2172,7 +2172,7 @@ fn scenario_9_sheet_editing(
             }]),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&edit_path, &external))
@@ -2596,7 +2596,7 @@ fn scenario_10_sheet_formatting(
             ),
         }],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&path, &batch))

@@ -1982,3 +1982,205 @@ async fn mcp_fill_is_agent_visible_with_small_replies_and_private_ops_refused() 
     );
     handle.shutdown().await;
 }
+
+fn minimal_documented_op(op: &str) -> Value {
+    match op {
+        "set_cells" => json!({ "op": op, "sheet": "Sheet1", "cells": { "A1": 1 } }),
+        "clear_cells" => json!({ "op": op, "sheet": "Sheet1", "cells": ["A1"] }),
+        "format" => json!({
+            "op": op,
+            "sheet": "Sheet1",
+            "range": "A1",
+            "format": { "bold": true }
+        }),
+        "set_column_widths" => json!({ "op": op, "sheet": "Sheet1", "widths": { "B": 90 } }),
+        "set_frozen" => json!({
+            "op": op,
+            "sheet": "Sheet1",
+            "frozen": { "rows": 1, "columns": 0 }
+        }),
+        "sort" => json!({
+            "op": op,
+            "sheet": "Sheet1",
+            "range": "A1:A1",
+            "columns": [{ "column": 1, "direction": "asc" }]
+        }),
+        "insert_rows" | "delete_rows" => {
+            json!({ "op": op, "sheet": "Sheet1", "row": 1, "count": 1 })
+        }
+        "insert_columns" | "delete_columns" => {
+            json!({ "op": op, "sheet": "Sheet1", "column": 1, "count": 1 })
+        }
+        "add_sheet" => json!({ "op": op, "name": "Other" }),
+        "rename_sheet" => json!({ "op": op, "sheet": "Sheet1", "name": "Other" }),
+        "move_sheet" => json!({ "op": op, "sheet": "Sheet1", "index": 0 }),
+        "delete_sheet" => json!({ "op": op, "sheet": "Sheet1" }),
+        "fill" => json!({
+            "op": op,
+            "sheet": "Sheet1",
+            "source": "A1",
+            "target": "A2:A3"
+        }),
+        other => panic!("add a minimal op for {other}"),
+    }
+}
+
+#[tokio::test]
+async fn mcp_edit_refuses_restore_origins_and_unknown_fields_by_name_at_every_level() {
+    let tmp = TempDir::new().unwrap();
+    let initial = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n2\n";
+    fs::write(tmp.path().join("S.sheet"), initial).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let mcp_url = format!("{}/mcp", handle.base_url());
+    let token = handle.local_token().to_owned();
+    let read = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            &token,
+            "read_spreadsheet",
+            json!({ "path": "S" }),
+        )
+        .await,
+    );
+    let rev = read["rev"].as_u64().unwrap();
+    let specs = rain_server::mcp::tool_specs();
+    let edit_schema = specs
+        .iter()
+        .find(|tool| tool["name"] == "edit_spreadsheet")
+        .unwrap()["inputSchema"]["properties"]["ops"]["items"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut ops: Vec<String> = edit_schema
+        .iter()
+        .map(|branch| {
+            branch["properties"]["op"]["const"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    ops.sort();
+    assert_eq!(ops.len(), 15);
+
+    for op_name in &ops {
+        for (field, value) in [
+            ("restore", json!({ "sheet": { "cells": { "A1": 99 } } })),
+            ("bogus_extra", json!(1)),
+        ] {
+            let mut op = minimal_documented_op(op_name);
+            op.as_object_mut().unwrap().insert(field.to_owned(), value);
+            let refused = err_json(
+                &call_tool(
+                    &client,
+                    &mcp_url,
+                    &token,
+                    "edit_spreadsheet",
+                    json!({ "path": "S", "base_rev": rev, "ops": [op] }),
+                )
+                .await,
+            );
+            assert_eq!(
+                refused["kind"], "invalid_edit",
+                "{op_name}.{field}: {refused}"
+            );
+            let message = refused["message"].as_str().unwrap();
+            assert!(
+                message.contains(field) && message.contains("unknown field"),
+                "{op_name}.{field}: {message}"
+            );
+        }
+    }
+
+    // Top-level origins are refused by name as well.
+    for field in ["origin", "origins"] {
+        let refused = err_json(
+            &call_tool(
+                &client,
+                &mcp_url,
+                &token,
+                "edit_spreadsheet",
+                json!({
+                    "path": "S",
+                    "base_rev": rev,
+                    "ops": [minimal_documented_op("set_cells")],
+                    field: "window-a"
+                }),
+            )
+            .await,
+        );
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains("unknown field") && message.contains(field),
+            "{message}"
+        );
+    }
+
+    // Nested hidden or unknown fields are refused by name too.
+    let nested_cases = [
+        (
+            "set_cells explicit assignment",
+            json!({ "op": "set_cells", "sheet": "Sheet1", "cells": [{ "cell": "A1", "value": 1, "restore": {} }] }),
+            "restore",
+        ),
+        (
+            "clear_cells explicit target",
+            json!({ "op": "clear_cells", "sheet": "Sheet1", "cells": [{ "cell": "A1", "extra": 1 }] }),
+            "extra",
+        ),
+        (
+            "format attributes",
+            json!({ "op": "format", "sheet": "Sheet1", "range": "A1", "format": { "bold": true, "restore": {} } }),
+            "restore",
+        ),
+        (
+            "format range object",
+            json!({ "op": "format", "sheet": "Sheet1", "range": { "kind": "cells", "range": "A1", "restore": {} }, "format": { "bold": true } }),
+            "restore",
+        ),
+        (
+            "format colour object",
+            json!({ "op": "format", "sheet": "Sheet1", "range": "A1", "format": { "fill": { "named": "blue", "restore": {} } } }),
+            "restore",
+        ),
+        (
+            "set_column_widths explicit item",
+            json!({ "op": "set_column_widths", "sheet": "Sheet1", "widths": [{ "column": 1, "width": 90, "restore": {} }] }),
+            "restore",
+        ),
+        (
+            "sort columns item",
+            json!({ "op": "sort", "sheet": "Sheet1", "range": "A1:A1", "columns": [{ "column": 1, "direction": "asc", "restore": {} }] }),
+            "restore",
+        ),
+        (
+            "set_frozen object",
+            json!({ "op": "set_frozen", "sheet": "Sheet1", "frozen": { "rows": 0, "columns": 0, "restore": {} } }),
+            "restore",
+        ),
+    ];
+    for (label, op, field) in nested_cases {
+        let refused = err_json(
+            &call_tool(
+                &client,
+                &mcp_url,
+                &token,
+                "edit_spreadsheet",
+                json!({ "path": "S", "base_rev": rev, "ops": [op] }),
+            )
+            .await,
+        );
+        let message = refused["message"].as_str().unwrap();
+        assert!(
+            message.contains("unknown field") && message.contains(field),
+            "{label}: {message}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    handle.shutdown().await;
+}

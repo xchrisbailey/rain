@@ -184,7 +184,7 @@ fn external_op(
         base_rev: overview.rev,
         ops: vec![op],
         allow_changed_results: false,
-        own_revs: Vec::new(),
+        origin: None,
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(path, &batch))

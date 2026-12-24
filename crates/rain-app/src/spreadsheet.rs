@@ -279,6 +279,7 @@ fn default_col_offsets() -> Vec<f32> {
 
 impl SpreadsheetState {
     pub fn begin_open(&mut self, path: SpreadsheetPath) -> u64 {
+        let closed_hidden = self.filters.pending_hidden.take().is_some();
         self.epoch = self.epoch.wrapping_add(1);
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.path = Some(path.clone());
@@ -315,6 +316,11 @@ impl SpreadsheetState {
         self.clipboard.copy_request = None;
         self.clipboard.fill_to_data_request = None;
         self.filters.reset();
+        if closed_hidden {
+            self.edit.notice = Some(
+                "The Spreadsheet changed, so the hidden-row change was not applied.".to_owned(),
+            );
+        }
         self.sort_dialog = None;
         self.filtered_stats_inflight = None;
         self.applied_structure_selection_rev = None;
@@ -612,6 +618,17 @@ impl SpreadsheetState {
         if index >= overview.sheets.len() || index == self.active_sheet {
             return;
         }
+        let new_sheet_name = overview.sheets[index].name.clone();
+        let had_hidden_warning = self
+            .filters
+            .pending_hidden
+            .as_ref()
+            .is_some_and(|pending| pending.sheet != new_sheet_name);
+        if had_hidden_warning {
+            self.filters.pending_hidden = None;
+            self.edit.notice =
+                Some("The Sheet changed, so the hidden-row change was not applied.".to_owned());
+        }
         self.active_sheet = index;
         self.chrome.tab_scroll_target = Some(index);
         self.sheet_notice = None;
@@ -813,7 +830,7 @@ impl SpreadsheetState {
                         widths_dirty = true;
                     }
                 }
-                rain_core::EditOp::SetFrozen { sheet, frozen } => {
+                rain_core::EditOp::SetFrozen { sheet, frozen, .. } => {
                     let Some(overview) = self.overview.as_mut() else {
                         continue;
                     };
@@ -1119,13 +1136,19 @@ impl SpreadsheetState {
             } else {
                 cell.displayed.clone()
             };
+        let mut a11y_text = None;
         if cell.value_type == CellValueType::Number
             && !text.is_empty()
             && numeric_too_wide(&text, width, resolved.bold)
         {
+            a11y_text = Some(text.clone());
             text = "###".to_owned();
         }
-        GridCell::styled(text, style)
+        GridCell {
+            text,
+            a11y_text,
+            style,
+        }
     }
 
     /// Rectangle of one cell in grid-root coordinates, for overlays.
@@ -1711,7 +1734,11 @@ impl SpreadsheetState {
                 crate::sheet_actions::apply_structure_to_overview_names(overview, change);
             }
             self.filters.apply_structure(change);
-            self.filters.pending_hidden = None;
+            if self.filters.pending_hidden.take().is_some() {
+                self.edit.notice = Some(
+                    "The Spreadsheet changed, so the hidden-row change was not applied.".to_owned(),
+                );
+            }
             self.sort_dialog = None;
             self.applied_structure_selection_rev = Some(rev);
         }
@@ -2386,9 +2413,7 @@ impl RainApp {
         changed_ranges: Vec<ChangedRange>,
         structure: Option<StructureChange>,
     ) {
-        if let Some(structure) = structure.as_ref() {
-            self.apply_sheet_structure_change(&path, rev, structure);
-        }
+        self.apply_sheet_revision(&path, rev, &changed_ranges, structure.as_ref());
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
@@ -2401,6 +2426,7 @@ impl RainApp {
         path: SpreadsheetPath,
         rev: SpreadsheetRevision,
     ) {
+        let _ = self.note_vault_revision(rev);
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
@@ -2432,6 +2458,19 @@ impl RainApp {
     }
 
     pub(crate) fn handle_spreadsheet_deleted(&mut self, path: &SpreadsheetPath) {
+        if self
+            .spreadsheet
+            .filters
+            .pending_hidden
+            .as_ref()
+            .is_some_and(|pending| &pending.path == path)
+        {
+            self.spreadsheet.filters.pending_hidden = None;
+            self.spreadsheet.edit.notice = Some(
+                "The Spreadsheet was deleted or renamed, so the hidden-row change was not applied."
+                    .to_owned(),
+            );
+        }
         if self.spreadsheet.path.as_ref() == Some(path) {
             self.spreadsheet.missing_notice =
                 Some("This Spreadsheet was deleted or renamed elsewhere.".to_owned());
@@ -2445,10 +2484,16 @@ impl RainApp {
         to: &SpreadsheetPath,
         rev: SpreadsheetRevision,
     ) {
+        self.spreadsheet.edit.rename_path(from, to);
+        if let Some(pending) = self.spreadsheet.filters.pending_hidden.as_mut()
+            && &pending.path == from
+        {
+            pending.path = to.clone();
+        }
         if self.spreadsheet.path.as_ref() != Some(from) {
+            self.retry_failed_edits_after_rename(to);
             return;
         }
-        self.spreadsheet.edit.rename_path(from, to);
         self.spreadsheet.path = Some(to.clone());
         self.spreadsheet.title = to.file_stem().to_owned();
         self.spreadsheet.missing_notice = None;
@@ -2474,6 +2519,7 @@ impl RainApp {
         self.spreadsheet.overview_retry_delay = Duration::ZERO;
         self.spreadsheet.reset_stats_schedule();
         self.spreadsheet.schedule_overview_refresh(Duration::ZERO);
+        self.retry_failed_edits_after_rename(to);
     }
 
     pub(crate) fn handle_spreadsheet_rescan(&mut self) {

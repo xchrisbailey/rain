@@ -368,8 +368,6 @@ pub(crate) fn formula_result_may_change(text: &str) -> bool {
         "RANDARRAY",
         "ROW",
         "COLUMN",
-        "ROWS",
-        "COLUMNS",
         "CELL",
         "SHEET",
         "SHEETS",

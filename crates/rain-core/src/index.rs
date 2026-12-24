@@ -1566,7 +1566,6 @@ impl VaultIndex {
         title: &str,
         stamp: &SpreadsheetFileStamp,
         sheet_names: &[String],
-        displayed_indexed: bool,
     ) -> Result<(), VaultError> {
         let SpreadsheetFileStamp {
             digest,
@@ -1581,29 +1580,21 @@ impl VaultIndex {
             tx.execute(
                 "UPDATE spreadsheets
                  SET title = ?1, digest = ?2, mtime_ns = ?3, size_bytes = ?4,
-                     stored_indexed = 1, displayed_indexed = ?5, file_fts_rowid = NULL
-                 WHERE path = ?6",
-                params![
-                    title,
-                    digest,
-                    mtime_ns,
-                    size_bytes,
-                    i64::from(displayed_indexed),
-                    path.as_str()
-                ],
+                     stored_indexed = 0, displayed_indexed = 0, file_fts_rowid = NULL
+                 WHERE path = ?5",
+                params![title, digest, mtime_ns, size_bytes, path.as_str()],
             )?;
         } else {
             tx.execute(
                 "INSERT INTO spreadsheets
                  (path, title, digest, mtime_ns, size_bytes, stored_indexed, displayed_indexed, file_fts_rowid)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, NULL)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL)",
                 params![
                     path.as_str(),
                     title,
                     digest,
                     mtime_ns,
-                    size_bytes,
-                    i64::from(displayed_indexed)
+                    size_bytes
                 ],
             )?;
         }

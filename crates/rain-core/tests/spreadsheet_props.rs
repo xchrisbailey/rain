@@ -1018,6 +1018,7 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                                 rows: *count % 4,
                                 columns: (aux % 3) as u32,
                             },
+                            restore: None,
                         });
                     }
                 }
@@ -1029,7 +1030,7 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                 base_rev: rain_core::SpreadsheetRevision::new(0),
                 ops,
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             };
             let applied = match apply_batch_allowing_result_changes(&mut before, &initial_batch) {
                 Ok(applied) => applied,
@@ -1531,6 +1532,7 @@ fn random_formulas_and_structural_edits_never_silently_change_results() {
                     prop_assert!(
                         message.contains("past the last")
                             || message.contains("change its result")
+                            || message.contains("would change")
                             || message.contains("reference check"),
                         "unexpected refusal: {message}"
                     );

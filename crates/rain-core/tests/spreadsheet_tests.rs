@@ -1963,7 +1963,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev1,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "1"), ("B1", "=A1+1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -1993,7 +1993,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "10")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap()
@@ -2005,7 +2005,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("D1", "11")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap()
@@ -2018,7 +2018,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "12")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2045,7 +2045,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_d,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap()
@@ -2057,7 +2057,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_d,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2077,7 +2077,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_e,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -2089,7 +2089,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: rev_e,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2102,7 +2102,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: SpreadsheetRevision::new(999_999),
                 ops: vec![set_cells_op("Sheet1", &[("F1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2132,7 +2132,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                     set_cells_op("Sheet1", &[("H1", "'02139")]),
                 ],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -2156,7 +2156,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: old_rev,
                 ops: vec![set_cells_op("Sheet1", &[("G1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2192,7 +2192,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 base_rev: fail_created.rev,
                 ops: vec![set_cells_op("Data", &[("A1", "blocked")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         );
         fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2210,7 +2210,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                     base_rev: fail_created.rev,
                     ops: vec![set_cells_op("Data", &[("A1", "ok")])],
                     allow_changed_results: false,
-                    own_revs: Vec::new(),
+                    origin: None,
                 },
             )
             .unwrap();
@@ -2267,7 +2267,7 @@ fn slow_formula_timeout_edit_replaces_formula_and_saves_without_waiting() {
                 base_rev: rev,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "=1+1")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -2301,7 +2301,7 @@ fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
                     base_rev: current,
                     ops: vec![set_cells_op("Sheet1", &[("A1", &index.to_string())])],
                     allow_changed_results: false,
-                    own_revs: Vec::new(),
+                    origin: None,
                 },
             )
             .unwrap();
@@ -2314,7 +2314,7 @@ fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
                 base_rev: created.rev,
                 ops: vec![set_cells_op("Sheet1", &[("B1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -2356,7 +2356,7 @@ fn listing_many_spreadsheets_keeps_revisions_after_content_cache_eviction() {
                 base_rev: rev_before,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "99")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3091,7 +3091,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                     set_cells_op("Second", &[("A1", "=Sheet1!B1")]),
                 ],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3105,7 +3105,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: second_rev,
                 ops: vec![insert_rows_op("Sheet1", 1, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3140,7 +3140,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: second_rev,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -3164,7 +3164,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: inserted.rev,
                 ops: reverse.ops.clone(),
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3185,7 +3185,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                     index: 0,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3196,7 +3196,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                 base_rev: before_move,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -3234,7 +3234,7 @@ fn vault_undoes_deleting_rows_with_more_than_edit_cell_limit() {
                 base_rev: base,
                 ops: vec![delete_rows_op("Sheet1", 1, 10_001)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3250,7 +3250,7 @@ fn vault_undoes_deleting_rows_with_more_than_edit_cell_limit() {
                 base_rev: deleted.rev,
                 ops: deleted.reverse.ops.clone(),
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3339,7 +3339,7 @@ fn spilled_results_move_and_changed_ranges_cover_them() {
                 base_rev: overview.rev,
                 ops: vec![insert_rows_op("S", 1, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3383,7 +3383,7 @@ fn spilled_results_move_and_changed_ranges_cover_them() {
                 base_rev: edited.rev,
                 ops: edited.reverse.ops.clone(),
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3513,7 +3513,7 @@ Total\t=SUM(B2:B5)\t
                 base_rev: overview.rev,
                 ops: vec![delete_rows_op("Budget", 4, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3541,7 +3541,7 @@ Total\t=SUM(B2:B5)\t
                 base_rev: overview.rev,
                 ops: vec![insert_rows_op("List", 2, 1)],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -3717,39 +3717,43 @@ c\t30
 ";
     let base = parse_sheet_fixture(fixture);
     let before = base.to_text();
+    let apply = |ss: &mut rain_core::Spreadsheet, ops: Vec<rain_core::EditOp>| {
+        ss.apply_batch(&rain_core::EditBatch {
+            base_rev: rain_core::SpreadsheetRevision::new(0),
+            ops,
+            allow_changed_results: true,
+            origin: None,
+        })
+    };
     for sheet in base.sheet_names() {
         for row in 1..=8u32 {
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[insert_rows_op(&sheet, row, 1)])
+            let applied = apply(&mut ss, vec![insert_rows_op(&sheet, row, 1)])
                 .unwrap_or_else(|e| panic!("insert row {row} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "insert row {row} on {sheet}");
 
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[delete_rows_op(&sheet, row, 1)])
+            let applied = apply(&mut ss, vec![delete_rows_op(&sheet, row, 1)])
                 .unwrap_or_else(|e| panic!("delete row {row} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "delete row {row} on {sheet}");
         }
         for column in 1..=4u32 {
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[insert_columns_op(&sheet, column, 1)])
+            let applied = apply(&mut ss, vec![insert_columns_op(&sheet, column, 1)])
                 .unwrap_or_else(|e| panic!("insert col {column} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "insert col {column} on {sheet}");
 
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[delete_columns_op(&sheet, column, 1)])
+            let applied = apply(&mut ss, vec![delete_columns_op(&sheet, column, 1)])
                 .unwrap_or_else(|e| panic!("delete col {column} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "delete col {column} on {sheet}");
         }
     }
@@ -3893,7 +3897,7 @@ fn delete_rows_and_columns_undo_and_redo_cycle_restores_each_state_exactly() {
 }
 
 #[test]
-fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure() {
+fn origin_skips_only_its_own_cell_revisions_never_other_origins_outside_or_structure() {
     use rain_core::{CellAssignment, CellAssignments, EditOp, StructureMove};
     let tmp = TempDir::new().unwrap();
     fs::write(
@@ -3906,10 +3910,10 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
 ",
     )
     .unwrap();
-    let path = SpreadsheetPath::new("Own.sheet").unwrap();
+    let sheet_path = SpreadsheetPath::new("Own.sheet").unwrap();
     let mut vault = Vault::open(tmp.path()).unwrap();
-    let base = vault.read_spreadsheet_overview(&path).unwrap().rev;
-    let set = |base_rev, raw: &str, own_revs: Vec<rain_core::SpreadsheetRevision>| EditBatch {
+    let base = vault.read_spreadsheet_overview(&sheet_path).unwrap().rev;
+    let set = |base_rev, raw: &str, origin: Option<&str>| EditBatch {
         base_rev,
         ops: vec![EditOp::SetCells {
             sheet: "Data".into(),
@@ -3920,18 +3924,18 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
             }]),
         }],
         allow_changed_results: false,
-        own_revs,
+        origin: origin.map(str::to_owned),
     };
     let first = vault
-        .edit_spreadsheet(&path, &set(base, "10", Vec::new()))
+        .edit_spreadsheet(&sheet_path, &set(base, "10", Some("window-a")))
         .unwrap();
-    // Retrying from the old base while listing our own accepted revision succeeds.
+    // The same window retrying from its earlier base skips its own cell revision.
     let second = vault
-        .edit_spreadsheet(&path, &set(base, "20", vec![first.rev]))
+        .edit_spreadsheet(&sheet_path, &set(base, "20", Some("window-a")))
         .unwrap();
     assert_eq!(
         vault
-            .read_spreadsheet_cells(&path, Some("Data"), None, None, 2000)
+            .read_spreadsheet_cells(&sheet_path, Some("Data"), None, None, 2000)
             .unwrap()
             .cells
             .iter()
@@ -3940,36 +3944,42 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
             .displayed,
         "20"
     );
-    // An outside cell edit between base and now is never skipped by listing our own rev.
-    let _outside = vault
-        .edit_spreadsheet(
-            &path,
-            &EditBatch {
-                base_rev: second.rev,
-                ops: vec![EditOp::SetCells {
-                    sheet: "Data".into(),
-                    cells: CellAssignments(vec![CellAssignment {
+    // Another window cannot claim the first window's revision, and no origin is strict.
+    for origin in [Some("window-b"), None] {
+        let conflict = vault
+            .edit_spreadsheet(&sheet_path, &set(base, "99", origin))
+            .unwrap_err();
+        match conflict {
+            VaultError::SpreadsheetConflict { cells, .. } => {
+                assert_eq!(
+                    cells,
+                    vec![rain_core::SheetCellRef {
+                        sheet: "Data".into(),
                         cell: CellRef::parse_a1("A1").unwrap(),
-                        value: "other".into(),
-                        kept: None,
-                    }]),
-                }],
-                allow_changed_results: false,
-                own_revs: Vec::new(),
-            },
-        )
-        .unwrap();
+                    }]
+                );
+            }
+            other => panic!("expected conflict, got {other:?}"),
+        }
+    }
+    assert!(first.rev.0 < second.rev.0);
+    // A window's own cell revision never hides an outside edit.
+    let outside_rev = {
+        let file = tmp.path().join("Own.sheet");
+        let text = fs::read_to_string(&file).unwrap().replace("20", "other");
+        fs::write(&file, text).unwrap();
+        vault.read_spreadsheet_overview(&sheet_path).unwrap().rev
+    };
     let conflict = vault
-        .edit_spreadsheet(&path, &set(second.rev, "30", vec![first.rev]))
+        .edit_spreadsheet(&sheet_path, &set(second.rev, "30", Some("window-a")))
         .unwrap_err();
     assert!(matches!(conflict, VaultError::SpreadsheetConflict { .. }));
-    // A structural revision listed as own still conflicts.
-    let base_before_insert = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    // A structural revision from the same origin still conflicts.
     let inserted = vault
         .edit_spreadsheet(
-            &path,
+            &sheet_path,
             &EditBatch {
-                base_rev: base_before_insert,
+                base_rev: outside_rev,
                 ops: vec![EditOp::InsertRows {
                     sheet: "Data".into(),
                     row: 1,
@@ -3977,7 +3987,7 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
                     restore: None,
                 }],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: Some("window-a".into()),
             },
         )
         .unwrap();
@@ -3989,8 +3999,14 @@ fn own_revs_skip_only_listed_cell_revisions_never_outside_changes_or_structure()
             ..
         }])
     ));
+    // The same window's own later structural revision does not stand in its way...
+    let own_after_structure = vault
+        .edit_spreadsheet(&sheet_path, &set(outside_rev, "40", Some("window-a")))
+        .unwrap();
+    assert!(own_after_structure.rev > inserted.rev);
+    // ...but another window still conflicts with that structure revision.
     let conflict = vault
-        .edit_spreadsheet(&path, &set(base_before_insert, "40", vec![inserted.rev]))
+        .edit_spreadsheet(&sheet_path, &set(outside_rev, "50", Some("window-b")))
         .unwrap_err();
     assert!(matches!(conflict, VaultError::SpreadsheetConflict { .. }));
 }
@@ -4088,6 +4104,7 @@ fn format_width_and_freeze_operations_reverse_exactly_and_preserve_unknown_lines
                 rows: 1,
                 columns: 2,
             },
+            restore: None,
         },
     ];
     let applied = spreadsheet.apply_edit(&batch).unwrap();
@@ -4175,7 +4192,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                 base_rev: created.rev,
                 ops: vec![set("Sheet1", &[("A1", "5")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4199,7 +4216,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                 base_rev: first.rev,
                 ops: vec![set("Sheet1", &[("B1", "x")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4218,7 +4235,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                     },
                 )],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4255,7 +4272,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                 base_rev: typed_elsewhere.rev,
                 ops: vec![set("Sheet1", &[("C1", "7")])],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4273,7 +4290,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                     restore: None,
                 }],
                 allow_changed_results: true,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4290,7 +4307,7 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
                     },
                 )],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap_err();
@@ -4479,7 +4496,7 @@ fn spilled_cells_use_destination_number_format_then_anchor_format_and_style_only
                     ),
                 ],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4521,7 +4538,7 @@ fn spilled_cells_use_destination_number_format_then_anchor_format_and_style_only
                     "#,##0",
                 )],
                 allow_changed_results: false,
-                own_revs: Vec::new(),
+                origin: None,
             },
         )
         .unwrap();
@@ -4554,5 +4571,597 @@ fn spilled_cells_use_destination_number_format_then_anchor_format_and_style_only
                 && change.displayed == "3,000"),
         "changed results: {:?}",
         reformatted.changed
+    );
+}
+
+#[test]
+fn reversals_keep_later_cells_formats_widths_frozen_and_preserved_lines() {
+    use rain_core::{
+        CellFormat, CellRange, CellRef, ColorChoice, ColumnWidth, EditOp, FormatRange, FrozenPanes,
+        NamedColor, SortColumn, SortDirection, SpreadsheetRevision,
+    };
+    let cell = |a1: &str| CellRef::parse_a1(a1).unwrap();
+
+    // Undoing a sort keeps later cells and formats outside its range and later formats inside it.
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+2	b	999
+1	a
+",
+    );
+    let sort = EditOp::Sort {
+        sheet: "S".into(),
+        range: CellRange::parse_a1("A1:B2").unwrap(),
+        columns: vec![SortColumn {
+            column: 1,
+            direction: SortDirection::Asc,
+        }],
+        heading_row: false,
+        restore: None,
+    };
+    let applied = ss.apply_edit(&[sort]).unwrap();
+    assert_eq!(
+        ss.sheet("S").unwrap().cells.get(&cell("A1")),
+        Some(&CellValue::Number(1.0))
+    );
+    let later = ss
+        .apply_edit(&[
+            EditOp::SetCells {
+                sheet: "S".into(),
+                cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                    cell: cell("C1"),
+                    value: "123".into(),
+                    kept: None,
+                }]),
+            },
+            EditOp::Format {
+                sheet: "S".into(),
+                range: FormatRange::Cells(CellRange::single(cell("C1"))),
+                format: CellFormat {
+                    fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                    ..CellFormat::default()
+                },
+                restore: None,
+            },
+            EditOp::Format {
+                sheet: "S".into(),
+                range: FormatRange::Cells(CellRange::single(cell("B1"))),
+                format: CellFormat {
+                    italic: Some(true),
+                    ..CellFormat::default()
+                },
+                restore: None,
+            },
+            EditOp::SetColumnWidths {
+                sheet: "S".into(),
+                widths: vec![ColumnWidth {
+                    column: 4,
+                    width: Some(200),
+                }],
+                restore: None,
+            },
+            EditOp::SetFrozen {
+                sheet: "S".into(),
+                frozen: FrozenPanes {
+                    rows: 1,
+                    columns: 0,
+                },
+                restore: None,
+            },
+        ])
+        .unwrap();
+    let _ = later;
+    let undo = applied.reverse_batch(SpreadsheetRevision::new(10));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(sheet.cells.get(&cell("A1")), Some(&CellValue::Number(2.0)));
+    assert_eq!(
+        sheet.cells.get(&cell("C1")),
+        Some(&CellValue::Number(123.0))
+    );
+    assert!(sheet.cell_format(cell("B1")).italic);
+    assert_eq!(sheet.cell_format(cell("C1")).fill, Some(NamedColor::Blue));
+    assert_eq!(sheet.column_widths.get(&4), Some(&200));
+    assert_eq!(sheet.frozen.rows, 1);
+
+    // Undoing a row insert keeps later formats, widths, frozen panes, cells and preserved lines.
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@format A1 bold
+@rows 1
+first
+@rows 3
+third
+@unknown note
+",
+    );
+    let inserted = ss
+        .apply_edit(&[EditOp::InsertRows {
+            sheet: "S".into(),
+            row: 2,
+            count: 1,
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[
+        EditOp::Format {
+            sheet: "S".into(),
+            range: FormatRange::Cells(CellRange::single(cell("C1"))),
+            format: CellFormat {
+                fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                ..CellFormat::default()
+            },
+            restore: None,
+        },
+        EditOp::SetColumnWidths {
+            sheet: "S".into(),
+            widths: vec![ColumnWidth {
+                column: 4,
+                width: Some(210),
+            }],
+            restore: None,
+        },
+        EditOp::SetFrozen {
+            sheet: "S".into(),
+            frozen: FrozenPanes {
+                rows: 2,
+                columns: 0,
+            },
+            restore: None,
+        },
+        EditOp::SetCells {
+            sheet: "S".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: cell("D1"),
+                value: "later".into(),
+                kept: None,
+            }]),
+        },
+    ])
+    .unwrap();
+    let undo = inserted.reverse_batch(SpreadsheetRevision::new(11));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&cell("D1")),
+        Some(&CellValue::Text("later".into()))
+    );
+    assert!(sheet.cell_format(cell("A1")).bold);
+    assert_eq!(sheet.cell_format(cell("C1")).fill, Some(NamedColor::Blue));
+    assert_eq!(sheet.column_widths.get(&4), Some(&210));
+    assert_eq!(sheet.frozen.rows, 2);
+    assert_eq!(sheet.cells.get(&cell("A2")), None);
+    assert_eq!(
+        sheet.cells.get(&cell("A3")),
+        Some(&CellValue::Text("third".into()))
+    );
+    assert!(ss.to_text().contains("@unknown note"));
+
+    // Formatting, widths and frozen panes: later changes win without conflicting.
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+",
+    );
+    let formatted = ss
+        .apply_edit(&[EditOp::Format {
+            sheet: "S".into(),
+            range: FormatRange::Cells(CellRange::single(cell("A1"))),
+            format: CellFormat {
+                bold: Some(true),
+                ..CellFormat::default()
+            },
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[EditOp::Format {
+        sheet: "S".into(),
+        range: FormatRange::Cells(CellRange::single(cell("A1"))),
+        format: CellFormat {
+            fill: Some(ColorChoice::Named(NamedColor::Blue)),
+            ..CellFormat::default()
+        },
+        restore: None,
+    }])
+    .unwrap();
+    let undo = formatted.reverse_batch(SpreadsheetRevision::new(12));
+    ss.apply_batch(&undo).unwrap();
+    let format = ss.sheet("S").unwrap().cell_format(cell("A1"));
+    assert!(!format.bold);
+    assert_eq!(format.fill, Some(NamedColor::Blue));
+
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+",
+    );
+    let widths = ss
+        .apply_edit(&[EditOp::SetColumnWidths {
+            sheet: "S".into(),
+            widths: vec![ColumnWidth {
+                column: 1,
+                width: Some(140),
+            }],
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[EditOp::SetColumnWidths {
+        sheet: "S".into(),
+        widths: vec![
+            ColumnWidth {
+                column: 1,
+                width: Some(180),
+            },
+            ColumnWidth {
+                column: 2,
+                width: Some(120),
+            },
+        ],
+        restore: None,
+    }])
+    .unwrap();
+    let undo = widths.reverse_batch(SpreadsheetRevision::new(13));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(sheet.column_widths.get(&1), Some(&180));
+    assert_eq!(sheet.column_widths.get(&2), Some(&120));
+
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+",
+    );
+    let frozen = ss
+        .apply_edit(&[EditOp::SetFrozen {
+            sheet: "S".into(),
+            frozen: FrozenPanes {
+                rows: 1,
+                columns: 0,
+            },
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[EditOp::SetFrozen {
+        sheet: "S".into(),
+        frozen: FrozenPanes {
+            rows: 2,
+            columns: 1,
+        },
+        restore: None,
+    }])
+    .unwrap();
+    let undo = frozen.reverse_batch(SpreadsheetRevision::new(14));
+    ss.apply_batch(&undo).unwrap();
+    assert_eq!(
+        ss.sheet("S").unwrap().frozen,
+        FrozenPanes {
+            rows: 2,
+            columns: 1
+        }
+    );
+
+    // Undoing a fill keeps later cells and formats outside the filled cells.
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+",
+    );
+    let filled = ss
+        .apply_edit(&[EditOp::Fill {
+            sheet: "S".into(),
+            source: CellRange::parse_a1("A1:A1").unwrap(),
+            target: CellRange::parse_a1("A2:A3").unwrap(),
+            skip_rows: Vec::new(),
+        }])
+        .unwrap();
+    ss.apply_edit(&[
+        EditOp::SetCells {
+            sheet: "S".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: cell("C1"),
+                value: "5".into(),
+                kept: None,
+            }]),
+        },
+        EditOp::Format {
+            sheet: "S".into(),
+            range: FormatRange::Cells(CellRange::single(cell("C1"))),
+            format: CellFormat {
+                fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                ..CellFormat::default()
+            },
+            restore: None,
+        },
+    ])
+    .unwrap();
+    let undo = filled.reverse_batch(SpreadsheetRevision::new(15));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(sheet.cells.get(&cell("A2")), None);
+    assert_eq!(sheet.cells.get(&cell("A3")), None);
+    assert_eq!(sheet.cells.get(&cell("C1")), Some(&CellValue::Number(5.0)));
+    assert_eq!(sheet.cell_format(cell("C1")).fill, Some(NamedColor::Blue));
+}
+
+#[test]
+fn reverse_conflicts_name_later_changed_cells_inside_the_restored_area() {
+    use rain_core::{
+        CellAssignment, CellAssignments, CellRange, CellRef, EditOp, SortColumn, SortDirection,
+        SpreadsheetRevision,
+    };
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("C.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n2\tb\n1\ta\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("C.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let cell = |a1: &str| CellRef::parse_a1(a1).unwrap();
+    let set = |base: SpreadsheetRevision, a1: &str, value: &str| EditBatch {
+        base_rev: base,
+        ops: vec![EditOp::SetCells {
+            sheet: "S".into(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: cell(a1),
+                value: value.to_owned().into(),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let sorted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::Sort {
+                    sheet: "S".into(),
+                    range: CellRange::parse_a1("A1:B2").unwrap(),
+                    columns: vec![SortColumn {
+                        column: 1,
+                        direction: SortDirection::Asc,
+                    }],
+                    heading_row: false,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    // A later cell change inside the sorted range makes the reverse conflict and names it.
+    let _ = vault
+        .edit_spreadsheet(&path, &set(sorted.rev, "A1", "99"))
+        .unwrap();
+    let error = vault.edit_spreadsheet(&path, &sorted.reverse).unwrap_err();
+    let VaultError::SpreadsheetConflict { cells, .. } = error else {
+        panic!("expected conflict, got {error:?}");
+    };
+    assert!(
+        cells
+            .iter()
+            .any(|item| item.sheet == "S" && item.cell == cell("A1")),
+        "{cells:?}"
+    );
+
+    // The same for reversing an inserted row after a later edit in that row.
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let inserted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "S".into(),
+                    row: 2,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    let _ = vault
+        .edit_spreadsheet(&path, &set(inserted.rev, "A2", "later"))
+        .unwrap();
+    let error = vault
+        .edit_spreadsheet(&path, &inserted.reverse)
+        .unwrap_err();
+    let VaultError::SpreadsheetConflict { cells, .. } = error else {
+        panic!("expected conflict, got {error:?}");
+    };
+    assert!(
+        cells
+            .iter()
+            .any(|item| item.sheet == "S" && item.cell == cell("A2")),
+        "{cells:?}"
+    );
+}
+
+#[test]
+fn structural_result_checks_cover_range_size_and_position_functions() {
+    use rain_core::{CellRef, EditOp};
+    let a1_displayed = |vault: &Vault, path: &SpreadsheetPath, a1: &str| {
+        let cell = CellRef::parse_a1(a1).unwrap();
+        vault
+            .read_spreadsheet_cells(
+                path,
+                Some("Data"),
+                Some(CellRange {
+                    start: cell,
+                    end: cell,
+                }),
+                None,
+                5,
+            )
+            .unwrap()
+            .cells
+            .into_iter()
+            .find(|item| item.cell == cell)
+            .map(|item| item.displayed)
+            .unwrap_or_default()
+    };
+
+    // Inserting a blank row inside ranges changes INDEX, OFFSET, ROWS and COUNTBLANK
+    // results, and each must be refused naming the changed cell.
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Growth.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t=SUM(A1:A5)\t=INDEX(A1:A5,3)\t=OFFSET(A1,2,0)\t=ROWS(A1:A5)\t=COUNTBLANK(A1:A5)\n2\n3\n4\n5\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("Growth.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let insert = EditBatch {
+        base_rev: rev,
+        ops: vec![EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 3,
+            count: 1,
+            restore: None,
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    let error = vault.edit_spreadsheet(&path, &insert).unwrap_err();
+    let VaultError::SpreadsheetResultChange {
+        changes, message, ..
+    } = error
+    else {
+        panic!("expected changed-result refusal, got {error:?}");
+    };
+    let named: Vec<String> = changes.iter().map(|change| change.cell.to_a1()).collect();
+    assert!(named.contains(&"C1".to_owned()), "{named:?}");
+    assert!(named.contains(&"D1".to_owned()), "{named:?}");
+    assert!(named.contains(&"E1".to_owned()), "{named:?}");
+    assert!(named.contains(&"F1".to_owned()), "{named:?}");
+    assert!(
+        !named.contains(&"B1".to_owned()),
+        "SUM must not be named: {named:?}"
+    );
+    assert!(
+        message.contains("INDEX") || message.contains("OFFSET"),
+        "{message}"
+    );
+    let accepted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                allow_changed_results: true,
+                ..insert.clone()
+            },
+        )
+        .unwrap();
+    assert!(accepted.calculated);
+    assert_eq!(a1_displayed(&vault, &path, "B1"), "15");
+    assert_eq!(a1_displayed(&vault, &path, "C1"), "0");
+    assert_eq!(a1_displayed(&vault, &path, "D1"), "0");
+    assert_eq!(a1_displayed(&vault, &path, "E1"), "6");
+    assert_eq!(a1_displayed(&vault, &path, "F1"), "1");
+
+    // Inserting a blank row outside a SUM range does not change it and needs no question.
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Plain.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t=SUM(A1:A3)\n2\n3\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("Plain.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let _applied = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Data".into(),
+                    row: 2,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(a1_displayed(&vault, &path, "B1"), "6");
+
+    // Deleting a row with content changes SUM as expected and is not questioned for that alone.
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Data".into(),
+                    row: 3,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(a1_displayed(&vault, &path, "B1"), "4");
+
+    // Deleting a row when INDEX now points at another surviving cell must be refused naming it.
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Index.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n\t=INDEX(A2:A6,3)\n1\n2\n3\n4\n5\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("Index.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let error = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Data".into(),
+                    row: 2,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap_err();
+    let VaultError::SpreadsheetResultChange { changes, .. } = error else {
+        panic!("expected changed-result refusal, got {error:?}");
+    };
+    assert!(
+        changes
+            .iter()
+            .any(|change| change.cell == CellRef::parse_a1("B1").unwrap()),
+        "{changes:?}"
     );
 }

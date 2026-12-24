@@ -717,6 +717,7 @@ impl RainApp {
         to: SpreadsheetPath,
         rev: SpreadsheetRevision,
     ) {
+        let _ = self.note_vault_revision(rev);
         self.remap_pins_exact(from.as_str(), to.as_str());
         self.remap_recent_exact(from.as_str(), to.as_str());
         let active = self.spreadsheet.path.as_ref() == Some(&from);

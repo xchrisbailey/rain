@@ -489,6 +489,9 @@ impl RainApp {
         if ops.is_empty() {
             return;
         }
+        let Some(base_rev) = self.sheet_base_rev(&path) else {
+            return;
+        };
         if !allow_hidden && self.spreadsheet.path.as_ref() == Some(&path) {
             let mut hidden_rows = Vec::new();
             let mut sheet_name = None;
@@ -530,13 +533,24 @@ impl RainApp {
                             if count == 1 { "it" } else { "them" }
                         ),
                         action: crate::sheet_filter::HiddenEditAction::PasteOps(ops),
+                        base_rev: Some(base_rev),
                     });
                 return;
             }
         }
-        let Some(base_rev) = self.sheet_base_rev(&path) else {
+        self.enqueue_clipboard_ops_with_base(path, ops, base_rev);
+    }
+
+    /// Queues clipboard operations with an already chosen revision (for a confirmation).
+    pub(crate) fn enqueue_clipboard_ops_with_base(
+        &mut self,
+        path: SpreadsheetPath,
+        ops: Vec<EditOp>,
+        base_rev: rain_core::SpreadsheetRevision,
+    ) {
+        if ops.is_empty() {
             return;
-        };
+        }
         if let Some(history) = self.spreadsheet.edit.histories.get_mut(&path) {
             history.redo.clear();
         }
