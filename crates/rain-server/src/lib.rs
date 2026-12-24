@@ -143,6 +143,9 @@ pub(crate) struct AppState {
     pub(crate) fault_injection: FaultInjection,
 }
 
+/// Longest shutdown waits for Spreadsheet indexing; only parsing one huge file gets near it.
+const INDEXER_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Handle to a running [`RainServer`] instance.
 pub struct ServerHandle {
     addr: SocketAddr,
@@ -155,6 +158,7 @@ pub struct ServerHandle {
     server_task: Option<JoinHandle<()>>,
     watcher_task: Option<JoinHandle<()>>,
     calendar_task: Option<JoinHandle<()>>,
+    spreadsheet_indexer: Arc<SpreadsheetIndexer>,
     _watcher: Option<VaultWatcher>,
 }
 
@@ -207,6 +211,9 @@ impl ServerHandle {
         if let Some(task) = self.server_task.take() {
             let _ = task.await;
         }
+        // The next server on this vault must not meet this one's indexer in the database.
+        let indexer = Arc::clone(&self.spreadsheet_indexer);
+        let _ = tokio::task::spawn_blocking(move || indexer.stop(INDEXER_STOP_TIMEOUT)).await;
     }
 
     fn cleanup_discovery(&self) {
@@ -275,7 +282,7 @@ impl RainServer {
         let state = Arc::new(AppState {
             vault: Mutex::new(vault),
             events_tx: events_tx.clone(),
-            spreadsheet_indexer,
+            spreadsheet_indexer: Arc::clone(&spreadsheet_indexer),
             local_token_sha256,
             devices: Mutex::new(devices),
             pairing: Mutex::new(PairingStore::new(config.claim_rate_limit_per_min)),
@@ -443,6 +450,7 @@ impl RainServer {
             server_task: Some(server_task),
             watcher_task,
             calendar_task,
+            spreadsheet_indexer,
             _watcher: watcher,
         })
     }

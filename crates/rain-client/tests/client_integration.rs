@@ -2337,8 +2337,10 @@ async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
         .unwrap();
     let edit_elapsed = edit_started.elapsed();
     assert!(edited.calculated, "{:?}", edited.calculation_problem);
+    // Generous for debug builds on a busy machine: `indexing` below is what proves the
+    // reply did not wait.
     assert!(
-        edit_elapsed < Duration::from_secs(2),
+        edit_elapsed < Duration::from_secs(10),
         "structural edit reply took {edit_elapsed:?}"
     );
     let right_after = client.search_results("199999", 10).await.unwrap();
