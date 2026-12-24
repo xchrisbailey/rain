@@ -209,9 +209,22 @@ pub(crate) fn is_automatic_text_color(rgb: (u8, u8, u8)) -> bool {
     rgb.0 <= 0x20 && rgb.1 <= 0x20 && rgb.2 <= 0x20
 }
 
-/// Near-white fill is no fill: all channels at or above 0xF0 and within 16 of each other.
+/// Near-white fill is no fill: every channel at or above 0xF8.
+///
+/// Excel's lightest grey, F2F2F2, stays below this because people use it to shade headers.
 pub(crate) fn is_no_fill_color(rgb: (u8, u8, u8)) -> bool {
-    let max = rgb.0.max(rgb.1).max(rgb.2);
-    let min = rgb.0.min(rgb.1).min(rgb.2);
-    min >= 0xF0 && max - min <= 16
+    rgb.0 >= 0xF8 && rgb.1 >= 0xF8 && rgb.2 >= 0xF8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_no_fill_color, nearest_named_color};
+    use crate::spreadsheet::NamedColor;
+
+    #[test]
+    fn excels_lightest_grey_shading_is_kept_as_grey_and_white_is_no_fill() {
+        assert!(is_no_fill_color((0xFF, 0xFF, 0xFF)));
+        assert!(!is_no_fill_color((0xF2, 0xF2, 0xF2)));
+        assert_eq!(nearest_named_color((0xF2, 0xF2, 0xF2)), NamedColor::Grey);
+    }
 }
