@@ -8,4 +8,5 @@ pub mod icon;
 pub mod screenshots;
 pub mod smoke;
 pub mod spreadsheet;
+pub mod spreadsheet_formats;
 pub mod ui;

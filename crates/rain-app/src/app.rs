@@ -157,6 +157,10 @@ pub enum AppMsg {
         request: StatsRequest,
         result: Result<SpreadsheetStats, ClientError>,
     },
+    SpreadsheetEdge {
+        request: crate::spreadsheet::EdgeRequest,
+        result: Result<rain_core::SpreadsheetEdge, ClientError>,
+    },
     FoldersLoaded(Vec<FolderSummary>),
     FolderMutated(FolderSummary),
     FolderRenamed {
@@ -1630,6 +1634,9 @@ impl RainApp {
                 AppMsg::SpreadsheetStats { request, result } => {
                     self.apply_spreadsheet_stats(request, result);
                 }
+                AppMsg::SpreadsheetEdge { request, result } => {
+                    self.apply_spreadsheet_edge(request, result);
+                }
                 AppMsg::FoldersLoaded(folders) => {
                     self.folders = folders;
                 }
@@ -1819,7 +1826,6 @@ impl RainApp {
                 }
                 AppMsg::WsEvent(ev) => {
                     self.refresh_pages();
-                    self.refresh_spreadsheets();
                     self.refresh_home_todos();
                     if self.active_view == ActiveView::Todos {
                         self.refresh_todos();
@@ -1875,7 +1881,10 @@ impl RainApp {
                         VaultEvent::CalendarChanged => {
                             self.refresh_calendar();
                         }
-                        VaultEvent::SpreadsheetCreated { .. } => {}
+                        VaultEvent::SpreadsheetCreated { path, rev } => {
+                            self.refresh_spreadsheets();
+                            self.handle_spreadsheet_created(path, rev);
+                        }
                         VaultEvent::SpreadsheetUpdated {
                             path,
                             rev,
@@ -1884,10 +1893,12 @@ impl RainApp {
                             self.handle_spreadsheet_updated(path, rev, changed_ranges);
                         }
                         VaultEvent::SpreadsheetDeleted { path } => {
+                            self.refresh_spreadsheets();
                             self.handle_spreadsheet_deleted(&path);
                         }
-                        VaultEvent::SpreadsheetRenamed { from, to, .. } => {
-                            self.handle_spreadsheet_renamed(&from, &to);
+                        VaultEvent::SpreadsheetRenamed { from, to, rev } => {
+                            self.refresh_spreadsheets();
+                            self.handle_spreadsheet_renamed(&from, &to, rev);
                         }
                     }
                 }

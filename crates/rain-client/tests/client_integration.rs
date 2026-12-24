@@ -1727,3 +1727,60 @@ async fn client_reports_outside_sheet_rename_as_deleted_old_and_created_new() {
     assert_eq!(listed[0].path, new);
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_reads_data_edges_for_long_columns_gaps_and_empty_columns() {
+    use rain_core::{CellRef, EdgeDirection, SpreadsheetPath};
+    use std::fmt::Write as _;
+    let tmp = TempDir::new().unwrap();
+    let mut text = String::from("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n");
+    for row in 1..=9000u32 {
+        let filled = row <= 100 || row == 500 || (1000..=2000).contains(&row) || row == 9000;
+        if filled {
+            let _ = writeln!(text, "{row}");
+        } else {
+            text.push('\n');
+        }
+    }
+    text.push_str("\n@sheet Empty\n@rows 1\nA1\nA2\n");
+    std::fs::write(tmp.path().join("Edges.sheet"), text).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Edges.sheet").unwrap();
+    let edge = |from: &'static str, dir: EdgeDirection| {
+        let client = client.clone();
+        let path = path.clone();
+        async move {
+            let from = CellRef::parse_a1(from).unwrap();
+            client
+                .spreadsheet_edge(&path, Some("S"), from, dir)
+                .await
+                .unwrap()
+                .target
+                .to_a1()
+        }
+    };
+    assert_eq!(edge("A1", EdgeDirection::Down).await, "A100");
+    assert_eq!(edge("A101", EdgeDirection::Down).await, "A500");
+    assert_eq!(edge("A500", EdgeDirection::Down).await, "A1000");
+    assert_eq!(edge("A1000", EdgeDirection::Down).await, "A2000");
+    assert_eq!(edge("A2001", EdgeDirection::Down).await, "A9000");
+    assert_eq!(edge("A9000", EdgeDirection::Down).await, "A1048576");
+    assert_eq!(edge("A9000", EdgeDirection::Up).await, "A2000");
+    assert_eq!(edge("A2001", EdgeDirection::Up).await, "A1000");
+    assert_eq!(edge("A999", EdgeDirection::Up).await, "A500");
+    assert_eq!(edge("A500", EdgeDirection::Up).await, "A100");
+    assert_eq!(edge("A1", EdgeDirection::Up).await, "A1");
+    let empty = CellRef::parse_a1("B1").unwrap();
+    let down = client
+        .spreadsheet_edge(&path, Some("Empty"), empty, EdgeDirection::Down)
+        .await
+        .unwrap();
+    assert_eq!(down.target.to_a1(), "B1048576");
+    let right = client
+        .spreadsheet_edge(&path, Some("Empty"), empty, EdgeDirection::Right)
+        .await
+        .unwrap();
+    assert_eq!(right.target.to_a1(), "XFD1");
+    handle.shutdown().await;
+}

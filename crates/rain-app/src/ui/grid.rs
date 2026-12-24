@@ -26,9 +26,83 @@ type CellFn<S> = Rc<dyn Fn(&S, usize, usize) -> GridCell>;
 type SelectionFn<S> = Rc<dyn Fn(&S) -> GridSelection>;
 type OnSelectionFn<S> = Rc<dyn Fn(&mut S, GridSelection)>;
 type UsedBoundsFn<S> = Rc<dyn Fn(&S) -> Option<(usize, usize)>>;
-type DataEdgeFn<S> = Rc<dyn Fn(&S, GridCellPos, GridDirection) -> GridCellPos>;
+type DataEdgeFn<S> = Rc<dyn Fn(&mut S, GridCellPos, GridDirection, bool) -> GridEdge>;
 
 const INITIAL_VIEW_W: f32 = 1280.0;
+const INITIAL_VIEW_H: f32 = 600.0;
+
+/// Narrowest rendered column width, leaving room for readable cells and bounded visible blocks.
+pub const MIN_COLUMN_WIDTH: f32 = 24.0;
+/// Scrolling rows kept visible below any frozen rows.
+pub const MIN_SCROLLING_ROWS: usize = 4;
+/// Scrolling columns kept visible beside any frozen columns.
+pub const MIN_SCROLLING_COLS: usize = 3;
+/// Cell grid line thickness in points.
+pub const GRID_LINE_WIDTH: f32 = 0.5;
+
+/// Result of asking for a keyboard data-edge jump.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridEdge {
+    /// Jump immediately to this cell.
+    Move(GridCellPos),
+    /// A server answer is pending; leave the selection untouched for now.
+    Deferred,
+}
+
+/// Widest row-number label needed for `rows` rows.
+#[must_use]
+pub fn heading_width_for_rows(rows: usize) -> f32 {
+    let digits = rows.max(1).to_string().len() as f32;
+    (16.0 + digits * 6.8).max(48.0)
+}
+
+/// Caps frozen rows so scrolling rows remain in the viewport.
+#[must_use]
+pub fn clamp_frozen_rows(
+    rows: usize,
+    requested: usize,
+    row_height: f32,
+    heading_height: f32,
+    viewport_h: f32,
+) -> usize {
+    let usable = if viewport_h.is_finite() && viewport_h > 0.0 {
+        viewport_h
+    } else {
+        INITIAL_VIEW_H
+    };
+    let fit = (((usable - heading_height) / row_height).floor() - MIN_SCROLLING_ROWS as f32)
+        .max(0.0) as usize;
+    requested.min(rows.saturating_sub(1)).min(fit)
+}
+
+/// Caps frozen columns so scrolling columns remain in the viewport.
+pub fn clamp_frozen_cols(
+    cols: usize,
+    requested: usize,
+    heading_width: f32,
+    viewport_w: f32,
+    width_at: impl Fn(usize) -> f32,
+) -> usize {
+    let usable = if viewport_w.is_finite() && viewport_w > 0.0 {
+        viewport_w
+    } else {
+        INITIAL_VIEW_W
+    };
+    let available =
+        (usable - heading_width - MIN_SCROLLING_COLS as f32 * MIN_COLUMN_WIDTH).max(0.0);
+    let limit = requested.min(cols.saturating_sub(1));
+    let mut used = 0.0f32;
+    let mut count = 0usize;
+    for col in 0..limit {
+        let width = finite_positive(width_at(col), MIN_COLUMN_WIDTH).max(MIN_COLUMN_WIDTH);
+        if used + width > available {
+            break;
+        }
+        used += width;
+        count += 1;
+    }
+    count
+}
 const OVERSCAN_RATIO: f32 = 0.5;
 const MIN_OVERSCAN: f32 = 200.0;
 const EDGE_RATIO: f32 = 0.5;
@@ -218,6 +292,8 @@ struct GridStateInner {
     viewport_h: Cell<f32>,
     scroll_x: Cell<f32>,
     scroll_y: Cell<f32>,
+    scroll_x_f64: Cell<f64>,
+    scroll_y_f64: Cell<f64>,
     anchor_x: Cell<f32>,
     rtl: Cell<bool>,
 }
@@ -239,6 +315,8 @@ impl GridState {
                 viewport_h: Cell::new(0.0),
                 scroll_x: Cell::new(0.0),
                 scroll_y: Cell::new(0.0),
+                scroll_x_f64: Cell::new(0.0),
+                scroll_y_f64: Cell::new(0.0),
                 anchor_x: Cell::new(0.0),
                 rtl: Cell::new(false),
             }),
@@ -249,6 +327,26 @@ impl GridState {
     #[must_use]
     pub fn scroll_offset(&self) -> (f32, f32) {
         (self.inner.scroll_x.get(), self.inner.scroll_y.get())
+    }
+
+    /// Current scroll offsets as `f64`, preserving precision near the last rows.
+    #[must_use]
+    pub fn scroll_offset_f64(&self) -> (f64, f64) {
+        (self.inner.scroll_x_f64.get(), self.inner.scroll_y_f64.get())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_viewport_for_test(&self, width: f32, height: f32) {
+        self.inner.viewport_w.set(width);
+        self.inner.viewport_h.set(height);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_scroll_for_test(&self, x: f64, y: f64) {
+        self.inner.scroll_x_f64.set(x);
+        self.inner.scroll_y_f64.set(y);
+        self.inner.scroll_x.set(x as f32);
+        self.inner.scroll_y.set(y as f32);
     }
 
     /// Last laid-out viewport size `(width, height)`.
@@ -498,8 +596,15 @@ impl GridGeometry {
         self.xs.last().copied().unwrap_or(0.0)
     }
 
-    fn total_height(&self) -> f32 {
-        self.heading_height + self.row_count as f32 * self.row_height
+    fn total_height_f64(&self) -> f64 {
+        f64::from(self.heading_height) + self.row_count as f64 * f64::from(self.row_height)
+    }
+
+    fn cell_left_f64(&self, col: usize) -> f64 {
+        let col = col.min(self.col_count.saturating_sub(1));
+        self.xs
+            .get(col + 1)
+            .map_or(f64::from(self.heading_width), |x| f64::from(*x))
     }
 
     fn column_at_content_x(&self, content_x: f32) -> usize {
@@ -581,13 +686,6 @@ impl GridGeometry {
         )
     }
 
-    fn cell_origin(&self, row: usize, col: usize) -> (f32, f32) {
-        let col = col.min(self.col_count.saturating_sub(1));
-        let left = self.xs.get(col + 1).copied().unwrap_or(self.heading_width);
-        let top = self.heading_height + row as f32 * self.row_height;
-        (left, top)
-    }
-
     fn cell_width(&self, col: usize) -> f32 {
         let idx = col.min(self.col_count.saturating_sub(1));
         let left = self.xs.get(idx + 1).copied().unwrap_or(0.0);
@@ -600,39 +698,36 @@ impl GridGeometry {
         if !(vp_w > 0.0 && vp_h > 0.0) {
             return;
         }
-        let (ox, oy) = state.scroll_offset();
+        let (vp_w, vp_h) = (f64::from(vp_w), f64::from(vp_h));
+        let (ox, oy) = state.scroll_offset_f64();
         let mut nx = ox;
         let mut ny = oy;
-        let sticky_left = self.sticky_left_width();
-        let sticky_top = self.sticky_top_height();
-        let max_scroll_x = finite_non_neg(self.total_width() - vp_w);
-        let max_scroll_y = finite_non_neg(self.total_height() - vp_h);
+        let sticky_left = f64::from(self.sticky_left_width());
+        let sticky_top = f64::from(self.sticky_top_height());
+        let max_scroll_x = (f64::from(self.total_width()) - vp_w).max(0.0);
+        let max_scroll_y = (self.total_height_f64() - vp_h).max(0.0);
         if cell.col >= self.frozen_cols {
-            let (left, _) = self.cell_origin(cell.row, cell.col);
-            let right = left + self.cell_width(cell.col);
-            let screen_left = left - ox;
-            let screen_right = right - ox;
-            if screen_left < sticky_left {
+            let left = self.cell_left_f64(cell.col);
+            let right = left + f64::from(self.cell_width(cell.col));
+            if left - ox < sticky_left {
                 nx = left - sticky_left;
-            } else if screen_right > vp_w {
+            } else if right - ox > vp_w {
                 nx = right - vp_w;
             }
             nx = nx.clamp(0.0, max_scroll_x);
         }
         if cell.row >= self.frozen_rows {
-            let top = self.heading_height + cell.row as f32 * self.row_height;
-            let bottom = top + self.row_height;
-            let screen_top = top - oy;
-            let screen_bottom = bottom - oy;
-            if screen_top < sticky_top {
+            let top = f64::from(self.heading_height) + cell.row as f64 * f64::from(self.row_height);
+            let bottom = top + f64::from(self.row_height);
+            if top - oy < sticky_top {
                 ny = top - sticky_top;
-            } else if screen_bottom > vp_h {
+            } else if bottom - oy > vp_h {
                 ny = bottom - vp_h;
             }
             ny = ny.clamp(0.0, max_scroll_y);
         }
         if (nx - ox).abs() > 0.01 || (ny - oy).abs() > 0.01 {
-            tx.scroll_to_instant(self.viewport_key.clone(), nx, ny);
+            tx.scroll_to_instant_f64(self.viewport_key.clone(), nx, ny);
         }
     }
 }
@@ -667,6 +762,10 @@ struct RowRender<S: 'static> {
 }
 
 impl<S: 'static> RowRender<S> {
+    fn grid_line(&self) -> Color {
+        blend(self.palette.surface, self.palette.border.alpha(0.45))
+    }
+
     fn divider_shadow(&self) -> Shadow {
         Shadow {
             x: 1.0,
@@ -697,7 +796,7 @@ impl<S: 'static> RowRender<S> {
             .center_y()
             .clip_soft(0.0)
             .fill(fill)
-            .border(1.0, self.palette.border);
+            .border(GRID_LINE_WIDTH, self.grid_line());
         if self.plan.frozen_active {
             cell = cell.sticky_left(0.0).fill(fill);
             if self.frozen_cols == 0 {
@@ -768,11 +867,11 @@ impl<S: 'static> RowRender<S> {
             .clip_soft(0.0)
             .fill(fill)
             .border(
-                if is_active { 2.0 } else { 1.0 },
+                if is_active { 2.0 } else { GRID_LINE_WIDTH },
                 if is_active {
                     self.palette.accent
                 } else {
-                    self.palette.border
+                    self.grid_line()
                 },
             );
         el_cell = match style.align {
@@ -944,13 +1043,14 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
             }
             ColumnItem::Col { index, frozen_left } => {
                 if index == 0 {
+                    let grid_line = blend(palette.surface, palette.border.alpha(0.45));
                     let mut corner = aria_column_header(row(), "Row numbers", None, Some(1))
                         .key(corner_key(key))
                         .w(heading_width)
                         .min_w(heading_width)
                         .h_full()
                         .fill(opaque(palette.well))
-                        .border(1.0, palette.border);
+                        .border(GRID_LINE_WIDTH, grid_line);
                     if plan.frozen_active {
                         corner = corner.sticky_left(0.0).fill(opaque(palette.well));
                         if frozen_cols == 0 {
@@ -978,7 +1078,10 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
                         .center_y()
                         .clip_soft(0.0)
                         .fill(fill)
-                        .border(1.0, palette.border);
+                        .border(
+                            GRID_LINE_WIDTH,
+                            blend(palette.surface, palette.border.alpha(0.45)),
+                        );
                     if let Some(inset) = frozen_left {
                         cell = cell.sticky_left(inset).fill(fill);
                         if col + 1 == frozen_cols {
@@ -1112,7 +1215,7 @@ impl<S: 'static> Grid<S> {
     #[must_use]
     pub fn data_edge(
         mut self,
-        f: impl Fn(&S, GridCellPos, GridDirection) -> GridCellPos + 'static,
+        f: impl Fn(&mut S, GridCellPos, GridDirection, bool) -> GridEdge + 'static,
     ) -> Self {
         self.data_edge = Some(Rc::new(f));
         self
@@ -1136,17 +1239,20 @@ impl<S: 'static> Grid<S> {
             used_bounds,
             data_edge,
         } = self;
-        let frozen_rows = frozen_rows.min(rows);
-        let frozen_cols = frozen_cols.min(cols);
-        let heading_width = finite_positive(heading_width, 48.0);
+        let heading_width = finite_positive(heading_width, 48.0).max(heading_width_for_rows(rows));
         let heading_height = finite_positive(heading_height, 26.0);
         let row_height = finite_positive(row_height, 26.0);
 
         let mut sizes = Vec::with_capacity(cols + 1);
         sizes.push(heading_width);
         for c in 0..cols {
-            sizes.push(finite_positive((col_width)(s, c), 100.0));
+            sizes.push(finite_positive((col_width)(s, c), 100.0).max(MIN_COLUMN_WIDTH));
         }
+        let (vp_w, vp_h) = grid_state.viewport_size();
+        let frozen_rows = clamp_frozen_rows(rows, frozen_rows, row_height, heading_height, vp_h);
+        let frozen_cols = clamp_frozen_cols(cols, frozen_cols, heading_width, vp_w, |c| {
+            sizes.get(c + 1).copied().unwrap_or(100.0)
+        });
         let sizes: Rc<[f32]> = Rc::from(sizes);
         let mut xs = Vec::with_capacity(sizes.len() + 1);
         xs.push(0.0f32);
@@ -1294,6 +1400,14 @@ impl<S: 'static> Grid<S> {
                 st_scroll.inner.rtl.set(pos.direction == Direction::Rtl);
                 st_scroll.inner.scroll_x.set(finite_non_neg(pos.offset[0]));
                 st_scroll.inner.scroll_y.set(finite_non_neg(pos.offset[1]));
+                st_scroll
+                    .inner
+                    .scroll_x_f64
+                    .set(f64::from(finite_non_neg(pos.offset[0])));
+                st_scroll
+                    .inner
+                    .scroll_y_f64
+                    .set(f64::from(finite_non_neg(pos.offset[1])));
             })
             .on_layout_tx(move |_: &mut S, rect: [f32; 4], tx: &mut Tx| {
                 let x = rect[0];
@@ -1479,28 +1593,29 @@ impl<S: 'static> Grid<S> {
                 let col = (pos.col as isize + dc).clamp(0, cols_n as isize - 1) as usize;
                 GridCellPos::new(row, col)
             };
-            let direction_target = |dir: GridDirection| -> GridCellPos {
-                if cmd {
-                    if let Some(edge) = &data_edge {
-                        clamp(edge(s, base, dir))
-                    } else {
-                        let (dr, dc) = match dir {
-                            GridDirection::Up => (-(base.row as isize), 0),
-                            GridDirection::Down => (rows_n as isize - 1 - base.row as isize, 0),
-                            GridDirection::Left => (0, -(base.col as isize)),
-                            GridDirection::Right => (0, cols_n as isize - 1 - base.col as isize),
-                        };
-                        step(base, dr, dc)
-                    }
-                } else {
-                    let (dr, dc) = match dir {
-                        GridDirection::Up => (-1, 0),
-                        GridDirection::Down => (1, 0),
-                        GridDirection::Left => (0, -1),
-                        GridDirection::Right => (0, 1),
-                    };
-                    step(base, dr, dc)
+            let arrow_target = |s: &mut S, dir: GridDirection| -> Option<GridCellPos> {
+                let (dr, dc) = match dir {
+                    GridDirection::Up => (-1, 0),
+                    GridDirection::Down => (1, 0),
+                    GridDirection::Left => (0, -1),
+                    GridDirection::Right => (0, 1),
+                };
+                if !cmd {
+                    return Some(step(base, dr, dc));
                 }
+                if let Some(edge) = &data_edge {
+                    return match edge(s, base, dir, shift) {
+                        GridEdge::Move(target) => Some(clamp(target)),
+                        GridEdge::Deferred => None,
+                    };
+                }
+                let (dr, dc) = match dir {
+                    GridDirection::Up => (-(base.row as isize), 0),
+                    GridDirection::Down => (rows_n as isize - 1 - base.row as isize, 0),
+                    GridDirection::Left => (0, -(base.col as isize)),
+                    GridDirection::Right => (0, cols_n as isize - 1 - base.col as isize),
+                };
+                Some(step(base, dr, dc))
             };
             // Editing (#34) will intercept Enter/F2/typing here before grid navigation.
             let select_all = ev.is_command('a')
@@ -1512,16 +1627,22 @@ impl<S: 'static> Grid<S> {
                 )
             } else {
                 match &ev.key {
-                    Key::Left => {
-                        extend_cells(direction_target(GridDirection::Left), current.anchor)
-                    }
-                    Key::Right => {
-                        extend_cells(direction_target(GridDirection::Right), current.anchor)
-                    }
-                    Key::Up => extend_cells(direction_target(GridDirection::Up), current.anchor),
-                    Key::Down => {
-                        extend_cells(direction_target(GridDirection::Down), current.anchor)
-                    }
+                    Key::Left => match arrow_target(s, GridDirection::Left) {
+                        Some(target) => extend_cells(target, current.anchor),
+                        None => return true,
+                    },
+                    Key::Right => match arrow_target(s, GridDirection::Right) {
+                        Some(target) => extend_cells(target, current.anchor),
+                        None => return true,
+                    },
+                    Key::Up => match arrow_target(s, GridDirection::Up) {
+                        Some(target) => extend_cells(target, current.anchor),
+                        None => return true,
+                    },
+                    Key::Down => match arrow_target(s, GridDirection::Down) {
+                        Some(target) => extend_cells(target, current.anchor),
+                        None => return true,
+                    },
                     Key::Tab => {
                         let target = step(base, 0, if shift { -1 } else { 1 });
                         extend_cells(target, current.anchor)

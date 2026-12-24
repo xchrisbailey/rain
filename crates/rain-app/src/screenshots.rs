@@ -9,56 +9,59 @@ use std::time::{Duration, Instant};
 use rain_client::RainClient;
 use rain_core::{AppSettings, CellRef, ConnectionMode, SpreadsheetPath, ThemeMode, ThemePreset};
 use rain_server::{RainServer, ServerConfig};
+use rune::App;
 use rune::tooling::{HeadlessStepper, HeadlessStepperConfig};
-use rune::{App, Env};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
 use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
-use crate::ui::grid::GridSelection;
+use crate::spreadsheet::{HEADING_HEIGHT, ROW_HEIGHT, SHEET_GRID_KEY};
+use crate::ui::grid::{GridCellPos, GridSelection, viewport_key};
 
 const SIZE: (f32, f32) = (1280.0, 820.0);
 
-/// Captures Spreadsheet screenshots into `dir` (light and dark, open and damaged).
+#[derive(Clone, Copy)]
+enum Shot {
+    BudgetKept,
+    Range,
+    Bottom,
+    Damaged,
+}
+
+/// Captures Spreadsheet screenshots into `dir` (light and dark).
 pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
     let out = Path::new(dir);
     fs::create_dir_all(out).map_err(|e| format!("create screenshot dir: {e}"))?;
     for (mode, label) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-        capture(
-            out,
-            mode,
-            label,
-            "Budget.sheet",
-            "budget",
-            |app| {
-                app.spreadsheet.set_selection(GridSelection::single(1, 4));
-            },
-            |app| {
-                app.active_view == ActiveView::Spreadsheet
-                    && app.spreadsheet.active_sheet_name() == Some("Budget")
-                    && app
-                        .spreadsheet
-                        .cells
-                        .contains_key(&CellRef::parse_a1("A1").unwrap())
-                    && app.spreadsheet.stats.is_some()
-            },
-        )
-        .map_err(|e| format!("budget-{label}: {e}"))?;
-        capture(
-            out,
-            mode,
-            label,
-            "Damaged.sheet",
-            "damaged",
-            |_| {},
-            |app| {
-                app.active_view == ActiveView::Spreadsheet
-                    && app.spreadsheet.damaged_problem.is_some()
-            },
-        )
-        .map_err(|e| format!("damaged-{label}: {e}"))?;
+        for (shot, file, name) in [
+            (Shot::BudgetKept, "Budget.sheet", "budget"),
+            (Shot::Range, "Budget.sheet", "range"),
+            (Shot::Bottom, "Bottom.sheet", "last-rows"),
+            (Shot::Damaged, "Damaged.sheet", "damaged"),
+        ] {
+            capture(out, mode, label, file, name, shot)
+                .map_err(|e| format!("{name}-{label}: {e}"))?;
+        }
     }
     Ok(())
+}
+
+fn wait_for(
+    stepper: &mut HeadlessStepper<RainApp>,
+    label: &str,
+    pred: impl Fn(&RainApp) -> bool,
+) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+        if pred(stepper.state()) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {label}"));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 fn capture(
@@ -67,8 +70,7 @@ fn capture(
     label: &str,
     file: &str,
     name: &str,
-    prepare: impl FnOnce(&mut RainApp),
-    ready: impl Fn(&RainApp) -> bool,
+    shot: Shot,
 ) -> Result<(), String> {
     let tmp = TempDir::new().map_err(|e| format!("temp vault: {e}"))?;
     crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
@@ -114,34 +116,56 @@ fn capture(
             ..HeadlessStepperConfig::default()
         })
         .map_err(|e| format!("headless stepper: {e}"))?;
-    let _ = Env::new(matches!(mode, ThemeMode::Dark), 2.0);
     let path = SpreadsheetPath::new(file).map_err(|e| e.to_string())?;
     stepper.update(|app, _tx| app.open_spreadsheet(path));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
-        if ready(stepper.state()) {
-            break;
+    match shot {
+        Shot::Damaged => {
+            wait_for(&mut stepper, "damaged view", |app| {
+                app.active_view == ActiveView::Spreadsheet
+                    && app.spreadsheet.damaged_problem.is_some()
+            })?;
         }
-        if Instant::now() >= deadline {
-            return Err(format!("timed out waiting for {name}"));
+        Shot::Bottom => {
+            wait_for(&mut stepper, "bottom sheet ready", |app| {
+                app.spreadsheet.active_sheet_name() == Some("Bottom")
+                    && app.spreadsheet.grid.viewport_size().1 > 0.0
+            })?;
+            stepper.update(|app, tx| {
+                let (_, vh) = app.spreadsheet.grid.viewport_size();
+                let total = f64::from(HEADING_HEIGHT)
+                    + f64::from(rain_core::MAX_ROWS) * f64::from(ROW_HEIGHT);
+                let y = (total - f64::from(vh)).max(0.0);
+                tx.scroll_to_instant_f64(viewport_key(SHEET_GRID_KEY), 0.0, y);
+                app.spreadsheet
+                    .set_selection(GridSelection::single(rain_core::MAX_ROWS as usize - 1, 0));
+            });
+            wait_for(&mut stepper, "last rows loaded", |app| {
+                app.spreadsheet
+                    .cells
+                    .contains_key(&CellRef::parse_a1("A1048576").unwrap())
+            })?;
         }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    if name == "budget" {
-        stepper.update(|app, _tx| {
-            prepare(app);
-        });
-        let stats_deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
-            if stepper.state().spreadsheet.stats.is_some() {
-                break;
+        Shot::BudgetKept | Shot::Range => {
+            wait_for(&mut stepper, "budget loaded", |app| {
+                app.spreadsheet.active_sheet_name() == Some("Budget")
+                    && app
+                        .spreadsheet
+                        .cells
+                        .contains_key(&CellRef::parse_a1("A1").unwrap())
+            })?;
+            let selection = match shot {
+                Shot::BudgetKept => GridSelection::single(1, 4),
+                _ => GridSelection::cells(GridCellPos::new(1, 1), GridCellPos::new(4, 2)),
+            };
+            stepper.update(move |app, _tx| app.spreadsheet.set_selection(selection));
+            let stats_deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+                if stepper.state().spreadsheet.stats.is_some() || Instant::now() >= stats_deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
             }
-            if Instant::now() >= stats_deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(15));
         }
     }
     for _ in 0..3 {

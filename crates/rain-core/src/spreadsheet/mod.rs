@@ -57,6 +57,7 @@ mod codec;
 mod edit;
 mod engine;
 
+pub(crate) use calc::CalcQuery;
 pub use calc::{CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome};
 pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, SpreadsheetCalculations,
@@ -65,6 +66,7 @@ pub(crate) use calc::{
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, EditBatch,
     EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
+    typed_cell_text,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult};
 
@@ -858,6 +860,40 @@ pub struct SpreadsheetStats {
     pub calculation_problem: Option<String>,
 }
 
+/// Direction for keyboard data-edge jumps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Target of a keyboard data-edge jump from one cell.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpreadsheetEdge {
+    /// Vault-relative path ending in `.sheet`.
+    pub path: SpreadsheetPath,
+    /// Sheet name.
+    pub sheet: String,
+    /// Starting cell.
+    pub from: CellRef,
+    /// Jump direction.
+    pub direction: EdgeDirection,
+    /// Destination cell.
+    pub target: CellRef,
+    /// First parse problem when the file is malformed or newer.
+    #[serde(default)]
+    pub problem: Option<SpreadsheetParseError>,
+    /// Raw file text when the file is malformed or newer.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Reason calculation failed (timeout, panic, or capacity).
+    #[serde(default)]
+    pub calculation_problem: Option<String>,
+}
+
 /// First problem found while parsing a Spreadsheet file.
 #[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
 #[error("line {line}: {message}")]
@@ -1386,6 +1422,90 @@ fn read_stats_inner(
     }
     let average = (numeric_count > 0).then(|| sum / numeric_count as f64);
     Ok((sum, average, count))
+}
+
+/// Finds the data-edge destination from `from` in `direction`.
+pub(crate) fn read_edge_with_engine(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    from: CellRef,
+    direction: EdgeDirection,
+) -> Result<CellRef, EngineError> {
+    engine::guarded(|| read_edge_inner(sheet, engine, sheet_index, from, direction))
+}
+
+fn read_edge_inner(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    from: CellRef,
+    direction: EdgeDirection,
+) -> Result<CellRef, String> {
+    let vertical = matches!(direction, EdgeDirection::Up | EdgeDirection::Down);
+    let positive = matches!(direction, EdgeDirection::Down | EdgeDirection::Right);
+    let mut filled: BTreeSet<u32> = BTreeSet::new();
+    let (line_start, line_end) = if vertical {
+        (
+            CellRef::new(1, from.column),
+            CellRef::new(MAX_ROWS, from.column),
+        )
+    } else {
+        (
+            CellRef::new(from.row, 1),
+            CellRef::new(from.row, MAX_COLUMNS),
+        )
+    };
+    for cell in sheet.cells.keys().chain(sheet.kept_values.keys()) {
+        if vertical {
+            if cell.column == from.column && cell.row >= line_start.row && cell.row <= line_end.row
+            {
+                filled.insert(cell.row);
+            }
+        } else if cell.row == from.row
+            && cell.column >= line_start.column
+            && cell.column <= line_end.column
+        {
+            filled.insert(cell.column);
+        }
+    }
+    let range = CellRange::new(line_start, line_end).map_err(|error| error.to_string())?;
+    for cell in engine.occupied_cells(sheet_index, range)? {
+        if vertical {
+            if cell.column == from.column {
+                filled.insert(cell.row);
+            }
+        } else if cell.row == from.row {
+            filled.insert(cell.column);
+        }
+    }
+    let current = if vertical { from.row } else { from.column };
+    let maximum = if vertical { MAX_ROWS } else { MAX_COLUMNS };
+    let target = if positive {
+        let next = current.saturating_add(1);
+        if next <= maximum && filled.contains(&next) {
+            let mut end = next;
+            while end < maximum && filled.contains(&(end + 1)) {
+                end += 1;
+            }
+            end
+        } else {
+            filled.range(next..).next().copied().unwrap_or(maximum)
+        }
+    } else if current > 1 && filled.contains(&(current - 1)) {
+        let mut start = current - 1;
+        while start > 1 && filled.contains(&(start - 1)) {
+            start -= 1;
+        }
+        start
+    } else {
+        filled.range(..current).next_back().copied().unwrap_or(1)
+    };
+    Ok(if vertical {
+        CellRef::new(target, from.column)
+    } else {
+        CellRef::new(from.row, target)
+    })
 }
 
 /// Reads a calculated range from one Sheet using a prepared Engine.

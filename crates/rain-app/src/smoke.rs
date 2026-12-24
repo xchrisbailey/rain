@@ -612,6 +612,11 @@ pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), 
     }
     fs::write(vault.join("Large.sheet"), large)
         .map_err(|e| format!("scenario 8: write Large.sheet: {e}"))?;
+    fs::write(
+        vault.join("Bottom.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Bottom\n@columns A=160\n@rows 1048573\nRow one\nRow two\nRow three\nRow four\n@rows 1048576 B\nlast cell\n",
+    )
+    .map_err(|e| format!("scenario 8: write Bottom.sheet: {e}"))?;
     Ok(())
 }
 
@@ -945,7 +950,7 @@ fn scenario_8_spreadsheet(
             .set_selection(crate::ui::grid::GridSelection::single(4, 1));
     });
     rt.frame(1.0 / 60.0);
-    if rt.state.spreadsheet.formula_contents() != "'0123" {
+    if rt.state.spreadsheet.formula_contents() != "0123" {
         return Err(format!(
             "scenario 8: quoted text formula bar wrong: {:?}",
             rt.state.spreadsheet.formula_contents()
@@ -1043,6 +1048,83 @@ fn scenario_8_spreadsheet(
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 8 (live update)")?;
 
+    // Fifty quick edits from a second client: the view moves during them and ends exact.
+    let start_rev = rt
+        .state
+        .spreadsheet
+        .rev
+        .ok_or_else(|| "scenario 8: missing rev before rapid edits".to_owned())?;
+    let second = RainClient::new(client.base_url(), client.token());
+    let budget_for_task = budget.clone();
+    let edit_task = tokio_rt.spawn(async move {
+        let mut rev = start_rev;
+        for value in 2001..=2050u32 {
+            let batch = EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "Budget".to_owned(),
+                    cells: CellAssignments(vec![rain_core::CellAssignment {
+                        cell: CellRef::parse_a1("B2").unwrap(),
+                        value: value.to_string().into(),
+                        kept: None,
+                    }]),
+                }],
+            };
+            let response = second
+                .edit_spreadsheet(&budget_for_task, &batch)
+                .await
+                .map_err(|e| e.to_string())?;
+            rev = response.rev;
+            tokio::time::sleep(Duration::from_millis(4)).await;
+        }
+        Ok::<_, String>(rev)
+    });
+    let mut seen_values = std::collections::BTreeSet::new();
+    let rapid_deadline = Instant::now() + Duration::from_secs(8);
+    while !edit_task.is_finished() {
+        if Instant::now() >= rapid_deadline {
+            return Err("scenario 8: rapid edits timed out".into());
+        }
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        if let Some(cell) = rt
+            .state
+            .spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+        {
+            seen_values.insert(cell.displayed.clone());
+        }
+        std::thread::sleep(Duration::from_millis(6));
+    }
+    tokio_rt
+        .block_on(edit_task)
+        .map_err(|e| format!("scenario 8: rapid edit task: {e}"))?
+        .map_err(|e| format!("scenario 8: rapid edit failed: {e}"))?;
+    pump_until(rt, "scenario 8: rapid edits settle", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+            .is_some_and(|cell| cell.displayed.contains("2,050"))
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B4").unwrap())
+                .is_some_and(|cell| cell.displayed.contains("2,650"))
+    })?;
+    if seen_values.len() < 2 {
+        return Err(format!(
+            "scenario 8: view did not move during rapid edits: {seen_values:?}"
+        ));
+    }
+    if rt.state.spreadsheet.selection.anchor != crate::ui::grid::GridCellPos::new(1, 1) {
+        return Err("scenario 8: rapid edits changed selection".into());
+    }
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 8 (rapid edits)")?;
+
     // Large sheet loads only blocks around the visible part.
     let large = SpreadsheetPath::new("Large.sheet").map_err(|e| e.to_string())?;
     rt.update(|app, _tx| {
@@ -1065,7 +1147,92 @@ fn scenario_8_spreadsheet(
             rt.state.spreadsheet.loaded_block_count()
         ));
     }
-    assert_no_overflows(rt, "scenario 8 (large sheet)")?;
+    // Cmd+Down past loaded blocks asks the server and moves selection when it answers.
+    set_sel(rt, 0, 0);
+    send_key(rt, Key::Down, Mods::CMD);
+    pump_until(rt, "scenario 8: Cmd+Down server edge", |app| {
+        app.spreadsheet.selection.anchor == crate::ui::grid::GridCellPos::new(299, 0)
+    })?;
+    set_sel(rt, 1, 0);
+    send_key(rt, Key::Down, Mods::CMD | Mods::SHIFT);
+    pump_until(rt, "scenario 8: Shift+Cmd+Down server edge", |app| {
+        let selection = app.spreadsheet.selection;
+        selection.anchor == crate::ui::grid::GridCellPos::new(1, 0)
+            && selection.focus == crate::ui::grid::GridCellPos::new(299, 0)
+    })?;
+    assert_no_overflows(rt, "scenario 8 (large sheet edge)")?;
+
+    // Last rows: seven-digit row heading fits and rows stay evenly spaced near 32-bit extents.
+    let bottom = SpreadsheetPath::new("Bottom.sheet").map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| {
+        app.open_spreadsheet(bottom);
+    });
+    pump_until(rt, "scenario 8: Bottom.sheet open", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Bottom") && !app.spreadsheet.loading_overview
+    })?;
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, tx| {
+        let (_, vh) = app.spreadsheet.grid.viewport_size();
+        let total = f64::from(crate::spreadsheet::HEADING_HEIGHT)
+            + f64::from(rain_core::MAX_ROWS) * f64::from(crate::spreadsheet::ROW_HEIGHT);
+        let y = (total - f64::from(vh)).max(0.0);
+        tx.scroll_to_instant_f64("sheet-grid-viewport", 0.0, y);
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 8: last rows loaded", |app| {
+        app.spreadsheet
+            .cells
+            .contains_key(&CellRef::parse_a1("A1048576").unwrap())
+    })?;
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::single(
+                rain_core::MAX_ROWS as usize - 1,
+                0,
+            ));
+    });
+    rt.frame(1.0 / 60.0);
+    let mut row_positions: Vec<(usize, f32, f32)> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| {
+            let key = e.key.as_deref()?;
+            let rest = key.strip_prefix("sheet-grid-row-")?;
+            let row = rest.parse::<usize>().ok()?;
+            Some((row, e.rect[1], e.rect[3]))
+        })
+        .collect();
+    row_positions.sort_by_key(|item| item.0);
+    if row_positions.len() < 3 {
+        return Err(format!(
+            "scenario 8: expected mounted bottom rows, got {:?}",
+            row_positions
+        ));
+    }
+    for window in row_positions.windows(2) {
+        let (a, b) = (&window[0], &window[1]);
+        if b.0 != a.0 + 1 {
+            continue;
+        }
+        let gap = b.1 - a.1;
+        if (gap - 26.0).abs() > 0.05 || (a.2 - 26.0).abs() > 0.05 {
+            return Err(format!(
+                "scenario 8: jitter/gap at bottom rows {a:?} {b:?} gap {gap}"
+            ));
+        }
+    }
+    let heading_ok = rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("sheet-grid-rowhead-1048575")
+            && (e.label.as_deref() == Some("1048576")
+                || e.accessible_name.as_deref() == Some("1048576"))
+    }) || rt
+        .elements()
+        .iter()
+        .any(|e| e.text.as_deref() == Some("1048576"));
+    if !heading_ok {
+        return Err("scenario 8: last row heading 1048576 missing".into());
+    }
+    assert_no_overflows(rt, "scenario 8 (last rows)")?;
 
     // Damaged / newer file opens as read-only text with an explanation.
     let damaged = SpreadsheetPath::new("Damaged.sheet").map_err(|e| e.to_string())?;
@@ -1112,6 +1279,50 @@ fn scenario_8_spreadsheet(
         return Err("scenario 8: missing notice not visible".into());
     }
     assert_no_overflows(rt, "scenario 8 (deleted sheet)")?;
+
+    // Recreating at the same path loads it again.
+    fs::write(&budget_path, BUDGET_SHEET)
+        .map_err(|e| format!("scenario 8: recreate Budget.sheet: {e}"))?;
+    pump_until(rt, "scenario 8: recreated sheet reloads", |app| {
+        app.spreadsheet.missing_notice.is_none()
+            && app
+                .spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A1").unwrap())
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 8 (recreated sheet)")?;
+
+    // Renaming elsewhere follows the new path and keeps selection and scroll.
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::single(1, 1));
+    });
+    rt.frame(1.0 / 60.0);
+    let moved = SpreadsheetPath::new("Moved.sheet").map_err(|e| e.to_string())?;
+    tokio_rt
+        .block_on(client.rename_spreadsheet(&budget, &moved, None))
+        .map_err(|e| format!("scenario 8: rename failed: {e}"))?;
+    pump_until(rt, "scenario 8: follow renamed sheet", |app| {
+        app.spreadsheet.path.as_ref() == Some(&moved)
+            && app.spreadsheet.active_sheet_name() == Some("Budget")
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.title != "Moved" {
+        return Err(format!(
+            "scenario 8: renamed title wrong: {}",
+            rt.state.spreadsheet.title
+        ));
+    }
+    if rt.state.spreadsheet.selection.anchor != crate::ui::grid::GridCellPos::new(1, 1) {
+        return Err("scenario 8: rename lost selection".into());
+    }
+    pump_until(rt, "scenario 8: renamed sheet cells stay", |app| {
+        app.spreadsheet
+            .cells
+            .contains_key(&CellRef::parse_a1("A1").unwrap())
+    })?;
+    assert_no_overflows(rt, "scenario 8 (renamed sheet)")?;
 
     Ok(())
 }

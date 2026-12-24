@@ -31,13 +31,14 @@ pub use seed::seed_starter_vault;
 pub use spreadsheet::{
     Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,
     CellRange, CellRef, CellValue, CellValueType, ChangedRange, ChangedResult, ClearCell,
-    ClearTargets, ColorChoice, CommittedSpreadsheetEdit, CreateSpreadsheetResponse, EditBatch,
-    EditError, EditOp, EditSpreadsheetResponse, FormatRange, FormatRule, FrozenPanes,
+    ClearTargets, ColorChoice, CommittedSpreadsheetEdit, CreateSpreadsheetResponse, EdgeDirection,
+    EditBatch, EditError, EditOp, EditSpreadsheetResponse, FormatRange, FormatRule, FrozenPanes,
     MAX_CHANGED_RESULTS, MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS,
     MAX_ROWS, NamedColor, NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
     ResolvedCellFormat, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
-    SpreadsheetCells, SpreadsheetDate, SpreadsheetOverview, SpreadsheetParseError,
+    SpreadsheetCells, SpreadsheetDate, SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError,
     SpreadsheetStats, SpreadsheetSummary, encode_typed_cell, parse_typed_cell, resolve_format,
+    typed_cell_text,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

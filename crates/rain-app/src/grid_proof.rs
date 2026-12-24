@@ -3,10 +3,15 @@
 
 use std::time::Instant;
 
-use rain_core::{ThemeMode, ThemePreset};
+use rain_core::{
+    Alignment, CellFormat, CellRange, CellRef, ColorChoice, FormatRange, FormatRule, NamedColor,
+    ThemeMode, ThemePreset,
+};
 use rune::{App, AppSpec, Cx, El, Env, Runtime, col, row, text};
 
-use crate::ui::grid::{Grid, GridCell, GridState, viewport_key};
+use crate::spreadsheet::{named_fill, named_text};
+use crate::spreadsheet_formats::PreparedFormats;
+use crate::ui::grid::{Grid, GridAlign, GridCell, GridCellStyle, GridState, viewport_key};
 use crate::ui::theme::ThemePalette;
 
 pub const PROOF_GRID_KEY: &str = "proof-grid";
@@ -23,11 +28,23 @@ pub struct GridProofState {
     pub frozen_rows: usize,
     pub frozen_cols: usize,
     widths: Vec<f32>,
+    formats: PreparedFormats,
 }
 
 impl GridProofState {
     #[must_use]
     pub fn new(rows: usize, cols: usize, frozen_rows: usize, frozen_cols: usize) -> Self {
+        Self::with_rules(rows, cols, frozen_rows, frozen_cols, &[])
+    }
+
+    #[must_use]
+    pub fn with_rules(
+        rows: usize,
+        cols: usize,
+        frozen_rows: usize,
+        frozen_cols: usize,
+        rules: &[FormatRule],
+    ) -> Self {
         let widths = (0..cols).map(proof_col_width).collect();
         Self {
             grid: GridState::new(),
@@ -36,7 +53,28 @@ impl GridProofState {
             frozen_rows: frozen_rows.min(rows),
             frozen_cols: frozen_cols.min(cols),
             widths,
+            formats: PreparedFormats::new(rules),
         }
+    }
+
+    fn styled_cell(&self, row: usize, col: usize, palette: &ThemePalette) -> GridCell {
+        let cell_ref = CellRef::new(row as u32 + 1, col as u32 + 1);
+        let resolved = self.formats.resolve(cell_ref);
+        let style = GridCellStyle {
+            bold: resolved.bold,
+            italic: resolved.italic,
+            underline: resolved.underline,
+            strike: resolved.strike,
+            align: match resolved.align {
+                Alignment::Center => GridAlign::Center,
+                Alignment::Right => GridAlign::Right,
+                _ => GridAlign::Left,
+            },
+            color: resolved.text.map(|c| named_text(palette, c)),
+            fill: resolved.fill.map(|c| named_fill(palette, c)),
+            mark: None,
+        };
+        GridCell::styled(self.cell_text(row, col), style)
     }
 
     fn width(&self, col: usize) -> f32 {
@@ -126,7 +164,7 @@ pub fn view(state: &GridProofState, cx: &mut Cx<GridProofState>) -> El {
         .frozen_rows(state.frozen_rows)
         .frozen_cols(state.frozen_cols)
         .col_width(|s: &GridProofState, c| s.width(c))
-        .cell(|s: &GridProofState, r, c| GridCell::text(s.cell_text(r, c)))
+        .cell(move |s: &GridProofState, r, c| s.styled_cell(r, c, &palette))
         .build(&state.grid, state);
     col()
         .key("grid-proof-root")
@@ -259,10 +297,11 @@ fn bench_scenario(
     cols: usize,
     frozen_rows: usize,
     frozen_cols: usize,
+    rules: &[FormatRule],
     scenario: &Scenario,
     dt: f64,
 ) -> Result<ScenarioResult, String> {
-    let state = GridProofState::new(rows, cols, frozen_rows, frozen_cols);
+    let state = GridProofState::with_rules(rows, cols, frozen_rows, frozen_cols, rules);
     let mut rt = App::new(app_spec())
         .with_state(state)
         .headless_runtime(PROOF_WINDOW, Env::new(true, 2.0));
@@ -310,25 +349,79 @@ fn bench_scenario(
     })
 }
 
+fn bench_rules() -> Vec<FormatRule> {
+    const FILLS: [NamedColor; 6] = [
+        NamedColor::Rose,
+        NamedColor::Amber,
+        NamedColor::Green,
+        NamedColor::Blue,
+        NamedColor::Violet,
+        NamedColor::Grey,
+    ];
+    (0..3_000u32)
+        .map(|index| {
+            let row = (index * 37) % 1_000 + 1;
+            let col = (index * 53) % 100 + 1;
+            let target = match index % 10 {
+                0 => FormatRange::Columns {
+                    from: col,
+                    to: (col + 2).min(100),
+                },
+                1 => FormatRange::Rows {
+                    from: row,
+                    to: (row + 1).min(1_000),
+                },
+                2 => {
+                    let start = CellRef::new(row, col);
+                    let end = CellRef::new((row + 3).min(1_000), (col + 2).min(100));
+                    FormatRange::Cells(CellRange::new(start, end).expect("range"))
+                }
+                _ => FormatRange::Cells(CellRange::single(CellRef::new(row, col))),
+            };
+            FormatRule {
+                target,
+                format: CellFormat {
+                    bold: Some(index % 3 == 0),
+                    italic: Some(index % 5 == 0),
+                    align: Some(if index % 2 == 0 {
+                        Alignment::Right
+                    } else {
+                        Alignment::Left
+                    }),
+                    fill: if index % 4 == 0 {
+                        Some(ColorChoice::Named(FILLS[(index as usize) % FILLS.len()]))
+                    } else {
+                        None
+                    },
+                    ..CellFormat::default()
+                },
+            }
+        })
+        .collect()
+}
+
 fn bench_shape(
     rows: usize,
     cols: usize,
     frozen_rows: usize,
     frozen_cols: usize,
+    rules: &[FormatRule],
+    label: &str,
 ) -> Result<&'static str, String> {
     let dt = 1.0 / 120.0;
     println!();
     println!(
-        "== {} rows x {} cols = {} filled cells, frozen {} rows / {} cols ==",
+        "== {} rows x {} cols = {} filled cells, frozen {} rows / {} cols{} ==",
         rows,
         cols,
         rows.saturating_mul(cols),
         frozen_rows,
-        frozen_cols
+        frozen_cols,
+        label
     );
     let mut worst_small_p95 = 0.0f64;
     for scenario in &SCENARIOS {
-        let result = bench_scenario(rows, cols, frozen_rows, frozen_cols, scenario, dt)?;
+        let result = bench_scenario(rows, cols, frozen_rows, frozen_cols, rules, scenario, dt)?;
         println!(
             "{:<15} median {:6.3} ms  p95 {:6.3} ms  worst {:6.3} ms  mounted {}->{}  final offset ({:.0}, {:.0})  {}",
             result.name,
@@ -370,9 +463,14 @@ pub fn run_bench() -> Result<(), String> {
     println!(
         "includes: input dispatch (wheel), scroll, view rebuild where needed, row/column remount, layout, text shaping, CPU frame instances; excludes GPU rasterization/draw/present (headless runtime has no GPU draw)"
     );
-    let a = bench_shape(1_000, 100, 1, 1)?;
-    let b = bench_shape(10_000, 100, 1, 1)?;
+    let a = bench_shape(1_000, 100, 1, 1, &[], "")?;
+    let b = bench_shape(10_000, 100, 1, 1, &[], "")?;
+    let rules = bench_rules();
+    let c = bench_shape(1_000, 100, 1, 1, &rules, ", 3,000 format rules")?;
     println!();
-    println!("small-step p95 verdict: 1,000x100 = {a}; 10,000x100 = {b}");
+    println!("small-step p95 verdict: 1,000x100 = {a}; 10,000x100 = {b}; 3,000 rules = {c}");
+    if [a, b, c].iter().any(|verdict| *verdict != "PASS 120 Hz") {
+        return Err("small-step p95 exceeded 8.3 ms".to_owned());
+    }
     Ok(())
 }

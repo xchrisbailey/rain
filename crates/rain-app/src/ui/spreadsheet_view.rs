@@ -150,6 +150,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let reason = state.spreadsheet.formula_reason();
     let mono = TextStyle::new(12.5, 450.0).family(Family::Mono);
     let mono_small = TextStyle::new(11.5, 500.0).family(Family::Mono);
+    let address_width = (address.chars().count() as f32 * 7.0 + 24.0).max(70.0);
     let mut formula_row = row()
         .key("sheet-formula-bar")
         .w_full()
@@ -160,7 +161,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .center_y()
         .clip_soft(0.0)
         .child(
-            el().w(70.0).h_full().px(10.0).center_y().child(
+            el().w(address_width).h_full().px(10.0).center_y().child(
                 text(address)
                     .key("sheet-address")
                     .font(mono_small)
@@ -224,6 +225,23 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         shell = shell.child(
             row()
                 .key("sheet-missing-notice")
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .fill(palette.warning_soft)
+                .border(1.0, palette.warning)
+                .child(
+                    text(notice)
+                        .font(palette.ui_font(12.5, 500.0))
+                        .color(palette.fg)
+                        .wrap(),
+                ),
+        );
+    }
+    if let Some(notice) = state.spreadsheet.load_notice() {
+        shell = shell.child(
+            row()
+                .key("sheet-load-notice")
                 .w_full()
                 .px(16.0)
                 .py(6.0)

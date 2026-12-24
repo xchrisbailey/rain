@@ -206,6 +206,35 @@ impl RainClient {
         decode_response(resp).await
     }
 
+    /// `GET /v1/spreadsheets/{*path}/edge` keyboard data-edge destination.
+    pub async fn spreadsheet_edge(
+        &self,
+        path: &SpreadsheetPath,
+        sheet: Option<&str>,
+        from: CellRef,
+        direction: rain_core::EdgeDirection,
+    ) -> Result<rain_core::SpreadsheetEdge, ClientError> {
+        let mut url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("edge"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(sheet) = sheet {
+                q.append_pair("sheet", sheet);
+            }
+            q.append_pair("cell", &from.to_a1());
+            q.append_pair(
+                "direction",
+                match direction {
+                    rain_core::EdgeDirection::Up => "up",
+                    rain_core::EdgeDirection::Down => "down",
+                    rain_core::EdgeDirection::Left => "left",
+                    rain_core::EdgeDirection::Right => "right",
+                },
+            );
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
     /// `POST /v1/spreadsheets` creates a new Spreadsheet with one empty Sheet.
     pub async fn create_spreadsheet(
         &self,
