@@ -1,9 +1,9 @@
 use rain_core::{
-    CellFormat, CellRange, CellRef, CellValue, EditOp, FormatRange, FormatRule,
-    Sheet, Spreadsheet, adjust_formula, copy_block,
+    CellFormat, CellRange, CellRef, CellValue, EditOp, FormatRange, FormatRule, Sheet, Spreadsheet,
+    adjust_formula, copy_block,
 };
-use tear_pbt::prelude::*;
 use tear_pbt::r#gen as pbt_gen;
+use tear_pbt::prelude::*;
 
 fn range_gen() -> Gen<CellRange> {
     pbt_gen::tuple((
@@ -34,10 +34,7 @@ fn small_spreadsheet_gen() -> Gen<Spreadsheet> {
                     CellValue::Formula("=B1*2".into()),
                     CellValue::Formula("=$A$1+A2".into()),
                 ]),
-                pbt_gen::constant_from(vec![
-                    CellValue::Text("x".into()),
-                    CellValue::Bool(true),
-                ]),
+                pbt_gen::constant_from(vec![CellValue::Text("x".into()), CellValue::Bool(true)]),
             ]),
         )),
         0..=8,
@@ -84,36 +81,61 @@ fn adjusting_by_a_move_then_its_inverse_gives_the_same_formula() {
     }
 }
 
-#[test]
-fn pasted_formula_result_matches_typing_the_adjusted_formula_there() {
-    let mut s = Spreadsheet::parse(
-        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t2\t=A1+B1\n3\t4\t=SUM(A1:B2)\n",
+#[tear_pbt::test(runs = 40)]
+fn pasted_formula_results_match_typing_the_adjusted_formula_there() {
+    property(
+        pbt_gen::tuple((
+            pbt_gen::u32_range(1..=3),
+            pbt_gen::u32_range(1..=3),
+            pbt_gen::u32_range(1..=4),
+            pbt_gen::u32_range(1..=4),
+            pbt_gen::u32_range(0..=50),
+        )),
+        |_cx, (r, c, dr, dc, v)| {
+            let formula = format!("=A1+$B$2+{v}");
+            let mut source = Spreadsheet::new(vec![Sheet::new("S")]);
+            source.sheets[0]
+                .cells
+                .insert(CellRef::new(1, 1), CellValue::Number(2.0));
+            source.sheets[0]
+                .cells
+                .insert(CellRef::new(2, 2), CellValue::Number(3.0));
+            let src = CellRef::new(r, c);
+            let dest = CellRef::new(r + dr, c + dc);
+            source.sheets[0]
+                .cells
+                .insert(src, CellValue::Formula(formula.clone()));
+            let mut pasted = source.clone();
+            let block = copy_block(&pasted, "S", CellRange::single(src)).unwrap();
+            pasted
+                .apply_edit(&[EditOp::Paste {
+                    sheet: "S".into(),
+                    at: dest,
+                    block,
+                    tiles_rows: 1,
+                    tiles_cols: 1,
+                }])
+                .unwrap();
+            let typed_formula = adjust_formula(&formula, i64::from(dr), i64::from(dc));
+            let mut typed = source.clone();
+            typed.sheets[0]
+                .cells
+                .insert(dest, CellValue::Formula(typed_formula));
+            let result_at = |spreadsheet: &Spreadsheet| {
+                spreadsheet
+                    .calculate_cells("S", CellRange::single(dest), None, 1)
+                    .unwrap()
+                    .unwrap()
+                    .cells
+                    .into_iter()
+                    .next()
+                    .map(|cell| (cell.displayed, cell.contents))
+            };
+            prop_assert_eq!(result_at(&pasted), result_at(&typed));
+        },
     )
-    .unwrap();
-    let block = copy_block(&s, "S", CellRange::parse_a1("C1:C2").unwrap()).unwrap();
-    s.apply_edit(&[EditOp::Paste {
-        sheet: "S".into(),
-        at: CellRef::parse_a1("E2").unwrap(),
-        block,
-        tiles_rows: 1,
-        tiles_cols: 1,
-    }])
-    .unwrap();
-    let pasted = s
-        .calculate_cells("S", CellRange::parse_a1("E2:E3").unwrap(), None, 10)
-        .unwrap()
-        .unwrap();
-    let typed = Spreadsheet::parse(
-        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t2\t=A1+B1\n3\t4\t=SUM(A1:B2)\n\n@rows 2 E\n=C2+D2\n=SUM(C2:D3)\n",
-    )
-    .unwrap();
-    let expected = typed
-        .calculate_cells("S", CellRange::parse_a1("E2:E3").unwrap(), None, 10)
-        .unwrap()
-        .unwrap();
-    let a: Vec<_> = pasted.cells.iter().map(|c| (c.cell, c.displayed.clone())).collect();
-    let b: Vec<_> = expected.cells.iter().map(|c| (c.cell, c.displayed.clone())).collect();
-    assert_eq!(a, b);
+    .total_generation_timeout_ms(None)
+    .slow_case_ms(None);
 }
 
 #[tear_pbt::test(runs = 80)]
@@ -197,4 +219,3 @@ fn undoing_a_random_paste_cut_or_fill_restores_bytes() {
     .total_generation_timeout_ms(None)
     .slow_case_ms(None);
 }
-

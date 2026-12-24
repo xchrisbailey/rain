@@ -1882,9 +1882,8 @@ impl RainApp {
                     cut,
                     result,
                 } => {
-                    changed |= self.apply_sheet_clipboard_copied(
-                        request_id, path, sheet, range, cut, result,
-                    );
+                    changed |= self
+                        .apply_sheet_clipboard_copied(request_id, path, sheet, range, cut, result);
                 }
                 AppMsg::SheetFillToData {
                     request_id,
@@ -1893,9 +1892,8 @@ impl RainApp {
                     source,
                     result,
                 } => {
-                    changed |= self.apply_sheet_fill_to_data(
-                        request_id, path, sheet, source, result,
-                    );
+                    changed |=
+                        self.apply_sheet_fill_to_data(request_id, path, sheet, source, result);
                 }
                 AppMsg::FoldersLoaded {
                     request_id,

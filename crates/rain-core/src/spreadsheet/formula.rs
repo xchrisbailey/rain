@@ -37,7 +37,10 @@ use super::{CellRange, CellRef, MAX_COLUMNS, MAX_ROWS};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceEdit {
     /// Shift every relative reference by a row and column delta (copy and paste/fill).
-    Shift { rows: i64, cols: i64 },
+    Shift {
+        rows: i64,
+        cols: i64,
+    },
     /// Follow cells moved by cut and paste to their new location.
     MoveCells {
         source_sheet: String,
@@ -45,12 +48,33 @@ pub(crate) enum ReferenceEdit {
         dest_sheet: String,
         dest_anchor: CellRef,
     },
-    InsertRows { sheet: String, at: u32, count: u32 },
-    DeleteRows { sheet: String, at: u32, count: u32 },
-    InsertColumns { sheet: String, at: u32, count: u32 },
-    DeleteColumns { sheet: String, at: u32, count: u32 },
-    RenameSheet { old_name: String, new_name: String },
-    DeleteSheet { name: String },
+    InsertRows {
+        sheet: String,
+        at: u32,
+        count: u32,
+    },
+    DeleteRows {
+        sheet: String,
+        at: u32,
+        count: u32,
+    },
+    InsertColumns {
+        sheet: String,
+        at: u32,
+        count: u32,
+    },
+    DeleteColumns {
+        sheet: String,
+        at: u32,
+        count: u32,
+    },
+    RenameSheet {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteSheet {
+        name: String,
+    },
 }
 
 /// Outcome of rewriting one formula.
@@ -529,7 +553,9 @@ fn shift_col_endpoint(ep: &ColEndpoint, cols: i64) -> Option<u32> {
     } else {
         i64::from(ep.col).checked_add(cols)?
     };
-    (1..=i64::from(MAX_COLUMNS)).contains(&col).then_some(col as u32)
+    (1..=i64::from(MAX_COLUMNS))
+        .contains(&col)
+        .then_some(col as u32)
 }
 
 fn shift_row_endpoint(ep: &RowEndpoint, rows: i64) -> Option<u32> {
@@ -538,7 +564,9 @@ fn shift_row_endpoint(ep: &RowEndpoint, rows: i64) -> Option<u32> {
     } else {
         i64::from(ep.row).checked_add(rows)?
     };
-    (1..=i64::from(MAX_ROWS)).contains(&row).then_some(row as u32)
+    (1..=i64::from(MAX_ROWS))
+        .contains(&row)
+        .then_some(row as u32)
 }
 
 fn shift_token(
@@ -673,7 +701,11 @@ fn move_cell_token(
     let needs_prefix = token.prefixes.is_empty() && !sheet_names_equal(dest_sheet, context_sheet);
     match &token.kind {
         RefKind::Cell(ep) => {
-            let Some(new_cell) = mapped_cell(source_range, dest_anchor, CellRef::new(ep.row, ep.col)) else { return; };
+            let Some(new_cell) =
+                mapped_cell(source_range, dest_anchor, CellRef::new(ep.row, ep.col))
+            else {
+                return;
+            };
             if !prefix_changed && !needs_prefix {
                 if new_cell.row != ep.row || new_cell.column != ep.col {
                     replacements.push(Replacement {
@@ -688,7 +720,9 @@ fn move_cell_token(
                 format!("{}!", quote_sheet_name(dest_sheet))
             } else {
                 let prefix = &token.prefixes[0];
-                let mut rendered = chars[prefix.start..prefix.name_end].iter().collect::<String>();
+                let mut rendered = chars[prefix.start..prefix.name_end]
+                    .iter()
+                    .collect::<String>();
                 if prefix_changed {
                     rendered = quote_sheet_name(dest_sheet);
                 }
@@ -696,8 +730,15 @@ fn move_cell_token(
                 format!("{rendered}{bang}")
             };
             let mut text = prefix;
-            text.extend(chars[token.prefixes.first().map_or(ep.start, |p| p.bang_end)..ep.start].iter());
-            text.push_str(&render_cell_endpoint(chars, ep, new_cell.row, new_cell.column));
+            text.extend(
+                chars[token.prefixes.first().map_or(ep.start, |p| p.bang_end)..ep.start].iter(),
+            );
+            text.push_str(&render_cell_endpoint(
+                chars,
+                ep,
+                new_cell.row,
+                new_cell.column,
+            ));
             replacements.push(Replacement {
                 start: token.span_start,
                 end: ep.end,
@@ -705,8 +746,16 @@ fn move_cell_token(
             });
         }
         RefKind::CellRange(first, second) => {
-            let map1 = mapped_cell(source_range, dest_anchor, CellRef::new(first.row, first.col));
-            let map2 = mapped_cell(source_range, dest_anchor, CellRef::new(second.row, second.col));
+            let map1 = mapped_cell(
+                source_range,
+                dest_anchor,
+                CellRef::new(first.row, first.col),
+            );
+            let map2 = mapped_cell(
+                source_range,
+                dest_anchor,
+                CellRef::new(second.row, second.col),
+            );
             if map1.is_none() && map2.is_none() {
                 return;
             }

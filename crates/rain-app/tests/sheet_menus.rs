@@ -1813,7 +1813,7 @@ fn run_random_round(seed: u64) {
                 });
                 settle(&mut rt, &format!("step {step} delete sheet {name}"));
             }
-        } else if kind < 100 || (kind >= 104 && kind < 108) {
+        } else if kind < 100 || (104..108).contains(&kind) {
             let cut = kind >= 104;
             let sheet_count = rt
                 .state
@@ -1843,8 +1843,7 @@ fn run_random_round(seed: u64) {
             send_cmd(&mut rt, if cut { 'x' } else { 'c' }, false);
             settle(&mut rt, &format!("step {step} copy"));
             rt.update(move |app, _tx| {
-                app.spreadsheet
-                    .set_selection(GridSelection::single(dr, dc));
+                app.spreadsheet.set_selection(GridSelection::single(dr, dc));
                 app.spreadsheet.sync_edit_to_selection();
             });
             rt.frame(1.0 / 60.0);

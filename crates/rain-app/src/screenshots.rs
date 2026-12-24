@@ -94,11 +94,7 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
                 "fill-preview",
             ),
             (Shot::FillResult, Some("Clipboard.sheet"), "fill-result"),
-            (
-                Shot::PasteRefused,
-                Some("Clipboard.sheet"),
-                "refused-paste",
-            ),
+            (Shot::PasteRefused, Some("Clipboard.sheet"), "refused-paste"),
         ] {
             capture(out, mode, label, file, name, shot)
                 .map_err(|e| format!("{name}-{label}: {e}"))?;
@@ -501,14 +497,13 @@ fn capture(
                             GridCellPos::new(0, 0),
                             GridCellPos::new(1, 1),
                         ));
-                        app.spreadsheet.clipboard.active = Some(
-                            crate::sheet_clipboard::ActiveSheetClipboard {
+                        app.spreadsheet.clipboard.active =
+                            Some(crate::sheet_clipboard::ActiveSheetClipboard {
                                 path: SpreadsheetPath::new("Clipboard.sheet").unwrap(),
                                 sheet: "Data".to_owned(),
                                 range,
                                 cut: false,
-                            },
-                        );
+                            });
                     });
                 }
                 Shot::FillPreviewDrag => {
@@ -520,23 +515,21 @@ fn capture(
                             GridCellPos::new(0, 0),
                             GridCellPos::new(1, 0),
                         ));
-                        app.spreadsheet.clipboard.fill_drag = Some(
-                            crate::sheet_clipboard::FillDragState {
+                        app.spreadsheet.clipboard.fill_drag =
+                            Some(crate::sheet_clipboard::FillDragState {
                                 path: path.clone(),
                                 sheet: "Data".to_owned(),
                                 source,
                                 pointer: (500.0, 400.0),
-                            },
-                        );
-                        app.spreadsheet.clipboard.fill_preview = Some(
-                            crate::sheet_clipboard::FillPreview {
+                            });
+                        app.spreadsheet.clipboard.fill_preview =
+                            Some(crate::sheet_clipboard::FillPreview {
                                 path,
                                 sheet: "Data".to_owned(),
                                 source,
                                 target,
                                 label: "4".to_owned(),
-                            },
-                        );
+                            });
                     });
                 }
                 Shot::FillResult => {
@@ -563,12 +556,10 @@ fn capture(
                 }
                 Shot::PasteRefused => {
                     stepper.update(|app, _tx| {
-                        app.spreadsheet
-                            .set_selection(GridSelection::single(1, 5));
-                        let block = rain_core::block_from_tsv(
-                            &[vec!["x".to_owned()]],
-                            |field| Some(rain_core::CellValue::Text(field.to_owned())),
-                        );
+                        app.spreadsheet.set_selection(GridSelection::single(1, 5));
+                        let block = rain_core::block_from_tsv(&[vec!["x".to_owned()]], |field| {
+                            Some(rain_core::CellValue::Text(field.to_owned()))
+                        });
                         app.start_paste_block(block);
                     });
                     wait_for(&mut stepper, "paste refusal notice", |app| {

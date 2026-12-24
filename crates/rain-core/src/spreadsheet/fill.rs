@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
 
 use super::clipboard::{
-    CellEditRestore, CellRestoreEntry, SheetCellRestore, clear_format, clip_formats, rect_format,
-    validate_fill_spills,
+    CellEditRestore, CellRestoreEntry, MAX_CLIPBOARD_CELLS, SheetCellRestore, clear_format,
+    clip_formats, rect_format, validate_fill_spills,
 };
 use super::edit::EditError;
 use super::formula::{ReferenceEdit, rewrite_formula};
 use super::{
-    CellRange, CellRef, CellValue, FormatRule, FormatsRestore, MAX_COLUMNS, MAX_ROWS, Sheet,
-    Spreadsheet, SpreadsheetDate,
+    CellRange, CellRef, CellValue, FormatRule, FormatsRestore, MAX_COLUMNS, MAX_ROWS, Spreadsheet,
+    SpreadsheetDate,
 };
 
 const MONTHS_FULL: [&str; 12] = [
@@ -159,7 +159,8 @@ fn parse_name(token: &str, kind: NameKind, short: bool) -> Option<usize> {
         (NameKind::Weekday, false) => &WEEKDAYS_FULL[..],
         (NameKind::Weekday, true) => &WEEKDAYS_SHORT[..],
     };
-    list.iter().position(|name| name.to_ascii_lowercase() == lower)
+    list.iter()
+        .position(|name| name.to_ascii_lowercase() == lower)
 }
 
 fn text_number(text: &str) -> Option<(String, &str)> {
@@ -201,7 +202,10 @@ fn detect_series(values: &[Option<CellValue>]) -> Option<Series> {
     {
         return None;
     }
-    if present.iter().all(|value| matches!(value, CellValue::Number(_))) {
+    if present
+        .iter()
+        .all(|value| matches!(value, CellValue::Number(_)))
+    {
         let nums: Vec<f64> = present
             .iter()
             .map(|value| match value {
@@ -218,7 +222,10 @@ fn detect_series(values: &[Option<CellValue>]) -> Option<Series> {
             step,
         });
     }
-    if present.iter().all(|value| matches!(value, CellValue::Date(_))) {
+    if present
+        .iter()
+        .all(|value| matches!(value, CellValue::Date(_)))
+    {
         let dates: Vec<SpreadsheetDate> = present
             .iter()
             .map(|value| match value {
@@ -266,9 +273,9 @@ fn detect_series(values: &[Option<CellValue>]) -> Option<Series> {
         let year_step = year_diffs[0];
         if year_step != 0
             && year_diffs.iter().all(|diff| *diff == year_step)
-            && dates
-                .iter()
-                .all(|d| d.date.month() == dates[0].date.month() && d.date.day() == dates[0].date.day())
+            && dates.iter().all(|d| {
+                d.date.month() == dates[0].date.month() && d.date.day() == dates[0].date.day()
+            })
         {
             return Some(Series::DateYear {
                 first_year: years[0],
@@ -292,7 +299,10 @@ fn detect_series(values: &[Option<CellValue>]) -> Option<Series> {
         }
         return None;
     }
-    if present.iter().all(|value| matches!(value, CellValue::Text(_))) {
+    if present
+        .iter()
+        .all(|value| matches!(value, CellValue::Text(_)))
+    {
         let texts: Vec<&str> = present
             .iter()
             .map(|value| match value {
@@ -313,7 +323,11 @@ fn detect_series(values: &[Option<CellValue>]) -> Option<Series> {
             let prefix = parts[0].0.clone();
             if parts.iter().all(|(p, _, _)| *p == prefix) {
                 let nums: Vec<f64> = parts.iter().map(|(_, n, _)| *n as f64).collect();
-                let single_step = if nums.len() == 1 { Some(1.0) } else { numbers_consistent(&nums) };
+                let single_step = if nums.len() == 1 {
+                    Some(1.0)
+                } else {
+                    numbers_consistent(&nums)
+                };
                 if let Some(step) = single_step {
                     let pad = parts.iter().any(|(_, _, len)| *len > 1)
                         && texts.iter().any(|t| {
@@ -410,7 +424,8 @@ impl Series {
                 time,
                 step,
             } => {
-                let year = first_year.checked_add(i32::try_from(step.checked_mul(offset)?).ok()?)?;
+                let year =
+                    first_year.checked_add(i32::try_from(step.checked_mul(offset)?).ok()?)?;
                 let day = (*day).min(days_in_month(year, *month));
                 let date = NaiveDate::from_ymd_opt(year, *month, day)?;
                 Some(CellValue::Date(SpreadsheetDate { date, time: *time }))
@@ -461,21 +476,26 @@ fn validate_range(range: CellRange) -> Result<(), EditError> {
         || range.end.row > MAX_ROWS
         || range.end.column > MAX_COLUMNS
     {
-        return Err(EditError("fill range is outside spreadsheet limits".to_owned()));
+        return Err(EditError(
+            "fill range is outside spreadsheet limits".to_owned(),
+        ));
     }
     Ok(())
 }
 
 fn fill_layout(source: CellRange, target: CellRange) -> Result<Axis, EditError> {
-    if source.start.column == target.start.column && source.end.column == target.end.column {
-        if target.end.row + 1 == source.start.row || source.end.row + 1 == target.start.row {
-            return Ok(Axis::Vertical);
-        }
+    if source.start.column == target.start.column
+        && source.end.column == target.end.column
+        && (target.end.row + 1 == source.start.row || source.end.row + 1 == target.start.row)
+    {
+        return Ok(Axis::Vertical);
     }
-    if source.start.row == target.start.row && source.end.row == target.end.row {
-        if target.end.column + 1 == source.start.column || source.end.column + 1 == target.start.column {
-            return Ok(Axis::Horizontal);
-        }
+    if source.start.row == target.start.row
+        && source.end.row == target.end.row
+        && (target.end.column + 1 == source.start.column
+            || source.end.column + 1 == target.start.column)
+    {
+        return Ok(Axis::Horizontal);
     }
     Err(EditError(
         "fill range must be adjacent to the source on one side".to_owned(),
@@ -492,6 +512,12 @@ pub(crate) fn validate_fill(
     validate_range(source)?;
     validate_range(target)?;
     fill_layout(source, target)?;
+    let count = area(target);
+    if count > MAX_CLIPBOARD_CELLS {
+        return Err(EditError(format!(
+            "fill is too large: {count} cells; one Edit Batch allows at most {MAX_CLIPBOARD_CELLS}"
+        )));
+    }
     let Some(sheet) = spreadsheet
         .sheets
         .iter()
@@ -516,12 +542,7 @@ fn shift_text(text: &str, rows: i64, cols: i64) -> String {
     if rows == 0 && cols == 0 {
         return text.to_owned();
     }
-    rewrite_formula(
-        text,
-        "",
-        &ReferenceEdit::Shift { rows, cols },
-    )
-    .text
+    rewrite_formula(text, "", &ReferenceEdit::Shift { rows, cols }).text
 }
 
 /// Applies a validated fill operation and returns the reversing operations.
@@ -584,9 +605,7 @@ pub(crate) fn apply_fill(
                                 }
                                 other => other.clone(),
                             });
-                            let kept = kepts[idx]
-                                .as_ref()
-                                .map(|text| shift_text(text, delta, 0));
+                            let kept = kepts[idx].as_ref().map(|text| shift_text(text, delta, 0));
                             (value, kept)
                         };
                         final_values.push((cell, value, kept));
@@ -630,9 +649,7 @@ pub(crate) fn apply_fill(
                                 }
                                 other => other.clone(),
                             });
-                            let kept = kepts[idx]
-                                .as_ref()
-                                .map(|text| shift_text(text, 0, delta));
+                            let kept = kepts[idx].as_ref().map(|text| shift_text(text, 0, delta));
                             (value, kept)
                         };
                         final_values.push((cell, value, kept));
@@ -787,12 +804,3 @@ pub fn fill_preview_value(source: &[Option<CellValue>], offset: i64) -> Option<C
     let index = offset.rem_euclid(len) as usize;
     source[index].clone()
 }
-
-/// Number of cells a fill target covers.
-#[must_use]
-pub(crate) fn fill_cell_count(target: CellRange) -> usize {
-    area(target)
-}
-
-#[allow(dead_code)]
-fn _unused(_: &Sheet) {}

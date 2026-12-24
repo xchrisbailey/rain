@@ -167,7 +167,8 @@ impl RainClient {
         sheet: &str,
         range: CellRange,
     ) -> Result<rain_core::ClipboardBlock, ClientError> {
-        let mut url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("clipboard"))?;
+        let mut url =
+            self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("clipboard"))?;
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("sheet", sheet);

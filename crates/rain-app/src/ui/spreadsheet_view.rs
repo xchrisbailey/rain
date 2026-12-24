@@ -740,8 +740,7 @@ pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Op
     {
         let (x, y, w, h) = state.spreadsheet.grid_range_rect(active.range);
         overlay = overlay.child(
-            el()
-                .key("sheet-copy-outline")
+            el().key("sheet-copy-outline")
                 .role("presentation")
                 .label(if active.cut {
                     format!("Cut range {}", active.range)
@@ -761,8 +760,7 @@ pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Op
     {
         let (x, y, w, h) = state.spreadsheet.grid_range_rect(preview.target);
         overlay = overlay.child(
-            el()
-                .key("sheet-fill-preview")
+            el().key("sheet-fill-preview")
                 .role("presentation")
                 .label(format!("Fill preview {}", preview.target))
                 .absolute(x - 1.0, y - 1.0)
@@ -777,8 +775,7 @@ pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Op
             let label_x = (x + w + 6.0).min((vp_w - 80.0).max(0.0)).max(0.0);
             let label_y = (y + h - 22.0).clamp(0.0, (vp_h - 28.0).max(0.0));
             overlay = overlay.child(
-                el()
-                    .key("sheet-fill-label")
+                el().key("sheet-fill-label")
                     .role("status")
                     .label(format!("Last value {}", preview.label))
                     .absolute(label_x, label_y)
@@ -797,23 +794,18 @@ pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Op
         }
     }
     if state.spreadsheet.edit.mode == EditMode::Select && state.sheet_can_edit() {
-        let (_, bottom, _, right) = state
-            .spreadsheet
-            .selection
-            .bounds(crate::spreadsheet::MAX_ROWS_USIZE, crate::spreadsheet::MAX_COLS_USIZE);
+        let (_, bottom, _, right) = state.spreadsheet.selection.bounds(
+            crate::spreadsheet::MAX_ROWS_USIZE,
+            crate::spreadsheet::MAX_COLS_USIZE,
+        );
         let cell = rain_core::CellRef::new(bottom as u32 + 1, right as u32 + 1);
         let (gx, gy, gw, gh) = state.spreadsheet.grid_cell_rect(cell);
         let (vp_w, vp_h) = state.spreadsheet.grid.viewport_size();
         let handle_left = gx + gw - 3.5;
         let handle_top = gy + gh - 3.5;
-        if handle_left >= 0.0
-            && handle_top >= 0.0
-            && handle_left <= vp_w
-            && handle_top <= vp_h
-        {
+        if handle_left >= 0.0 && handle_top >= 0.0 && handle_left <= vp_w && handle_top <= vp_h {
             overlay = overlay.child(
-                el()
-                    .key("sheet-fill-handle")
+                el().key("sheet-fill-handle")
                     .role("button")
                     .label("Fill handle")
                     .absolute(handle_left, handle_top)

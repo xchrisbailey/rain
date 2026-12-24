@@ -15,6 +15,9 @@ use super::{
     FormatsRestore, MAX_COLUMNS, MAX_ROWS, Sheet, Spreadsheet,
 };
 
+/// Maximum cells one paste, fill or restore batch may cover.
+pub const MAX_CLIPBOARD_CELLS: usize = 100_000;
+
 /// MIME type for Rain's own spreadsheet clipboard payload.
 pub const RAIN_SHEET_CLIPBOARD_MIME: &str = "application/x-rain-sheet-clipboard";
 
@@ -157,10 +160,7 @@ pub fn copy_block(
     for (cell, value) in &sheet.cells {
         if range.contains(*cell) {
             cells.insert(
-                (
-                    cell.row - range.start.row,
-                    cell.column - range.start.column,
-                ),
+                (cell.row - range.start.row, cell.column - range.start.column),
                 ClipboardCell {
                     row: cell.row - range.start.row,
                     column: cell.column - range.start.column,
@@ -172,17 +172,15 @@ pub fn copy_block(
     }
     for (cell, kept) in &sheet.kept_values {
         if range.contains(*cell) {
-            cells.entry((
-                cell.row - range.start.row,
-                cell.column - range.start.column,
-            ))
-            .or_insert_with(|| ClipboardCell {
-                row: cell.row - range.start.row,
-                column: cell.column - range.start.column,
-                value: None,
-                kept: None,
-            })
-            .kept = Some(kept.clone());
+            cells
+                .entry((cell.row - range.start.row, cell.column - range.start.column))
+                .or_insert_with(|| ClipboardCell {
+                    row: cell.row - range.start.row,
+                    column: cell.column - range.start.column,
+                    value: None,
+                    kept: None,
+                })
+                .kept = Some(kept.clone());
         }
     }
     let formats = clip_formats(&sheet.formats, range);
@@ -314,11 +312,7 @@ fn target_rect(
         .row
         .checked_add(total_rows - 1)
         .filter(|row| *row <= MAX_ROWS)
-        .ok_or_else(|| {
-            EditError(format!(
-                "paste would go past row {MAX_ROWS} (the last row)"
-            ))
-        })?;
+        .ok_or_else(|| EditError(format!("paste would go past row {MAX_ROWS} (the last row)")))?;
     let end_col = at
         .column
         .checked_add(total_cols - 1)
@@ -333,10 +327,14 @@ fn target_rect(
 
 fn validate_block(block: &ClipboardBlock) -> Result<(), EditError> {
     if block.rows == 0 || block.rows > MAX_ROWS {
-        return Err(EditError("clipboard block height is outside limits".to_owned()));
+        return Err(EditError(
+            "clipboard block height is outside limits".to_owned(),
+        ));
     }
     if block.columns == 0 || block.columns > MAX_COLUMNS {
-        return Err(EditError("clipboard block width is outside limits".to_owned()));
+        return Err(EditError(
+            "clipboard block width is outside limits".to_owned(),
+        ));
     }
     let mut seen = BTreeSet::new();
     for cell in &block.cells {
@@ -446,7 +444,15 @@ pub(crate) fn validate_paste(
 ) -> Result<(), EditError> {
     validate_block(block)?;
     let target = target_rect(at, block, tiles_rows, tiles_cols)?;
-    let sheet = spreadsheet
+    let count = (block.cell_count() as u64)
+        .saturating_mul(u64::from(tiles_rows))
+        .saturating_mul(u64::from(tiles_cols));
+    if count > MAX_CLIPBOARD_CELLS as u64 {
+        return Err(EditError(format!(
+            "paste is too large: {count} cells; one Edit Batch allows at most {MAX_CLIPBOARD_CELLS}"
+        )));
+    }
+    let _sheet = spreadsheet
         .sheets
         .iter()
         .find(|sheet| sheet.name == sheet_name)
@@ -473,7 +479,6 @@ pub(crate) fn validate_paste(
         verify_cut_source(source_sheet, block, source)?;
     }
     spill_conflict(spreadsheet, sheet_name, target, "paste")?;
-    let _ = sheet;
     Ok(())
 }
 
@@ -508,11 +513,15 @@ fn verify_cut_source(
     }
     let expected_map: BTreeMap<(u32, u32), (Option<CellValue>, Option<String>)> = expected
         .iter()
-        .map(|cell| ((cell.row, cell.column), (cell.value.clone(), cell.kept.clone())))
+        .map(|cell| {
+            (
+                (cell.row, cell.column),
+                (cell.value.clone(), cell.kept.clone()),
+            )
+        })
         .collect();
     if current != expected_map
-        || (block.carries_formats
-            && clip_formats(&sheet.formats, source.range) != block.formats)
+        || (block.carries_formats && clip_formats(&sheet.formats, source.range) != block.formats)
     {
         return Err(EditError(
             "The cells you cut have changed since; copy them again.".to_owned(),
@@ -528,11 +537,7 @@ fn shift_formula_text(text: &str, rows: i64, cols: i64) -> String {
     rewrite_formula(text, "", &ReferenceEdit::Shift { rows, cols }).text
 }
 
-fn adjusted_cell_value(
-    value: &CellValue,
-    rows: i64,
-    cols: i64,
-) -> CellValue {
+fn adjusted_cell_value(value: &CellValue, rows: i64, cols: i64) -> CellValue {
     match value {
         CellValue::Formula(text) => CellValue::Formula(shift_formula_text(text, rows, cols)),
         other => other.clone(),
@@ -659,7 +664,11 @@ pub(crate) fn apply_paste(
             .find(|sheet| sheet.name == sheet_name)
             .expect("validated sheet");
         let mut existing: BTreeSet<CellRef> = BTreeSet::new();
-        for cell in target_sheet.cells.keys().chain(target_sheet.kept_values.keys()) {
+        for cell in target_sheet
+            .cells
+            .keys()
+            .chain(target_sheet.kept_values.keys())
+        {
             if target.contains(*cell) {
                 existing.insert(*cell);
             }
@@ -743,7 +752,7 @@ pub(crate) fn apply_paste(
     }
 
     // Capture before state for every changed cell.
-    for ((sheet, cell), _) in &final_cells {
+    for (sheet, cell) in final_cells.keys() {
         let source = spreadsheet
             .sheets
             .iter()
@@ -872,11 +881,13 @@ pub(crate) fn apply_paste(
         );
     }
     for sheet in format_sheets {
-        restore_map.entry(sheet.clone()).or_insert_with(|| SheetCellRestore {
-            sheet,
-            cells: Vec::new(),
-            formats: None,
-        });
+        restore_map
+            .entry(sheet.clone())
+            .or_insert_with(|| SheetCellRestore {
+                sheet,
+                cells: Vec::new(),
+                formats: None,
+            });
     }
     let restore_sheets: Vec<SheetCellRestore> = restore_map
         .into_values()
@@ -974,12 +985,7 @@ pub(crate) fn apply_restore(
             .find(|sheet| sheet.name == sheet_restore.sheet)
             .expect("validated sheet");
         for cell in &sheet_restore.cells {
-            write_cell(
-                sheet,
-                cell.cell,
-                cell.value.clone(),
-                cell.kept.clone(),
-            );
+            write_cell(sheet, cell.cell, cell.value.clone(), cell.kept.clone());
         }
         if let Some(formats) = &sheet_restore.formats {
             sheet.formats = formats.formats.clone();
@@ -1093,7 +1099,10 @@ pub fn decode_tsv(text: &str) -> Vec<Vec<String>> {
 
 /// Turns external tab-separated text into a paste block with no formatting.
 #[must_use]
-pub fn block_from_tsv(rows: &[Vec<String>], parse: impl Fn(&str) -> Option<CellValue>) -> ClipboardBlock {
+pub fn block_from_tsv(
+    rows: &[Vec<String>],
+    parse: impl Fn(&str) -> Option<CellValue>,
+) -> ClipboardBlock {
     let height = rows.len().max(1) as u32;
     let width = rows.iter().map(Vec::len).max().unwrap_or(1).max(1) as u32;
     let mut cells = Vec::new();

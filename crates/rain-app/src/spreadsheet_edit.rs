@@ -1936,6 +1936,25 @@ fn filter_conflicted_ops(ops: &[EditOp], conflicted: &HashSet<SheetCellRef>) -> 
                     });
                 }
             }
+            EditOp::RestoreCells { restore } => {
+                let mut filtered = (**restore).clone();
+                for sheet in &mut filtered.sheets {
+                    sheet.cells.retain(|entry| {
+                        !conflicted.contains(&SheetCellRef {
+                            sheet: sheet.sheet.clone(),
+                            cell: entry.cell,
+                        })
+                    });
+                }
+                filtered
+                    .sheets
+                    .retain(|sheet| !sheet.cells.is_empty() || sheet.formats.is_some());
+                if !filtered.sheets.is_empty() {
+                    out.push(EditOp::RestoreCells {
+                        restore: Box::new(filtered),
+                    });
+                }
+            }
             other => out.push(other.clone()),
         }
     }

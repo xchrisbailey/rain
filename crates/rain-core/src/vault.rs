@@ -23,14 +23,14 @@ use crate::index::{
 };
 use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
-    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult, ClipboardBlock, copy_block,
-    CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
-    EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet, IndexCalcMode,
-    IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PrecomputedStructural, PreparedSpreadsheetRead,
-    PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef, Spreadsheet,
-    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
-    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
-    export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
+    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult,
+    ClipboardBlock, CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest,
+    EditCellChange, EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet,
+    IndexCalcMode, IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PrecomputedStructural,
+    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef,
+    Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot,
+    SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
+    copy_block, export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
     verify_formula_references,
 };
 

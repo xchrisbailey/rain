@@ -837,12 +837,7 @@ impl SpreadsheetState {
     pub fn grid_range_rect(&self, range: CellRange) -> (f32, f32, f32, f32) {
         let (x1, y1, _, _) = self.grid_cell_rect(range.start);
         let (x2, y2, w2, h2) = self.grid_cell_rect(range.end);
-        (
-            x1,
-            y1,
-            (x2 + w2 - x1).max(1.0),
-            (y2 + h2 - y1).max(1.0),
-        )
+        (x1, y1, (x2 + w2 - x1).max(1.0), (y2 + h2 - y1).max(1.0))
     }
 
     /// Cell under a grid-root pointer position.
@@ -853,12 +848,7 @@ impl SpreadsheetState {
         let frozen_cols = frozen.columns as usize;
         let (sx, sy) = self.grid.scroll_offset_f64();
         let frozen_w = f64::from(HEADING_WIDTH)
-            + f64::from(
-                self.col_offsets
-                    .get(frozen_cols)
-                    .copied()
-                    .unwrap_or(0.0),
-            );
+            + f64::from(self.col_offsets.get(frozen_cols).copied().unwrap_or(0.0));
         let frozen_h = f64::from(HEADING_HEIGHT) + frozen_rows as f64 * f64::from(ROW_HEIGHT);
         let x64 = f64::from(x);
         let y64 = f64::from(y);

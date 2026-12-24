@@ -3090,10 +3090,11 @@ fn scenario_13_sheet_clipboard(
 
     // Fill the formula down with Cmd+D and undo.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(crate::ui::grid::GridSelection::cells(
-            crate::ui::grid::GridCellPos::new(0, 2),
-            crate::ui::grid::GridCellPos::new(2, 2),
-        ));
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::cells(
+                crate::ui::grid::GridCellPos::new(0, 2),
+                crate::ui::grid::GridCellPos::new(2, 2),
+            ));
     });
     rt.frame(1.0 / 60.0);
     send_cmd(rt, 'd', false);
@@ -3106,7 +3107,8 @@ fn scenario_13_sheet_clipboard(
                 .get(&CellRef::parse_a1("C3").unwrap())
                 .is_some_and(|cell| cell.displayed == "90")
     })?;
-    let after_fill = fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())?;
+    let after_fill =
+        fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())?;
     if !after_fill.contains("=A2*B2") || !after_fill.contains("=A3*B3") {
         return Err(format!("scenario 13: fill missing formulas:\n{after_fill}"));
     }
@@ -3120,15 +3122,20 @@ fn scenario_13_sheet_clipboard(
 
     // Cut A1:B2 to E1; the formula in D1 follows the moved cells; undo restores.
     rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(crate::ui::grid::GridSelection::cells(
-            crate::ui::grid::GridCellPos::new(0, 0),
-            crate::ui::grid::GridCellPos::new(1, 1),
-        ));
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::cells(
+                crate::ui::grid::GridCellPos::new(0, 0),
+                crate::ui::grid::GridCellPos::new(1, 1),
+            ));
     });
     rt.frame(1.0 / 60.0);
     send_cmd(rt, 'x', false);
     pump_until(rt, "scenario 13: cut active", |app| {
-        app.spreadsheet.clipboard.active.as_ref().is_some_and(|a| a.cut)
+        app.spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
             && app.spreadsheet.clipboard.copy_request.is_none()
     })?;
     rt.update(|app, _tx| {
@@ -3140,11 +3147,17 @@ fn scenario_13_sheet_clipboard(
     pump_until(rt, "scenario 13: cut paste done", |app| {
         app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
-            && app.spreadsheet.cells.get(&CellRef::parse_a1("E1").unwrap()).is_some_and(|c| c.displayed == "1")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("E1").unwrap())
+                .is_some_and(|c| c.displayed == "1")
     })?;
     let after_cut = fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())?;
     if !after_cut.contains("=SUM(E1:E2)") {
-        return Err(format!("scenario 13: cut formula did not follow:\n{after_cut}"));
+        return Err(format!(
+            "scenario 13: cut formula did not follow:\n{after_cut}"
+        ));
     }
     send_cmd(rt, 'z', false);
     pump_until(rt, "scenario 13: cut undone", |app| {

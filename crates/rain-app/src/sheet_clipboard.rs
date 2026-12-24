@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use rain_client::ClientError;
 use rain_core::{
     CellFormat, CellRange, CellRef, CellValue, ClipboardBlock, ClipboardCell, EditOp, FormatRange,
-    RAIN_SHEET_CLIPBOARD_MIME, SpreadsheetPath, decode_tsv, encode_tsv,
-    fill_preview_value,
+    RAIN_SHEET_CLIPBOARD_MIME, SpreadsheetPath, decode_tsv, encode_tsv, fill_preview_value,
 };
 use rune::{ClipboardContent, Drag, Tx};
 
@@ -223,21 +222,18 @@ impl RainApp {
         if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
             return;
         }
-        tx.read_clipboard_format(
-            RAIN_SHEET_CLIPBOARD_MIME,
-            |app: &mut RainApp, data, tx| {
-                if let Some(bytes) = data
-                    && let Ok(block) = serde_json::from_slice::<ClipboardBlock>(&bytes)
-                {
-                    app.start_paste_block(block);
-                    return;
-                }
-                tx.read_clipboard(|app: &mut RainApp, content, _tx| {
-                    let text = content.text().to_owned();
-                    app.start_paste_external_text(&text);
-                });
-            },
-        );
+        tx.read_clipboard_format(RAIN_SHEET_CLIPBOARD_MIME, |app: &mut RainApp, data, tx| {
+            if let Some(bytes) = data
+                && let Ok(block) = serde_json::from_slice::<ClipboardBlock>(&bytes)
+            {
+                app.start_paste_block(block);
+                return;
+            }
+            tx.read_clipboard(|app: &mut RainApp, content, _tx| {
+                let text = content.text().to_owned();
+                app.start_paste_external_text(&text);
+            });
+        });
     }
 
     fn paste_target(&self, block: &ClipboardBlock) -> Result<(CellRef, u32, u32, u64), String> {
@@ -276,10 +272,10 @@ impl RainApp {
         let count = (block.cell_count() as u64)
             .saturating_mul(tiles_rows)
             .saturating_mul(tiles_cols);
-        if count > rain_core::MAX_EDIT_CELLS as u64 {
+        if count > rain_core::MAX_CLIPBOARD_CELLS as u64 {
             return Err(format!(
                 "Paste is too large: {count} cells; one Edit Batch allows at most {}.",
-                rain_core::MAX_EDIT_CELLS
+                rain_core::MAX_CLIPBOARD_CELLS
             ));
         }
         Ok((
@@ -303,12 +299,17 @@ impl RainApp {
         if let Some(source) = &mut block.source
             && source.cut
         {
-            let active_matches = self.spreadsheet.clipboard.active.as_ref().is_some_and(|active| {
-                active.cut
-                    && active.path == path
-                    && active.sheet == source.sheet
-                    && active.range == source.range
-            });
+            let active_matches = self
+                .spreadsheet
+                .clipboard
+                .active
+                .as_ref()
+                .is_some_and(|active| {
+                    active.cut
+                        && active.path == path
+                        && active.sheet == source.sheet
+                        && active.range == source.range
+                });
             if !active_matches || source.path.as_deref() != Some(path.as_str()) {
                 source.cut = false;
             }
@@ -532,7 +533,9 @@ impl RainApp {
             self.spreadsheet.clipboard.fill_preview = None;
             return;
         }
-        let pos = self.spreadsheet.grid_cell_pos_at(drag.pointer.0, drag.pointer.1);
+        let pos = self
+            .spreadsheet
+            .grid_cell_pos_at(drag.pointer.0, drag.pointer.1);
         let row = pos.row as u32 + 1;
         let col = pos.col as u32 + 1;
         let source = drag.source;
@@ -663,10 +666,10 @@ impl RainApp {
         let rows = u64::from(target.end.row - target.start.row + 1);
         let cols = u64::from(target.end.column - target.start.column + 1);
         let count = rows.saturating_mul(cols);
-        if count > rain_core::MAX_EDIT_CELLS as u64 {
+        if count > rain_core::MAX_CLIPBOARD_CELLS as u64 {
             self.spreadsheet.edit.notice = Some(format!(
                 "Fill is too large: {count} cells; one Edit Batch allows at most {}.",
-                rain_core::MAX_EDIT_CELLS
+                rain_core::MAX_CLIPBOARD_CELLS
             ));
             return;
         }
@@ -936,10 +939,7 @@ async fn copy_displayed_tsv(
     let (rows, cols) = if sel_rows.saturating_mul(sel_cols) <= TSV_EXACT_AREA {
         (sel_rows.max(1) as usize, sel_cols.max(1) as usize)
     } else {
-        (
-            max_rel_row.max(1) as usize,
-            max_rel_col.max(1) as usize,
-        )
+        (max_rel_row.max(1) as usize, max_rel_col.max(1) as usize)
     };
     let mut grid = vec![vec![String::new(); cols]; rows];
     for cell in cells {

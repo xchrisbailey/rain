@@ -26,15 +26,15 @@ use super::structure::{
     verify_structural_checks_sync,
 };
 use super::{
-    CELL_TEXT_LIMIT, CellFormat, CellRange, CellRef, CellValue, ChangedRange, ColumnsRestore, FormatRange,
-    FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
+    CELL_TEXT_LIMIT, CellFormat, CellRange, CellRef, CellValue, ChangedRange, ColumnsRestore,
+    FormatRange, FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
     MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet,
     SpreadsheetDate, StructureChange, apply_format_rule, apply_structural, format_number,
     is_structural, parse_column_letters, parse_number, validate_structural,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
-pub const MAX_EDIT_CELLS: usize = 100_000;
+pub const MAX_EDIT_CELLS: usize = 10_000;
 
 /// Exact earlier formatting restored by a reversing Format operation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -560,17 +560,9 @@ impl EditOp {
         match self {
             Self::SetCells { cells, .. } => cells.0.len(),
             Self::ClearCells { cells, .. } => cells.0.len(),
-            Self::Paste {
-                block,
-                tiles_rows,
-                tiles_cols,
-                ..
-            } => block
-                .cell_count()
-                .saturating_mul(*tiles_rows as usize)
-                .saturating_mul(*tiles_cols as usize),
-            Self::Fill { target, .. } => super::fill::fill_cell_count(*target),
-            Self::RestoreCells { restore } => restore.cell_count(),
+            // Pasted, filled and restored cells have their own limits so a
+            // large paste still fits one Edit Batch.
+            Self::Paste { .. } | Self::Fill { .. } | Self::RestoreCells { .. } => 0,
             _ => 0,
         }
     }

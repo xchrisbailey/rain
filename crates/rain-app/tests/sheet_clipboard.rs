@@ -13,14 +13,30 @@ use rune::{App, ClipboardContent, Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
-fn start_app(files: &[(&str, &str)]) -> (TempDir, Arc<tokio::runtime::Runtime>, RainClient, Runtime<RainApp>, rune::clipboard::MemoryClipboard) {
+fn start_app(
+    files: &[(&str, &str)],
+) -> (
+    TempDir,
+    Arc<tokio::runtime::Runtime>,
+    RainClient,
+    Runtime<RainApp>,
+    rune::clipboard::MemoryClipboard,
+) {
     let tmp = TempDir::new().unwrap();
     for (path, contents) in files {
         let abs = tmp.path().join(path);
-        if let Some(parent) = abs.parent() { fs::create_dir_all(parent).unwrap(); }
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
         fs::write(abs, contents).unwrap();
     }
-    let tokio_rt = Arc::new(Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap());
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
     let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
     cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.advertise_host = Some("127.0.0.1".into());
@@ -35,11 +51,17 @@ fn start_app(files: &[(&str, &str)]) -> (TempDir, Arc<tokio::runtime::Runtime>, 
         embedded_server: Some(handle),
     };
     let app_state = RainApp::from_existing_client(
-        Arc::clone(&tokio_rt), client.clone(), conn, AppSettings::default(),
+        Arc::clone(&tokio_rt),
+        client.clone(),
+        conn,
+        AppSettings::default(),
         tmp.path().join(".rain/settings.json"),
-    ).unwrap();
-    let mut rt = App::new(app_spec(|| unreachable!())).with_state(app_state)
-        .titlebar(app_titlebar()).headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    )
+    .unwrap();
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
     rt.frame(1.0 / 60.0);
@@ -51,21 +73,34 @@ fn start_app(files: &[(&str, &str)]) -> (TempDir, Arc<tokio::runtime::Runtime>, 
 }
 
 fn stop(mut rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
-    if let Some(task) = rt.state.ws_task.take() { task.abort(); }
+    if let Some(task) = rt.state.ws_task.take() {
+        task.abort();
+    }
     let server = rt.state.connection.embedded_server.take();
     drop(rt);
-    if let Some(server) = server { tokio_rt.block_on(server.shutdown()); }
+    if let Some(server) = server {
+        tokio_rt.block_on(server.shutdown());
+    }
 }
 
 fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&RainApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        rt.update(|state, _tx| { state.drain_messages(); state.pump_sheet_edits(); });
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
         rt.frame(1.0 / 60.0);
-        if pred(&rt.state) { return; }
-        assert!(Instant::now() < deadline, "timed out waiting for {label}: notice={:?} copy={:?} active={:?}",
-            rt.state.spreadsheet.edit.notice, rt.state.spreadsheet.clipboard.copy_request,
-            rt.state.spreadsheet.clipboard.active.is_some());
+        if pred(&rt.state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label}: notice={:?} copy={:?} active={:?}",
+            rt.state.spreadsheet.edit.notice,
+            rt.state.spreadsheet.clipboard.copy_request,
+            rt.state.spreadsheet.clipboard.active.is_some()
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }
@@ -94,7 +129,11 @@ fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
         !app.spreadsheet.loading_overview
             && app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
-            && app.spreadsheet.overview.as_ref().is_some_and(|o| app.spreadsheet.rev == Some(o.rev))
+            && app
+                .spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|o| app.spreadsheet.rev == Some(o.rev))
     });
     rt.frame(1.0 / 60.0);
 }
@@ -113,35 +152,69 @@ fn select(rt: &mut Runtime<RainApp>, a1: &str, b1: &str) {
 }
 
 fn send_cmd(rt: &mut Runtime<RainApp>, ch: char, shift: bool) {
-    rt.key(KeyEvent { key: Key::Command(ch), mods: Mods { cmd: true, shift, ..Mods::default() } });
+    rt.key(KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        },
+    });
     rt.frame(1.0 / 60.0);
 }
 
 #[test]
 fn copies_internal_range_writes_tsv_and_pastes_with_undo() {
-    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@format A1:B1 bold\n@rows 1\n1\t2\n3\t=A1+B1\n";
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet S\n@format A1:B1 bold\n@rows 1\n1\t2\n3\t=A1+B1\n";
     let (tmp, tokio_rt, _client, mut rt, clipboard) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "B2");
     send_cmd(&mut rt, 'c', false);
-    pump_until(&mut rt, "copy written", |app| app.spreadsheet.clipboard.pending_write.is_none() && app.spreadsheet.clipboard.active.is_some());
-    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("1\t2\n3\t3"));
-    assert!(clipboard.content().and_then(|c| c.custom_type("application/x-rain-sheet-clipboard").map(|b| !b.is_empty())).unwrap_or(false));
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet-copy-outline")));
+    pump_until(&mut rt, "copy written", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("1\t2\n3\t3")
+    );
+    assert!(
+        clipboard
+            .content()
+            .and_then(|c| c
+                .custom_type("application/x-rain-sheet-clipboard")
+                .map(|b| !b.is_empty()))
+            .unwrap_or(false)
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-copy-outline"))
+    );
     select(&mut rt, "D4", "D4");
     send_cmd(&mut rt, 'v', false);
     wait_idle(&mut rt, "paste done");
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
     let sheet = parsed.sheet("S").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("D4").unwrap()), Some(&rain_core::CellValue::Number(1.0)));
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("E5").unwrap()), Some(&rain_core::CellValue::Formula("=D4+E4".into())));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("D4").unwrap()),
+        Some(&rain_core::CellValue::Number(1.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("E5").unwrap()),
+        Some(&rain_core::CellValue::Formula("=D4+E4".into()))
+    );
     assert!(sheet.cell_format(CellRef::parse_a1("D4").unwrap()).bold);
     // Undo restores bytes exactly.
     send_cmd(&mut rt, 'z', false);
     wait_idle(&mut rt, "undo paste");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -182,10 +255,16 @@ fn fill_down_shortcut_and_undo() {
     wait_idle(&mut rt, "cmd+d fill");
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     assert!(disk.contains("=A2+1") && disk.contains("=A4+1"), "{disk}");
-    assert!(disk.starts_with("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t=A1+1\n1\t=A2+1"), "{disk}");
+    assert!(
+        disk.starts_with("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t=A1+1\n1\t=A2+1"),
+        "{disk}"
+    );
     send_cmd(&mut rt, 'z', false);
     wait_idle(&mut rt, "undo fill");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -197,17 +276,34 @@ fn cut_paste_moves_cells_updates_references_and_undo_restores() {
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A2");
     send_cmd(&mut rt, 'x', false);
-    pump_until(&mut rt, "cut written", |app| app.spreadsheet.clipboard.active.as_ref().is_some_and(|a| a.cut) && app.spreadsheet.clipboard.copy_request.is_none());
+    pump_until(&mut rt, "cut written", |app| {
+        app.spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
+            && app.spreadsheet.clipboard.copy_request.is_none()
+    });
     select(&mut rt, "C3", "C3");
     send_cmd(&mut rt, 'v', false);
     wait_idle(&mut rt, "cut paste");
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     assert!(!disk.contains("@rows 1\n1\t=A1"), "{disk}");
     assert!(disk.contains("=SUM(C3:C4)"), "{disk}");
-    assert!(!rt.state.spreadsheet.clipboard.active.as_ref().is_some_and(|a| a.cut));
+    assert!(
+        !rt.state
+            .spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
+    );
     send_cmd(&mut rt, 'z', false);
     wait_idle(&mut rt, "undo cut paste");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -220,10 +316,15 @@ fn paste_refusals_leave_file_untouched_and_explain() {
     clipboard.set_content(ClipboardContent::new("x"));
     select(&mut rt, "B2", "B2");
     send_cmd(&mut rt, 'v', false);
-    pump_until(&mut rt, "spill refusal", |app| app.spreadsheet.edit.notice.is_some());
+    pump_until(&mut rt, "spill refusal", |app| {
+        app.spreadsheet.edit.notice.is_some()
+    });
     let notice = rt.state.spreadsheet.edit.notice.clone().unwrap();
     assert!(notice.to_ascii_lowercase().contains("spill"), "{notice}");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -265,28 +366,52 @@ fn fill_handle_drag_shows_preview_and_fills_series() {
         rt.pointer_move(hx + (tx - hx) * t, hy + (ty - hy) * t);
         frame_pump(&mut rt);
     }
-    let preview = rt.state.spreadsheet.clipboard.fill_preview.clone().expect("preview");
+    let preview = rt
+        .state
+        .spreadsheet
+        .clipboard
+        .fill_preview
+        .clone()
+        .expect("preview");
     assert_eq!(preview.target.to_string(), "A3:A4");
     assert_eq!(preview.label, "4");
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet-fill-preview")));
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("sheet-fill-label")));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-fill-preview"))
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-fill-label"))
+    );
     rt.pointer_up(tx, ty);
     frame_pump(&mut rt);
     wait_idle(&mut rt, "fill drag");
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
     let sheet = parsed.sheet("S").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A3").unwrap()), Some(&rain_core::CellValue::Number(3.0)));
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A4").unwrap()), Some(&rain_core::CellValue::Number(4.0)));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A3").unwrap()),
+        Some(&rain_core::CellValue::Number(3.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A4").unwrap()),
+        Some(&rain_core::CellValue::Number(4.0))
+    );
     send_cmd(&mut rt, 'z', false);
     wait_idle(&mut rt, "undo fill drag");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
 #[test]
 fn fill_handle_double_click_fills_as_far_as_neighbouring_data() {
-    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t100\n2\t200\n3\t300\n\t400\n\t500\n";
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t100\n2\t200\n3\t300\n\t400\n\t500\n";
     let (tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -306,11 +431,17 @@ fn fill_handle_double_click_fills_as_far_as_neighbouring_data() {
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
     let sheet = parsed.sheet("S").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A5").unwrap()), Some(&rain_core::CellValue::Number(5.0)));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A5").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0))
+    );
     assert!(!sheet.cells.contains_key(&CellRef::parse_a1("A6").unwrap()));
     send_cmd(&mut rt, 'z', false);
     wait_idle(&mut rt, "undo double-click fill");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -330,7 +461,10 @@ fn whole_column_copies_with_formatting_without_expanding_and_cross_sheet_pastes(
     });
     rt.frame(1.0 / 60.0);
     send_cmd(&mut rt, 'c', false);
-    pump_until(&mut rt, "column copied", |app| app.spreadsheet.clipboard.pending_write.is_none() && app.spreadsheet.clipboard.active.is_some());
+    pump_until(&mut rt, "column copied", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
     assert!(clipboard.text().is_some());
     select(&mut rt, "C1", "C1");
     send_cmd(&mut rt, 'v', false);
@@ -340,7 +474,10 @@ fn whole_column_copies_with_formatting_without_expanding_and_cross_sheet_pastes(
     let sheet = parsed.sheet("S").unwrap();
     assert_eq!(sheet.cells.len(), 6);
     assert!(sheet.cell_format(CellRef::parse_a1("C2").unwrap()).bold);
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("C2").unwrap()), Some(&rain_core::CellValue::Number(3.0)));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C2").unwrap()),
+        Some(&rain_core::CellValue::Number(3.0))
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -354,7 +491,10 @@ fn copy_from_one_spreadsheet_pastes_into_another() {
     open_sheet(&mut rt, &pa);
     select(&mut rt, "A1", "B1");
     send_cmd(&mut rt, 'c', false);
-    pump_until(&mut rt, "copy A", |app| app.spreadsheet.clipboard.pending_write.is_none() && app.spreadsheet.clipboard.active.is_some());
+    pump_until(&mut rt, "copy A", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
     open_sheet(&mut rt, &pb);
     select(&mut rt, "C2", "C2");
     send_cmd(&mut rt, 'v', false);
@@ -362,8 +502,14 @@ fn copy_from_one_spreadsheet_pastes_into_another() {
     let disk = fs::read_to_string(tmp.path().join("B.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
     let sheet = parsed.sheet("T").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("C2").unwrap()), Some(&rain_core::CellValue::Number(7.0)));
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("D2").unwrap()), Some(&rain_core::CellValue::Formula("=C2*2".into())));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C2").unwrap()),
+        Some(&rain_core::CellValue::Number(7.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("D2").unwrap()),
+        Some(&rain_core::CellValue::Formula("=C2*2".into()))
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -375,8 +521,17 @@ fn escape_and_edits_cancel_cut_without_removing_source() {
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A1");
     send_cmd(&mut rt, 'x', false);
-    pump_until(&mut rt, "cut active", |app| app.spreadsheet.clipboard.active.as_ref().is_some_and(|a| a.cut));
-    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    pump_until(&mut rt, "cut active", |app| {
+        app.spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
+    });
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.spreadsheet.clipboard.active.is_none());
     select(&mut rt, "B1", "B1");
@@ -385,8 +540,14 @@ fn escape_and_edits_cancel_cut_without_removing_source() {
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
     let sheet = parsed.sheet("S").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A1").unwrap()), Some(&rain_core::CellValue::Number(5.0)));
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("B1").unwrap()), Some(&rain_core::CellValue::Number(5.0)));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0))
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -398,7 +559,10 @@ fn newer_external_clipboard_replaces_rain_data() {
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A1");
     send_cmd(&mut rt, 'c', false);
-    pump_until(&mut rt, "rain copied", |app| app.spreadsheet.clipboard.pending_write.is_none() && app.spreadsheet.clipboard.active.is_some());
+    pump_until(&mut rt, "rain copied", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
     clipboard.set_text("77");
     select(&mut rt, "B1", "B1");
     send_cmd(&mut rt, 'v', false);
@@ -406,7 +570,10 @@ fn newer_external_clipboard_replaces_rain_data() {
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
     let sheet = parsed.sheet("S").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("B1").unwrap()), Some(&rain_core::CellValue::Number(77.0)));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&rain_core::CellValue::Number(77.0))
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -418,7 +585,13 @@ fn edit_between_cancels_cut_and_paste_then_copies() {
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A1");
     send_cmd(&mut rt, 'x', false);
-    pump_until(&mut rt, "cut active", |app| app.spreadsheet.clipboard.active.as_ref().is_some_and(|a| a.cut));
+    pump_until(&mut rt, "cut active", |app| {
+        app.spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
+    });
     rt.update(|app, tx| {
         app.spreadsheet.set_selection(GridSelection::single(0, 1));
         app.spreadsheet.sync_edit_to_selection();
@@ -435,8 +608,14 @@ fn edit_between_cancels_cut_and_paste_then_copies() {
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
     let sheet = parsed.sheet("S").unwrap();
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("A1").unwrap()), Some(&rain_core::CellValue::Number(5.0)));
-    assert_eq!(sheet.cells.get(&CellRef::parse_a1("C1").unwrap()), Some(&rain_core::CellValue::Number(5.0)));
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C1").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0))
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -448,8 +627,15 @@ fn cut_from_a_changed_source_is_refused_with_a_message() {
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A1");
     send_cmd(&mut rt, 'x', false);
-    pump_until(&mut rt, "cut active", |app| app.spreadsheet.clipboard.active.as_ref().is_some_and(|a| a.cut));
-    let outline_overview = tokio_rt.block_on(async { client.read_spreadsheet(&path).await.unwrap() });
+    pump_until(&mut rt, "cut active", |app| {
+        app.spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
+    });
+    let outline_overview =
+        tokio_rt.block_on(async { client.read_spreadsheet(&path).await.unwrap() });
     let overview_rev = outline_overview.rev;
     tokio_rt.block_on(async {
         let overview = client.read_spreadsheet(&path).await.unwrap();
@@ -473,20 +659,25 @@ fn cut_from_a_changed_source_is_refused_with_a_message() {
             .cells
             .get(&CellRef::parse_a1("A1").unwrap())
             .is_some_and(|cell| cell.displayed == "99")
-            || app
-                .spreadsheet
-                .rev
-                .is_some_and(|rev| rev != overview_rev)
+            || app.spreadsheet.rev.is_some_and(|rev| rev != overview_rev)
     });
     select(&mut rt, "B1", "B1");
     send_cmd(&mut rt, 'v', false);
-    pump_until(&mut rt, "stale cut refusal", |app| app.spreadsheet.edit.notice.is_some());
+    pump_until(&mut rt, "stale cut refusal", |app| {
+        app.spreadsheet.edit.notice.is_some()
+    });
     let notice = rt.state.spreadsheet.edit.notice.clone().unwrap();
     assert!(notice.contains("changed since"), "{notice}");
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     assert!(disk.contains("99"), "{disk}");
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
-    assert!(!parsed.sheet("S").unwrap().cells.contains_key(&CellRef::parse_a1("B1").unwrap()));
+    assert!(
+        !parsed
+            .sheet("S")
+            .unwrap()
+            .cells
+            .contains_key(&CellRef::parse_a1("B1").unwrap())
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -498,7 +689,10 @@ fn tabs_newlines_and_quotes_survive_rain_external_and_back() {
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "B1");
     send_cmd(&mut rt, 'c', false);
-    pump_until(&mut rt, "rich copy", |app| app.spreadsheet.clipboard.pending_write.is_none() && app.spreadsheet.clipboard.active.is_some());
+    pump_until(&mut rt, "rich copy", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
     let tsv = clipboard.text().unwrap().to_string();
     assert_eq!(tsv, "\"a\tb\n\"\"c\"\"\"\tplain");
     // Simulate another app copying the same text back.
@@ -528,13 +722,29 @@ fn paste_past_sheet_limits_and_batch_size_is_refused() {
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "B1");
     send_cmd(&mut rt, 'c', false);
-    pump_until(&mut rt, "copied 2 cols", |app| app.spreadsheet.clipboard.pending_write.is_none() && app.spreadsheet.clipboard.active.is_some());
+    pump_until(&mut rt, "copied 2 cols", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
     select(&mut rt, "XFD1", "XFD1");
     send_cmd(&mut rt, 'v', false);
-    pump_until(&mut rt, "XFD refusal", |app| app.spreadsheet.edit.notice.is_some());
-    assert!(rt.state.spreadsheet.edit.notice.as_deref().unwrap().contains("XFD"));
+    pump_until(&mut rt, "XFD refusal", |app| {
+        app.spreadsheet.edit.notice.is_some()
+    });
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("XFD")
+    );
     // Reset notice by Escape and test too many cells.
-    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
     rt.frame(1.0 / 60.0);
     rt.update(|app, _tx| app.spreadsheet.edit.notice = None);
     clipboard.set_text("9");
@@ -547,9 +757,22 @@ fn paste_past_sheet_limits_and_batch_size_is_refused() {
     });
     rt.frame(1.0 / 60.0);
     send_cmd(&mut rt, 'v', false);
-    pump_until(&mut rt, "too large refusal", |app| app.spreadsheet.edit.notice.is_some());
-    assert!(rt.state.spreadsheet.edit.notice.as_deref().unwrap().contains("too large"));
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    pump_until(&mut rt, "too large refusal", |app| {
+        app.spreadsheet.edit.notice.is_some()
+    });
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("too large")
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
@@ -560,33 +783,48 @@ fn clipboard_commands_edit_text_inside_editor_not_the_grid() {
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A1");
-    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.spreadsheet.edit.mode, rain_app::spreadsheet_edit::EditMode::Edit);
+    assert_eq!(
+        rt.state.spreadsheet.edit.mode,
+        rain_app::spreadsheet_edit::EditMode::Edit
+    );
     rt.update(|app, _tx| {
         app.spreadsheet.edit.buffer.set_selection(0, 5);
     });
     rt.frame(1.0 / 60.0);
     send_cmd(&mut rt, 'c', false);
     frame_pump(&mut rt);
-    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("hello"));
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("hello")
+    );
     assert!(rt.state.spreadsheet.clipboard.active.is_none());
     send_cmd(&mut rt, 'x', false);
     frame_pump(&mut rt);
-    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some("hello"));
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("hello")
+    );
     assert!(rt.state.spreadsheet.edit.buffer.text.contains("world"));
     assert!(!rt.state.spreadsheet.edit.buffer.text.contains("hello"));
     send_cmd(&mut rt, 'v', false);
     frame_pump(&mut rt);
     assert_eq!(rt.state.spreadsheet.edit.buffer.text, "hello world");
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
 #[test]
 fn dragging_fill_back_inside_selection_cancels() {
     let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\n2\n";
-    let (_tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
+    let (tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A2");
@@ -617,14 +855,17 @@ fn dragging_fill_back_inside_selection_cancels() {
     assert!(rt.state.spreadsheet.clipboard.fill_preview.is_none());
     rt.pointer_up(ix, iy);
     frame_pump(&mut rt);
-    assert_eq!(fs::read_to_string(tmp.path().join("S.sheet")).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
     stop(rt, &tokio_rt);
 }
 
 #[test]
 fn dragging_fill_to_the_edge_scrolls_the_grid() {
     let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\n2\n";
-    let (tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
+    let (_tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
     select(&mut rt, "A1", "A2");
@@ -660,5 +901,47 @@ fn dragging_fill_to_the_edge_scrolls_the_grid() {
     assert!(scrolled, "fill drag did not auto-scroll");
     rt.pointer_up(target_x, target_y);
     frame_pump(&mut rt);
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn typing_immediately_after_paste_follows_the_queue() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\n";
+    let (tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, "A1", "A1");
+    send_cmd(&mut rt, 'c', false);
+    pump_until(&mut rt, "copy ready", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
+    select(&mut rt, "C1", "C1");
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Text("9".to_owned()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "paste then type");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C1").unwrap()),
+        Some(&rain_core::CellValue::Number(9.0))
+    );
     stop(rt, &tokio_rt);
 }
