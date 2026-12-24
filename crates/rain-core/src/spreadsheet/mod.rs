@@ -1287,6 +1287,26 @@ pub struct SpreadsheetCells {
     pub calculation_problem: Option<String>,
 }
 
+/// Formula errors found in one Sheet, up to a requested limit.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpreadsheetErrors {
+    /// Vault-relative path ending in `.sheet`.
+    pub path: SpreadsheetPath,
+    /// Sheet name.
+    pub sheet: String,
+    /// First few cells whose result is an error, in row-major order.
+    pub cells: Vec<SheetCell>,
+    /// First parse problem when the file is malformed or newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<SpreadsheetParseError>,
+    /// Raw file text when the file is malformed or newer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Reason calculation failed (timeout, panic, or capacity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calculation_problem: Option<String>,
+}
+
 /// One changed cell result included in an edit reply.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChangedResult {
@@ -1801,6 +1821,44 @@ fn read_cells_inner(
         next = Some(cell);
     }
     Ok(CellPage { cells, next })
+}
+
+/// Finds the first few formula errors in a Sheet using a prepared Engine.
+pub(crate) fn read_errors_with_engine(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    limit: usize,
+) -> Result<Vec<SheetCell>, EngineError> {
+    engine::guarded(|| read_errors_inner(sheet, engine, sheet_index, limit))
+}
+
+fn read_errors_inner(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    limit: usize,
+) -> Result<Vec<SheetCell>, String> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let coords: BTreeSet<CellRef> = sheet
+        .cells
+        .iter()
+        .filter_map(|(cell, value)| matches!(value, CellValue::Formula(_)).then_some(*cell))
+        .chain(sheet.kept_values.keys().copied())
+        .collect();
+    let mut errors = Vec::new();
+    for cell in coords {
+        let built = build_sheet_cell(sheet, engine, sheet_index, cell)?;
+        if built.error.is_some() {
+            errors.push(built);
+            if errors.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(errors)
 }
 
 fn build_sheet_cell(

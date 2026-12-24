@@ -89,6 +89,7 @@ pub(crate) enum CalcReadOutcome {
     Cells(SpreadsheetCells),
     Stats(Box<SpreadsheetStats>),
     Edge(Box<SpreadsheetEdge>),
+    Errors(Box<super::SpreadsheetErrors>),
     FileChanged,
 }
 
@@ -105,6 +106,9 @@ pub(crate) enum CalcQuery {
     Edge {
         from: CellRef,
         direction: EdgeDirection,
+    },
+    Errors {
+        limit: usize,
     },
 }
 
@@ -439,6 +443,20 @@ impl SpreadsheetCalculations {
                                         from,
                                         direction,
                                         target,
+                                        problem: None,
+                                        text: None,
+                                        calculation_problem: None,
+                                    }))
+                                },
+                            )
+                        }
+                        CalcQuery::Errors { limit } => {
+                            super::read_errors_with_engine(sheet, engine, sheet_index, limit).map(
+                                |cells| {
+                                    CalcReadOutcome::Errors(Box::new(super::SpreadsheetErrors {
+                                        path: path.clone(),
+                                        sheet: sheet.name.clone(),
+                                        cells,
                                         problem: None,
                                         text: None,
                                         calculation_problem: None,
@@ -1839,6 +1857,21 @@ fn failure(
                 }),
             }
         }
+        CalcQuery::Errors { .. } => {
+            let sheet = spreadsheet
+                .sheets
+                .get(sheet_index as usize)
+                .map(|sheet| sheet.name.clone())
+                .unwrap_or_default();
+            CalcReadOutcome::Errors(Box::new(super::SpreadsheetErrors {
+                path: path.clone(),
+                sheet,
+                cells: Vec::new(),
+                problem: None,
+                text: None,
+                calculation_problem: Some(reason),
+            }))
+        }
     }
 }
 
@@ -1897,6 +1930,7 @@ enum PreparedKind {
     Immediate(Box<SpreadsheetCells>),
     ImmediateStats(Box<SpreadsheetStats>),
     ImmediateEdge(Box<SpreadsheetEdge>),
+    ImmediateErrors(Box<super::SpreadsheetErrors>),
     Calculate(Box<PreparedCalculation>),
 }
 
@@ -1922,6 +1956,8 @@ pub enum PreparedSpreadsheetReadOutcome {
     Stats(SpreadsheetStats),
     /// Keyboard data-edge destination.
     Edge(SpreadsheetEdge),
+    /// First few formula errors in a Sheet.
+    Errors(super::SpreadsheetErrors),
     /// The file changed during calculation; discard and prepare it again.
     FileChanged,
 }
@@ -1960,7 +1996,7 @@ pub(crate) fn calculate_cells_once(
                 })
             }
         }
-        CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) => {
+        CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) | CalcReadOutcome::Errors(_) => {
             unreachable!("cell read requested another query")
         }
         CalcReadOutcome::FileChanged => Err(super::SpreadsheetParseError::calculation(
@@ -1985,6 +2021,12 @@ impl PreparedSpreadsheetRead {
     pub(crate) fn immediate_edge(edge: SpreadsheetEdge) -> Self {
         Self {
             kind: PreparedKind::ImmediateEdge(Box::new(edge)),
+        }
+    }
+
+    pub(crate) fn immediate_errors(errors: super::SpreadsheetErrors) -> Self {
+        Self {
+            kind: PreparedKind::ImmediateErrors(Box::new(errors)),
         }
     }
 
@@ -2020,6 +2062,9 @@ impl PreparedSpreadsheetRead {
             PreparedKind::Immediate(cells) => PreparedSpreadsheetReadOutcome::Cells(*cells),
             PreparedKind::ImmediateStats(stats) => PreparedSpreadsheetReadOutcome::Stats(*stats),
             PreparedKind::ImmediateEdge(edge) => PreparedSpreadsheetReadOutcome::Edge(*edge),
+            PreparedKind::ImmediateErrors(errors) => {
+                PreparedSpreadsheetReadOutcome::Errors(*errors)
+            }
             PreparedKind::Calculate(prepared) => {
                 let PreparedCalculation {
                     calculations,
@@ -2029,6 +2074,9 @@ impl PreparedSpreadsheetRead {
                     CalcReadOutcome::Cells(cells) => PreparedSpreadsheetReadOutcome::Cells(cells),
                     CalcReadOutcome::Stats(stats) => PreparedSpreadsheetReadOutcome::Stats(*stats),
                     CalcReadOutcome::Edge(edge) => PreparedSpreadsheetReadOutcome::Edge(*edge),
+                    CalcReadOutcome::Errors(errors) => {
+                        PreparedSpreadsheetReadOutcome::Errors(*errors)
+                    }
                     CalcReadOutcome::FileChanged => PreparedSpreadsheetReadOutcome::FileChanged,
                 }
             }
@@ -2097,7 +2145,11 @@ mod tests {
                     assert!(reason.contains("formula engine failed"), "{reason}");
                     assert_eq!(cells.cells.len(), 3);
                 }
-                CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) => panic!("unexpected query"),
+                CalcReadOutcome::Stats(_)
+                | CalcReadOutcome::Edge(_)
+                | CalcReadOutcome::Errors(_) => {
+                    panic!("unexpected query")
+                }
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
             }
         }
@@ -2130,7 +2182,11 @@ mod tests {
                     let reason = cells.calculation_problem.as_deref().expect("timed out");
                     assert!(reason.contains("took too long to calculate"), "{reason}");
                 }
-                CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) => panic!("unexpected query"),
+                CalcReadOutcome::Stats(_)
+                | CalcReadOutcome::Edge(_)
+                | CalcReadOutcome::Errors(_) => {
+                    panic!("unexpected query")
+                }
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
             }
         }
@@ -2149,7 +2205,11 @@ mod tests {
                     let reason = cells.calculation_problem.as_deref().expect("timed out");
                     assert!(reason.contains("took too long"), "{reason}");
                 }
-                CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) => panic!("unexpected query"),
+                CalcReadOutcome::Stats(_)
+                | CalcReadOutcome::Edge(_)
+                | CalcReadOutcome::Errors(_) => {
+                    panic!("unexpected query")
+                }
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
             }
         }
@@ -2164,7 +2224,9 @@ mod tests {
                     .expect("capacity reported");
                 assert!(reason.contains("Too many Spreadsheets"), "{reason}");
             }
-            CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) => panic!("unexpected query"),
+            CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) | CalcReadOutcome::Errors(_) => {
+                panic!("unexpected query")
+            }
             CalcReadOutcome::FileChanged => panic!("unexpected file change"),
         }
         assert_eq!(calculations.spawned_workers(), 3);
@@ -2195,7 +2257,9 @@ mod tests {
             CalcReadOutcome::Cells(cells) => {
                 assert!(cells.calculation_problem.is_some());
             }
-            CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) => panic!("unexpected query"),
+            CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) | CalcReadOutcome::Errors(_) => {
+                panic!("unexpected query")
+            }
             CalcReadOutcome::FileChanged => panic!("should have timed out first"),
         }
         changed.store(true, Ordering::SeqCst);

@@ -12,7 +12,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
     CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, ExportOptions, FolderPath,
-    Frontmatter, MAX_CHANGED_RESULTS, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
+    Frontmatter, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
     PreparedSpreadsheetExportOutcome, PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter,
     VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
@@ -20,7 +20,7 @@ use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::AppState;
-use crate::mcp::{JsonRpcRequest, handle_mcp_request};
+use crate::mcp::JsonRpcRequest;
 use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
     AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, CalendarEventsResponse,
@@ -34,7 +34,6 @@ use crate::protocol::{
     UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest,
     VaultInfoResponse,
 };
-use rain_core::sheet_index::EditDisplayUpdate;
 
 fn percent_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
@@ -401,7 +400,8 @@ pub(crate) async fn get_spreadsheet(
                     return Json(edge).into_response();
                 }
                 PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_) => {
+                | PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "unexpected reply for edge read",
@@ -450,7 +450,8 @@ pub(crate) async fn get_spreadsheet(
                     return Json(stats).into_response();
                 }
                 PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_) => {
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "unexpected cell reply for stats",
@@ -507,47 +508,26 @@ pub(crate) async fn get_spreadsheet(
             None => None,
         };
         let limit = query.limit.unwrap_or(MAX_READ_CELLS).min(MAX_READ_CELLS);
-        for _ in 0..4 {
-            let prepared = {
-                let vault = state.vault.lock().await;
-                match vault.prepare_spreadsheet_read(
-                    &path,
-                    query.sheet.as_deref(),
-                    range,
-                    from,
-                    limit,
-                ) {
-                    Ok(prepared) => prepared,
-                    Err(e) => return map_vault_error(e),
-                }
-            };
-            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Spreadsheet calculation task failed",
-                    );
-                }
-            };
-            match outcome {
-                PreparedSpreadsheetReadOutcome::Cells(cells) => {
-                    return Json(cells).into_response();
-                }
-                PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "unexpected stats reply for cell read",
-                    );
-                }
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
+        return match crate::spreadsheet_ops::read_spreadsheet_cells(
+            Arc::clone(&state),
+            path,
+            query.sheet.clone(),
+            range,
+            from,
+            limit,
+        )
+        .await
+        {
+            Ok(cells) => Json(cells).into_response(),
+            Err(crate::spreadsheet_ops::ReadError::Vault(error)) => map_vault_error(error),
+            Err(crate::spreadsheet_ops::ReadError::Changing) => json_error(
+                StatusCode::CONFLICT,
+                "Spreadsheet kept changing while calculating",
+            ),
+            Err(crate::spreadsheet_ops::ReadError::TaskFailed(message)) => {
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, message)
             }
-        }
-        return json_error(
-            StatusCode::CONFLICT,
-            "Spreadsheet kept changing while calculating",
-        );
+        };
     }
 
     let path = match SpreadsheetPath::new(&raw_path) {
@@ -612,114 +592,12 @@ async fn apply_spreadsheet_edit(
         Ok(batch) => Arc::new(batch),
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid edit batch: {e}")),
     };
-    const MAX_ATTEMPTS: usize = 5;
-    let mut attempts = 0;
-    let (committed, snapshot, touched, full_reindex) = loop {
-        let snapshot = {
-            let mut vault = state.vault.lock().await;
-            match vault.begin_spreadsheet_edit(&path, &batch) {
-                Ok(snapshot) => snapshot,
-                Err(e) => return map_vault_error(e),
-            }
-        };
-        let batch_for_check = Arc::clone(&batch);
-        let checked =
-            match tokio::task::spawn_blocking(move || snapshot.prepare_and_check(&batch_for_check))
-                .await
-            {
-                Ok(Ok(checked)) => checked,
-                Ok(Err(e)) => return map_vault_error(e),
-                Err(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Spreadsheet check task failed",
-                    );
-                }
-            };
-        let mut vault = state.vault.lock().await;
-        match vault.commit_prepared_spreadsheet_edit(checked) {
-            Ok(Some(committed)) => {
-                let snapshot = committed.display_index_snapshot();
-                let touched = committed.touched_cells().to_vec();
-                let full_reindex = committed.requires_full_reindex();
-                // Publish the edited cells immediately, under the lock, in commit order.
-                let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
-                    path: committed.path().clone(),
-                    rev: committed.rev(),
-                    changed_ranges: committed.touched_ranges(),
-                    structure: committed.structure().cloned(),
-                });
-                break (committed, snapshot, touched, full_reindex);
-            }
-            Ok(None) => {
-                attempts += 1;
-                if attempts >= MAX_ATTEMPTS {
-                    return map_vault_error(VaultError::InvalidEdit(
-                        "Spreadsheet changed repeatedly while checking the edit; try again"
-                            .to_owned(),
-                    ));
-                }
-                drop(vault);
-            }
-            Err(e) => return map_vault_error(e),
+    match crate::spreadsheet_ops::edit_spreadsheet(Arc::clone(&state), path, batch).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(crate::spreadsheet_ops::EditError::Vault(error)) => map_vault_error(error),
+        Err(crate::spreadsheet_ops::EditError::TaskFailed(message)) => {
+            json_error(StatusCode::INTERNAL_SERVER_ERROR, message)
         }
-    };
-    let state_for_task = Arc::clone(&state);
-    let task = tokio::spawn(async move {
-        let outcome = match tokio::task::spawn_blocking(move || committed.calculate()).await {
-            Ok(outcome) => outcome,
-            Err(_) => return None,
-        };
-        let vault = state_for_task.vault.lock().await;
-        let is_current = vault.spreadsheet_rev_is_current(&outcome.path, outcome.rev);
-        if is_current {
-            let _ = state_for_task
-                .events_tx
-                .send(VaultEvent::SpreadsheetUpdated {
-                    path: outcome.path.clone(),
-                    rev: outcome.rev,
-                    changed_ranges: outcome.changed_ranges.clone(),
-                    structure: outcome.structure.clone(),
-                });
-        }
-        drop(vault);
-        Some((outcome, is_current))
-    });
-    match task.await {
-        Ok(Some((outcome, is_current))) => {
-            if is_current {
-                let display = if outcome.calculated
-                    && outcome.changed_results_known
-                    && outcome.changed_total <= MAX_CHANGED_RESULTS
-                {
-                    EditDisplayUpdate::Direct {
-                        updates: outcome.changed.clone(),
-                        ranges: outcome.changed_ranges.clone(),
-                    }
-                } else if outcome.changed_ranges.is_empty() {
-                    EditDisplayUpdate::None
-                } else {
-                    EditDisplayUpdate::Ranges(outcome.changed_ranges.clone())
-                };
-                state.spreadsheet_indexer.schedule_edit_update(
-                    snapshot,
-                    touched,
-                    display,
-                    full_reindex,
-                );
-            } else {
-                // A later edit already superseded this revision; index its current
-                // contents rather than dropping this edit's cells from search.
-                state
-                    .spreadsheet_indexer
-                    .schedule_reindex(outcome.path.clone());
-            }
-            Json(outcome).into_response()
-        }
-        _ => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Spreadsheet calculation task failed",
-        ),
     }
 }
 
@@ -1353,10 +1231,7 @@ pub(crate) async fn mcp_http(
     State(state): State<Arc<AppState>>,
     Json(req): Json<JsonRpcRequest>,
 ) -> Response {
-    let (resp, events) = {
-        let mut vault = state.vault.lock().await;
-        handle_mcp_request(&mut vault, req)
-    };
+    let (resp, events) = crate::mcp::handle_mcp_request_with_state(Arc::clone(&state), req).await;
     for ev in events {
         let _ = state.events_tx.send(ev);
     }
