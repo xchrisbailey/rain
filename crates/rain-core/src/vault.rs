@@ -26,12 +26,13 @@ use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ClipboardBlock,
     CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
     EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet, IndexCalcMode,
-    IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PREPARED_READ_ATTEMPTS, PrecomputedStructural,
-    PreparedReadSelection, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange,
-    Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations, SpreadsheetCells,
-    SpreadsheetDisplaySnapshot, SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats,
-    SpreadsheetSummary, StructureChange, export_csv_with_options, export_xlsx, file_validator,
-    structural_changed_ranges, verify_formula_references,
+    IndexCalcOutcome, MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_ROWS, PREPARED_READ_ATTEMPTS,
+    PrecomputedStructural, PreparedReadSelection, PreparedSpreadsheetRead,
+    PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef, Spreadsheet,
+    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
+    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
+    export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
+    verify_formula_references,
 };
 
 enum LoadedSpreadsheet {
@@ -131,11 +132,21 @@ fn push_restored_formula_regions(
     regions: &mut Vec<ConflictRegion>,
     formulas: &BTreeMap<SheetCellRef, crate::spreadsheet::FormulaOverride>,
 ) {
+    push_restored_formula_regions_mapped(regions, formulas, |cell| Some(cell));
+}
+
+fn push_restored_formula_regions_mapped(
+    regions: &mut Vec<ConflictRegion>,
+    formulas: &BTreeMap<SheetCellRef, crate::spreadsheet::FormulaOverride>,
+    map: impl Fn(CellRef) -> Option<CellRef>,
+) {
     for key in formulas.keys() {
-        regions.push(ConflictRegion::Cell {
-            sheet: key.sheet.clone(),
-            cell: key.cell,
-        });
+        if let Some(cell) = map(key.cell) {
+            regions.push(ConflictRegion::Cell {
+                sheet: key.sheet.clone(),
+                cell,
+            });
+        }
     }
 }
 
@@ -155,7 +166,14 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                     end: row.saturating_add(*count).saturating_sub(1),
                 });
                 if let Some(restore) = restore {
-                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    push_restored_formula_regions_mapped(&mut regions, &restore.formulas, |cell| {
+                        let row = if cell.row >= *row {
+                            cell.row.checked_add(*count)?
+                        } else {
+                            cell.row
+                        };
+                        (row <= MAX_ROWS).then_some(CellRef::new(row, cell.column))
+                    });
                     for cell in restore.cells.keys().chain(restore.kept.keys()) {
                         regions.push(ConflictRegion::Cell {
                             sheet: sheet.clone(),
@@ -175,7 +193,16 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                     start: *row,
                     end: row.saturating_add(*count).saturating_sub(1),
                 });
-                push_restored_formula_regions(&mut regions, &restore.formulas);
+                push_restored_formula_regions_mapped(&mut regions, &restore.formulas, |cell| {
+                    let row = if cell.row >= row.saturating_add(*count) {
+                        cell.row.checked_sub(*count)?
+                    } else if cell.row < *row {
+                        cell.row
+                    } else {
+                        return None;
+                    };
+                    Some(CellRef::new(row, cell.column))
+                });
                 for cell in restore.cells.keys().chain(restore.kept.keys()) {
                     regions.push(ConflictRegion::Cell {
                         sheet: sheet.clone(),
@@ -195,7 +222,14 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                     end: column.saturating_add(*count).saturating_sub(1),
                 });
                 if let Some(restore) = restore {
-                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    push_restored_formula_regions_mapped(&mut regions, &restore.formulas, |cell| {
+                        let column = if cell.column >= *column {
+                            cell.column.checked_add(*count)?
+                        } else {
+                            cell.column
+                        };
+                        (column <= MAX_COLUMNS).then_some(CellRef::new(cell.row, column))
+                    });
                     for cell in restore.cells.keys().chain(restore.kept.keys()) {
                         regions.push(ConflictRegion::Cell {
                             sheet: sheet.clone(),
@@ -215,7 +249,16 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                     start: *column,
                     end: column.saturating_add(*count).saturating_sub(1),
                 });
-                push_restored_formula_regions(&mut regions, &restore.formulas);
+                push_restored_formula_regions_mapped(&mut regions, &restore.formulas, |cell| {
+                    let column = if cell.column >= column.saturating_add(*count) {
+                        cell.column.checked_sub(*count)?
+                    } else if cell.column < *column {
+                        cell.column
+                    } else {
+                        return None;
+                    };
+                    Some(CellRef::new(cell.row, column))
+                });
                 for cell in restore.cells.keys().chain(restore.kept.keys()) {
                     regions.push(ConflictRegion::Cell {
                         sheet: sheet.clone(),
@@ -944,7 +987,19 @@ impl PreparedEditSnapshot {
         };
         let mut applied = updated
             .apply_edit_in_place_with(&batch.ops, &mut planner)
-            .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
+            .map_err(|error| {
+                let message = error.to_string();
+                if message.starts_with("restore references missing") {
+                    VaultError::SpreadsheetConflict {
+                        path: self.path.clone(),
+                        current_rev: self.old_rev,
+                        cells: Vec::new(),
+                        reason: message,
+                    }
+                } else {
+                    VaultError::InvalidEdit(message)
+                }
+            })?;
         #[derive(serde::Serialize)]
         struct ReversePreview<'a> {
             base_rev: SpreadsheetRevision,
