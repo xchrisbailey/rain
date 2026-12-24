@@ -1189,10 +1189,31 @@ fn item_row(
     } else {
         "page"
     };
-    let delete_label = if info.item.is_spreadsheet() {
+    let is_sheet = info.item.is_spreadsheet();
+    let delete_label = if is_sheet {
         "Delete spreadsheet"
     } else {
         "Delete page"
+    };
+    let pin_label = if is_sheet {
+        "Pin spreadsheet"
+    } else {
+        "Pin page"
+    };
+    let unpin_label = if is_sheet {
+        "Unpin spreadsheet"
+    } else {
+        "Unpin page"
+    };
+    let move_label = if is_sheet {
+        "Move spreadsheet"
+    } else {
+        "Move page"
+    };
+    let rename_label = if is_sheet {
+        "Rename spreadsheet"
+    } else {
+        "Rename page"
     };
     let mut r = palette
         .style_nav_item(
@@ -1237,7 +1258,7 @@ fn item_row(
             .child(
                 el().key(format!("sidebar-pin-btn-{}", info.item.as_str()))
                     .role("button")
-                    .label(if is_pinned { "Unpin item" } else { "Pin item" })
+                    .label(if is_pinned { unpin_label } else { pin_label })
                     .w(19.0)
                     .h(19.0)
                     .radius(4.0)
@@ -1265,7 +1286,7 @@ fn item_row(
             .child(
                 el().key(format!("sidebar-move-btn-{}", info.item.as_str()))
                     .role("button")
-                    .label("Move item")
+                    .label(move_label)
                     .w(19.0)
                     .h(19.0)
                     .radius(4.0)
@@ -1279,7 +1300,7 @@ fn item_row(
             .child(
                 el().key(format!("sidebar-rename-btn-{}", info.item.as_str()))
                     .role("button")
-                    .label("Rename item")
+                    .label(rename_label)
                     .w(19.0)
                     .h(19.0)
                     .radius(4.0)

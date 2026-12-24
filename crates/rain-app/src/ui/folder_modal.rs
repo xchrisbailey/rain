@@ -753,7 +753,11 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
             col()
                 .key("move-modal")
                 .role("dialog")
-                .label("Move page")
+                .label(if modal.item.is_spreadsheet() {
+                    "Move spreadsheet"
+                } else {
+                    "Move page"
+                })
                 .w(380.0)
                 .padding(14.0)
                 .gap(10.0),

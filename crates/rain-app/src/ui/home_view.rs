@@ -565,6 +565,11 @@ fn build_pinned_card(
             } else {
                 "Open pinned page"
             };
+            let unpin_label = if info.is_spreadsheet() {
+                "Unpin spreadsheet"
+            } else {
+                "Unpin page"
+            };
 
             let tile = palette
                 .style_well(
@@ -624,7 +629,7 @@ fn build_pinned_card(
                 .child(
                     el().key(format!("home-unpin-{}", info.item.as_str()))
                         .role("button")
-                        .label("Unpin item")
+                        .label(unpin_label)
                         .w(22.0)
                         .h(22.0)
                         .radius(5.0)
@@ -909,7 +914,17 @@ fn build_recent_card(
         trailing = trailing.child(
             el().key(format!("home-recent-pin-{}", info.item.as_str()))
                 .role("button")
-                .label(if is_pinned { "Unpin item" } else { "Pin item" })
+                .label(if is_pinned {
+                    if info.is_spreadsheet() {
+                        "Unpin spreadsheet"
+                    } else {
+                        "Unpin page"
+                    }
+                } else if info.is_spreadsheet() {
+                    "Pin spreadsheet"
+                } else {
+                    "Pin page"
+                })
                 .w(20.0)
                 .h(20.0)
                 .radius(4.0)

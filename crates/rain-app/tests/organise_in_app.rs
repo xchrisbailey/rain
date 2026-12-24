@@ -723,7 +723,9 @@ fn local_folder_rename_and_delete_move_both_kinds_and_open_sheet() {
     let tmp = TempDir::new().unwrap();
     let (mut rt, client, tokio_rt, settings_path) = start(&tmp, AppSettings::default());
     let work = FolderPath::new("Work").unwrap();
-    tokio_rt.block_on(client.create_folder(&work, None, None)).unwrap();
+    tokio_rt
+        .block_on(client.create_folder(&work, None, None))
+        .unwrap();
     let note = PagePath::new("Work/Note.md").unwrap();
     tokio_rt
         .block_on(client.create_page(&note, Some("Note"), Some("Hello")))
@@ -736,13 +738,18 @@ fn local_folder_rename_and_delete_move_both_kinds_and_open_sheet() {
     });
     pump_until(&mut rt, "folder items", |app| {
         app.pages.iter().any(|p| p.path == note)
-            && app.spreadsheets.iter().any(|s| s.path.as_str() == "Work/Budget.sheet")
+            && app
+                .spreadsheets
+                .iter()
+                .any(|s| s.path.as_str() == "Work/Budget.sheet")
     });
     rt.update(|app, _tx| {
         app.open_spreadsheet(SpreadsheetPath::new("Work/Budget.sheet").unwrap());
         app.toggle_pin_item(&rain_core::VaultItemPath::Page(note.clone()));
     });
-    pump_until(&mut rt, "sheet opened", |app| app.spreadsheet.overview.is_some());
+    pump_until(&mut rt, "sheet opened", |app| {
+        app.spreadsheet.overview.is_some()
+    });
     rt.update(|app, _tx| {
         app.spreadsheet
             .set_selection(rain_app::ui::grid::GridSelection::single(1, 1));
@@ -759,10 +766,7 @@ fn local_folder_rename_and_delete_move_both_kinds_and_open_sheet() {
         );
     });
     pump_until(&mut rt, "folder renamed with both kinds", |app| {
-        app.spreadsheet
-            .path
-            .as_ref()
-            .map(SpreadsheetPath::as_str)
+        app.spreadsheet.path.as_ref().map(SpreadsheetPath::as_str)
             == Some("Archive/Work/Budget.sheet")
             && app
                 .pages
@@ -778,9 +782,22 @@ fn local_folder_rename_and_delete_move_both_kinds_and_open_sheet() {
         rain_app::ui::grid::GridCellPos::new(1, 1)
     );
     let saved = AppSettings::load(&settings_path).unwrap();
-    assert!(saved.pinned_pages.iter().any(|p| p == "Archive/Work/Budget.sheet"));
-    assert!(saved.pinned_pages.iter().any(|p| p == "Archive/Work/Note.md"));
-    assert_eq!(saved.last_open_page.as_deref(), Some("Archive/Work/Budget.sheet"));
+    assert!(
+        saved
+            .pinned_pages
+            .iter()
+            .any(|p| p == "Archive/Work/Budget.sheet")
+    );
+    assert!(
+        saved
+            .pinned_pages
+            .iter()
+            .any(|p| p == "Archive/Work/Note.md")
+    );
+    assert_eq!(
+        saved.last_open_page.as_deref(),
+        Some("Archive/Work/Budget.sheet")
+    );
 
     rt.update(|app, _tx| {
         app.delete_folder(FolderPath::new("Archive/Work").unwrap());
@@ -1042,6 +1059,7 @@ fn indexing_results_preserve_choice_and_old_settings_restore() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.palette.indexing);
     assert!(rt.find("palette-indexing").is_some());
+    no_overflows(&rt, "palette indexing note");
     let chosen_idx = palette::build_entries(&rt.state)
         .iter()
         .position(|e| matches!(e, PaletteEntry::Hit(SearchHit::Spreadsheet(_))))
