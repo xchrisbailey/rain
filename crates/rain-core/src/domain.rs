@@ -53,38 +53,8 @@ impl FolderPath {
             path: s.to_owned(),
             reason,
         };
-
-        if s.is_empty() {
-            return Err(invalid("path cannot be empty"));
-        }
-        if s.contains('\0') {
-            return Err(invalid("path cannot contain null bytes"));
-        }
-        if s.contains('\\') {
-            return Err(invalid("path must use forward slashes"));
-        }
-        if s.starts_with('/') || Path::new(s).is_absolute() || has_windows_drive_prefix(s) {
-            return Err(invalid("path must be relative to the vault"));
-        }
-        if s.ends_with('/') {
-            return Err(invalid("path cannot end with a slash"));
-        }
-
-        for seg in s.split('/') {
-            if seg.is_empty() {
-                return Err(invalid("path cannot contain empty segments"));
-            }
-            if seg == "." || seg == ".." {
-                return Err(invalid("path cannot contain '.' or '..' segments"));
-            }
-            if seg.eq_ignore_ascii_case(".rain") {
-                return Err(invalid("path cannot reference '.rain'"));
-            }
-            if seg.eq_ignore_ascii_case(".git") {
-                return Err(invalid("path cannot reference '.git'"));
-            }
-        }
-
+        validate_path_base(s).map_err(invalid)?;
+        validate_path_segments(s, true, false).map_err(invalid)?;
         Ok(Self(s.to_owned()))
     }
 
@@ -205,39 +175,8 @@ impl PagePath {
             path: s.to_owned(),
             reason,
         };
-
-        if s.is_empty() {
-            return Err(invalid("path cannot be empty"));
-        }
-        if s.contains('\0') {
-            return Err(invalid("path cannot contain null bytes"));
-        }
-        if s.contains('\\') {
-            return Err(invalid("path must use forward slashes"));
-        }
-        if s.starts_with('/') || Path::new(s).is_absolute() || has_windows_drive_prefix(s) {
-            return Err(invalid("path must be relative to the vault"));
-        }
-        if s.ends_with('/') {
-            return Err(invalid("path cannot end with a slash"));
-        }
-
-        let mut segment_count = 0usize;
-        for seg in s.split('/') {
-            segment_count += 1;
-            if seg.is_empty() {
-                return Err(invalid("path cannot contain empty segments"));
-            }
-            if seg == "." || seg == ".." {
-                return Err(invalid("path cannot contain '.' or '..' segments"));
-            }
-            if seg.eq_ignore_ascii_case(".rain") {
-                return Err(invalid("path cannot reference '.rain'"));
-            }
-        }
-        if segment_count == 0 {
-            return Err(invalid("path cannot be empty"));
-        }
+        validate_path_base(s).map_err(invalid)?;
+        validate_path_segments(s, false, false).map_err(invalid)?;
 
         if !s.ends_with(".md") {
             return Err(invalid("path must end with '.md'"));
@@ -294,6 +233,50 @@ impl PagePath {
     }
 }
 
+fn validate_path_base(s: &str) -> Result<(), &'static str> {
+    if s.is_empty() {
+        return Err("path cannot be empty");
+    }
+    if s.contains('\0') {
+        return Err("path cannot contain null bytes");
+    }
+    if s.contains('\\') {
+        return Err("path must use forward slashes");
+    }
+    if s.starts_with('/') || Path::new(s).is_absolute() || has_windows_drive_prefix(s) {
+        return Err("path must be relative to the vault");
+    }
+    if s.ends_with('/') {
+        return Err("path cannot end with a slash");
+    }
+    Ok(())
+}
+
+fn validate_path_segments(
+    s: &str,
+    reject_git: bool,
+    reject_hidden: bool,
+) -> Result<(), &'static str> {
+    for seg in s.split('/') {
+        if seg.is_empty() {
+            return Err("path cannot contain empty segments");
+        }
+        if seg == "." || seg == ".." {
+            return Err("path cannot contain '.' or '..' segments");
+        }
+        if seg.eq_ignore_ascii_case(".rain") {
+            return Err("path cannot reference '.rain'");
+        }
+        if reject_git && seg.eq_ignore_ascii_case(".git") {
+            return Err("path cannot reference '.git'");
+        }
+        if reject_hidden && seg.starts_with('.') {
+            return Err("path cannot contain hidden segments");
+        }
+    }
+    Ok(())
+}
+
 fn has_windows_drive_prefix(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -340,40 +323,8 @@ impl SpreadsheetPath {
             path: s.to_owned(),
             reason,
         };
-
-        if s.is_empty() {
-            return Err(invalid("path cannot be empty"));
-        }
-        if s.contains('\0') {
-            return Err(invalid("path cannot contain null bytes"));
-        }
-        if s.contains('\\') {
-            return Err(invalid("path must use forward slashes"));
-        }
-        if s.starts_with('/') || Path::new(s).is_absolute() || has_windows_drive_prefix(s) {
-            return Err(invalid("path must be relative to the vault"));
-        }
-        if s.ends_with('/') {
-            return Err(invalid("path cannot end with a slash"));
-        }
-
-        for seg in s.split('/') {
-            if seg.is_empty() {
-                return Err(invalid("path cannot contain empty segments"));
-            }
-            if seg == "." || seg == ".." {
-                return Err(invalid("path cannot contain '.' or '..' segments"));
-            }
-            if seg.eq_ignore_ascii_case(".rain") {
-                return Err(invalid("path cannot reference '.rain'"));
-            }
-            if seg.eq_ignore_ascii_case(".git") {
-                return Err(invalid("path cannot reference '.git'"));
-            }
-            if seg.starts_with('.') {
-                return Err(invalid("path cannot contain hidden segments"));
-            }
-        }
+        validate_path_base(s).map_err(invalid)?;
+        validate_path_segments(s, true, true).map_err(invalid)?;
 
         if !s.ends_with(".sheet") {
             return Err(invalid("path must end with '.sheet'"));
