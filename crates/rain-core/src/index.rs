@@ -1641,6 +1641,16 @@ impl VaultIndex {
         size_bytes: i64,
     ) -> Result<bool, VaultError> {
         let title = path.file_stem();
+        let mut groups: BTreeMap<(String, u32), BTreeMap<u32, Option<String>>> = BTreeMap::new();
+        for item in touched {
+            let stored = spreadsheet
+                .sheet(&item.sheet)
+                .and_then(|sheet| stored_text_for_cell(sheet, item.cell));
+            groups
+                .entry((item.sheet.clone(), item.cell.row))
+                .or_default()
+                .insert(item.cell.column, stored);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1671,21 +1681,6 @@ impl VaultIndex {
             tx.commit()?;
             return Ok(false);
         }
-        tx.commit()?;
-
-        let mut groups: BTreeMap<(String, u32), BTreeMap<u32, Option<String>>> = BTreeMap::new();
-        for item in touched {
-            let stored = spreadsheet
-                .sheet(&item.sheet)
-                .and_then(|sheet| stored_text_for_cell(sheet, item.cell));
-            groups
-                .entry((item.sheet.clone(), item.cell.row))
-                .or_default()
-                .insert(item.cell.column, stored);
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for ((sheet, row_num), columns) in groups {
             let sheet_exists: Option<i64> = tx
                 .query_row(
@@ -1695,15 +1690,11 @@ impl VaultIndex {
                 )
                 .optional()?;
             if sheet_exists.is_none() {
-                drop(tx);
-                let flag = self
-                    .conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                flag.execute(
+                tx.execute(
                     "UPDATE spreadsheets SET stored_indexed = 0, displayed_indexed = 0 WHERE path = ?1",
                     params![path.as_str()],
                 )?;
-                flag.commit()?;
+                tx.commit()?;
                 return Ok(false);
             }
             let existing: Option<(String, i64)> = tx

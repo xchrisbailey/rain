@@ -1840,6 +1840,11 @@ impl RainApp {
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
+        if self.spreadsheet.overview.is_some()
+            && self.spreadsheet.rev.is_some_and(|current| current >= rev)
+        {
+            return;
+        }
         self.spreadsheet.epoch = self.spreadsheet.epoch.wrapping_add(1);
         self.spreadsheet.fetch_gen = self.spreadsheet.fetch_gen.wrapping_add(1);
         self.spreadsheet.rev = Some(rev);
