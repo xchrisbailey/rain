@@ -241,6 +241,53 @@ async fn mcp_spreadsheet_budget_create_read_and_edit() {
 }
 
 #[tokio::test]
+async fn mcp_cell_emptied_by_an_insert_is_reported_without_contents() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Move.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nfirst\n=1+1\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let mcp_url = format!("{}/mcp", handle.base_url());
+    let token = handle.local_token();
+    let overview = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "read_spreadsheet",
+            json!({ "path": "Move" }),
+        )
+        .await,
+    );
+    let edited = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "edit_spreadsheet",
+            json!({
+                "path": "Move",
+                "base_rev": overview["rev"],
+                "ops": [{ "op": "insert_rows", "sheet": "S", "row": 2, "count": 1 }]
+            }),
+        )
+        .await,
+    );
+    let emptied = edited["changed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cell| cell["cell"] == "A2")
+        .unwrap_or_else(|| panic!("A2 missing: {edited}"));
+    assert_eq!(emptied["type"], "empty");
+    assert_eq!(emptied["contents"], "");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn mcp_spreadsheet_refusals_are_actionable() {
     let tmp = TempDir::new().unwrap();
     let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();

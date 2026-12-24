@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use rain_core::spreadsheet::{CELL_TEXT_LIMIT, SpreadsheetErrors};
 use rain_core::{
-    CellRange, CellRef, CellValueType, ChangedResult, EditBatch, EditOp, EditSpreadsheetResponse,
-    FolderPath, MAX_READ_CELLS, PagePath, PageRevision, SheetCell, SpreadsheetCells,
-    SpreadsheetPath, SpreadsheetRevision, TodoFilter, Vault, VaultError, VaultEvent,
-    parse_markdown, serialize_page, typed_cell_text,
+    CellRange, CellRef, CellValue, CellValueType, ChangedResult, EditBatch, EditOp,
+    EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PagePath, PageRevision, SheetCell,
+    SpreadsheetCells, SpreadsheetPath, SpreadsheetRevision, TodoFilter, Vault, VaultError,
+    VaultEvent, parse_markdown, serialize_page, typed_cell_text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -286,6 +286,16 @@ fn is_kept_cell(cell: &SheetCell, calculation_problem: bool) -> bool {
     !calculation_problem && !cell.live && !cell.calculated
 }
 
+/// Contents as an agent should read them: a cell that became empty has none,
+/// rather than the apostrophe that typing an empty text would need.
+fn reply_contents(contents: &CellValue, value_type: CellValueType) -> String {
+    if value_type == CellValueType::Empty {
+        String::new()
+    } else {
+        typed_cell_text(contents)
+    }
+}
+
 fn agent_cell(
     cell: &SheetCell,
     max_chars: usize,
@@ -297,7 +307,8 @@ fn agent_cell(
         out.insert("sheet".to_owned(), Value::String(sheet.to_owned()));
     }
     out.insert("cell".to_owned(), Value::String(cell.cell.to_a1()));
-    let (contents, cut_contents) = cut_text(&typed_cell_text(&cell.contents), max_chars);
+    let (contents, cut_contents) =
+        cut_text(&reply_contents(&cell.contents, cell.value_type), max_chars);
     let (displayed, cut_displayed) = cut_text(&cell.displayed, max_chars);
     out.insert("contents".to_owned(), Value::String(contents));
     out.insert("displayed".to_owned(), Value::String(displayed));
@@ -325,7 +336,8 @@ fn agent_changed_cell(cell: &ChangedResult, max_chars: usize) -> (Value, bool, b
     let mut out = Map::new();
     out.insert("sheet".to_owned(), Value::String(cell.sheet.clone()));
     out.insert("cell".to_owned(), Value::String(cell.cell.to_a1()));
-    let (contents, cut_contents) = cut_text(&typed_cell_text(&cell.contents), max_chars);
+    let (contents, cut_contents) =
+        cut_text(&reply_contents(&cell.contents, cell.value_type), max_chars);
     let (displayed, cut_displayed) = cut_text(&cell.displayed, max_chars);
     out.insert("contents".to_owned(), Value::String(contents));
     out.insert("displayed".to_owned(), Value::String(displayed));
