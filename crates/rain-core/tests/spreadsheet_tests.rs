@@ -3992,8 +3992,14 @@ fn origin_skips_only_its_own_cell_revisions_never_other_origins_outside_or_struc
             ..
         }])
     ));
-    let conflict = vault
+    // The same window's own later structural revision does not stand in its way...
+    let own_after_structure = vault
         .edit_spreadsheet(&sheet_path, &set(outside_rev, "40", Some("window-a")))
+        .unwrap();
+    assert!(own_after_structure.rev > inserted.rev);
+    // ...but another window still conflicts with that structure revision.
+    let conflict = vault
+        .edit_spreadsheet(&sheet_path, &set(outside_rev, "50", Some("window-b")))
         .unwrap_err();
     assert!(matches!(conflict, VaultError::SpreadsheetConflict { .. }));
 }

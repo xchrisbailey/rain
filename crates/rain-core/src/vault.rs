@@ -203,12 +203,9 @@ impl RevisionRecord {
         let mut conflicts = BTreeSet::new();
         let origin = origin.filter(|origin| !origin.is_empty());
         for (_, touched, changed_origin) in self.history.iter().skip(index + 1) {
-            // Only this window's own cell edits may be stepped over; outside edits,
-            // revisions from another origin and any structural change always conflict.
-            if matches!(touched, Touched::Cells(_))
-                && origin.is_some()
-                && changed_origin.as_deref() == origin
-            {
+            // This window's own later revisions may be stepped over; outside edits
+            // and every other window's revisions still conflict.
+            if origin.is_some() && changed_origin.as_deref() == origin {
                 continue;
             }
             match touched {

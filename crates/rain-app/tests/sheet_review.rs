@@ -2311,3 +2311,94 @@ fn revisions_that_change_pending_cells_never_rebase_drafts_queued_or_failed_edit
     );
     stop(rt, &tokio_rt);
 }
+
+#[test]
+fn undo_keeps_each_entry_base_and_refuses_cells_others_changed() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t2\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Undo.sheet", initial)]);
+    let path = SpreadsheetPath::new("Undo.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    select(&mut rt, 0, 0);
+    type_and_commit(&mut rt, "mine-a");
+    wait_idle(&mut rt, "first edit saved");
+    select(&mut rt, 0, 1);
+    type_and_commit(&mut rt, "mine-b");
+    wait_idle(&mut rt, "second edit saved");
+
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "A1", "other");
+    let before_undo_rev = rt.state.spreadsheet.rev.unwrap();
+    // First undo reverses B1 at its own base; the other writer's A1 edit does not block it.
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    pump_until(&mut rt, "first undo", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev > before_undo_rev)
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "other"
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B1"),
+        "2"
+    );
+    // Second undo tries A1 at its original base and is refused, saying so, keeping both texts.
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    pump_until(&mut rt, "second undo refused", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("A1") && notice.contains("left alone"))
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "other"
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn undo_after_own_structure_edits_restores_cells_without_others_in_the_way() {
+    use rain_app::sheet_actions::SheetMenuAction;
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\nr2\nr3\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Mixed.sheet", initial)]);
+    let path = SpreadsheetPath::new("Mixed.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    select(&mut rt, 0, 0);
+    type_and_commit(&mut rt, "mine");
+    wait_idle(&mut rt, "edit saved");
+    select(&mut rt, 1, 0);
+    let before_insert = rt.state.spreadsheet.rev.unwrap();
+    rt.update(|app, tx| {
+        app.open_row_heading_menu(1, [300.0, 300.0], tx);
+        app.run_sheet_menu_action(SheetMenuAction::InsertRowsAbove, tx);
+    });
+    pump_until(&mut rt, "insert saved", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev > before_insert)
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "mine"
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A3"),
+        "r2"
+    );
+    // Undo the insert, then undo the earlier cell edit; own later revisions stay out of the way.
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    wait_idle(&mut rt, "insert undone");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "r2");
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    wait_idle(&mut rt, "edit undone");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A1"), "r1");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "r2");
+    stop(rt, &tokio_rt);
+}

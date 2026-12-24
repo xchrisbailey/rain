@@ -3777,9 +3777,6 @@ impl RainApp {
                             .entry(path.clone())
                             .or_default();
                         history.redo.push(response.reverse.clone());
-                        if let Some(next) = history.undo.last_mut() {
-                            next.base_rev = response.rev;
-                        }
                     }
                     EditPurpose::Redo => {
                         let history = self
@@ -3791,9 +3788,6 @@ impl RainApp {
                         history.undo.push(response.reverse.clone());
                         if history.undo.len() > MAX_UNDO_ENTRIES {
                             history.undo.remove(0);
-                        }
-                        if let Some(next) = history.redo.last_mut() {
-                            next.base_rev = response.rev;
                         }
                     }
                 }
