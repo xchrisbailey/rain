@@ -5,6 +5,7 @@ pub mod calendar_modal;
 pub mod calendar_view;
 pub mod delete_modal;
 pub mod editor_view;
+pub mod file_transfer;
 pub mod folder_modal;
 pub mod grid;
 pub mod home_view;

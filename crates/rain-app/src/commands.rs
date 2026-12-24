@@ -4,16 +4,35 @@
 use rune::{AboutPanel, App, MenuItem, Shortcut};
 
 #[cfg(target_os = "macos")]
-use crate::app::{ActiveView, RainApp};
+use crate::app::ActiveView;
+use crate::app::RainApp;
 #[cfg(target_os = "macos")]
 use rain_core::ThemePreset;
 
-/// Installs standard macOS menus plus Rain's shortcuts (`Cmd+N`, `Cmd+K`, `Cmd+S`,
-/// `Cmd+\`, `Cmd+Shift+B`, `Cmd+1`, `Cmd+2`, `Cmd+Shift+P`).
 #[cfg(target_os = "macos")]
-pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
-    app = app.standard_menus();
-    app = app.menu_item(MenuItem::about(
+fn menu_item(
+    id: &'static str,
+    menu: &'static str,
+    title: &'static str,
+    shortcut: Option<&'static str>,
+    action: fn(&mut RainApp),
+) -> MenuItem<RainApp> {
+    let mut item = MenuItem::with_action(title, move |state: &mut RainApp, _tx| action(state))
+        .id(id)
+        .menu(menu);
+    if let Some(sc) = shortcut
+        && let Ok(parsed) = sc.parse::<Shortcut>()
+    {
+        item = item.key_equivalent(parsed).keys_first();
+    }
+    item
+}
+
+/// All custom Rain menu items; export is disabled when no Spreadsheet is open.
+#[cfg(target_os = "macos")]
+pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
+    let mut items = Vec::new();
+    items.push(MenuItem::about(
         "About Rain",
         |_state: &mut RainApp, _tx| {
             let panel = AboutPanel::new()
@@ -27,62 +46,50 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
             }
         },
     ));
-
-    let add_item = |app: App<RainApp>,
-                    id: &'static str,
-                    menu: &'static str,
-                    title: &'static str,
-                    shortcut: Option<&'static str>,
-                    action: fn(&mut RainApp)|
-     -> App<RainApp> {
-        let mut item = MenuItem::with_action(title, move |state: &mut RainApp, _tx| {
-            action(state);
-        })
-        .id(id)
-        .menu(menu);
-        if let Some(sc) = shortcut
-            && let Ok(parsed) = sc.parse::<Shortcut>()
-        {
-            item = item.key_equivalent(parsed).keys_first();
-        }
-        app.menu_item(item)
-    };
-
-    app = add_item(
-        app,
+    items.push(menu_item(
         "file.new_page",
         "File",
         "New Page",
         Some("mod+n"),
-        |s| {
-            s.create_untitled_page();
-        },
-    );
-    app = add_item(
-        app,
+        |s| s.create_untitled_page(),
+    ));
+    items.push(menu_item(
         "file.new_spreadsheet",
         "File",
         "New Spreadsheet",
         Some("mod+shift+n"),
-        |s| {
-            s.create_untitled_spreadsheet();
-        },
+        |s| s.create_untitled_spreadsheet(),
+    ));
+    items.push(menu_item(
+        "file.import",
+        "File",
+        "Import Spreadsheet...",
+        Some("mod+shift+i"),
+        |s| s.request_import(),
+    ));
+    items.push(
+        menu_item(
+            "file.export",
+            "File",
+            "Export Spreadsheet...",
+            Some("mod+shift+e"),
+            |s| {
+                s.request_export();
+            },
+        )
+        .enabled(export_enabled),
     );
-    app = add_item(app, "file.save", "File", "Save", Some("mod+s"), |s| {
-        s.flush_save(false);
-    });
-    app = add_item(
-        app,
+    items.push(menu_item("file.save", "File", "Save", Some("mod+s"), |s| {
+        s.flush_save(false)
+    }));
+    items.push(menu_item(
         "file.connect_device",
         "File",
         "Connect Device...",
         Some("mod+shift+p"),
-        |s| {
-            s.open_pair_modal();
-        },
-    );
-    app = add_item(
-        app,
+        |s| s.open_pair_modal(),
+    ));
+    items.push(menu_item(
         "nav.quick_switcher",
         "Navigate",
         "Quick Switcher",
@@ -94,9 +101,8 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
                 s.open_palette();
             }
         },
-    );
-    app = add_item(
-        app,
+    ));
+    items.push(menu_item(
         "view.sidebar",
         "View",
         "Toggle Sidebar",
@@ -105,88 +111,103 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
             let next = !s.sidebar_open;
             s.set_sidebar_open(next);
         },
-    );
-    app = add_item(
-        app,
+    ));
+    items.push(menu_item(
         "view.backlinks",
         "View",
         "Toggle Backlinks",
         Some("mod+shift+b"),
-        |s| {
-            s.toggle_backlinks();
-        },
-    );
-    app = add_item(app, "view.home", "View", "Home", Some("mod+0"), |s| {
+        |s| s.toggle_backlinks(),
+    ));
+    items.push(menu_item("view.home", "View", "Home", Some("mod+0"), |s| {
         s.open_home_view();
-    });
-    app = add_item(app, "view.editor", "View", "Editor", Some("mod+1"), |s| {
-        s.active_view = ActiveView::Editor;
-    });
-    app = add_item(app, "view.todos", "View", "All Todos", Some("mod+2"), |s| {
-        s.open_todos_view();
-    });
-    app = add_item(
-        app,
+    }));
+    items.push(menu_item(
+        "view.editor",
+        "View",
+        "Editor",
+        Some("mod+1"),
+        |s| s.active_view = ActiveView::Editor,
+    ));
+    items.push(menu_item(
+        "view.todos",
+        "View",
+        "All Todos",
+        Some("mod+2"),
+        |s| s.open_todos_view(),
+    ));
+    items.push(menu_item(
         "view.calendar",
         "View",
         "Calendar",
         Some("mod+3"),
-        |s| {
-            s.open_calendar_view();
-        },
-    );
-    app = add_item(app, "view.theme", "View", "Cycle Light / Dark", None, |s| {
-        s.cycle_theme();
-    });
-    app = add_item(
-        app,
+        |s| s.open_calendar_view(),
+    ));
+    items.push(menu_item(
+        "view.theme",
+        "View",
+        "Cycle Light / Dark",
+        None,
+        |s| s.cycle_theme(),
+    ));
+    items.push(menu_item(
         "view.theme_preset.next",
         "View",
         "Next Theme",
         Some("mod+shift+t"),
-        |s| {
-            s.cycle_theme_preset();
-        },
-    );
-    app = add_item(
-        app,
+        |s| s.cycle_theme_preset(),
+    ));
+    items.push(menu_item(
         "view.theme_preset.atelier",
         "View",
         "Theme: Atelier (Studio)",
         None,
-        |s| {
-            s.set_theme_preset(ThemePreset::Atelier);
-        },
-    );
-    app = add_item(
-        app,
+        |s| s.set_theme_preset(ThemePreset::Atelier),
+    ));
+    items.push(menu_item(
         "view.theme_preset.sunshower",
         "View",
         "Theme: Sunshower Glass",
         None,
-        |s| {
-            s.set_theme_preset(ThemePreset::Sunshower);
-        },
-    );
-    app = add_item(
-        app,
+        |s| s.set_theme_preset(ThemePreset::Sunshower),
+    ));
+    items.push(menu_item(
         "view.theme_preset.cloudberry",
         "View",
         "Theme: Cloudberry Plush",
         None,
-        |s| {
-            s.set_theme_preset(ThemePreset::Cloudberry);
-        },
-    );
-    app = add_item(
-        app,
+        |s| s.set_theme_preset(ThemePreset::Cloudberry),
+    ));
+    items.push(menu_item(
         "view.theme_preset.greenhouse",
         "View",
         "Theme: Prism Greenhouse",
         None,
-        |s| {
-            s.set_theme_preset(ThemePreset::Greenhouse);
-        },
-    );
+        |s| s.set_theme_preset(ThemePreset::Greenhouse),
+    ));
+    items
+}
+
+/// Installs standard macOS menus plus Rain's shortcuts (`Cmd+N`, `Cmd+K`, `Cmd+S`,
+/// `Cmd+\`, `Cmd+Shift+B`, `Cmd+1`, `Cmd+2`, `Cmd+Shift+P`, import/export).
+#[cfg(target_os = "macos")]
+pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
+    app = app.standard_menus();
+    for item in menu_items(false) {
+        app = app.menu_item(item);
+    }
     app
 }
+
+/// Pushes the Export Spreadsheet item's enabled state to the native menu.
+#[cfg(target_os = "macos")]
+pub fn update_export_menu(state: &RainApp, export_enabled: bool) {
+    if let Some(handle) = state.app_handle.as_ref() {
+        let _ = handle.set_menu(menu_items(export_enabled));
+        let _ = handle.take_menu_errors();
+    }
+}
+
+/// Non-macOS builds have no native menu bar to update.
+#[cfg(not(target_os = "macos"))]
+pub fn update_export_menu(_state: &RainApp, _export_enabled: bool) {}
