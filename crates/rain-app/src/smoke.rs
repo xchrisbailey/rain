@@ -991,7 +991,7 @@ fn scenario_8_spreadsheet(
         .state
         .spreadsheet
         .formula_reason()
-        .is_some_and(|reason| reason.contains("DIV/0"))
+        .is_some_and(|reason| reason.contains("divides by zero"))
     {
         return Err("scenario 8: error reason missing".into());
     }
