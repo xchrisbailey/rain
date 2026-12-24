@@ -286,3 +286,29 @@ fn frozen_rows_columns_and_corner_hold_while_scrolled_both_ways() {
         .is_none()
     );
 }
+
+#[test]
+fn extreme_frozen_counts_are_clamped_to_the_viewport() {
+    let rt = proof_runtime(
+        rain_core::MAX_ROWS as usize,
+        rain_core::MAX_COLUMNS as usize,
+        100_000,
+        16_000,
+    );
+    let rows = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.role == "row")
+        .count();
+    assert!(rows < 120, "mounted {rows} rows with extreme frozen counts");
+    assert!(
+        rt.elements().len() < 6_000,
+        "mounted {} elements",
+        rt.elements().len()
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows: {:?}",
+        rt.overflow_warnings()
+    );
+}

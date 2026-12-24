@@ -11,7 +11,8 @@ use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainC
 use rain_core::{
     AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, ThemeMode, ThemePreset, TodoFilter, TodoItem, VaultEvent,
+    PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, VaultEvent,
     default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
@@ -70,6 +71,7 @@ use tokio::runtime::{Builder, Runtime};
 use crate::editor::inline::WIKILINK_PILL_PREFIX;
 use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
+use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
 use crate::ui::backlinks::BacklinksState;
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::home_view::{self, CaptureKind, HomeViewState};
@@ -79,7 +81,7 @@ use crate::ui::theme::{ThemePalette, color_scheme_of};
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, editor_view, folder_modal, pair_modal, palette,
-    sidebar, todos_view,
+    sidebar, spreadsheet_view, todos_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -97,6 +99,7 @@ pub enum ActiveView {
     Editor,
     Todos,
     Calendar,
+    Spreadsheet,
 }
 
 /// Cached calendar state displayed on Home, Calendar agenda view, and Calendar modal.
@@ -140,6 +143,24 @@ pub struct ConnectionInfo {
 /// Async messages sent from background Tokio tasks to the Rune UI thread.
 pub enum AppMsg {
     PagesLoaded(Vec<PageSummary>),
+    SpreadsheetsLoaded(Vec<SpreadsheetSummary>),
+    SpreadsheetOverview {
+        path: SpreadsheetPath,
+        epoch: u64,
+        result: Result<SpreadsheetOverview, ClientError>,
+    },
+    SpreadsheetBlock {
+        request: BlockRequest,
+        result: Result<SpreadsheetCells, ClientError>,
+    },
+    SpreadsheetStats {
+        request: StatsRequest,
+        result: Result<SpreadsheetStats, ClientError>,
+    },
+    SpreadsheetEdge {
+        request: crate::spreadsheet::EdgeRequest,
+        result: Result<rain_core::SpreadsheetEdge, ClientError>,
+    },
     FoldersLoaded(Vec<FolderSummary>),
     FolderMutated(FolderSummary),
     FolderRenamed {
@@ -205,6 +226,7 @@ pub struct RainApp {
     pub settings: AppSettings,
     pub settings_path: PathBuf,
     pub pages: Vec<PageSummary>,
+    pub spreadsheets: Vec<SpreadsheetSummary>,
     pub folders: Vec<FolderSummary>,
     pub doc: Option<EditorDoc>,
     pub active_view: ActiveView,
@@ -218,6 +240,7 @@ pub struct RainApp {
     pub palette: PaletteState,
     pub home: HomeViewState,
     pub todos: TodosViewState,
+    pub spreadsheet: SpreadsheetState,
     pub calendar: CalendarAppState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
@@ -322,6 +345,7 @@ impl RainApp {
     ) -> Result<Self, String> {
         let (msg_tx, msg_rx) = mpsc::channel();
         let pages = rt.block_on(client.list_pages(None)).unwrap_or_default();
+        let spreadsheets = rt.block_on(client.list_spreadsheets()).unwrap_or_default();
         let folders = rt.block_on(client.list_folders()).unwrap_or_default();
         let open_todos = rt
             .block_on(client.list_todos(TodoFilter::Open, None))
@@ -392,6 +416,7 @@ impl RainApp {
             settings,
             settings_path,
             pages,
+            spreadsheets,
             folders,
             doc,
             active_view: ActiveView::Home,
@@ -405,6 +430,7 @@ impl RainApp {
             palette: PaletteState::default(),
             home,
             todos: TodosViewState::default(),
+            spreadsheet: SpreadsheetState::default(),
             calendar,
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
@@ -1592,6 +1618,25 @@ impl RainApp {
                 AppMsg::PagesLoaded(pages) => {
                     self.pages = pages;
                 }
+                AppMsg::SpreadsheetsLoaded(list) => {
+                    self.spreadsheets = list;
+                }
+                AppMsg::SpreadsheetOverview {
+                    path,
+                    epoch,
+                    result,
+                } => {
+                    self.apply_spreadsheet_overview(path, epoch, result);
+                }
+                AppMsg::SpreadsheetBlock { request, result } => {
+                    self.apply_spreadsheet_block(request, result);
+                }
+                AppMsg::SpreadsheetStats { request, result } => {
+                    self.apply_spreadsheet_stats(request, result);
+                }
+                AppMsg::SpreadsheetEdge { request, result } => {
+                    self.apply_spreadsheet_edge(request, result);
+                }
                 AppMsg::FoldersLoaded(folders) => {
                     self.folders = folders;
                 }
@@ -1822,6 +1867,7 @@ impl RainApp {
                         }
                         VaultEvent::VaultRescanned => {
                             self.refresh_folders();
+                            self.handle_spreadsheet_rescan();
                             if let Some((cur, dirty, in_flight, _)) = active_path
                                 && !dirty
                                 && !in_flight
@@ -1835,14 +1881,33 @@ impl RainApp {
                         VaultEvent::CalendarChanged => {
                             self.refresh_calendar();
                         }
-                        VaultEvent::SpreadsheetCreated { .. }
-                        | VaultEvent::SpreadsheetUpdated { .. }
-                        | VaultEvent::SpreadsheetDeleted { .. }
-                        | VaultEvent::SpreadsheetRenamed { .. } => {}
+                        VaultEvent::SpreadsheetCreated { path, rev } => {
+                            self.refresh_spreadsheets();
+                            self.handle_spreadsheet_created(path, rev);
+                        }
+                        VaultEvent::SpreadsheetUpdated {
+                            path,
+                            rev,
+                            changed_ranges,
+                        } => {
+                            self.handle_spreadsheet_updated(path, rev, changed_ranges);
+                        }
+                        VaultEvent::SpreadsheetDeleted { path } => {
+                            self.refresh_spreadsheets();
+                            self.handle_spreadsheet_deleted(&path);
+                        }
+                        VaultEvent::SpreadsheetRenamed { from, to, rev } => {
+                            self.refresh_spreadsheets();
+                            self.handle_spreadsheet_renamed(&from, &to, rev);
+                        }
                     }
                 }
                 AppMsg::WsStatus(connected) => {
+                    let was_connected = self.connection.ws_connected;
                     self.connection.ws_connected = connected;
+                    if connected && !was_connected {
+                        self.handle_spreadsheet_reconnect();
+                    }
                 }
                 AppMsg::SearchResults { query, hits } => {
                     if self.palette.query.text.trim() == query {
@@ -2105,6 +2170,9 @@ fn setup(app: &mut RainApp, waker: Waker) {
 
 fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
     let mut changed = app.drain_messages();
+    if app.tick_spreadsheet(tx) {
+        changed = true;
+    }
     if let Some(target_idx) = app.pending_focus_block
         && let Some(doc) = app.doc.as_mut()
     {
@@ -2182,6 +2250,7 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         ActiveView::Editor => editor_view::view(state, &palette, chrome),
         ActiveView::Todos => todos_view::view(state, &palette, chrome),
         ActiveView::Calendar => calendar_view::view(state, &palette, chrome),
+        ActiveView::Spreadsheet => spreadsheet_view::view(state, &palette, chrome),
     };
     layout = layout.child(main_pane);
 

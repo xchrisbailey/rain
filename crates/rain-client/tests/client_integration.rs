@@ -188,6 +188,9 @@ async fn client_lists_reads_overview_and_cells_without_rewriting() {
     assert_eq!(overview.sheets[0].name, "Budget");
     assert_eq!(overview.sheets[0].cells, 9);
     assert_eq!(overview.sheets[0].frozen.rows, 1);
+    assert_eq!(overview.sheets[0].format_rules.len(), 1);
+    assert_eq!(overview.sheets[0].format_rules[0].format.bold, Some(true));
+    assert!(overview.sheets[0].kept_cells.is_empty());
 
     let range = rain_core::CellRange::parse_a1("A2:C3").unwrap();
     let cells = client
@@ -231,6 +234,39 @@ async fn client_lists_reads_overview_and_cells_without_rewriting() {
         std::fs::read_to_string(tmp.path().join("Bad.sheet")).unwrap(),
         bad_text
     );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_reads_selection_stats_over_whole_sheet_range() {
+    let tmp = TempDir::new().unwrap();
+    let sample = "\
+# rain-spreadsheet 1
+
+@sheet Stats
+@rows 1
+Label\tAmount
+One\t1
+Bad\t=1/0
+Two\t2
+Total\t=SUM(B2,B4)
+Text\tnot a number
+";
+    std::fs::write(tmp.path().join("Stats.sheet"), sample).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = rain_core::SpreadsheetPath::new("Stats.sheet").unwrap();
+    let range = rain_core::CellRange::parse_a1("A1:B1048576").unwrap();
+    let stats = client
+        .spreadsheet_stats(&path, Some("Stats"), range)
+        .await
+        .unwrap();
+    assert_eq!(stats.sheet, "Stats");
+    assert!((stats.sum - 6.0).abs() < 1e-9, "sum {}", stats.sum);
+    assert_eq!(stats.average, Some(2.0));
+    assert_eq!(stats.count, 12);
+    assert!(stats.problem.is_none());
+    assert!(stats.calculation_problem.is_none());
     handle.shutdown().await;
 }
 
@@ -1689,5 +1725,62 @@ async fn client_reports_outside_sheet_rename_as_deleted_old_and_created_new() {
     let listed = client.list_spreadsheets().await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].path, new);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_reads_data_edges_for_long_columns_gaps_and_empty_columns() {
+    use rain_core::{CellRef, EdgeDirection, SpreadsheetPath};
+    use std::fmt::Write as _;
+    let tmp = TempDir::new().unwrap();
+    let mut text = String::from("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n");
+    for row in 1..=9000u32 {
+        let filled = row <= 100 || row == 500 || (1000..=2000).contains(&row) || row == 9000;
+        if filled {
+            let _ = writeln!(text, "{row}");
+        } else {
+            text.push('\n');
+        }
+    }
+    text.push_str("\n@sheet Empty\n@rows 1\nA1\nA2\n");
+    std::fs::write(tmp.path().join("Edges.sheet"), text).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Edges.sheet").unwrap();
+    let edge = |from: &'static str, dir: EdgeDirection| {
+        let client = client.clone();
+        let path = path.clone();
+        async move {
+            let from = CellRef::parse_a1(from).unwrap();
+            client
+                .spreadsheet_edge(&path, Some("S"), from, dir)
+                .await
+                .unwrap()
+                .target
+                .to_a1()
+        }
+    };
+    assert_eq!(edge("A1", EdgeDirection::Down).await, "A100");
+    assert_eq!(edge("A101", EdgeDirection::Down).await, "A500");
+    assert_eq!(edge("A500", EdgeDirection::Down).await, "A1000");
+    assert_eq!(edge("A1000", EdgeDirection::Down).await, "A2000");
+    assert_eq!(edge("A2001", EdgeDirection::Down).await, "A9000");
+    assert_eq!(edge("A9000", EdgeDirection::Down).await, "A1048576");
+    assert_eq!(edge("A9000", EdgeDirection::Up).await, "A2000");
+    assert_eq!(edge("A2001", EdgeDirection::Up).await, "A1000");
+    assert_eq!(edge("A999", EdgeDirection::Up).await, "A500");
+    assert_eq!(edge("A500", EdgeDirection::Up).await, "A100");
+    assert_eq!(edge("A1", EdgeDirection::Up).await, "A1");
+    let empty = CellRef::parse_a1("B1").unwrap();
+    let down = client
+        .spreadsheet_edge(&path, Some("Empty"), empty, EdgeDirection::Down)
+        .await
+        .unwrap();
+    assert_eq!(down.target.to_a1(), "B1048576");
+    let right = client
+        .spreadsheet_edge(&path, Some("Empty"), empty, EdgeDirection::Right)
+        .await
+        .unwrap();
+    assert_eq!(right.target.to_a1(), "XFD1");
     handle.shutdown().await;
 }
