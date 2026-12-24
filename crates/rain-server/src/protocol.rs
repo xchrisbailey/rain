@@ -70,6 +70,9 @@ pub struct SpreadsheetConflictResponse {
     pub current_rev: SpreadsheetRevision,
     /// Cells in the batch that changed since `base_rev`.
     pub cells: Vec<SheetCellRef>,
+    /// Why the batch was refused (cells changed, rows or columns moved, Sheets changed).
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// Request body for `POST /v1/pages`.

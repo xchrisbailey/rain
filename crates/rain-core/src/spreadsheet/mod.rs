@@ -56,6 +56,8 @@ mod calc;
 mod codec;
 mod edit;
 mod engine;
+mod formula;
+mod structure;
 
 pub use calc::{CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome};
 pub(crate) use calc::{
@@ -67,6 +69,10 @@ pub use edit::{
     EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult};
+pub use structure::{
+    ColumnsRestore, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot, StructureChange,
+};
+pub(crate) use structure::{apply_structural, is_structural, validate_structural, verify_rewrites};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -553,8 +559,7 @@ pub struct ResolvedCellFormat {
 }
 
 /// Target of a format rule: a cell/range, whole columns, or whole rows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FormatRange {
     /// Cell or rectangular range.
     Cells(CellRange),
@@ -572,6 +577,48 @@ pub enum FormatRange {
         /// Last row (1-based).
         to: u32,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FormatRangeRepr {
+    Cells { range: CellRange },
+    Columns { from: u32, to: u32 },
+    Rows { from: u32, to: u32 },
+}
+
+impl Serialize for FormatRange {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Cells(range) => FormatRangeRepr::Cells { range: *range }.serialize(serializer),
+            Self::Columns { from, to } => FormatRangeRepr::Columns {
+                from: *from,
+                to: *to,
+            }
+            .serialize(serializer),
+            Self::Rows { from, to } => FormatRangeRepr::Rows {
+                from: *from,
+                to: *to,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FormatRange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        Ok(match FormatRangeRepr::deserialize(deserializer)? {
+            FormatRangeRepr::Cells { range } => Self::Cells(range),
+            FormatRangeRepr::Columns { from, to } => Self::Columns { from, to },
+            FormatRangeRepr::Rows { from, to } => Self::Rows { from, to },
+        })
+    }
 }
 
 impl fmt::Display for FormatRange {
@@ -604,14 +651,14 @@ pub struct FormatRule {
 }
 
 /// A comment or unknown `@` line retained verbatim.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PreservedLine {
     pub(super) text: String,
     pub(super) anchor: ExtraAnchor,
 }
 
 /// Placement anchor inside a sheet's canonical line order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ExtraAnchor {
     AfterSheet,
     AfterColumns,
@@ -1073,6 +1120,9 @@ pub struct EditSpreadsheetResponse {
     pub reverse: EditBatch,
     /// Compact ranges covering edited cells and results that changed.
     pub changed_ranges: Vec<ChangedRange>,
+    /// Structural changes made by this edit, when rows, columns or Sheets changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<StructureChange>,
 }
 
 /// Reply to creating a Spreadsheet.
@@ -1226,6 +1276,55 @@ pub(crate) fn formula_sheet_ranges(spreadsheet: &Spreadsheet) -> Vec<ChangedRang
             })
         })
         .collect()
+}
+
+/// Compact ranges covering everything a structural edit moved or rewrote.
+pub(crate) fn structural_changed_ranges(
+    old: &Spreadsheet,
+    new: &Spreadsheet,
+    structure: &StructureChange,
+    structure_cells: &[SheetCellRef],
+) -> Vec<ChangedRange> {
+    let mut ranges = Vec::new();
+    for sheet_name in &structure.rows_or_columns_moved {
+        let new_range = new.sheet(sheet_name).and_then(Sheet::used_range);
+        let old_range = old.sheet(sheet_name).and_then(Sheet::used_range);
+        if let Some(range) = merge_ranges(old_range, new_range) {
+            ranges.push(ChangedRange {
+                sheet: sheet_name.clone(),
+                range,
+            });
+        }
+    }
+    for range in compact_changed_ranges(structure_cells) {
+        let covered = ranges.iter().any(|existing| {
+            existing.sheet == range.sheet
+                && existing.range.contains(range.range.start)
+                && existing.range.contains(range.range.end)
+        });
+        if !covered {
+            ranges.push(range);
+        }
+    }
+    ranges
+}
+
+/// Appends structural ranges to a reply's changed ranges without duplicating covered ones.
+pub(crate) fn append_changed_ranges(
+    mut ranges: Vec<ChangedRange>,
+    extra: &[ChangedRange],
+) -> Vec<ChangedRange> {
+    for range in extra {
+        let covered = ranges.iter().any(|existing| {
+            existing.sheet == range.sheet
+                && existing.range.contains(range.range.start)
+                && existing.range.contains(range.range.end)
+        });
+        if !covered {
+            ranges.push(range.clone());
+        }
+    }
+    ranges
 }
 
 /// Ranges for a reply/event whose changed results are not known.

@@ -61,12 +61,14 @@ fn map_vault_error(err: VaultError) -> Response {
             path: _,
             current_rev,
             cells,
+            reason,
         } => (
             StatusCode::CONFLICT,
             Json(SpreadsheetConflictResponse {
-                error: format!("revision conflict: current revision is {current_rev}"),
+                error: format!("revision conflict: current revision is {current_rev}: {reason}"),
                 current_rev,
                 cells,
+                reason,
             }),
         )
             .into_response(),
@@ -336,6 +338,7 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
             path: committed.path().clone(),
             rev: committed.rev(),
             changed_ranges: committed.touched_ranges(),
+            structure: committed.structure().cloned(),
         });
         committed
     };
@@ -349,6 +352,7 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
             path: outcome.path.clone(),
             rev: outcome.rev,
             changed_ranges: outcome.changed_ranges.clone(),
+            structure: outcome.structure.clone(),
         });
         Some(outcome)
     });

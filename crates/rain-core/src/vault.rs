@@ -21,7 +21,8 @@ use crate::spreadsheet::{
     CalcDigest, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit, EditBatch,
     EditCalculationRequest, EditCellChange, PreparedSpreadsheetRead,
     PreparedSpreadsheetReadOutcome, Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary, file_validator,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary, StructureChange, file_validator,
+    structural_changed_ranges,
 };
 
 enum LoadedSpreadsheet {
@@ -52,6 +53,24 @@ struct SpreadsheetStore {
 enum Touched {
     All,
     Cells(Vec<SheetCellRef>),
+    Structure(String),
+}
+
+struct ConflictInfo {
+    cells: Vec<SheetCellRef>,
+    reason: String,
+}
+
+fn structure_reason(structure: &StructureChange) -> String {
+    match (
+        structure.rows_or_columns_moved.is_empty(),
+        structure.sheets_changed,
+    ) {
+        (false, true) => "rows or columns moved and Sheets changed".to_owned(),
+        (true, true) => "Sheets changed".to_owned(),
+        (false, false) => "rows or columns moved".to_owned(),
+        (true, false) => "Spreadsheet structure changed".to_owned(),
+    }
 }
 
 struct RevisionRecord {
@@ -72,15 +91,30 @@ impl RevisionRecord {
         &self,
         base_rev: SpreadsheetRevision,
         cells: &[SheetCellRef],
-    ) -> Result<(), Vec<SheetCellRef>> {
+    ) -> Result<(), ConflictInfo> {
         let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
-            return Err(cells.to_vec());
+            return Err(ConflictInfo {
+                cells: cells.to_vec(),
+                reason: "the base revision is older than the server's recorded history".to_owned(),
+            });
         };
         let wanted: BTreeSet<&SheetCellRef> = cells.iter().collect();
         let mut conflicts = BTreeSet::new();
         for (_, touched) in self.history.iter().skip(index + 1) {
             match touched {
-                Touched::All => return Err(cells.to_vec()),
+                Touched::All => {
+                    return Err(ConflictInfo {
+                        cells: cells.to_vec(),
+                        reason: "the Spreadsheet changed outside Rain since the base revision"
+                            .to_owned(),
+                    });
+                }
+                Touched::Structure(reason) => {
+                    return Err(ConflictInfo {
+                        cells: cells.to_vec(),
+                        reason: format!("{reason} since the base revision"),
+                    });
+                }
                 Touched::Cells(list) => {
                     for cell in list {
                         if wanted.contains(cell) {
@@ -93,7 +127,10 @@ impl RevisionRecord {
         if conflicts.is_empty() {
             Ok(())
         } else {
-            Err(conflicts.into_iter().collect())
+            Err(ConflictInfo {
+                cells: conflicts.into_iter().collect(),
+                reason: "cells changed since the base revision".to_owned(),
+            })
         }
     }
 }
@@ -366,8 +403,8 @@ pub enum VaultError {
     /// Attempted to create a Spreadsheet at a path that already exists.
     #[error("spreadsheet already exists: {0}")]
     SpreadsheetAlreadyExists(SpreadsheetPath),
-    /// Spreadsheet revision conflict on one or more cells.
-    #[error("revision conflict: current revision is {current_rev}")]
+    /// Spreadsheet revision conflict on one or more cells or a structural change.
+    #[error("revision conflict: current revision is {current_rev}: {reason}")]
     SpreadsheetConflict {
         /// Spreadsheet path.
         path: SpreadsheetPath,
@@ -375,6 +412,8 @@ pub enum VaultError {
         current_rev: SpreadsheetRevision,
         /// Cells the batch touched that changed since `base_rev`.
         cells: Vec<SheetCellRef>,
+        /// Why the batch was refused.
+        reason: String,
     },
     /// A malformed or newer-version Spreadsheet cannot be edited.
     #[error("spreadsheet is damaged: {message}")]
@@ -758,11 +797,12 @@ impl Vault {
             let Some(record) = store.revisions.get(path) else {
                 return Err(VaultError::NotFound(path.to_string()));
             };
-            if let Err(cells) = record.check_conflict(batch.base_rev, &touched_raw) {
+            if let Err(conflict) = record.check_conflict(batch.base_rev, &touched_raw) {
                 return Err(VaultError::SpreadsheetConflict {
                     path: path.clone(),
                     current_rev: outcome.rev,
-                    cells,
+                    cells: conflict.cells,
+                    reason: conflict.reason,
                 });
             }
             match &content.state {
@@ -781,6 +821,18 @@ impl Vault {
         let applied = updated
             .apply_edit_in_place(&batch.ops)
             .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
+        let structure_ranges = applied
+            .structure
+            .as_ref()
+            .map(|structure| {
+                structural_changed_ranges(
+                    &old_spreadsheet,
+                    &updated,
+                    structure,
+                    &applied.structure_cells,
+                )
+            })
+            .unwrap_or_default();
         let new_bytes = updated.to_text().into_bytes();
         let new_digest: CalcDigest = Sha256::digest(&new_bytes).into();
         let changes: Vec<EditCellChange> = applied
@@ -806,13 +858,17 @@ impl Vault {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let rev = store.allocate_rev()?;
             let tick = store.next_tick();
+            let history_entry = match &applied.structure {
+                Some(structure) => Touched::Structure(structure_reason(structure)),
+                None => Touched::Cells(applied.touched.clone()),
+            };
             if let Some(record) = store.revisions.get_mut(path) {
                 record.digest = new_digest;
                 record.rev = rev;
-                record.push_history(rev, Touched::Cells(applied.touched.clone()));
+                record.push_history(rev, history_entry);
             } else {
                 let mut history = VecDeque::new();
-                history.push_back((rev, Touched::Cells(applied.touched.clone())));
+                history.push_back((rev, history_entry));
                 store.revisions.insert(
                     path.clone(),
                     RevisionRecord {
@@ -838,19 +894,34 @@ impl Vault {
         };
         let reverse = applied.reverse_batch(new_rev);
         let validator = file_validator(self.root.join(path.to_relative_path()));
+        let mut calculation_touched = applied.touched.clone();
+        for item in &applied.structure_cells {
+            let covered_by_structure_range = applied
+                .structure
+                .as_ref()
+                .is_some_and(|structure| structure.rows_or_columns_moved.contains(&item.sheet));
+            if !covered_by_structure_range {
+                calculation_touched.push(item.clone());
+            }
+        }
+        calculation_touched.sort();
+        calculation_touched.dedup();
         let request = EditCalculationRequest {
             old_digest,
             new_digest,
             old_spreadsheet,
             new_spreadsheet: updated,
-            touched: applied.touched.clone(),
+            touched: calculation_touched,
             changes,
             validator,
+            structural: applied.structure.is_some(),
         };
         Ok(CommittedSpreadsheetEdit::new(
             path.clone(),
             new_rev,
             reverse,
+            applied.structure.clone(),
+            structure_ranges,
             Arc::clone(&self.calculations),
             request,
         ))
@@ -1072,10 +1143,20 @@ impl Vault {
                         if changed_ranges.is_empty() {
                             changed_ranges = before_ranges;
                         }
+                        let mut moved = Vec::new();
+                        for range in &changed_ranges {
+                            if !moved.contains(&range.sheet) {
+                                moved.push(range.sheet.clone());
+                            }
+                        }
                         events.push(VaultEvent::SpreadsheetUpdated {
                             path: path.clone(),
                             rev: outcome.rev,
                             changed_ranges,
+                            structure: Some(StructureChange {
+                                rows_or_columns_moved: moved,
+                                sheets_changed: true,
+                            }),
                         });
                     }
                 }

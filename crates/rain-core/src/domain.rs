@@ -759,6 +759,9 @@ pub enum VaultEvent {
         rev: SpreadsheetRevision,
         /// Compact ranges covering edited cells and results that changed.
         changed_ranges: Vec<crate::spreadsheet::ChangedRange>,
+        /// Structural changes, when rows, columns or Sheets changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure: Option<crate::spreadsheet::StructureChange>,
     },
     /// A Spreadsheet file was removed outside Rain.
     SpreadsheetDeleted {

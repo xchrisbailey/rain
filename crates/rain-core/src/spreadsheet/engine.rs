@@ -331,6 +331,62 @@ impl Engine {
     }
 }
 
+/// Lists results that differ between an old and a new calculation.
+pub(super) fn diff_engines(old: &Engine, new: &Engine) -> Result<Vec<ChangedCell>, String> {
+    let old_indices: HashMap<&str, u32> = old
+        .sheet_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u32))
+        .collect();
+    let new_indices: HashMap<&str, u32> = new
+        .sheet_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u32))
+        .collect();
+    let mut changed = Vec::new();
+    for (&(new_index, row, column), new_result) in &new.baseline {
+        let Some(name) = new.sheet_names.get(new_index as usize) else {
+            continue;
+        };
+        let old_result = old_indices
+            .get(name.as_str())
+            .and_then(|old_index| old.baseline.get(&(*old_index, row, column)));
+        if old_result != Some(new_result) && row >= 1 && column >= 1 {
+            changed.push(ChangedCell {
+                sheet: name.clone(),
+                cell: CellRef::new(row as u32, column as u32),
+                result: new_result.clone(),
+            });
+        }
+    }
+    for (&(old_index, row, column), old_result) in &old.baseline {
+        let Some(name) = old.sheet_names.get(old_index as usize) else {
+            continue;
+        };
+        let new_has_cell = new_indices
+            .get(name.as_str())
+            .is_some_and(|new_index| new.baseline.contains_key(&(*new_index, row, column)));
+        if !new_has_cell && old_result.value_type != CellValueType::Empty && row >= 1 && column >= 1
+        {
+            changed.push(ChangedCell {
+                sheet: name.clone(),
+                cell: CellRef::new(row as u32, column as u32),
+                result: EngineResult::empty(),
+            });
+        }
+    }
+    changed.sort_by(|a, b| {
+        (a.sheet.as_str(), a.cell.row, a.cell.column).cmp(&(
+            b.sheet.as_str(),
+            b.cell.row,
+            b.cell.column,
+        ))
+    });
+    Ok(changed)
+}
+
 /// Converts a Spreadsheet date to an Excel 1900 serial when the numbering can
 /// hold it. Dates before 1900 or after 9999 have no serial.
 pub(super) fn spreadsheet_date_serial(date: SpreadsheetDate) -> Option<f64> {

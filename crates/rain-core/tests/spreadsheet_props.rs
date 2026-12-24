@@ -677,7 +677,7 @@ fn random_formulas_give_the_same_results_after_save_and_reopen() {
 }
 
 type EditSpecCell = (u32, u32, String);
-type EditSpecOp = (bool, usize, Vec<EditSpecCell>);
+type EditSpecOp = (usize, usize, usize, u32, u32, Vec<EditSpecCell>);
 
 fn edit_spec_gen() -> Gen<Vec<EditSpecOp>> {
     let mut raw_tokens: Vec<String> = token_catalog().into_iter().map(|(raw, _)| raw).collect();
@@ -701,8 +701,11 @@ fn edit_spec_gen() -> Gen<Vec<EditSpecOp>> {
     let cell = pbt_gen::tuple((row_gen(), column_gen(), pbt_gen::constant_from(raw_tokens)));
     pbt_gen::vec(
         pbt_gen::tuple((
-            pbt_gen::bool(),
-            pbt_gen::usize_range(0..=2),
+            pbt_gen::usize_range(0..=9),
+            pbt_gen::usize_range(0..=99),
+            pbt_gen::usize_range(0..=99),
+            pbt_gen::u32_range(1..=20),
+            pbt_gen::u32_range(1..=3),
             pbt_gen::vec(cell, 1..=4),
         )),
         1..=3,
@@ -742,7 +745,7 @@ fn insert_extras(text: &str, extras: &[String]) -> String {
     modified
 }
 
-#[tear_pbt::test(runs = 120)]
+#[tear_pbt::test(runs = 150)]
 fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
     property(
         pbt_gen::tuple((spreadsheet_gen(), extras_gen(), edit_spec_gen())),
@@ -762,55 +765,378 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
             };
             let canonical_before = before.to_text();
             prop_assert_eq!(&canonical_before, &with_extras);
-            let sheet_count = before.sheets.len();
+            let mut shadow = before.sheet_names();
             let mut ops = Vec::new();
-            for (is_set, sheet_idx, cells) in &spec {
-                let sheet = format!("Sheet {}", sheet_idx % sheet_count + 1);
-                if *is_set {
-                    ops.push(rain_core::EditOp::SetCells {
-                        sheet,
-                        cells: rain_core::CellAssignments(
-                            cells
-                                .iter()
-                                .map(|(row, column, value)| rain_core::CellAssignment {
-                                    cell: CellRef::new(*row, *column),
-                                    value: value.clone().into(),
-                                    kept: None,
-                                })
-                                .collect(),
-                        ),
-                    });
+            for (op_index, (kind, sheet_idx, aux, row_or_col, count, cells)) in
+                spec.iter().enumerate()
+            {
+                let sheet_index = if shadow.is_empty() {
+                    0
                 } else {
-                    ops.push(rain_core::EditOp::ClearCells {
-                        sheet,
-                        cells: rain_core::ClearTargets(
-                            cells
-                                .iter()
-                                .map(|(row, column, _)| rain_core::ClearCell {
-                                    cell: CellRef::new(*row, *column),
-                                    kept: None,
-                                })
-                                .collect(),
-                        ),
-                    });
+                    sheet_idx % shadow.len()
+                };
+                match kind {
+                    0 | 1 => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let sheet = shadow[sheet_index].clone();
+                        if *kind == 0 {
+                            ops.push(rain_core::EditOp::SetCells {
+                                sheet,
+                                cells: rain_core::CellAssignments(
+                                    cells
+                                        .iter()
+                                        .map(|(row, column, value)| rain_core::CellAssignment {
+                                            cell: CellRef::new(*row, *column),
+                                            value: value.clone().into(),
+                                            kept: None,
+                                        })
+                                        .collect(),
+                                ),
+                            });
+                        } else {
+                            ops.push(rain_core::EditOp::ClearCells {
+                                sheet,
+                                cells: rain_core::ClearTargets(
+                                    cells
+                                        .iter()
+                                        .map(|(row, column, _)| rain_core::ClearCell {
+                                            cell: CellRef::new(*row, *column),
+                                            kept: None,
+                                        })
+                                        .collect(),
+                                ),
+                            });
+                        }
+                    }
+                    2 | 3 => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let sheet = shadow[sheet_index].clone();
+                        if *kind == 2 {
+                            ops.push(rain_core::EditOp::InsertRows {
+                                sheet,
+                                row: *row_or_col,
+                                count: *count,
+                                restore: None,
+                            });
+                        } else {
+                            ops.push(rain_core::EditOp::DeleteRows {
+                                sheet,
+                                row: *row_or_col,
+                                count: *count,
+                                restore: None,
+                            });
+                        }
+                    }
+                    4 | 5 => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let sheet = shadow[sheet_index].clone();
+                        if *kind == 4 {
+                            ops.push(rain_core::EditOp::InsertColumns {
+                                sheet,
+                                column: *row_or_col,
+                                count: *count,
+                                restore: None,
+                            });
+                        } else {
+                            ops.push(rain_core::EditOp::DeleteColumns {
+                                sheet,
+                                column: *row_or_col,
+                                count: *count,
+                                restore: None,
+                            });
+                        }
+                    }
+                    6 => {
+                        let name = format!("Added {op_index}");
+                        let position = aux % (shadow.len() + 1);
+                        shadow.insert(position, name.clone());
+                        ops.push(rain_core::EditOp::AddSheet {
+                            name,
+                            index: Some(position as u32),
+                            restore: None,
+                        });
+                    }
+                    7 => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let old = shadow[sheet_index].clone();
+                        let new = format!("Renamed {op_index}");
+                        if old.to_lowercase() == new.to_lowercase() {
+                            continue;
+                        }
+                        shadow[sheet_index] = new.clone();
+                        ops.push(rain_core::EditOp::RenameSheet {
+                            sheet: old,
+                            name: new,
+                            restore: None,
+                        });
+                    }
+                    8 => {
+                        if shadow.is_empty() {
+                            continue;
+                        }
+                        let from = sheet_index;
+                        let to = aux % shadow.len();
+                        let name = shadow.remove(from);
+                        shadow.insert(to, name.clone());
+                        ops.push(rain_core::EditOp::MoveSheet {
+                            sheet: name,
+                            index: to as u32,
+                        });
+                    }
+                    _ => {
+                        if shadow.len() <= 1 {
+                            continue;
+                        }
+                        let name = shadow.remove(sheet_index);
+                        ops.push(rain_core::EditOp::DeleteSheet {
+                            sheet: name,
+                            restore: None,
+                        });
+                    }
                 }
+            }
+            if ops.is_empty() {
+                return;
             }
             let applied = match before.apply_edit(&ops) {
                 Ok(applied) => applied,
                 Err(err) => {
-                    prop_assert!(false, "valid batch rejected: {err}");
+                    let text = err.to_string();
+                    if text.contains("past the last") {
+                        // Inserting past the end is refused and changes nothing.
+                        prop_assert_eq!(&before.to_text(), &canonical_before);
+                        cx.collect("refused-overflow");
+                        return;
+                    }
+                    prop_assert!(false, "valid batch rejected: {text}");
                     return;
                 }
             };
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(1));
-            let restored = before.apply_edit(&reverse.ops);
+            let serialized = serde_json::to_string(&reverse).expect("reverse serializes");
+            let parsed: rain_core::EditBatch =
+                serde_json::from_str(&serialized).expect("reverse deserializes");
+            let restored = before.apply_edit(&parsed.ops);
             prop_assert!(restored.is_ok(), "reverse rejected: {:?}", restored.err());
             prop_assert_eq!(&before.to_text(), &canonical_before);
-            cx.collect(if reverse.ops.is_empty() {
+            cx.collect(if parsed.ops.is_empty() {
                 "empty-reverse"
             } else {
                 "reverse-ops"
             });
+            if applied.structure.is_some() {
+                cx.collect("structural");
+            }
+        },
+    )
+    .check();
+}
+
+fn structural_edit_spec_gen() -> Gen<(usize, usize, u32, u32)> {
+    pbt_gen::tuple((
+        pbt_gen::usize_range(0..=4),
+        pbt_gen::usize_range(0..=2),
+        pbt_gen::u32_range(1..=5),
+        pbt_gen::u32_range(1..=2),
+    ))
+}
+
+fn page_results(
+    spreadsheet: &Spreadsheet,
+    range: CellRange,
+) -> BTreeMap<(String, CellRef), (String, rain_core::CellValueType, Option<String>)> {
+    let mut results = BTreeMap::new();
+    for sheet in &spreadsheet.sheets {
+        let page = spreadsheet
+            .calculate_cells(&sheet.name, range, None, 2000)
+            .expect("calculation works")
+            .expect("sheet exists");
+        for cell in page.cells {
+            results.insert(
+                (sheet.name.clone(), cell.cell),
+                (cell.displayed, cell.value_type, cell.error),
+            );
+        }
+    }
+    results
+}
+
+fn special_formula(text: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "NOW",
+        "TODAY",
+        "RAND",
+        "RANDBETWEEN",
+        "RANDARRAY",
+        "ROW",
+        "COLUMN",
+        "ROWS",
+        "COLUMNS",
+        "CELL",
+        "SHEET",
+        "SHEETS",
+        "INFO",
+        "INDIRECT",
+        "FORMULATEXT",
+    ];
+    let upper = text.to_uppercase();
+    NAMES.iter().any(|name| upper.contains(&format!("{name}(")))
+}
+
+#[tear_pbt::test(runs = 120)]
+fn random_formulas_and_structural_edits_never_silently_change_results() {
+    property(
+        pbt_gen::tuple((formula_spreadsheet_gen(), structural_edit_spec_gen())),
+        |cx, (spreadsheet, (kind, sheet_idx, at, count))| {
+            let old = spreadsheet;
+            let range = CellRange::parse_a1("A1:J15").unwrap();
+            let old_results = page_results(&old, range);
+            let names = old.sheet_names();
+            let target_name = names[sheet_idx % names.len()].clone();
+            let op = match kind {
+                0 => rain_core::EditOp::InsertRows {
+                    sheet: target_name.clone(),
+                    row: at,
+                    count,
+                    restore: None,
+                },
+                1 => rain_core::EditOp::DeleteRows {
+                    sheet: target_name.clone(),
+                    row: at,
+                    count,
+                    restore: None,
+                },
+                2 => rain_core::EditOp::InsertColumns {
+                    sheet: target_name.clone(),
+                    column: at,
+                    count,
+                    restore: None,
+                },
+                3 => rain_core::EditOp::DeleteColumns {
+                    sheet: target_name.clone(),
+                    column: at,
+                    count,
+                    restore: None,
+                },
+                _ => rain_core::EditOp::RenameSheet {
+                    sheet: target_name.clone(),
+                    name: "Renamed".to_owned(),
+                    restore: None,
+                },
+            };
+            let mut after = old.clone();
+            let applied = match after.apply_edit(&[op]) {
+                Ok(applied) => applied,
+                Err(err) => {
+                    // A refusal is safe; it must leave nothing silently changed.
+                    let message = err.to_string();
+                    prop_assert!(
+                        message.contains("past the last") || message.contains("change its result"),
+                        "unexpected refusal: {message}"
+                    );
+                    prop_assert_eq!(after.to_text(), old.to_text());
+                    cx.collect("refused");
+                    return;
+                }
+            };
+            let _ = applied;
+            let new_results = page_results(&after, range);
+            let range_axis_rows = kind <= 1;
+            let range_axis_columns = kind == 2 || kind == 3;
+            for sheet in &old.sheets {
+                let new_sheet_name = if kind == 4
+                    && sheet.name == target_name
+                {
+                    "Renamed".to_owned()
+                } else {
+                    sheet.name.clone()
+                };
+                let Some(new_sheet) = after.sheet(&new_sheet_name) else {
+                    continue;
+                };
+                for (cell, contents) in &sheet.cells {
+                    let CellValue::Formula(old_text) = contents else {
+                        continue;
+                    };
+                    if sheet.kept_values.contains_key(cell) {
+                        continue;
+                    }
+                    let mut new_cell = *cell;
+                    if sheet.name == target_name {
+                        if range_axis_rows {
+                            match kind {
+                                0 => {
+                                    if new_cell.row >= at {
+                                        new_cell.row += count;
+                                    }
+                                }
+                                1 => {
+                                    let end = at + count - 1;
+                                    if new_cell.row >= at && new_cell.row <= end {
+                                        continue;
+                                    }
+                                    if new_cell.row > end {
+                                        new_cell.row -= count;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        } else if range_axis_columns {
+                            match kind {
+                                2 => {
+                                    if new_cell.column >= at {
+                                        new_cell.column += count;
+                                    }
+                                }
+                                3 => {
+                                    let end = at + count - 1;
+                                    if new_cell.column >= at && new_cell.column <= end {
+                                        continue;
+                                    }
+                                    if new_cell.column > end {
+                                        new_cell.column -= count;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let Some(CellValue::Formula(new_text)) = new_sheet.cells.get(&new_cell) else {
+                        continue;
+                    };
+                    let Some(old_result) = old_results.get(&(sheet.name.clone(), *cell)) else {
+                        continue;
+                    };
+                    let Some(new_result) =
+                        new_results.get(&(new_sheet_name.clone(), new_cell))
+                    else {
+                        // A formula with an empty result may still equal an empty result.
+                        prop_assert_eq!(old_result.0, "", "formula result vanished at {new_cell}");
+                        continue;
+                    };
+                    if old_result != new_result {
+                        let allowed = special_formula(old_text)
+                            || new_text.contains("#REF!")
+                            || (old_text != new_text
+                                && (old_text.contains(':') || new_text.contains(':')));
+                        prop_assert!(
+                            allowed,
+                            "silent result change at {}!{}: {old_text:?} -> {new_text:?}, {old_result:?} -> {new_result:?}",
+                            new_sheet_name,
+                            new_cell.to_a1()
+                        );
+                    }
+                }
+            }
+            cx.collect("checked");
         },
     )
     .check();

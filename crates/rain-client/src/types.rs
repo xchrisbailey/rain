@@ -110,6 +110,8 @@ pub(crate) struct SpreadsheetListEnvelope {
 pub(crate) struct SpreadsheetConflictEnvelope {
     pub(crate) current_rev: SpreadsheetRevision,
     pub(crate) cells: Vec<SheetCellRef>,
+    #[serde(default)]
+    pub(crate) reason: String,
 }
 
 #[derive(Serialize)]

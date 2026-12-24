@@ -741,6 +741,7 @@ async fn decode_error(status: StatusCode, resp: Response) -> ClientError {
         return ClientError::SpreadsheetConflict {
             current_rev: conflict.current_rev,
             cells: conflict.cells,
+            reason: conflict.reason,
         };
     }
 

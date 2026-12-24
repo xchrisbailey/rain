@@ -22,8 +22,10 @@ use thiserror::Error;
 use crate::domain::SpreadsheetRevision;
 
 use super::{
-    CELL_TEXT_LIMIT, CellRef, CellValue, MAX_COLUMNS, MAX_ROWS, Sheet, Spreadsheet,
-    SpreadsheetDate, format_number, parse_number,
+    CELL_TEXT_LIMIT, CellRef, CellValue, ColumnsRestore, FormulaRestore, MAX_COLUMNS, MAX_ROWS,
+    RowsRestore, Sheet, SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange,
+    apply_structural, format_number, is_structural, parse_number, validate_structural,
+    verify_rewrites,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
@@ -105,7 +107,10 @@ impl CellInput {
 
     fn validate(&self) -> Result<(), EditError> {
         match self {
-            Self::Typed(raw) => validate_cell_text(raw),
+            Self::Typed(raw) => {
+                let text = raw.strip_prefix('\'').unwrap_or(raw);
+                validate_cell_text(text)
+            }
             Self::Number(number) => {
                 if number.is_finite() {
                     Ok(())
@@ -368,6 +373,90 @@ pub enum EditOp {
         /// Cells to clear.
         cells: ClearTargets,
     },
+    /// Insert rows into one Sheet at 1-based `row`. References follow them.
+    InsertRows {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based row where the new rows start.
+        row: u32,
+        /// Number of rows to insert.
+        count: u32,
+        /// Deleted state restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<RowsRestore>>,
+    },
+    /// Delete rows from one Sheet starting at 1-based `row`.
+    DeleteRows {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based first row to delete.
+        row: u32,
+        /// Number of rows to delete.
+        count: u32,
+        /// Deleted state restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<RowsRestore>>,
+    },
+    /// Insert columns into one Sheet at 1-based `column`. References follow them.
+    InsertColumns {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based column where the new columns start.
+        column: u32,
+        /// Number of columns to insert.
+        count: u32,
+        /// Deleted state restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<ColumnsRestore>>,
+    },
+    /// Delete columns from one Sheet starting at 1-based `column`.
+    DeleteColumns {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based first column to delete.
+        column: u32,
+        /// Number of columns to delete.
+        count: u32,
+        /// Deleted state restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<ColumnsRestore>>,
+    },
+    /// Add an empty Sheet, optionally at 0-based `index` (defaults to the end).
+    AddSheet {
+        /// New Sheet name.
+        name: String,
+        /// 0-based insertion position.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        /// Restored Sheet for the reversal of deleting a Sheet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<SheetRestore>>,
+    },
+    /// Rename a Sheet and rewrite references to it everywhere.
+    RenameSheet {
+        /// Existing Sheet name.
+        sheet: String,
+        /// New Sheet name.
+        name: String,
+        /// Exact formula texts restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<FormulaRestore>>,
+    },
+    /// Move a Sheet to 0-based position `index` in tab order.
+    MoveSheet {
+        /// Existing Sheet name.
+        sheet: String,
+        /// New 0-based position.
+        index: u32,
+    },
+    /// Delete a Sheet; references to it elsewhere become `#REF!`.
+    DeleteSheet {
+        /// Existing Sheet name.
+        sheet: String,
+        /// Exact formula texts restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<FormulaRestore>>,
+    },
 }
 
 impl EditOp {
@@ -377,13 +466,18 @@ impl EditOp {
         match self {
             Self::SetCells { cells, .. } => cells.0.len(),
             Self::ClearCells { cells, .. } => cells.0.len(),
+            _ => 0,
         }
     }
 
     /// Validates this operation against `spreadsheet` without modifying anything.
     pub fn validate(&self, spreadsheet: &Spreadsheet) -> Result<(), EditError> {
+        if is_structural(self) {
+            return validate_structural(self, spreadsheet);
+        }
         let sheet_name = match self {
             Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet,
+            _ => unreachable!("structural handled above"),
         };
         validate_sheet_name(sheet_name)?;
         if !spreadsheet
@@ -411,6 +505,7 @@ impl EditOp {
                     }
                 }
             }
+            _ => {}
         }
         Ok(())
     }
@@ -419,8 +514,23 @@ impl EditOp {
     /// returning the operations that reverse just this operation.
     pub fn apply(&self, spreadsheet: &mut Spreadsheet) -> Result<Vec<EditOp>, EditError> {
         self.validate(spreadsheet)?;
+        if is_structural(self) {
+            let before = spreadsheet.clone();
+            let mut working = spreadsheet.clone();
+            let outcome = apply_structural(self, &mut working)?;
+            if !outcome.skip_verification {
+                verify_rewrites(&before, &working, &outcome.rewrites)?;
+            }
+            *spreadsheet = working;
+            return Ok(outcome.reverse);
+        }
+        self.apply_cells_only(spreadsheet)
+    }
+
+    fn apply_cells_only(&self, spreadsheet: &mut Spreadsheet) -> Result<Vec<EditOp>, EditError> {
         let sheet_name = match self {
             Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet.clone(),
+            _ => return Err(EditError("not a cell operation".to_owned())),
         };
         let sheet_index = spreadsheet
             .sheets
@@ -444,6 +554,7 @@ impl EditOp {
                     resolved.push((target.cell, None, target.kept.clone()));
                 }
             }
+            _ => unreachable!(),
         }
         let sheet = &mut spreadsheet.sheets[sheet_index];
         let mut before: BTreeMap<CellRef, Before> = BTreeMap::new();
@@ -462,6 +573,7 @@ impl EditOp {
     pub fn touched_cells(&self) -> Vec<SheetCellRef> {
         let sheet = match self {
             Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet.clone(),
+            _ => return Vec::new(),
         };
         let mut cells = match self {
             Self::SetCells { cells, .. } => cells
@@ -472,6 +584,7 @@ impl EditOp {
             Self::ClearCells { cells, .. } => {
                 cells.0.iter().map(|target| target.cell).collect::<Vec<_>>()
             }
+            _ => return Vec::new(),
         };
         cells.sort();
         cells.dedup();
@@ -548,6 +661,10 @@ pub struct AppliedEdit {
     pub reverse_ops: Vec<EditOp>,
     /// Cells the batch touched, sorted by Sheet name and cell address.
     pub touched: Vec<SheetCellRef>,
+    /// Structural changes made by the batch, when any.
+    pub structure: Option<StructureChange>,
+    /// Cells whose formula text changed during structural rewrites.
+    pub(crate) structure_cells: Vec<SheetCellRef>,
 }
 
 impl AppliedEdit {
@@ -590,16 +707,50 @@ impl Spreadsheet {
         validate_batch(ops)?;
         let mut touched = BTreeSet::new();
         let mut reversals: Vec<Vec<EditOp>> = Vec::with_capacity(ops.len());
+        let mut structure: Option<StructureChange> = None;
+        let mut structure_cells = Vec::new();
         for op in ops {
+            op.validate(self)?;
             let touched_here = op.touched_cells();
-            let reverse = op.apply(self)?;
+            if is_structural(op) {
+                let before = self.clone();
+                let outcome = apply_structural(op, self)?;
+                if !outcome.skip_verification {
+                    verify_rewrites(&before, self, &outcome.rewrites)?;
+                }
+                if let Some(current) = &mut structure {
+                    match op {
+                        EditOp::RenameSheet { sheet, name, .. } => {
+                            let new_name = name.trim();
+                            for moved in &mut current.rows_or_columns_moved {
+                                if moved == sheet {
+                                    *moved = new_name.to_owned();
+                                }
+                            }
+                        }
+                        EditOp::DeleteSheet { sheet, .. } => {
+                            current.rows_or_columns_moved.retain(|name| name != sheet);
+                        }
+                        _ => {}
+                    }
+                    current.merge(&outcome.structure);
+                } else {
+                    structure = Some(outcome.structure.clone());
+                }
+                structure_cells.extend(outcome.structure_cells);
+                reversals.push(outcome.reverse);
+            } else {
+                let reverse = op.apply_cells_only(self)?;
+                reversals.push(reverse);
+            }
             touched.extend(touched_here);
-            reversals.push(reverse);
         }
         let reverse_ops = reversals.into_iter().rev().flatten().collect();
         Ok(AppliedEdit {
             reverse_ops,
             touched: touched.into_iter().collect(),
+            structure,
+            structure_cells,
         })
     }
 }
@@ -672,7 +823,7 @@ pub fn encode_typed_cell(value: &CellValue) -> String {
     }
 }
 
-fn validate_sheet_name(name: &str) -> Result<(), EditError> {
+pub(super) fn validate_sheet_name(name: &str) -> Result<(), EditError> {
     if name.trim().is_empty() {
         return Err(EditError("sheet name cannot be empty".to_owned()));
     }
@@ -684,7 +835,7 @@ fn validate_sheet_name(name: &str) -> Result<(), EditError> {
     Ok(())
 }
 
-fn validate_cell_ref(cell: CellRef) -> Result<(), EditError> {
+pub(super) fn validate_cell_ref(cell: CellRef) -> Result<(), EditError> {
     if cell.row == 0 || cell.row > MAX_ROWS || cell.column == 0 || cell.column > MAX_COLUMNS {
         return Err(EditError(format!(
             "cell address out of range: {}",
@@ -694,7 +845,7 @@ fn validate_cell_ref(cell: CellRef) -> Result<(), EditError> {
     Ok(())
 }
 
-fn validate_cell_text(text: &str) -> Result<(), EditError> {
+pub(super) fn validate_cell_text(text: &str) -> Result<(), EditError> {
     if text.contains('\0') {
         return Err(EditError("cell text cannot contain null bytes".to_owned()));
     }
@@ -706,7 +857,7 @@ fn validate_cell_text(text: &str) -> Result<(), EditError> {
     Ok(())
 }
 
-fn validate_kept(kept: &str) -> Result<(), EditError> {
+pub(super) fn validate_kept(kept: &str) -> Result<(), EditError> {
     validate_cell_text(kept)?;
     if !kept.starts_with('=') {
         return Err(EditError("kept formula must start with '='".to_owned()));

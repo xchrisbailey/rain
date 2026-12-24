@@ -1152,3 +1152,80 @@ async fn cli_sheet_create_set_edit_live_server_and_two_writers() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn cli_sheet_structural_edits_json_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let input = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n10\t20\t=SUM(A1:B1)\n";
+    fs::write(tmp.path().join("Sheet.sheet"), input).unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let token = handle.local_token().to_owned();
+    let vault_path = tmp.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let base = ["--server", &url, "--token", &token, "--json"];
+
+        let mut insert_args = base.to_vec();
+        insert_args.extend(["sheet", "edit", "Sheet"]);
+        let insert = serde_json::json!({
+            "ops": [{"op": "insert_rows", "sheet": "Sheet1", "row": 1, "count": 1}]
+        });
+        let (ok, val) = run_json(&insert_args, Some(&insert.to_string()));
+        assert!(ok && val["ok"] == true, "insert failed: {val}");
+        assert_eq!(
+            val["data"]["structure"]["rows_or_columns_moved"][0],
+            "Sheet1"
+        );
+        assert_eq!(
+            fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap(),
+            "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 2\n10\t20\t=SUM(A2:B2)\n"
+        );
+        let reverse = val["data"]["reverse"].to_string();
+        let (ok, val) = run_json(&insert_args, Some(&reverse));
+        assert!(ok && val["ok"] == true, "reverse failed: {val}");
+        assert_eq!(
+            fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap(),
+            input
+        );
+
+        let rename = serde_json::json!({
+            "ops": [
+                {"op": "add_sheet", "name": "Second"},
+                {"op": "rename_sheet", "sheet": "Sheet1", "name": "Plan"},
+                {"op": "move_sheet", "sheet": "Second", "index": 0}
+            ]
+        });
+        let (ok, val) = run_json(&insert_args, Some(&rename.to_string()));
+        assert!(ok && val["ok"] == true, "sheet ops failed: {val}");
+        assert_eq!(val["data"]["structure"]["sheets_changed"], true);
+        let text = fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap();
+        assert!(text.contains("@sheet Second\n\n@sheet Plan"), "{text}");
+        let undo = val["data"]["reverse"].to_string();
+        let (ok, val) = run_json(&insert_args, Some(&undo));
+        assert!(ok && val["ok"] == true, "sheet undo failed: {val}");
+        assert_eq!(
+            fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap(),
+            input
+        );
+
+        let delete = serde_json::json!({
+            "ops": [{"op": "delete_sheet", "sheet": "Sheet1"}]
+        });
+        let (ok, val) = run_json(&insert_args, Some(&delete.to_string()));
+        assert!(!ok && val["ok"] == false, "{val}");
+        assert!(
+            val["error"]
+                .as_str()
+                .unwrap()
+                .contains("last remaining Sheet"),
+            "{val}"
+        );
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}

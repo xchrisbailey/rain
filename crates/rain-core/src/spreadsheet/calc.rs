@@ -13,13 +13,13 @@ use std::time::{Duration, Instant};
 
 use crate::domain::SpreadsheetPath;
 
-use super::engine::ChangedCell;
+use super::engine::{ChangedCell, diff_engines};
 use super::{
     CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, EditBatch,
     EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS, NewCellError, Sheet,
-    SheetCellRef, Spreadsheet, SpreadsheetCells, build_sheet_cell, calculated_used_range,
-    compact_changed_ranges, formula_sheet_ranges, read_cells_with_engine, uncalculated_cells,
-    unknown_changed_ranges,
+    SheetCellRef, Spreadsheet, SpreadsheetCells, StructureChange, append_changed_ranges,
+    build_sheet_cell, calculated_used_range, compact_changed_ranges, formula_sheet_ranges,
+    read_cells_with_engine, uncalculated_cells, unknown_changed_ranges,
 };
 use crate::domain::SpreadsheetRevision;
 
@@ -501,6 +501,8 @@ pub struct CommittedSpreadsheetEdit {
     pub(crate) path: SpreadsheetPath,
     pub(crate) rev: SpreadsheetRevision,
     pub(crate) reverse: EditBatch,
+    structure: Option<StructureChange>,
+    structure_ranges: Vec<ChangedRange>,
     touched: Vec<SheetCellRef>,
     formula_ranges: Vec<ChangedRange>,
     calculations: Arc<SpreadsheetCalculations>,
@@ -512,6 +514,8 @@ impl CommittedSpreadsheetEdit {
         path: SpreadsheetPath,
         rev: SpreadsheetRevision,
         reverse: EditBatch,
+        structure: Option<StructureChange>,
+        structure_ranges: Vec<ChangedRange>,
         calculations: Arc<SpreadsheetCalculations>,
         request: EditCalculationRequest,
     ) -> Self {
@@ -521,11 +525,19 @@ impl CommittedSpreadsheetEdit {
             path,
             rev,
             reverse,
+            structure,
+            structure_ranges,
             touched,
             formula_ranges,
             calculations,
             request,
         }
+    }
+
+    /// Structural changes of this commit, when any.
+    #[must_use]
+    pub fn structure(&self) -> Option<&StructureChange> {
+        self.structure.as_ref()
     }
 
     /// Path of the committed Spreadsheet.
@@ -543,7 +555,10 @@ impl CommittedSpreadsheetEdit {
     /// Compact ranges of the cells edited by the commit itself.
     #[must_use]
     pub fn touched_ranges(&self) -> Vec<ChangedRange> {
-        compact_changed_ranges(&self.touched)
+        append_changed_ranges(
+            compact_changed_ranges(&self.touched),
+            &self.structure_ranges,
+        )
     }
 
     /// Calculates results with the configured time limit and builds the reply.
@@ -555,6 +570,7 @@ impl CommittedSpreadsheetEdit {
         } else {
             unknown_changed_ranges(&outcome.changed_coords, &self.formula_ranges)
         };
+        let changed_ranges = append_changed_ranges(changed_ranges, &self.structure_ranges);
         EditSpreadsheetResponse {
             path: self.path,
             rev: self.rev,
@@ -566,6 +582,7 @@ impl CommittedSpreadsheetEdit {
             new_errors: outcome.new_errors,
             reverse: self.reverse,
             changed_ranges,
+            structure: self.structure,
         }
     }
 }
@@ -586,6 +603,7 @@ pub(crate) struct EditCalculationRequest {
     pub(crate) touched: Vec<SheetCellRef>,
     pub(crate) changes: Vec<EditCellChange>,
     pub(crate) validator: Validator,
+    pub(crate) structural: bool,
 }
 
 /// Calculated outcome of an edit (or why results are unavailable).
@@ -711,6 +729,7 @@ impl SpreadsheetCalculations {
             touched,
             changes,
             validator,
+            structural,
         } = request;
         if validator().as_ref() != Some(&new_digest) {
             return edit_failure(
@@ -782,6 +801,7 @@ impl SpreadsheetCalculations {
             timezone,
             baseline_budget,
             Arc::clone(&validator),
+            structural,
         );
         loop {
             if validator().as_ref() != Some(&new_digest) {
@@ -868,6 +888,7 @@ impl SpreadsheetCalculations {
         timezone: String,
         baseline_budget: Option<Duration>,
         validator: Validator,
+        structural: bool,
     ) {
         let worker_inner = Arc::clone(&inner);
         let spawned = std::thread::Builder::new()
@@ -875,6 +896,17 @@ impl SpreadsheetCalculations {
             .stack_size(CALC_STACK_BYTES)
             .spawn(move || {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    if structural {
+                        let new_engine =
+                            Box::new(Engine::new(Arc::clone(&new_spreadsheet), &timezone)?);
+                        let old_engine_box = match old_engine {
+                            Some(engine) => engine,
+                            None => Box::new(Engine::new(Arc::clone(&old_spreadsheet), &timezone)?),
+                        };
+                        let changed = diff_engines(&old_engine_box, &new_engine)
+                            .map_err(EngineError::Failed)?;
+                        return Ok((new_engine, changed, true));
+                    }
                     if let Some(mut engine) = old_engine {
                         for change in &changes {
                             match &change.value {
