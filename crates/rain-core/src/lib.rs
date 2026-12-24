@@ -29,10 +29,10 @@ pub use paths::{
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::{
-    Alignment, CellFormat, CellPage, CellRange, CellRef, CellValue, FormatRange, FormatRule,
-    FrozenPanes, MAX_COLUMNS, MAX_READ_CELLS, MAX_ROWS, NamedColor, Sheet, SheetCell,
-    SheetOverview, Spreadsheet, SpreadsheetCells, SpreadsheetDate, SpreadsheetOverview,
-    SpreadsheetParseError, SpreadsheetSummary,
+    Alignment, CellFormat, CellPage, CellRange, CellRef, CellValue, ColorChoice, FormatRange,
+    FormatRule, FrozenPanes, MAX_COLUMNS, MAX_READ_CELLS, MAX_ROWS, NamedColor, ResolvedCellFormat,
+    Sheet, SheetCell, SheetOverview, Spreadsheet, SpreadsheetCells, SpreadsheetDate,
+    SpreadsheetOverview, SpreadsheetParseError, SpreadsheetSummary,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

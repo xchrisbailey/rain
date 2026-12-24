@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use rain_core::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, FormatRange, FormatRule, FrozenPanes,
-    NamedColor, Sheet, Spreadsheet,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
+    FrozenPanes, NamedColor, Sheet, Spreadsheet,
 };
 use tear_pbt::r#gen as pbt_gen;
 use tear_pbt::prelude::*;
@@ -13,6 +13,8 @@ fn text_piece_gen() -> Gen<String> {
         "plain",
         "\t",
         "\n",
+        "\r",
+        "trailing\r",
         "\\",
         "'",
         "'leading",
@@ -114,14 +116,20 @@ fn cells_gen() -> Gen<BTreeMap<CellRef, CellValue>> {
 
 fn cell_format_gen() -> Gen<CellFormat> {
     let color = pbt_gen::constant_from([
-        NamedColor::Rose,
-        NamedColor::Amber,
-        NamedColor::Green,
-        NamedColor::Blue,
-        NamedColor::Violet,
-        NamedColor::Grey,
+        ColorChoice::Auto,
+        ColorChoice::Named(NamedColor::Rose),
+        ColorChoice::Named(NamedColor::Amber),
+        ColorChoice::Named(NamedColor::Green),
+        ColorChoice::Named(NamedColor::Blue),
+        ColorChoice::Named(NamedColor::Violet),
+        ColorChoice::Named(NamedColor::Grey),
     ]);
-    let align = pbt_gen::constant_from([Alignment::Left, Alignment::Center, Alignment::Right]);
+    let align = pbt_gen::constant_from([
+        Alignment::Auto,
+        Alignment::Left,
+        Alignment::Center,
+        Alignment::Right,
+    ]);
     let number_format = pbt_gen::constant_from(
         [
             "$#,##0.00",
@@ -133,10 +141,10 @@ fn cell_format_gen() -> Gen<CellFormat> {
         .map(str::to_owned),
     );
     pbt_gen::tuple((
-        pbt_gen::bool(),
-        pbt_gen::bool(),
-        pbt_gen::bool(),
-        pbt_gen::bool(),
+        pbt_gen::option(pbt_gen::bool()),
+        pbt_gen::option(pbt_gen::bool()),
+        pbt_gen::option(pbt_gen::bool()),
+        pbt_gen::option(pbt_gen::bool()),
         pbt_gen::option(align),
         pbt_gen::option(color.clone()),
         pbt_gen::option(color),
@@ -155,7 +163,7 @@ fn cell_format_gen() -> Gen<CellFormat> {
                 number_format,
             };
             if format.is_empty() {
-                format.bold = true;
+                format.bold = Some(true);
             }
             format
         },
@@ -287,29 +295,31 @@ fn spreadsheet_round_trips_and_serializes_deterministically() {
             prop_assert_eq!(&text_twice, &text_once);
             prop_assert_eq!(&spreadsheet.to_text(), &text_once);
 
-            // Insert unknown @ lines and comments at safe spots; they must survive word for word in place.
+            // Insert unknown @ lines and comments after each sheet header and before its first rows run.
             let mut modified = String::new();
             let lines: Vec<&str> = text_once
                 .strip_suffix('\n')
                 .unwrap_or(&text_once)
                 .split('\n')
                 .collect();
+            let mut seen_rows = false;
             for line in lines {
-                if line.starts_with("@sheet ") || line.starts_with("@rows ") {
-                    if line.starts_with("@rows ") {
-                        for extra in &extras {
-                            modified.push_str(extra);
-                            modified.push('\n');
-                        }
+                if line.starts_with("@sheet ") {
+                    seen_rows = false;
+                    modified.push_str(line);
+                    modified.push('\n');
+                    for extra in &extras {
+                        modified.push_str(extra);
+                        modified.push('\n');
+                    }
+                } else if line.starts_with("@rows ") && !seen_rows {
+                    seen_rows = true;
+                    for extra in &extras {
+                        modified.push_str(extra);
+                        modified.push('\n');
                     }
                     modified.push_str(line);
                     modified.push('\n');
-                    if line.starts_with("@sheet ") {
-                        for extra in &extras {
-                            modified.push_str(extra);
-                            modified.push('\n');
-                        }
-                    }
                 } else {
                     modified.push_str(line);
                     modified.push('\n');
@@ -332,5 +342,190 @@ fn spreadsheet_round_trips_and_serializes_deterministically() {
             prop_assert_eq!(&reparsed, &with_extras);
         },
     )
+    .check();
+}
+
+fn test_column_letters(mut column: u32) -> String {
+    let mut out = Vec::new();
+    while column > 0 {
+        let rem = (column - 1) % 26;
+        out.push((b'A' + rem as u8) as char);
+        column = (column - 1) / 26;
+    }
+    out.iter().rev().collect()
+}
+
+fn token_catalog() -> Vec<(String, CellValue)> {
+    let date = |s: &str| CellValue::Date(rain_core::SpreadsheetDate::parse(s).expect("date"));
+    [
+        ("plain", CellValue::Text("plain".into())),
+        ("two words", CellValue::Text("two words".into())),
+        ("02139", CellValue::Text("02139".into())),
+        ("00.5", CellValue::Text("00.5".into())),
+        ("01.5", CellValue::Text("01.5".into())),
+        ("-00.5", CellValue::Text("-00.5".into())),
+        ("-0", CellValue::Text("-0".into())),
+        (
+            "12345678901234567890",
+            CellValue::Text("12345678901234567890".into()),
+        ),
+        (
+            "99999999999999999999999999999999999999999999999999999999999",
+            CellValue::Text("99999999999999999999999999999999999999999999999999999999999".into()),
+        ),
+        (
+            "12345678901234567890.50",
+            CellValue::Text("12345678901234567890.50".into()),
+        ),
+        ("1200.50", CellValue::Number(1200.5)),
+        ("0.0", CellValue::Number(0.0)),
+        ("0", CellValue::Number(0.0)),
+        ("1450", CellValue::Number(1450.0)),
+        ("-42", CellValue::Number(-42.0)),
+        ("1e3", CellValue::Text("1e3".into())),
+        ("TRUE", CellValue::Bool(true)),
+        ("FALSE", CellValue::Bool(false)),
+        ("2026-12-24", date("2026-12-24")),
+        ("2026-12-24T23:59:59.5", date("2026-12-24T23:59:59.5")),
+        (
+            "2026-12-24T23:59:60",
+            CellValue::Text("2026-12-24T23:59:60".into()),
+        ),
+        ("2026-02-30", CellValue::Text("2026-02-30".into())),
+        ("23:59:60", CellValue::Text("23:59:60".into())),
+        ("=SUM(A1:B2)", CellValue::Formula("=SUM(A1:B2)".into())),
+        ("=\"a\\tb\"", CellValue::Formula("=\"a\tb\"".into())),
+        ("ends\\r", CellValue::Text("ends\r".into())),
+        ("ends\\r\\r", CellValue::Text("ends\r\r".into())),
+        ("line1\\nline2", CellValue::Text("line1\nline2".into())),
+        ("tab\\there", CellValue::Text("tab\there".into())),
+        ("back\\\\slash", CellValue::Text("back\\slash".into())),
+        ("'apostrophe", CellValue::Text("apostrophe".into())),
+        ("''already", CellValue::Text("'already".into())),
+        ("'@first", CellValue::Text("@first".into())),
+        ("'#hash", CellValue::Text("#hash".into())),
+        ("middle@text", CellValue::Text("middle@text".into())),
+        ("hash#text", CellValue::Text("hash#text".into())),
+        ("'=not formula", CellValue::Text("=not formula".into())),
+        ("''=not formula", CellValue::Text("'=not formula".into())),
+    ]
+    .into_iter()
+    .map(|(raw, expected)| (raw.to_owned(), expected))
+    .collect()
+}
+
+type GeneratedRun = (u32, u32, Vec<Vec<Option<usize>>>);
+type GeneratedSheet = Vec<GeneratedRun>;
+type GeneratedFile = (String, Vec<BTreeMap<CellRef, CellValue>>);
+
+fn generated_run_gen() -> Gen<GeneratedRun> {
+    let catalog_len = token_catalog().len();
+    let start_row = pbt_gen::constant_from([1u32, 2, 3, 4]);
+    let start_col = pbt_gen::constant_from([1u32, 2, 3, 5, 16384]);
+    let token = pbt_gen::option(pbt_gen::usize_range(0..=catalog_len - 1));
+    let row = pbt_gen::vec(token, 1..=4);
+    let rows = pbt_gen::vec(row, 1..=3);
+    pbt_gen::tuple((start_row, start_col, rows)).map(|(r, c, rows)| {
+        if c == 16384 {
+            let rows = rows
+                .into_iter()
+                .map(|mut row| {
+                    row.truncate(1);
+                    row
+                })
+                .collect();
+            (r, c, rows)
+        } else {
+            (r, c, rows)
+        }
+    })
+}
+
+fn generated_sheets_gen() -> Gen<Vec<GeneratedSheet>> {
+    pbt_gen::vec(pbt_gen::vec(generated_run_gen(), 1..=4), 1..=2)
+}
+
+fn generated_file_gen() -> Gen<GeneratedFile> {
+    let catalog = token_catalog();
+    pbt_gen::tuple((
+        generated_sheets_gen(),
+        pbt_gen::constant_from(["\n", "\r\n"]),
+    ))
+    .map(move |(sheets, eol)| {
+        let mut text = format!("# rain-spreadsheet 1{eol}");
+        let mut expected: Vec<BTreeMap<CellRef, CellValue>> = Vec::new();
+        for (sheet_idx, runs) in sheets.into_iter().enumerate() {
+            text.push_str(eol);
+            text.push_str(&format!("@sheet Sheet {}{eol}", sheet_idx + 1));
+            let mut sheet_cells = BTreeMap::new();
+            for (start_row, start_col, rows) in runs {
+                if start_col > 1 {
+                    text.push_str(&format!(
+                        "@rows {start_row} {}{eol}",
+                        test_column_letters(start_col)
+                    ));
+                } else {
+                    text.push_str(&format!("@rows {start_row}{eol}"));
+                }
+                for (row_idx, tokens) in rows.into_iter().enumerate() {
+                    let row_number = start_row + row_idx as u32;
+                    let mut fields = Vec::with_capacity(tokens.len());
+                    for (col_idx, token) in tokens.into_iter().enumerate() {
+                        let column = start_col + col_idx as u32;
+                        match token {
+                            Some(idx) => {
+                                let (raw, value) = &catalog[idx];
+                                fields.push(raw.clone());
+                                sheet_cells.insert(CellRef::new(row_number, column), value.clone());
+                            }
+                            None => fields.push(String::new()),
+                        }
+                    }
+                    text.push_str(&fields.join("\t"));
+                    text.push_str(eol);
+                }
+            }
+            expected.push(sheet_cells);
+        }
+        (text, expected)
+    })
+}
+
+#[tear_pbt::test(runs = 150)]
+fn generated_file_text_round_trips_without_losing_cell_digits_or_characters() {
+    property(generated_file_gen(), |cx, (file_text, expected_cells)| {
+        let parsed = match Spreadsheet::parse(&file_text) {
+            Ok(parsed) => {
+                cx.collect("accepted");
+                parsed
+            }
+            Err(_) => {
+                cx.collect("rejected");
+                return;
+            }
+        };
+        prop_assert_eq!(parsed.sheets.len(), expected_cells.len());
+        for (sheet_idx, expected) in expected_cells.iter().enumerate() {
+            prop_assert_eq!(&parsed.sheets[sheet_idx].cells, expected);
+        }
+
+        let written = parsed.to_text();
+        let reparsed = match Spreadsheet::parse(&written) {
+            Ok(reparsed) => reparsed,
+            Err(err) => {
+                prop_assert!(
+                    false,
+                    "written output did not parse at {}: {err}\ninput:\n{file_text}\noutput:\n{written}",
+                    err.line
+                );
+                return;
+            }
+        };
+        prop_assert_eq!(&reparsed, &parsed);
+        for (sheet_idx, expected) in expected_cells.iter().enumerate() {
+            prop_assert_eq!(&reparsed.sheets[sheet_idx].cells, expected);
+        }
+        prop_assert_eq!(&reparsed.to_text(), &written);
+    })
     .check();
 }

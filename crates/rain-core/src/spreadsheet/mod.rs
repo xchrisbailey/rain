@@ -7,35 +7,50 @@
 //! Format rules not fixed by the spec are chosen for exact round trips:
 //! - The first line is `# rain-spreadsheet 1`. Any other version is rejected.
 //! - Sheets are written in order, separated by one blank line. A sheet name is
-//!   trimmed, non-empty, has no control characters, and is unique per file.
+//!   trimmed, non-empty, has no control characters, and is unique per file
+//!   ignoring case because formulas compare sheet names case-insensitively.
 //! - `@rows N` starts at row N and column A; `@rows N COL` starts at letter
 //!   column COL. Within a run a non-empty line is one row and an empty line is
 //!   an empty row; empty lines before a directive or end of file end the run
-//!   and mean nothing. A line starting with `@` or `#` ends a run.
-//! - Cells use tabs between columns. `\\`, `\t` and `\n` escape backslash, tab
-//!   and newline. Leading `'` forces text and is doubled on text that starts
-//!   with `'`. Text that would otherwise read as a number, ISO date/time,
-//!   `TRUE`, `FALSE`, or a formula also gets `'`. A first cell whose text
-//!   starts with `@` or `#` gets `'` so it cannot start a directive or comment.
-//! - Numbers are finite decimal literals without separators; dates are
-//!   `YYYY-MM-DD` and optional `THH:MM[:SS[.fraction]]`; formulas start `=`.
+//!   and mean nothing. A line starting with `@` or `#` ends a run, so placing
+//!   one inside rows makes later row lines a problem; write a leading apostrophe
+//!   (`'`) to keep that cell as text. Several runs may write the same row; later
+//!   cells on the same row win.
+//! - Cells use tabs between columns. `\\`, `\t`, `\n` and `\r` escape backslash,
+//!   tab, newline and carriage return. Lines may end in LF or CRLF; a trailing
+//!   CR at line end is the CRLF terminator, while a literal CR in a cell uses
+//!   `\r`. Leading `'` forces text and is doubled on text that starts with `'`.
+//!   Text that would otherwise read as a number, ISO date/time, `TRUE`, `FALSE`,
+//!   or a formula also gets `'`. A first cell whose text starts with `@` or `#`
+//!   gets `'` so it cannot start a directive or comment.
+//! - Numbers are finite decimal literals without separators. A whole-number
+//!   literal is a number only when writing that number back produces the same
+//!   digits, so leading zeros (`02139`) and over-precision integers are text.
+//!   Decimal literals with a needless leading zero (`00.5`) are text; trailing
+//!   fractional zeros are allowed (`1200.50` is the number 1200.5). Dates are
+//!   `YYYY-MM-DD` or `THH:MM[:SS[.fraction]]` with seconds 00..59 (leap second
+//!   `23:59:60` is text); formulas start `=`.
 //! - `@columns A=130 B=96` updates column widths; later entries win.
 //! - `@frozen rows=1 columns=1` sets frozen panes; omitted keys are zero and
 //!   the last such line wins.
 //! - `@format TARGET STYLES` accepts a cell/range (`A1`, `A1:C4`), columns
-//!   (`A:C`), or rows (`1:4`), then `bold`, `italic`, `underline`, `strike`,
-//!   `align=left|center|right`, `text=COLOR`, `fill=COLOR` and one double-quoted
-//!   number format. Colors are `rose|amber|green|blue|violet|grey`. Rules are
-//!   applied in order, so later lines win per attribute. Quoted strings escape
-//!   `\\` and `"`.
+//!   (`A:C`), or rows (`1:4`), then any of: `bold`, `italic`, `underline`,
+//!   `strike`; their off forms `bold=off`, `italic=off`, `underline=off`,
+//!   `strike=off`; `align=auto|left|center|right`; `text=auto|COLOR`;
+//!   `fill=none|COLOR`; and one double-quoted number format, where `""` is the
+//!   general format. Colors are `rose|amber|green|blue|violet|grey`. Rules apply
+//!   in order per attribute, so later lines win including turning an attribute
+//!   off; [`Sheet::cell_format`] resolves the resulting format for a cell.
+//!   Quoted strings escape `\\` and `"`.
 //! - `@kept CELL =FORMULA` stores a kept formula using the same cell escapes.
 //! - Unknown `@` lines and `#` comments are preserved verbatim at their place
 //!   within the sheet (or in the file preamble before the first sheet).
 //! - The writer uses canonical order within each sheet: columns, frozen panes,
-//!   format rules, kept values, then `@rows` runs. Consecutive non-empty rows
-//!   share a run; gaps start a new `@rows` line at the next occupied row.
-//! - Parsing never writes to disk. Malformed or newer-version files return the
-//!   first problem line.
+//!   format rules, kept values, then `@rows` runs. Consecutive rows share a run
+//!   unless starting a new run is shorter than padding with tabs; a row with
+//!   far-apart cells may therefore use more than one `@rows` run.
+//! - Parsing never writes to disk. Malformed, newer-version or non-UTF-8 files
+//!   are returned as damaged plain text naming the problem.
 
 mod codec;
 
@@ -249,6 +264,13 @@ impl SpreadsheetDate {
                 .map(|date| Self { date, time: None });
         }
         let (date_part, time_part) = raw.split_once('T')?;
+        if let Some(second_part) = time_part.split(':').nth(2) {
+            let seconds = second_part.split('.').next().unwrap_or("");
+            let value = seconds.parse::<u32>().ok()?;
+            if value >= 60 {
+                return None;
+            }
+        }
         let date = NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok()?;
         let time = NaiveTime::parse_from_str(time_part, "%H:%M:%S%.f")
             .or_else(|_| NaiveTime::parse_from_str(time_part, "%H:%M"))
@@ -336,9 +358,12 @@ impl FrozenPanes {
 }
 
 /// Horizontal alignment for formatted cells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Alignment {
+    /// Automatic/default alignment (not explicitly left, center or right).
+    #[default]
+    Auto,
     /// Left aligned.
     Left,
     /// Centered.
@@ -352,6 +377,7 @@ impl Alignment {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Left => "left",
             Self::Center => "center",
             Self::Right => "right",
@@ -361,6 +387,7 @@ impl Alignment {
     /// Parses a format spelling.
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
+            "auto" => Some(Self::Auto),
             "left" => Some(Self::Left),
             "center" => Some(Self::Center),
             "right" => Some(Self::Right),
@@ -415,48 +442,84 @@ impl NamedColor {
     }
 }
 
-/// Format attributes named by one `@format` rule. Unset attributes are absent.
+/// A rule's choice for text or fill color: leave earlier rules alone, clear
+/// the color, or set a named color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorChoice {
+    /// Clear to no color (spelled `auto` for text and `none` for fill).
+    Auto,
+    /// Set a named color.
+    Named(NamedColor),
+}
+
+/// Format attributes named by one `@format` rule.
+///
+/// `None` means unset (do not change earlier rules). Boolean attributes use
+/// `Some(true)` for on and `Some(false)` for `=off`; alignment uses
+/// [`Alignment::Auto`] to clear; number formats use `Some("")` for general.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CellFormat {
-    /// Bold text.
-    #[serde(default)]
-    pub bold: bool,
-    /// Italic text.
-    #[serde(default)]
-    pub italic: bool,
-    /// Underlined text.
-    #[serde(default)]
-    pub underline: bool,
-    /// Struck-through text.
-    #[serde(default)]
-    pub strike: bool,
-    /// Horizontal alignment.
+    /// Bold text: `None` unset, `Some(true)` bold, `Some(false)` `bold=off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bold: Option<bool>,
+    /// Italic text: `None` unset, `Some(true)` italic, `Some(false)` `italic=off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub italic: Option<bool>,
+    /// Underlined text: `None` unset, `Some(true)` underline, `Some(false)` `underline=off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    /// Struck-through text: `None` unset, `Some(true)` strike, `Some(false)` `strike=off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strike: Option<bool>,
+    /// Horizontal alignment; `Some(Alignment::Auto)` clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Alignment>,
-    /// Text color.
+    /// Text color choice; `Some(ColorChoice::Auto)` clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<NamedColor>,
-    /// Fill color.
+    pub text: Option<ColorChoice>,
+    /// Fill color choice; `Some(ColorChoice::Auto)` clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fill: Option<NamedColor>,
-    /// Spreadsheet number format string.
+    pub fill: Option<ColorChoice>,
+    /// Spreadsheet number format; `Some("")` clears to general.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number_format: Option<String>,
 }
 
 impl CellFormat {
-    /// Returns true when no attribute is set.
+    /// Returns true when no attribute is mentioned by the rule.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        !self.bold
-            && !self.italic
-            && !self.underline
-            && !self.strike
+        self.bold.is_none()
+            && self.italic.is_none()
+            && self.underline.is_none()
+            && self.strike.is_none()
             && self.align.is_none()
             && self.text.is_none()
             && self.fill.is_none()
             && self.number_format.is_none()
     }
+}
+
+/// The format that applies to one cell after applying matching rules in order.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedCellFormat {
+    /// Whether text is bold.
+    pub bold: bool,
+    /// Whether text is italic.
+    pub italic: bool,
+    /// Whether text is underlined.
+    pub underline: bool,
+    /// Whether text is struck through.
+    pub strike: bool,
+    /// Resolved horizontal alignment (`Auto` when untouched).
+    pub align: Alignment,
+    /// Resolved text color, or `None` for normal text.
+    pub text: Option<NamedColor>,
+    /// Resolved fill color, or `None` for no fill.
+    pub fill: Option<NamedColor>,
+    /// Resolved number format, or `None` for general.
+    pub number_format: Option<String>,
 }
 
 /// Target of a format rule: a cell/range, whole columns, or whole rows.
@@ -490,6 +553,14 @@ impl fmt::Display for FormatRange {
             }
             Self::Rows { from, to } => write!(f, "{from}:{to}"),
         }
+    }
+}
+
+fn format_range_contains(target: &FormatRange, cell: CellRef) -> bool {
+    match target {
+        FormatRange::Cells(range) => range.contains(cell),
+        FormatRange::Columns { from, to } => cell.column >= *from && cell.column <= *to,
+        FormatRange::Rows { from, to } => cell.row >= *from && cell.row <= *to,
     }
 }
 
@@ -573,6 +644,55 @@ impl Sheet {
             start: CellRef::new(min_row, min_col),
             end: CellRef::new(max_row, max_col),
         })
+    }
+
+    /// Resolves the formatting that applies to `cell` after all matching rules.
+    ///
+    /// Rules apply in order per attribute; a rule that mentions an attribute
+    /// replaces the earlier value, including clearing it.
+    #[must_use]
+    pub fn cell_format(&self, cell: CellRef) -> ResolvedCellFormat {
+        let mut resolved = ResolvedCellFormat::default();
+        for rule in &self.formats {
+            if !format_range_contains(&rule.target, cell) {
+                continue;
+            }
+            if let Some(value) = rule.format.bold {
+                resolved.bold = value;
+            }
+            if let Some(value) = rule.format.italic {
+                resolved.italic = value;
+            }
+            if let Some(value) = rule.format.underline {
+                resolved.underline = value;
+            }
+            if let Some(value) = rule.format.strike {
+                resolved.strike = value;
+            }
+            if let Some(value) = rule.format.align {
+                resolved.align = value;
+            }
+            if let Some(choice) = rule.format.text {
+                resolved.text = match choice {
+                    ColorChoice::Auto => None,
+                    ColorChoice::Named(color) => Some(color),
+                };
+            }
+            if let Some(choice) = rule.format.fill {
+                resolved.fill = match choice {
+                    ColorChoice::Auto => None,
+                    ColorChoice::Named(color) => Some(color),
+                };
+            }
+            if let Some(number_format) = &rule.format.number_format {
+                resolved.number_format = if number_format.is_empty() {
+                    None
+                } else {
+                    Some(number_format.clone())
+                };
+            }
+        }
+        resolved
     }
 
     /// Reads non-empty cells in `range`, starting at the cursor `from` (inclusive).
@@ -834,7 +954,8 @@ pub(super) fn parse_number(raw: &str) -> Option<f64> {
         return None;
     }
     let mut i = 0;
-    if bytes[i] == b'-' {
+    let negative = bytes[i] == b'-';
+    if negative {
         i += 1;
         if i == bytes.len() {
             return None;
@@ -847,7 +968,13 @@ pub(super) fn parse_number(raw: &str) -> Option<f64> {
     if i == int_start {
         return None;
     }
-    if i < bytes.len() && bytes[i] == b'.' {
+    let int_part = &raw[int_start..i];
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return None;
+    }
+    let mut frac_part = "";
+    let has_dot = i < bytes.len() && bytes[i] == b'.';
+    if has_dot {
         i += 1;
         let frac_start = i;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -856,11 +983,28 @@ pub(super) fn parse_number(raw: &str) -> Option<f64> {
         if i == frac_start {
             return None;
         }
+        frac_part = &raw[frac_start..i];
     }
     if i != bytes.len() {
         return None;
     }
-    raw.parse::<f64>().ok().filter(|n| n.is_finite())
+
+    let value = raw.parse::<f64>().ok().filter(|n| n.is_finite())?;
+    let sign = if negative { "-" } else { "" };
+    let expected = if has_dot {
+        let trimmed = frac_part.trim_end_matches('0');
+        if trimmed.is_empty() {
+            format!("{sign}{int_part}")
+        } else {
+            format!("{sign}{int_part}.{trimmed}")
+        }
+    } else {
+        raw.to_owned()
+    };
+    if format_number(value) != expected {
+        return None;
+    }
+    Some(value)
 }
 
 pub(super) fn format_number(n: f64) -> String {
@@ -878,6 +1022,7 @@ pub(super) fn escape_cell_text(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\t' => out.push_str("\\t"),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             other => out.push(other),
         }
     }

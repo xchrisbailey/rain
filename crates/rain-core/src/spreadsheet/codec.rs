@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, ExtraAnchor, FILE_VERSION, FormatRange,
-    FormatRule, FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, PreservedLine, Sheet, Spreadsheet,
-    SpreadsheetDate, SpreadsheetParseError, column_letters, escape_cell_text, format_number,
-    parse_column_letters, parse_number,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, ExtraAnchor, FILE_VERSION,
+    FormatRange, FormatRule, FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, PreservedLine, Sheet,
+    Spreadsheet, SpreadsheetDate, SpreadsheetParseError, column_letters, escape_cell_text,
+    format_number, parse_column_letters, parse_number,
 };
 
 struct SheetBuild {
@@ -22,6 +22,7 @@ struct RowRun {
 struct SerializeRun {
     start_row: u32,
     start_col: u32,
+    last_row: u32,
     rows: Vec<String>,
 }
 
@@ -75,19 +76,19 @@ pub(super) fn parse(input: &str) -> Result<Spreadsheet, SpreadsheetParseError> {
             if let Some(rest) = directive_rest(line, "@sheet") {
                 finish_run(&mut run, &mut build);
                 let name = parse_sheet_name(rest, line_no)?;
-                if sheets.iter().any(|s| s.name == name) {
+                if sheets
+                    .iter()
+                    .any(|s| s.name.to_lowercase() == name.to_lowercase())
+                    || build
+                        .as_ref()
+                        .is_some_and(|b| b.sheet.name.to_lowercase() == name.to_lowercase())
+                {
                     return Err(SpreadsheetParseError::new(
                         line_no,
                         format!("duplicate sheet name '{name}'"),
                     ));
                 }
                 if let Some(b) = build.take() {
-                    if b.sheet.name == name {
-                        return Err(SpreadsheetParseError::new(
-                            line_no,
-                            format!("duplicate sheet name '{name}'"),
-                        ));
-                    }
                     sheets.push(b.sheet);
                 }
                 build = Some(SheetBuild {
@@ -153,7 +154,7 @@ pub(super) fn parse(input: &str) -> Result<Spreadsheet, SpreadsheetParseError> {
         let Some(r) = run.as_mut() else {
             return Err(SpreadsheetParseError::new(
                 line_no,
-                "row line outside an @rows run",
+                "row line outside an @rows run: a line starting with '#' or '@' ends the rows, and a leading apostrophe (') makes that cell text",
             ));
         };
         let b = build.as_mut().expect("sheet present");
@@ -422,10 +423,14 @@ fn parse_format_styles(raw: &str, line_no: usize) -> Result<CellFormat, Spreadsh
             }
             let token: String = chars[start..i].iter().collect();
             match token.as_str() {
-                "bold" => format.bold = true,
-                "italic" => format.italic = true,
-                "underline" => format.underline = true,
-                "strike" => format.strike = true,
+                "bold" => format.bold = Some(true),
+                "bold=off" => format.bold = Some(false),
+                "italic" => format.italic = Some(true),
+                "italic=off" => format.italic = Some(false),
+                "underline" => format.underline = Some(true),
+                "underline=off" => format.underline = Some(false),
+                "strike" => format.strike = Some(true),
+                "strike=off" => format.strike = Some(false),
                 other => {
                     if let Some(value) = other.strip_prefix("align=") {
                         format.align = Some(
@@ -433,15 +438,25 @@ fn parse_format_styles(raw: &str, line_no: usize) -> Result<CellFormat, Spreadsh
                                 .ok_or_else(|| err(format!("invalid alignment '{value}'")))?,
                         );
                     } else if let Some(value) = other.strip_prefix("text=") {
-                        format.text = Some(
-                            NamedColor::parse(value)
-                                .ok_or_else(|| err(format!("invalid text color '{value}'")))?,
-                        );
+                        let choice = if value == "auto" {
+                            ColorChoice::Auto
+                        } else {
+                            ColorChoice::Named(
+                                NamedColor::parse(value)
+                                    .ok_or_else(|| err(format!("invalid text color '{value}'")))?,
+                            )
+                        };
+                        format.text = Some(choice);
                     } else if let Some(value) = other.strip_prefix("fill=") {
-                        format.fill = Some(
-                            NamedColor::parse(value)
-                                .ok_or_else(|| err(format!("invalid fill color '{value}'")))?,
-                        );
+                        let choice = if value == "none" {
+                            ColorChoice::Auto
+                        } else {
+                            ColorChoice::Named(
+                                NamedColor::parse(value)
+                                    .ok_or_else(|| err(format!("invalid fill color '{value}'")))?,
+                            )
+                        };
+                        format.fill = Some(choice);
                     } else {
                         return Err(err(format!("unknown format option '{other}'")));
                     }
@@ -570,6 +585,7 @@ fn unescape_cell(raw: &str, line_no: usize) -> Result<String, SpreadsheetParseEr
         match next {
             't' => out.push('\t'),
             'n' => out.push('\n'),
+            'r' => out.push('\r'),
             '\\' => out.push('\\'),
             other => {
                 return Err(SpreadsheetParseError::new(
@@ -705,33 +721,63 @@ fn serialize_rows(sheet: &Sheet, lines: &mut Vec<String>) {
             if anchor_row > *row {
                 break;
             }
-            if run.is_some() {
-                finish_serialize_run(run.take().unwrap(), lines);
+            if let Some(done) = run.take() {
+                finish_serialize_run(done, lines);
             }
             let extras = before_rows.remove(&anchor_row).unwrap_or_default();
             lines.extend(extras);
         }
 
-        let min_col = *cols.keys().next().expect("non-empty row");
-        let can_continue = match &run {
-            Some(current) => {
-                current.start_row + current.rows.len() as u32 - 1 + 1 == *row
-                    && min_col >= current.start_col
-            }
-            None => false,
-        };
-        if !can_continue {
+        let cells: Vec<(u32, &CellValue)> = cols
+            .iter()
+            .map(|(&column, &value)| (column, value))
+            .collect();
+        let first_col = cells[0].0;
+        let cont = run.as_ref().is_some_and(|current| {
+            current.last_row.checked_add(1) == Some(*row)
+                && first_col >= current.start_col
+                && first_col - current.start_col <= run_header_len(*row, first_col)
+        });
+        if !cont {
             if let Some(done) = run.take() {
                 finish_serialize_run(done, lines);
             }
             run = Some(SerializeRun {
                 start_row: *row,
-                start_col: min_col,
-                rows: vec![encode_row(cols, min_col)],
+                start_col: first_col,
+                last_row: *row,
+                rows: Vec::new(),
             });
-        } else if let Some(current) = run.as_mut() {
-            let start_col = current.start_col;
-            current.rows.push(encode_row(cols, start_col));
+        }
+
+        let mut segment: Vec<(u32, &CellValue)> = vec![cells[0]];
+        for &cell in &cells[1..] {
+            let previous_col = segment.last().expect("segment non-empty").0;
+            let gap = cell.0 - previous_col;
+            if gap > run_header_len(*row, cell.0) {
+                let line = encode_segment(&segment, run.as_ref().expect("run active").start_col);
+                if let Some(current) = run.as_mut() {
+                    current.rows.push(line);
+                    current.last_row = *row;
+                }
+                if let Some(done) = run.take() {
+                    finish_serialize_run(done, lines);
+                }
+                run = Some(SerializeRun {
+                    start_row: *row,
+                    start_col: cell.0,
+                    last_row: *row,
+                    rows: Vec::new(),
+                });
+                segment = vec![cell];
+            } else {
+                segment.push(cell);
+            }
+        }
+        let line = encode_segment(&segment, run.as_ref().expect("run active").start_col);
+        if let Some(current) = run.as_mut() {
+            current.rows.push(line);
+            current.last_row = *row;
         }
     }
     if let Some(done) = run.take() {
@@ -740,6 +786,14 @@ fn serialize_rows(sheet: &Sheet, lines: &mut Vec<String>) {
     for extras in before_rows.into_values() {
         lines.extend(extras);
     }
+}
+
+fn run_header_len(row: u32, start_col: u32) -> u32 {
+    let mut len = format!("@rows {row}").len() as u32 + 1;
+    if start_col > 1 {
+        len += 1 + column_letters(start_col).len() as u32;
+    }
+    len
 }
 
 fn finish_serialize_run(run: SerializeRun, lines: &mut Vec<String>) {
@@ -755,14 +809,16 @@ fn finish_serialize_run(run: SerializeRun, lines: &mut Vec<String>) {
     lines.extend(run.rows);
 }
 
-fn encode_row(cols: &BTreeMap<u32, &CellValue>, start_col: u32) -> String {
-    let max_col = *cols.keys().last().expect("non-empty row");
-    let mut fields = Vec::with_capacity((max_col - start_col + 1) as usize);
-    for col in start_col..=max_col {
-        match cols.get(&col) {
-            Some(value) => fields.push(encode_cell(value, col == start_col)),
-            None => fields.push(String::new()),
+fn encode_segment(cells: &[(u32, &CellValue)], start_col: u32) -> String {
+    let mut fields = Vec::new();
+    let mut next_col = start_col;
+    for &(column, value) in cells {
+        while next_col < column {
+            fields.push(String::new());
+            next_col += 1;
         }
+        fields.push(encode_cell(value, column == start_col));
+        next_col = column + 1;
     }
     fields.join("\t")
 }
@@ -795,26 +851,32 @@ fn encode_cell(value: &CellValue, first_in_row: bool) -> String {
 
 fn format_format_rule(rule: &FormatRule) -> String {
     let mut parts = vec![rule.target.to_string()];
-    if rule.format.bold {
-        parts.push("bold".to_owned());
-    }
-    if rule.format.italic {
-        parts.push("italic".to_owned());
-    }
-    if rule.format.underline {
-        parts.push("underline".to_owned());
-    }
-    if rule.format.strike {
-        parts.push("strike".to_owned());
+    for (name, value) in [
+        ("bold", rule.format.bold),
+        ("italic", rule.format.italic),
+        ("underline", rule.format.underline),
+        ("strike", rule.format.strike),
+    ] {
+        match value {
+            Some(true) => parts.push(name.to_owned()),
+            Some(false) => parts.push(format!("{name}=off")),
+            None => {}
+        }
     }
     if let Some(align) = rule.format.align {
         parts.push(format!("align={}", align.as_str()));
     }
-    if let Some(color) = rule.format.text {
-        parts.push(format!("text={}", color.as_str()));
+    if let Some(choice) = rule.format.text {
+        match choice {
+            ColorChoice::Auto => parts.push("text=auto".to_owned()),
+            ColorChoice::Named(color) => parts.push(format!("text={}", color.as_str())),
+        }
     }
-    if let Some(color) = rule.format.fill {
-        parts.push(format!("fill={}", color.as_str()));
+    if let Some(choice) = rule.format.fill {
+        match choice {
+            ColorChoice::Auto => parts.push("fill=none".to_owned()),
+            ColorChoice::Named(color) => parts.push(format!("fill={}", color.as_str())),
+        }
     }
     if let Some(number_format) = &rule.format.number_format {
         let mut quoted = String::from("\"");
