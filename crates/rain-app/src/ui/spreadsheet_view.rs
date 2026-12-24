@@ -237,6 +237,23 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     }
+    if let Some(notice) = &state.spreadsheet.sheet_notice {
+        shell = shell.child(
+            row()
+                .key("sheet-target-notice")
+                .w_full()
+                .px(16.0)
+                .py(6.0)
+                .fill(palette.warning_soft)
+                .border(1.0, palette.warning)
+                .child(
+                    text(notice.clone())
+                        .font(palette.ui_font(12.5, 500.0))
+                        .color(palette.fg)
+                        .wrap(),
+                ),
+        );
+    }
     if let Some(notice) = state.spreadsheet.load_notice() {
         shell = shell.child(
             row()

@@ -12,7 +12,7 @@ use rain_core::{
     ThemeMode,
 };
 use rain_server::{RainServer, ServerConfig};
-use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
@@ -1173,4 +1173,306 @@ fn indexing_results_preserve_choice_and_old_settings_restore() {
     fs::write(&legacy_path, r#"{"theme":"light","sidebar_open":true}"#).unwrap();
     let legacy = AppSettings::load(&legacy_path).unwrap();
     assert_eq!(legacy.theme, ThemeMode::Light);
+}
+
+#[test]
+fn switching_server_saves_old_page_and_clears_old_vault_state_keeping_pins() {
+    let tmp_a = TempDir::new().unwrap();
+    write_sheet(tmp_a.path(), "Fin/Budget.sheet", budget_sheet());
+    write_sheet(tmp_a.path(), "Note.md", "# Note\n\nOriginal text\n");
+    let settings = AppSettings {
+        pinned_pages: vec!["Fin/Budget.sheet".to_owned(), "Note.md".to_owned()],
+        last_open_page: Some("Fin/Budget.sheet".to_owned()),
+        ..AppSettings::default()
+    };
+    let (mut rt, _client_a, tokio_rt, settings_path) = start(&tmp_a, settings);
+    pump_until(&mut rt, "A loaded", |app| {
+        app.pages.iter().any(|p| p.path.as_str() == "Note.md")
+            && app
+                .spreadsheets
+                .iter()
+                .any(|s| s.path.as_str() == "Fin/Budget.sheet")
+    });
+    rt.update(|app, _tx| app.open_page("Note.md"));
+    pump_until(&mut rt, "A Note open", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|d| d.path.as_str() == "Note.md")
+    });
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().unwrap();
+        doc.blocks[0].edit = TextEdit::new("Saved before switch").rich();
+        doc.mark_dirty();
+        app.palette.hits = vec![SearchHit::Page(rain_core::PageSearchHit {
+            path: PagePath::new("Note.md").unwrap(),
+            title: "Note".into(),
+            snippet: "old".into(),
+            score: 1.0,
+        })];
+        app.palette.indexing = true;
+        app.backlinks.for_path = Some(PagePath::new("Note.md").unwrap());
+        app.backlinks.for_item = Some(rain_core::VaultItemPath::Page(
+            PagePath::new("Note.md").unwrap(),
+        ));
+        app.pending_sheet_target = Some(rain_app::organize::PendingSheetTarget {
+            path: SpreadsheetPath::new("Fin/Budget.sheet").unwrap(),
+            sheet: Some("Budget".into()),
+            cell: None,
+        });
+    });
+
+    // Server B has unrelated files that share file names with the old vault's pins.
+    let tmp_b = TempDir::new().unwrap();
+    write_sheet(tmp_b.path(), "Copy/Budget.sheet", budget_sheet());
+    write_sheet(
+        tmp_b.path(),
+        "Archive/Note.md",
+        "# Note\n\nNew vault text\n",
+    );
+    let mut cfg_b = ServerConfig::new(tmp_b.path().to_path_buf());
+    cfg_b.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg_b.advertise_host = Some("127.0.0.1".into());
+    cfg_b.seed_if_empty = false;
+    cfg_b.enable_watcher = false;
+    cfg_b.enable_calendar = false;
+    let handle_b = tokio_rt.block_on(RainServer::start(cfg_b)).unwrap();
+    let url_b = handle_b.base_url().to_owned();
+    let token_b = handle_b.local_token().to_owned();
+
+    let old_tx = rt.state.msg_tx.clone();
+    rt.update(move |app, _tx| {
+        app.msg_tx
+            .send(AppMsg::RemoteConnected {
+                url: url_b,
+                token: token_b,
+                device_id: None,
+            })
+            .unwrap();
+    });
+    pump_until(&mut rt, "server B loaded", |app| {
+        app.pages
+            .iter()
+            .any(|p| p.path.as_str() == "Archive/Note.md")
+            && app
+                .spreadsheets
+                .iter()
+                .any(|s| s.path.as_str() == "Copy/Budget.sheet")
+    });
+    // Dirty Page was saved to the old server before switching.
+    let old_note = fs::read_to_string(tmp_a.path().join("Note.md")).unwrap();
+    assert!(old_note.contains("Saved before switch"), "{old_note}");
+    let new_note = fs::read_to_string(tmp_b.path().join("Archive/Note.md")).unwrap();
+    assert!(new_note.contains("New vault text"), "{new_note}");
+
+    assert_eq!(rt.state.active_view, ActiveView::Home);
+    assert!(rt.state.doc.is_none());
+    assert!(rt.state.spreadsheet.path.is_none());
+    assert!(rt.state.pending_sheet_target.is_none());
+    assert!(rt.state.palette.hits.is_empty());
+    assert!(!rt.state.palette.indexing);
+    assert!(rt.state.backlinks.for_path.is_none());
+    assert!(rt.state.backlinks.for_item.is_none());
+    assert!(rt.state.pages.iter().all(|p| p.path.as_str() != "Note.md"));
+    assert!(
+        rt.state
+            .spreadsheets
+            .iter()
+            .all(|s| s.path.as_str() != "Fin/Budget.sheet")
+    );
+    assert!(
+        rt.state
+            .folders
+            .iter()
+            .any(|f| f.path.as_str() == "Archive")
+    );
+    // Old vault pins survive in settings and are not remapped to same-name files in B.
+    assert!(
+        rt.state
+            .pinned_pages
+            .iter()
+            .any(|p| p == "Fin/Budget.sheet")
+    );
+    assert!(rt.state.pinned_pages.iter().any(|p| p == "Note.md"));
+    assert!(
+        !rt.state
+            .pinned_pages
+            .iter()
+            .any(|p| p == "Copy/Budget.sheet")
+    );
+    assert!(!rt.state.pinned_pages.iter().any(|p| p == "Archive/Note.md"));
+    let saved = AppSettings::load(&settings_path).unwrap();
+    assert!(saved.pinned_pages.iter().any(|p| p == "Fin/Budget.sheet"));
+    assert!(saved.pinned_pages.iter().any(|p| p == "Note.md"));
+    assert_eq!(saved.connection_mode, ConnectionMode::Remote);
+
+    // Late replies from the old channel are ignored.
+    let fake = AppMsg::PagesLoaded {
+        request_id: 99,
+        mutation_epoch: 0,
+        pages: vec![rain_core::PageSummary {
+            path: PagePath::new("Old.md").unwrap(),
+            title: "Old".into(),
+            rev: Default::default(),
+            updated_at: None,
+            open_todos: 0,
+            total_todos: 0,
+        }],
+    };
+    assert!(old_tx.send(fake).is_err());
+    rt.update(|app, _tx| {
+        app.drain_messages();
+    });
+    assert!(rt.state.pages.iter().all(|p| p.path.as_str() != "Old.md"));
+    no_overflows(&rt, "after server switch");
+    drop(handle_b);
+}
+
+#[test]
+fn palette_folds_duplicate_spreadsheet_hits_for_the_same_cell() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client, _tokio_rt, _) = start(&tmp, AppSettings::default());
+    rt.update(|app, _tx| {
+        app.open_palette();
+        app.palette.query.replace_text("Budget");
+        app.palette.search_generation += 1;
+        let generation = app.palette.search_generation;
+        app.palette.search_pending = true;
+        let sheet_hit = SearchHit::Spreadsheet(rain_core::SpreadsheetSearchHit {
+            kind: "spreadsheet".into(),
+            path: SpreadsheetPath::new("Budget.sheet").unwrap(),
+            title: "Budget".into(),
+            sheet: "Budget".into(),
+            cell: "A1".into(),
+            row: "Category Planned".into(),
+            snippet: "Budget".into(),
+            score: 4.0,
+        });
+        let page_hit = SearchHit::Page(rain_core::PageSearchHit {
+            path: PagePath::new("Budget Notes.md").unwrap(),
+            title: "Budget Notes".into(),
+            snippet: "Budget".into(),
+            score: 3.0,
+        });
+        app.msg_tx
+            .send(AppMsg::SearchResults {
+                query: "Budget".into(),
+                generation,
+                hits: vec![sheet_hit.clone(), sheet_hit, page_hit],
+                indexing: false,
+            })
+            .unwrap();
+    });
+    rt.update(|app, _tx| {
+        app.drain_messages();
+    });
+    rt.frame(1.0 / 60.0);
+    let sheet_entries = palette::build_entries(&rt.state)
+        .iter()
+        .filter(|entry| matches!(entry, PaletteEntry::Hit(SearchHit::Spreadsheet(_))))
+        .count();
+    assert_eq!(sheet_entries, 1);
+    assert_eq!(rt.state.palette.hits.len(), 2);
+    no_overflows(&rt, "deduped palette");
+}
+
+#[test]
+fn missing_searched_sheet_opens_file_and_says_the_sheet_was_not_found() {
+    let tmp = TempDir::new().unwrap();
+    write_sheet(tmp.path(), "Budget.sheet", budget_sheet());
+    let (mut rt, _client, _tokio_rt, _) = start(&tmp, AppSettings::default());
+    rt.update(|app, _tx| {
+        app.refresh_spreadsheets();
+    });
+    pump_until(&mut rt, "sheet listed", |app| {
+        app.spreadsheets
+            .iter()
+            .any(|s| s.path.as_str() == "Budget.sheet")
+    });
+    rt.update(|app, _tx| {
+        app.open_spreadsheet_at(
+            SpreadsheetPath::new("Budget.sheet").unwrap(),
+            Some("Renamed Since Index"),
+            Some(CellRef::new(2, 2)),
+        );
+    });
+    pump_until(&mut rt, "file opens and notices missing sheet", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref().map(SpreadsheetPath::as_str) == Some("Budget.sheet")
+            && app.spreadsheet.overview.is_some()
+            && app
+                .spreadsheet
+                .sheet_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("Renamed Since Index"))
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-target-notice").is_some());
+    let notice: String = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    assert!(notice.contains("Renamed Since Index"), "notice: {notice}");
+    assert_eq!(
+        rt.state.spreadsheet.selection.anchor,
+        rain_app::ui::grid::GridCellPos::new(0, 0)
+    );
+    no_overflows(&rt, "missing searched sheet notice");
+}
+
+#[test]
+fn persistence_is_ordered_atomic_and_flushes_on_quit() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client, tokio_rt, settings_path) = start(&tmp, AppSettings::default());
+    rt.update(|app, _tx| {
+        app.set_sidebar_open(false);
+        app.set_sidebar_open(true);
+        app.set_sidebar_open(false);
+        app.set_backlinks_open(true);
+        app.record_recent("First.sheet");
+        app.record_recent("Second.sheet");
+    });
+    // Loading waits for queued saves; newest state wins.
+    let saved = AppSettings::load(&settings_path).unwrap();
+    assert!(!saved.sidebar_open);
+    assert!(saved.backlinks_open);
+    let recent_path = settings_path.with_file_name("recents.json");
+    let loaded_recent = rain_app::recent::load_recent(&settings_path);
+    assert_eq!(loaded_recent[0], "Second.sheet");
+    assert_eq!(loaded_recent[1], "First.sheet");
+    assert!(recent_path.is_file());
+
+    // Queue another write and quit without an explicit flush: Drop writes the last state.
+    rt.update(|app, _tx| {
+        app.set_sidebar_open(true);
+        app.record_recent("Last.sheet");
+    });
+    drop(rt);
+    let saved_raw = fs::read_to_string(&settings_path).unwrap();
+    let saved: AppSettings = serde_json::from_str(&saved_raw).unwrap();
+    assert!(saved.sidebar_open);
+    let recents_raw = fs::read_to_string(&recent_path).unwrap();
+    let recents: serde_json::Value = serde_json::from_str(&recents_raw).unwrap();
+    assert_eq!(recents["items"][0], "Last.sheet");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(
+            fs::metadata(&recent_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let tmp_entries: Vec<_> = fs::read_dir(tmp.path().join(".rain"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("recents-tmp") || name.contains("settings-tmp"))
+        .collect();
+    assert!(
+        tmp_entries.is_empty(),
+        "leftover temp files: {tmp_entries:?}"
+    );
+    drop(tokio_rt);
 }

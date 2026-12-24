@@ -1,15 +1,15 @@
 //! Vault-item operations shared by Pages and Spreadsheets: pins, recents, deletes, moves,
 //! live opens, and palette refresh scheduling.
 
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use rain_core::{
-    CellRef, FolderPath, MAX_COLUMNS, MAX_ROWS, PagePath, SpreadsheetPath, SpreadsheetRevision,
-    VaultItemPath,
+    CellRef, ConnectionMode, FolderPath, FolderSummary, MAX_COLUMNS, MAX_ROWS, PagePath,
+    SpreadsheetPath, SpreadsheetRevision, VaultItemPath,
 };
 
 use crate::app::{ActiveView, AppMsg, RainApp};
-use crate::recent;
 use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::MovePageModalState;
 use crate::ui::grid::GridSelection;
@@ -26,8 +26,71 @@ const MAX_RECENT_ITEMS: usize = 16;
 const PALETTE_INDEX_REFRESH: Duration = Duration::from_millis(180);
 
 impl RainApp {
-    /// Replaces the cached Page list and follows Pages moved by an external Folder rename.
-    pub(crate) fn apply_pages_loaded(&mut self, list: Vec<rain_core::PageSummary>) {
+    /// Starts a numbered Pages list request, capturing the current mutation epoch.
+    pub(crate) fn begin_pages_list_request(&mut self) -> (u64, u64) {
+        self.pages_list_next_request = self.pages_list_next_request.wrapping_add(1);
+        (self.pages_list_next_request, self.pages_mutation_epoch)
+    }
+
+    /// Starts a numbered Folders list request.
+    pub(crate) fn begin_folders_list_request(&mut self) -> u64 {
+        self.folders_list_next_request = self.folders_list_next_request.wrapping_add(1);
+        self.folders_list_next_request
+    }
+
+    /// Starts a numbered Spreadsheets list request, capturing the current mutation epoch.
+    pub(crate) fn begin_spreadsheets_list_request(&mut self) -> (u64, u64) {
+        self.spreadsheets_list_next_request = self.spreadsheets_list_next_request.wrapping_add(1);
+        (
+            self.spreadsheets_list_next_request,
+            self.spreadsheets_mutation_epoch,
+        )
+    }
+
+    /// Records a local or live Page create/rename/delete or Folder change.
+    pub(crate) fn bump_pages_mutation(&mut self) {
+        self.pages_mutation_epoch = self.pages_mutation_epoch.wrapping_add(1);
+    }
+
+    /// Records a local or live Spreadsheet create/rename/delete or Folder change.
+    pub(crate) fn bump_spreadsheets_mutation(&mut self) {
+        self.spreadsheets_mutation_epoch = self.spreadsheets_mutation_epoch.wrapping_add(1);
+    }
+
+    /// Records a change that moves or removes both Pages and Spreadsheets.
+    pub(crate) fn bump_folder_mutation(&mut self) {
+        self.bump_pages_mutation();
+        self.bump_spreadsheets_mutation();
+    }
+
+    /// Applies a response to the cached Folder list, dropping stale out-of-order replies.
+    pub(crate) fn apply_folders_loaded(
+        &mut self,
+        request_id: u64,
+        folders: Vec<FolderSummary>,
+    ) -> bool {
+        if request_id <= self.folders_list_applied_request {
+            return false;
+        }
+        self.folders_list_applied_request = request_id;
+        self.folders = folders;
+        true
+    }
+
+    /// Applies a response to the cached Page list, dropping stale replies and refusing to
+    /// infer moves from a snapshot requested before a later create/rename/delete.
+    pub(crate) fn apply_pages_loaded(
+        &mut self,
+        request_id: u64,
+        mutation_epoch: u64,
+        list: Vec<rain_core::PageSummary>,
+    ) -> bool {
+        if request_id <= self.pages_list_applied_request
+            || mutation_epoch < self.pages_mutation_epoch
+        {
+            return false;
+        }
+        self.pages_list_applied_request = request_id;
         let old_list = std::mem::replace(&mut self.pages, list);
         let old_paths: std::collections::HashSet<String> = old_list
             .iter()
@@ -65,23 +128,34 @@ impl RainApp {
                     .as_ref()
                     .is_some_and(|d| !d.dirty && !d.save_in_flight)
                 {
-                    if let Some(modal) = self.delete_modal.as_ref()
-                        && modal.target == DeleteTarget::Page(new_path.clone())
-                    {
-                        self.delete_modal = None;
-                    }
                     self.reload_page_if_clean(new_path.as_str());
                 } else if let Some(doc) = self.doc.as_mut() {
                     doc.path = new_path;
                 }
             }
         }
+        true
     }
 
-    /// Replaces the cached Spreadsheet list and follows an open Spreadsheet that moved
-    /// (for example when its Folder was renamed elsewhere).
-    pub(crate) fn apply_spreadsheets_loaded(&mut self, list: Vec<rain_core::SpreadsheetSummary>) {
+    /// Applies a response to the cached Spreadsheet list, dropping stale replies and
+    /// refusing to infer moves for a snapshot requested before a later mutation.
+    pub(crate) fn apply_spreadsheets_loaded(
+        &mut self,
+        request_id: u64,
+        mutation_epoch: u64,
+        list: Vec<rain_core::SpreadsheetSummary>,
+    ) -> bool {
+        if request_id <= self.spreadsheets_list_applied_request
+            || mutation_epoch < self.spreadsheets_mutation_epoch
+        {
+            return false;
+        }
+        self.spreadsheets_list_applied_request = request_id;
         let old_list = std::mem::replace(&mut self.spreadsheets, list);
+        let old_paths: std::collections::HashSet<String> = old_list
+            .iter()
+            .map(|s| s.path.as_str().to_owned())
+            .collect();
         let has = |path: &str, sheets: &[rain_core::SpreadsheetSummary]| {
             sheets.iter().any(|s| s.path.as_str() == path)
         };
@@ -91,7 +165,11 @@ impl RainApp {
             let old = old_list.iter().find(|s| s.path.as_str() == old_path)?;
             let candidates: Vec<&rain_core::SpreadsheetSummary> = new_list
                 .iter()
-                .filter(|s| s.path.file_name() == old.path.file_name() && s.rev == old.rev)
+                .filter(|s| {
+                    s.path.file_name() == old.path.file_name()
+                        && s.rev == old.rev
+                        && !old_paths.contains(s.path.as_str())
+                })
                 .collect();
             if candidates.len() == 1 {
                 Some(candidates[0].path.clone())
@@ -130,16 +208,10 @@ impl RainApp {
             {
                 self.apply_spreadsheet_renamed(old_path, found.path, found.rev);
             } else {
-                self.apply_spreadsheet_deleted(&old_path);
+                self.handle_spreadsheet_deleted(&old_path);
             }
         }
-        if let Some(modal) = self.delete_modal.as_ref()
-            && let Some(item) = modal.target.item()
-            && item.is_spreadsheet()
-            && !has(item.as_str(), &self.spreadsheets)
-        {
-            self.delete_modal = None;
-        }
+        true
     }
 
     /// Follows an open Spreadsheet when its enclosing Folder is renamed locally.
@@ -218,7 +290,7 @@ impl RainApp {
         }
         self.sidebar_open = open;
         self.settings.sidebar_open = open;
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
     }
 
     /// Persists the Backlinks panel visibility immediately.
@@ -228,7 +300,7 @@ impl RainApp {
         }
         self.backlinks_open = open;
         self.settings.backlinks_open = open;
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
     }
 
     /// Updates and persists the last opened Vault Item path.
@@ -237,7 +309,7 @@ impl RainApp {
             return;
         }
         self.settings.last_open_page = Some(path.to_owned());
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
     }
 
     /// Moves an item to the front of the saved recents list.
@@ -245,7 +317,7 @@ impl RainApp {
         self.recent_items.retain(|p| p != path);
         self.recent_items.insert(0, path.to_owned());
         self.recent_items.truncate(MAX_RECENT_ITEMS);
-        recent::save_recent(&self.settings_path, &self.recent_items);
+        self.persist_recent();
     }
 
     /// Returns true when the raw vault path is pinned.
@@ -269,13 +341,13 @@ impl RainApp {
             self.pinned_pages.push(target.to_owned());
         }
         self.settings.pinned_pages = self.pinned_pages.clone();
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
     }
 
     fn save_pins_if_changed(&mut self, before: usize) -> bool {
         if self.pinned_pages.len() != before {
             self.settings.pinned_pages = self.pinned_pages.clone();
-            let _ = self.settings.save(&self.settings_path);
+            self.persist_settings();
             true
         } else {
             false
@@ -300,7 +372,7 @@ impl RainApp {
         if changed {
             self.pinned_pages = next;
             self.settings.pinned_pages = self.pinned_pages.clone();
-            let _ = self.settings.save(&self.settings_path);
+            self.persist_settings();
         }
     }
 
@@ -326,7 +398,7 @@ impl RainApp {
         if changed {
             self.pinned_pages = next;
             self.settings.pinned_pages = self.pinned_pages.clone();
-            let _ = self.settings.save(&self.settings_path);
+            self.persist_settings();
         }
     }
 
@@ -356,7 +428,7 @@ impl RainApp {
             }
         }
         if changed {
-            recent::save_recent(&self.settings_path, &self.recent_items);
+            self.persist_recent();
         }
     }
 
@@ -374,7 +446,7 @@ impl RainApp {
             }
         }
         if changed {
-            recent::save_recent(&self.settings_path, &self.recent_items);
+            self.persist_recent();
         }
     }
 
@@ -383,7 +455,7 @@ impl RainApp {
         let before = self.recent_items.len();
         self.recent_items.retain(|p| p != path);
         if self.recent_items.len() != before {
-            recent::save_recent(&self.settings_path, &self.recent_items);
+            self.persist_recent();
         }
     }
 
@@ -394,7 +466,7 @@ impl RainApp {
         self.recent_items
             .retain(|p| p != folder.as_str() && !p.starts_with(&prefix));
         if self.recent_items.len() != before {
-            recent::save_recent(&self.settings_path, &self.recent_items);
+            self.persist_recent();
         }
     }
 
@@ -420,6 +492,7 @@ impl RainApp {
         } else {
             self.spreadsheet.missing_notice = None;
         }
+        self.spreadsheet.sheet_notice = None;
         if sheet.is_some() || cell.is_some() {
             self.pending_sheet_target = Some(PendingSheetTarget {
                 path,
@@ -459,12 +532,17 @@ impl RainApp {
                 });
             let Some(index) = index else {
                 self.pending_sheet_target = None;
-                return false;
+                self.spreadsheet.sheet_notice = Some(format!(
+                    "Sheet \"{target_sheet}\" was not found in this Spreadsheet."
+                ));
+                self.spreadsheet.focus_pending = true;
+                return true;
             };
             if self.spreadsheet.active_sheet != index {
                 self.spreadsheet.set_active_sheet(index);
                 changed = true;
             }
+            self.spreadsheet.sheet_notice = None;
         }
         if let Some(cell) = pending.cell {
             let row = (cell.row.saturating_sub(1) as usize).min(MAX_ROWS as usize - 1);
@@ -656,7 +734,7 @@ impl RainApp {
         self.handle_spreadsheet_deleted(path);
         if self.settings.last_open_page.as_deref() == Some(path.as_str()) {
             self.settings.last_open_page = None;
-            let _ = self.settings.save(&self.settings_path);
+            self.persist_settings();
         }
         if self.backlinks_open {
             self.refresh_backlinks();
@@ -726,7 +804,7 @@ impl RainApp {
             Some(old_entries[self.palette.selected.min(old_entries.len() - 1)].clone())
         };
         let old_selected = self.palette.selected;
-        self.palette.hits = hits;
+        self.palette.hits = crate::ui::palette::dedupe_hits(hits);
         self.palette.indexing = indexing;
         self.palette.search_pending = false;
         self.palette.next_refresh = if indexing {
@@ -773,5 +851,359 @@ impl RainApp {
             return true;
         }
         false
+    }
+}
+
+impl RainApp {
+    /// Saves any dirty Page to the old server, then applies a pending server switch.
+    pub(crate) fn start_remote_switch(
+        &mut self,
+        url: String,
+        token: String,
+        device_id: Option<String>,
+    ) {
+        let save_payload = if let Some(doc) = self.doc.as_mut()
+            && (doc.dirty || doc.save_in_flight)
+        {
+            let path = doc.path.clone();
+            let frontmatter = doc.build_frontmatter();
+            let blocks = doc.to_core_blocks();
+            let base_rev = Some(doc.rev);
+            doc.dirty = false;
+            doc.dirty_since = None;
+            doc.save_in_flight = true;
+            Some((path, frontmatter, blocks, base_rev))
+        } else {
+            None
+        };
+        let old_client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Some((path, frontmatter, blocks, base_rev)) = save_payload {
+                let _ = old_client
+                    .update_page_blocks(&path, &frontmatter, &blocks, base_rev)
+                    .await;
+            }
+            let _ = tx.send(AppMsg::RemoteConnectedApply {
+                url,
+                token,
+                device_id,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Switches to the new server after the old Page save finished, clearing old-vault UI state.
+    pub(crate) fn apply_remote_switch(
+        &mut self,
+        url: String,
+        token: String,
+        device_id: Option<String>,
+    ) {
+        let (new_tx, new_rx) = mpsc::channel();
+        self.msg_tx = new_tx;
+        self.msg_rx = new_rx;
+        self.client = rain_client::RainClient::new(&url, &token);
+        self.connection.mode = ConnectionMode::Remote;
+        self.connection.server_url = url.clone();
+        self.connection.embedded_server = None;
+        self.settings.connection_mode = ConnectionMode::Remote;
+        self.settings.remote_url = Some(url);
+        self.settings.remote_token = Some(token);
+        self.settings.remote_device_id = device_id;
+        self.persist_settings();
+
+        self.pages.clear();
+        self.spreadsheets.clear();
+        self.folders.clear();
+        self.doc = None;
+        self.active_view = ActiveView::Home;
+        self.spreadsheet = crate::spreadsheet::SpreadsheetState::default();
+        self.pending_sheet_target = None;
+        self.pending_focus_block = None;
+        self.delete_modal = None;
+        self.move_modal = None;
+        self.folder_modal = None;
+        self.renaming_item = None;
+        self.home.open_todos.clear();
+        self.todos.items.clear();
+        self.palette_open = false;
+        self.palette.hits.clear();
+        self.palette.indexing = false;
+        self.palette.search_pending = false;
+        self.palette.next_refresh = None;
+        self.palette.selected = 0;
+        self.palette.search_generation = self.palette.search_generation.wrapping_add(1);
+        self.backlinks = crate::ui::backlinks::BacklinksState::default();
+        self.pair_modal_open = false;
+        self.pair_modal.status_msg = None;
+
+        self.pages_list_next_request = 0;
+        self.pages_list_applied_request = 0;
+        self.pages_mutation_epoch = 0;
+        self.spreadsheets_list_next_request = 0;
+        self.spreadsheets_list_applied_request = 0;
+        self.spreadsheets_mutation_epoch = 0;
+        self.folders_list_next_request = 0;
+        self.folders_list_applied_request = 0;
+
+        self.start_ws_forwarder();
+        self.refresh_pages();
+        self.refresh_folders();
+        self.refresh_spreadsheets();
+        self.refresh_home_todos();
+    }
+}
+
+impl RainApp {
+    /// Queues the current settings snapshot for the background writer.
+    pub(crate) fn persist_settings(&self) {
+        self.persistence
+            .save_settings(&self.settings_path, &self.settings);
+    }
+
+    /// Queues the current recent-items snapshot for the background writer.
+    pub(crate) fn persist_recent(&self) {
+        self.persistence
+            .save_recent(&self.settings_path, &self.recent_items);
+    }
+
+    /// Waits until previously queued settings and recents writes have completed.
+    pub fn flush_persistence(&self) {
+        self.persistence.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+
+    use rain_core::{
+        AppSettings, ConnectionMode, PagePath, PageRevision, PageSummary, SpreadsheetRevision,
+        SpreadsheetSummary,
+    };
+    use rain_server::{RainServer, ServerConfig};
+    use tempfile::TempDir;
+    use tokio::runtime::Builder;
+
+    fn make_app(tmp: &TempDir) -> RainApp {
+        let rt = Arc::new(
+            Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.advertise_host = Some("127.0.0.1".into());
+        cfg.seed_if_empty = false;
+        cfg.enable_watcher = false;
+        cfg.enable_calendar = false;
+        let handle = rt.block_on(RainServer::start(cfg)).unwrap();
+        let client = rain_client::RainClient::new(handle.base_url(), handle.local_token());
+        let conn = crate::app::ConnectionInfo {
+            mode: ConnectionMode::Local,
+            server_url: handle.base_url().to_owned(),
+            ws_connected: false,
+            embedded_server: Some(handle),
+        };
+        RainApp::from_existing_client(
+            rt,
+            client,
+            conn,
+            AppSettings::default(),
+            tmp.path().join(".rain/settings.json"),
+        )
+        .unwrap()
+    }
+
+    fn page(path: &str, title: &str, rev: u64) -> PageSummary {
+        PageSummary {
+            path: PagePath::new(path).unwrap(),
+            title: title.to_owned(),
+            rev: PageRevision::new(rev),
+            updated_at: None,
+            open_todos: 0,
+            total_todos: 0,
+        }
+    }
+
+    fn sheet(path: &str, rev: u64) -> SpreadsheetSummary {
+        SpreadsheetSummary {
+            path: SpreadsheetPath::new(path).unwrap(),
+            rev: SpreadsheetRevision::new(rev),
+            sheets: vec!["Sheet1".to_owned()],
+            problem: None,
+        }
+    }
+
+    #[test]
+    fn out_of_order_and_pre_mutation_list_replies_keep_the_new_state() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp);
+        let old_sheet = sheet("Budget.sheet", 5);
+        let new_sheet = sheet("Spending.sheet", 6);
+        app.spreadsheets = vec![old_sheet.clone()];
+        app.active_view = ActiveView::Spreadsheet;
+        app.spreadsheet.begin_open(old_sheet.path.clone());
+        app.pinned_pages = vec!["Budget.sheet".to_owned()];
+        app.settings.pinned_pages = app.pinned_pages.clone();
+        app.recent_items = vec!["Budget.sheet".to_owned()];
+
+        // A list request started before the rename.
+        let (old_request, old_epoch) = app.begin_spreadsheets_list_request();
+        app.bump_spreadsheets_mutation();
+        app.apply_spreadsheet_renamed(
+            old_sheet.path.clone(),
+            new_sheet.path.clone(),
+            new_sheet.rev,
+        );
+        assert_eq!(app.spreadsheet.path.as_ref(), Some(&new_sheet.path));
+        assert!(app.pinned_pages.iter().any(|p| p == "Spending.sheet"));
+
+        // The old snapshot arrives late; it must not follow the sheet back or move pins.
+        app.msg_tx
+            .send(AppMsg::SpreadsheetsLoaded {
+                request_id: old_request,
+                mutation_epoch: old_epoch,
+                list: vec![old_sheet.clone()],
+            })
+            .unwrap();
+        app.drain_messages();
+        assert_eq!(app.spreadsheet.path.as_ref(), Some(&new_sheet.path));
+        assert!(app.pinned_pages.iter().any(|p| p == "Spending.sheet"));
+        assert!(!app.pinned_pages.iter().any(|p| p == "Budget.sheet"));
+        assert!(app.recent_items.iter().any(|p| p == "Spending.sheet"));
+
+        // A reply older than the newest applied reply is dropped.
+        let (first_request, first_epoch) = app.begin_spreadsheets_list_request();
+        let (second_request, second_epoch) = app.begin_spreadsheets_list_request();
+        let newest = vec![new_sheet.clone()];
+        let older = vec![sheet("Stale.sheet", 9)];
+        app.msg_tx
+            .send(AppMsg::SpreadsheetsLoaded {
+                request_id: second_request,
+                mutation_epoch: second_epoch,
+                list: newest.clone(),
+            })
+            .unwrap();
+        app.msg_tx
+            .send(AppMsg::SpreadsheetsLoaded {
+                request_id: first_request,
+                mutation_epoch: first_epoch,
+                list: older,
+            })
+            .unwrap();
+        app.drain_messages();
+        assert_eq!(app.spreadsheets, newest);
+    }
+
+    #[test]
+    fn pre_mutation_page_list_replies_do_not_follow_old_paths() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp);
+        let old_page = page("Old.md", "Note", 3);
+        let new_page = page("New.md", "Note", 4);
+        app.pages = vec![old_page.clone()];
+        app.active_view = ActiveView::Editor;
+        app.doc = Some(crate::editor::model::EditorDoc::from_page(
+            rain_core::Page {
+                path: old_page.path.clone(),
+                title: "Note".into(),
+                rev: PageRevision::new(3),
+                frontmatter: rain_core::Frontmatter::default(),
+                blocks: Vec::new(),
+            },
+        ));
+        app.pinned_pages = vec!["Old.md".to_owned()];
+        app.recent_items = vec!["Old.md".to_owned()];
+        let (request, epoch) = app.begin_pages_list_request();
+        app.bump_pages_mutation();
+        app.remap_pins_exact("Old.md", "New.md");
+        app.remap_recent_exact("Old.md", "New.md");
+        if let Some(doc) = app.doc.as_mut() {
+            doc.path = new_page.path.clone();
+        }
+        app.msg_tx
+            .send(AppMsg::PagesLoaded {
+                request_id: request,
+                mutation_epoch: epoch,
+                pages: vec![old_page],
+            })
+            .unwrap();
+        app.drain_messages();
+        assert!(app.pinned_pages.iter().any(|p| p == "New.md"));
+        assert!(!app.pinned_pages.iter().any(|p| p == "Old.md"));
+        assert_eq!(app.doc.as_ref().map(|d| d.path.as_str()), Some("New.md"));
+    }
+
+    #[test]
+    fn absence_from_a_list_does_not_remove_pins_or_recents() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp);
+        app.pages = vec![page("Keep.md", "Keep", 1)];
+        app.pinned_pages = vec!["Keep.md".to_owned()];
+        app.recent_items = vec!["Keep.md".to_owned()];
+        let (request, epoch) = app.begin_pages_list_request();
+        app.msg_tx
+            .send(AppMsg::PagesLoaded {
+                request_id: request,
+                mutation_epoch: epoch,
+                pages: Vec::new(),
+            })
+            .unwrap();
+        app.drain_messages();
+        assert!(app.pinned_pages.iter().any(|p| p == "Keep.md"));
+        assert!(app.recent_items.iter().any(|p| p == "Keep.md"));
+
+        let kept_sheet = sheet("Keep.sheet", 2);
+        app.spreadsheets = vec![kept_sheet.clone()];
+        app.active_view = ActiveView::Spreadsheet;
+        app.spreadsheet.begin_open(kept_sheet.path.clone());
+        app.pinned_pages.push("Keep.sheet".to_owned());
+        app.recent_items.insert(0, "Keep.sheet".to_owned());
+        let (request, epoch) = app.begin_spreadsheets_list_request();
+        app.msg_tx
+            .send(AppMsg::SpreadsheetsLoaded {
+                request_id: request,
+                mutation_epoch: epoch,
+                list: Vec::new(),
+            })
+            .unwrap();
+        app.drain_messages();
+        assert!(app.pinned_pages.iter().any(|p| p == "Keep.sheet"));
+        assert!(app.recent_items.iter().any(|p| p == "Keep.sheet"));
+    }
+
+    #[test]
+    fn find_moved_requires_the_candidate_to_be_new() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp);
+        let fin = sheet("Fin/Budget.sheet", 42);
+        let copy = sheet("Copy/Budget.sheet", 42);
+        app.spreadsheets = vec![fin.clone(), copy.clone()];
+        app.active_view = ActiveView::Spreadsheet;
+        app.spreadsheet.begin_open(fin.path.clone());
+        app.pinned_pages = vec![fin.path.as_str().to_owned()];
+        app.settings.pinned_pages = app.pinned_pages.clone();
+        app.recent_items = vec![fin.path.as_str().to_owned()];
+        let (request, epoch) = app.begin_spreadsheets_list_request();
+        app.msg_tx
+            .send(AppMsg::SpreadsheetsLoaded {
+                request_id: request,
+                mutation_epoch: epoch,
+                list: vec![copy.clone()],
+            })
+            .unwrap();
+        app.drain_messages();
+        assert_eq!(app.spreadsheet.path.as_ref(), Some(&fin.path));
+        assert!(app.pinned_pages.iter().any(|p| p == "Fin/Budget.sheet"));
+        assert!(!app.pinned_pages.iter().any(|p| p == "Copy/Budget.sheet"));
     }
 }

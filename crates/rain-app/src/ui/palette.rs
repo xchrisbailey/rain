@@ -1,5 +1,6 @@
 //! `Cmd+K` Quick Switcher & Command Palette modal overlay backed by server FTS5 search.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use rain_core::{CellRef, PagePath, SearchHit, SpreadsheetPath, ThemePreset, VaultItemPath};
@@ -145,14 +146,36 @@ pub enum PaletteEntry {
     Action(PaletteAction),
 }
 
+/// Folds duplicate Spreadsheet hits for the same Sheet and cell into one entry.
+#[must_use]
+pub(crate) fn dedupe_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        if let SearchHit::Spreadsheet(sheet) = &hit
+            && !seen.insert((sheet.path.clone(), sheet.sheet.clone(), sheet.cell.clone()))
+        {
+            continue;
+        }
+        out.push(hit);
+    }
+    out
+}
+
 /// Builds the ordered list of palette entries for the current query and FTS5 hits.
 #[must_use]
 pub fn build_entries(state: &RainApp) -> Vec<PaletteEntry> {
     let query = state.palette.query.text.trim();
     let q_lower = query.to_ascii_lowercase();
     let mut out = Vec::new();
+    let mut seen_sheets = HashSet::new();
 
     for hit in &state.palette.hits {
+        if let SearchHit::Spreadsheet(sheet) = hit
+            && !seen_sheets.insert((sheet.path.clone(), sheet.sheet.clone(), sheet.cell.clone()))
+        {
+            continue;
+        }
         out.push(PaletteEntry::Hit(hit.clone()));
     }
 

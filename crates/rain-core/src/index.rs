@@ -751,7 +751,8 @@ impl VaultIndex {
             candidates.entry(row.rowid).or_insert((row, false));
         }
         let tokens = query_tokens(raw_query);
-        let mut hits: Vec<SpreadsheetSearchHit> = Vec::new();
+        let mut dedup: HashMap<(SpreadsheetPath, String, String), (i64, SpreadsheetSearchHit)> =
+            HashMap::new();
         for (row, exact) in candidates.into_values() {
             let Some(path_str) = row.path else {
                 continue;
@@ -794,7 +795,7 @@ impl VaultIndex {
             };
             let base = row.base_score.max(0.0);
             let score = band + (base / (base + 10.0)) * 0.9;
-            hits.push(SpreadsheetSearchHit {
+            let hit = SpreadsheetSearchHit {
                 kind: "spreadsheet".to_owned(),
                 path,
                 title: row.title,
@@ -803,8 +804,20 @@ impl VaultIndex {
                 row: row_preview,
                 snippet,
                 score,
-            });
+            };
+            let key = (hit.path.clone(), hit.sheet.clone(), hit.cell.clone());
+            let replace = match dedup.get(&key) {
+                None => true,
+                Some((existing_kind, existing)) => {
+                    row.kind < *existing_kind
+                        || (row.kind == *existing_kind && hit.score > existing.score)
+                }
+            };
+            if replace {
+                dedup.insert(key, (row.kind, hit));
+            }
         }
+        let mut hits: Vec<SpreadsheetSearchHit> = dedup.into_values().map(|(_, hit)| hit).collect();
         hits.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)

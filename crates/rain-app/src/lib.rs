@@ -6,6 +6,7 @@ pub mod editor;
 pub mod grid_proof;
 pub mod icon;
 pub mod organize;
+pub mod persistence;
 pub mod recent;
 pub mod screenshots;
 pub mod smoke;

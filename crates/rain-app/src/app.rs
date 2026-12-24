@@ -72,6 +72,7 @@ use crate::editor::inline::WIKILINK_PILL_PREFIX;
 use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
 use crate::organize::PendingSheetTarget;
+use crate::persistence::Persistence;
 use crate::recent;
 use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
 use crate::ui::backlinks::BacklinksState;
@@ -145,8 +146,16 @@ pub struct ConnectionInfo {
 
 /// Async messages sent from background Tokio tasks to the Rune UI thread.
 pub enum AppMsg {
-    PagesLoaded(Vec<PageSummary>),
-    SpreadsheetsLoaded(Vec<SpreadsheetSummary>),
+    PagesLoaded {
+        request_id: u64,
+        mutation_epoch: u64,
+        pages: Vec<PageSummary>,
+    },
+    SpreadsheetsLoaded {
+        request_id: u64,
+        mutation_epoch: u64,
+        list: Vec<SpreadsheetSummary>,
+    },
     SpreadsheetCreated {
         path: SpreadsheetPath,
     },
@@ -173,7 +182,10 @@ pub enum AppMsg {
         request: crate::spreadsheet::EdgeRequest,
         result: Result<rain_core::SpreadsheetEdge, ClientError>,
     },
-    FoldersLoaded(Vec<FolderSummary>),
+    FoldersLoaded {
+        request_id: u64,
+        folders: Vec<FolderSummary>,
+    },
     FolderMutated(FolderSummary),
     FolderRenamed {
         from: FolderPath,
@@ -235,6 +247,11 @@ pub enum AppMsg {
         token: String,
         device_id: Option<String>,
     },
+    RemoteConnectedApply {
+        url: String,
+        token: String,
+        device_id: Option<String>,
+    },
     PairError(String),
     Notice(String),
 }
@@ -257,6 +274,7 @@ pub struct RainApp {
     pub pair_modal_open: bool,
     pub folder_modal: Option<FolderModalState>,
     pub move_modal: Option<MovePageModalState>,
+    pub(crate) persistence: Persistence,
     pub delete_modal: Option<DeleteModalState>,
     pub drag_over_target: Option<DropTarget>,
     pub palette: PaletteState,
@@ -279,6 +297,14 @@ pub struct RainApp {
     pub app_handle: Option<AppHandle<RainApp>>,
     pub ws_task: Option<tokio::task::JoinHandle<()>>,
     pub(crate) new_page_seq: u64,
+    pub(crate) pages_list_next_request: u64,
+    pub(crate) pages_list_applied_request: u64,
+    pub(crate) pages_mutation_epoch: u64,
+    pub(crate) spreadsheets_list_next_request: u64,
+    pub(crate) spreadsheets_list_applied_request: u64,
+    pub(crate) spreadsheets_mutation_epoch: u64,
+    pub(crate) folders_list_next_request: u64,
+    pub(crate) folders_list_applied_request: u64,
 }
 
 impl RainApp {
@@ -465,6 +491,7 @@ impl RainApp {
             pair_modal_open: false,
             folder_modal: None,
             move_modal: None,
+            persistence: Persistence::new(),
             delete_modal: None,
             drag_over_target: None,
             palette: PaletteState::default(),
@@ -487,6 +514,14 @@ impl RainApp {
             app_handle: None,
             ws_task: None,
             new_page_seq: 1,
+            pages_list_next_request: 0,
+            pages_list_applied_request: 0,
+            pages_mutation_epoch: 0,
+            spreadsheets_list_next_request: 0,
+            spreadsheets_list_applied_request: 0,
+            spreadsheets_mutation_epoch: 0,
+            folders_list_next_request: 0,
+            folders_list_applied_request: 0,
         };
         if let Some(path) = restored_sheet {
             app.open_spreadsheet(path);
@@ -669,13 +704,17 @@ impl RainApp {
     }
 
     /// Triggers an async refresh of vault folders and their icon/color metadata.
-    pub fn refresh_folders(&self) {
+    pub fn refresh_folders(&mut self) {
+        let request_id = self.begin_folders_list_request();
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
             if let Ok(folders) = client.list_folders().await {
-                let _ = tx.send(AppMsg::FoldersLoaded(folders));
+                let _ = tx.send(AppMsg::FoldersLoaded {
+                    request_id,
+                    folders,
+                });
                 if let Some(w) = waker {
                     w();
                 }
@@ -689,7 +728,7 @@ impl RainApp {
             self.collapsed_folders.insert(folder_path.to_owned());
         }
         self.settings.collapsed_folders = self.collapsed_folders.clone();
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
     }
 
     /// Opens the Create Folder modal (optionally nested inside `parent`).
@@ -975,13 +1014,18 @@ impl RainApp {
     }
 
     /// Triggers an async refresh of the sidebar page summaries.
-    pub fn refresh_pages(&self) {
+    pub fn refresh_pages(&mut self) {
+        let (request_id, mutation_epoch) = self.begin_pages_list_request();
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
             if let Ok(pages) = client.list_pages(None).await {
-                let _ = tx.send(AppMsg::PagesLoaded(pages));
+                let _ = tx.send(AppMsg::PagesLoaded {
+                    request_id,
+                    mutation_epoch,
+                    pages,
+                });
                 if let Some(w) = waker {
                     w();
                 }
@@ -1072,7 +1116,7 @@ impl RainApp {
     pub fn open_folder_from_home(&mut self, folder: &FolderPath) {
         self.collapsed_folders.remove(folder.as_str());
         self.settings.collapsed_folders = self.collapsed_folders.clone();
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
 
         let prefix = format!("{}/", folder.as_str());
         let target = self
@@ -1681,13 +1725,13 @@ impl RainApp {
         if let Some(ref handle) = self.app_handle {
             handle.set_color_scheme(color_scheme_of(self.settings.theme));
         }
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
     }
 
     /// Selects an aesthetic theme preset and persists it to settings.
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.settings.theme_preset = preset;
-        let _ = self.settings.save(&self.settings_path);
+        self.persist_settings();
     }
 
     /// Cycles through all built-in aesthetic theme presets (`Atelier -> Sunshower -> Cloudberry -> Greenhouse`).
@@ -1717,26 +1761,38 @@ impl RainApp {
         while let Ok(msg) = self.msg_rx.try_recv() {
             changed = true;
             match msg {
-                AppMsg::PagesLoaded(pages) => {
-                    self.apply_pages_loaded(pages);
+                AppMsg::PagesLoaded {
+                    request_id,
+                    mutation_epoch,
+                    pages,
+                } => {
+                    self.apply_pages_loaded(request_id, mutation_epoch, pages);
                 }
-                AppMsg::SpreadsheetsLoaded(list) => {
-                    self.apply_spreadsheets_loaded(list);
+                AppMsg::SpreadsheetsLoaded {
+                    request_id,
+                    mutation_epoch,
+                    list,
+                } => {
+                    self.apply_spreadsheets_loaded(request_id, mutation_epoch, list);
                 }
                 AppMsg::SpreadsheetCreated { path } => {
+                    self.bump_spreadsheets_mutation();
                     self.refresh_spreadsheets();
                     self.record_recent(path.as_str());
                     self.open_spreadsheet(path);
                     self.refresh_home_todos();
                 }
                 AppMsg::SpreadsheetRenamed { from, to, rev } => {
+                    self.bump_spreadsheets_mutation();
                     self.refresh_spreadsheets();
                     self.apply_spreadsheet_renamed(from, to, rev);
                     self.refresh_home_todos();
                 }
                 AppMsg::SpreadsheetDeleted(path) => {
+                    self.bump_spreadsheets_mutation();
                     self.spreadsheets.retain(|s| s.path != path);
                     self.apply_spreadsheet_deleted(&path);
+                    self.refresh_spreadsheets();
                     self.refresh_home_todos();
                 }
                 AppMsg::DeleteFailed { target, message } => {
@@ -1758,8 +1814,11 @@ impl RainApp {
                 AppMsg::SpreadsheetEdge { request, result } => {
                     self.apply_spreadsheet_edge(request, result);
                 }
-                AppMsg::FoldersLoaded(folders) => {
-                    self.folders = folders;
+                AppMsg::FoldersLoaded {
+                    request_id,
+                    folders,
+                } => {
+                    self.apply_folders_loaded(request_id, folders);
                 }
                 AppMsg::FolderMutated(summary) => {
                     if let Some(existing) = self.folders.iter_mut().find(|f| f.path == summary.path)
@@ -1772,6 +1831,7 @@ impl RainApp {
                     self.refresh_folders();
                 }
                 AppMsg::FolderRenamed { from, to } => {
+                    self.bump_folder_mutation();
                     let prefix = format!("{}/", from.as_str());
                     if let Some(cur) = self.doc.as_ref().map(|d| d.path.clone())
                         && let Some(rel) = cur.as_str().strip_prefix(&prefix)
@@ -1794,7 +1854,7 @@ impl RainApp {
                         .collect();
                     self.follow_folder_renamed(&from, &to);
                     self.settings.collapsed_folders = self.collapsed_folders.clone();
-                    let _ = self.settings.save(&self.settings_path);
+                    self.persist_settings();
                     if let Some(modal) = self.delete_modal.as_ref()
                         && modal.target == DeleteTarget::Folder(from.clone())
                     {
@@ -1806,6 +1866,7 @@ impl RainApp {
                     self.refresh_home_todos();
                 }
                 AppMsg::FolderDeleted(path) => {
+                    self.bump_folder_mutation();
                     let prefix = format!("{}/", path.as_str());
                     self.folders
                         .retain(|f| f.path != path && !f.path.as_str().starts_with(&prefix));
@@ -1814,7 +1875,7 @@ impl RainApp {
                         .retain(|k| k != path.as_str() && !k.starts_with(&prefix));
                     self.follow_folder_deleted(&path);
                     self.settings.collapsed_folders = self.collapsed_folders.clone();
-                    let _ = self.settings.save(&self.settings_path);
+                    self.persist_settings();
                     if self
                         .doc
                         .as_ref()
@@ -1864,6 +1925,7 @@ impl RainApp {
                     }
                 }
                 AppMsg::PageCreated(page) => {
+                    self.bump_pages_mutation();
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
@@ -1905,6 +1967,8 @@ impl RainApp {
                     }
                 }
                 AppMsg::PageDeleted(path) => {
+                    self.bump_pages_mutation();
+                    self.refresh_pages();
                     self.pages.retain(|p| p.path != path);
                     self.remove_pin_exact(path.as_str());
                     self.remove_recent_exact(path.as_str());
@@ -1921,11 +1985,13 @@ impl RainApp {
                         }
                     } else if self.settings.last_open_page.as_deref() == Some(path.as_str()) {
                         self.settings.last_open_page = None;
-                        let _ = self.settings.save(&self.settings_path);
+                        self.persist_settings();
                     }
                     self.refresh_home_todos();
                 }
                 AppMsg::PageRenamed { from, page } => {
+                    self.bump_pages_mutation();
+                    self.refresh_pages();
                     self.remap_pins_exact(from.as_str(), page.path.as_str());
                     self.remap_recent_exact(from.as_str(), page.path.as_str());
                     if self.doc.as_ref().is_some_and(|d| d.path == from) {
@@ -1936,6 +2002,18 @@ impl RainApp {
                     self.refresh_home_todos();
                 }
                 AppMsg::WsEvent(ev) => {
+                    match &ev {
+                        VaultEvent::PageCreated { .. }
+                        | VaultEvent::PageDeleted { .. }
+                        | VaultEvent::PageRenamed { .. } => self.bump_pages_mutation(),
+                        VaultEvent::SpreadsheetCreated { .. }
+                        | VaultEvent::SpreadsheetDeleted { .. }
+                        | VaultEvent::SpreadsheetRenamed { .. } => {
+                            self.bump_spreadsheets_mutation()
+                        }
+                        VaultEvent::VaultRescanned => self.bump_folder_mutation(),
+                        _ => {}
+                    }
                     self.refresh_pages();
                     self.refresh_home_todos();
                     if self.active_view == ActiveView::Todos {
@@ -2069,6 +2147,7 @@ impl RainApp {
                     self.home.open_todos = items;
                 }
                 AppMsg::InboxCaptured { page, summary } => {
+                    self.bump_pages_mutation();
                     if let Some(doc) = self.doc.as_mut()
                         && doc.path == page.path
                         && !doc.dirty
@@ -2106,6 +2185,7 @@ impl RainApp {
                     self.calendar.syncing = false;
                 }
                 AppMsg::EventNoteOpened(page) => {
+                    self.bump_pages_mutation();
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
                     self.doc = Some(EditorDoc::from_page(page));
@@ -2151,22 +2231,14 @@ impl RainApp {
                     token,
                     device_id,
                 } => {
-                    self.client = RainClient::new(&url, &token);
-                    self.connection.mode = ConnectionMode::Remote;
-                    self.connection.server_url = url.clone();
-                    self.connection.embedded_server = None;
-                    self.settings.connection_mode = ConnectionMode::Remote;
-                    self.settings.remote_url = Some(url);
-                    self.settings.remote_token = Some(token);
-                    self.settings.remote_device_id = device_id;
-                    let _ = self.settings.save(&self.settings_path);
-                    self.pair_modal_open = false;
-                    self.pair_modal.status_msg = None;
-                    self.doc = None;
-                    self.start_ws_forwarder();
-                    self.refresh_pages();
-                    self.refresh_folders();
-                    self.refresh_home_todos();
+                    self.start_remote_switch(url, token, device_id);
+                }
+                AppMsg::RemoteConnectedApply {
+                    url,
+                    token,
+                    device_id,
+                } => {
+                    self.apply_remote_switch(url, token, device_id);
                 }
                 AppMsg::PairError(msg) => {
                     self.pair_modal.status_msg = Some(msg);

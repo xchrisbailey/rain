@@ -1,16 +1,73 @@
 //! Persisted UI and connection settings stored outside the vault.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::vault::VaultError;
 
 static SETTINGS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Pending asynchronous settings/recent file saves keyed by destination path.
+fn pending_saves() -> &'static (Mutex<HashMap<PathBuf, usize>>, Condvar) {
+    static PENDING: OnceLock<(Mutex<HashMap<PathBuf, usize>>, Condvar)> = OnceLock::new();
+    PENDING.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+/// Marks that an asynchronous save for `path` has been queued.
+pub fn begin_pending_save(path: &Path) {
+    let (lock, _) = pending_saves();
+    let mut map = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *map.entry(path.to_path_buf()).or_insert(0) += 1;
+}
+
+/// Marks that a queued asynchronous save for `path` finished.
+pub fn finish_pending_save(path: &Path) {
+    let (lock, cv) = pending_saves();
+    let mut map = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(count) = map.get_mut(path) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(path);
+        }
+    }
+    cv.notify_all();
+}
+
+/// Waits until all queued asynchronous saves for `path` have finished.
+pub fn wait_for_pending_saves(path: &Path) {
+    let (lock, cv) = pending_saves();
+    let mut map = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while map.get(path).copied().unwrap_or(0) > 0 {
+        map = cv
+            .wait(map)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// Waits until every queued asynchronous settings/recents save has finished.
+pub fn wait_for_all_pending_saves() {
+    let (lock, cv) = pending_saves();
+    let mut map = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while !map.is_empty() {
+        map = cv
+            .wait(map)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
 
 /// Color theme preference for the desktop client.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +211,8 @@ impl Default for AppSettings {
 impl AppSettings {
     /// Loads settings from `path`, returning defaults when the file does not exist.
     pub fn load(path: &Path) -> Result<Self, VaultError> {
+        wait_for_pending_saves(path);
+        wait_for_all_pending_saves();
         if !path.exists() {
             return Ok(Self::default());
         }
