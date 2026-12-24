@@ -51,6 +51,7 @@ struct EditIndex {
 
 enum IndexJob {
     Full(SpreadsheetPath),
+    Reindex(SpreadsheetPath),
     Edit(EditIndex),
     ApplyDisplays {
         path: SpreadsheetPath,
@@ -161,7 +162,7 @@ impl SpreadsheetIndexer {
             closed: Mutex::new(closed),
         };
         for path in pending_paths {
-            indexer.schedule_full(path);
+            indexer.schedule_reindex(path);
         }
         Ok(indexer)
     }
@@ -173,6 +174,20 @@ impl SpreadsheetIndexer {
         };
         self.pending.inc();
         if tx.send(IndexJob::Full(path)).is_err() {
+            self.pending.done();
+        }
+    }
+
+    /// Rewrites one Spreadsheet's stored index from the current file.
+    ///
+    /// Used when an edit was superseded while calculating, so its touched cells
+    /// were not indexed by a later incremental edit.
+    pub fn schedule_reindex(&self, path: SpreadsheetPath) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        self.pending.inc();
+        if tx.send(IndexJob::Reindex(path)).is_err() {
             self.pending.done();
         }
     }
@@ -286,7 +301,7 @@ fn worker_loop(
         }
         if cancel.load(Ordering::SeqCst) {
             match job {
-                IndexJob::Full(_) | IndexJob::Edit(_) => pending.done(),
+                IndexJob::Full(_) | IndexJob::Reindex(_) | IndexJob::Edit(_) => pending.done(),
                 IndexJob::ApplyDisplays { tracked: true, .. } => pending.done(),
                 IndexJob::ApplyDisplays { tracked: false, .. }
                 | IndexJob::OwedCalcDone { .. }
@@ -296,7 +311,7 @@ fn worker_loop(
         }
         match job {
             IndexJob::Stop => break,
-            IndexJob::Full(path) => match index_stored_full(&mut db, &root, &path) {
+            IndexJob::Full(path) => match index_stored_full(&mut db, &root, &path, false) {
                 Ok(StoredOutcome::Ready(snapshot)) => spawn_display_calc(
                     tx.clone(),
                     Arc::clone(&calculations),
@@ -308,6 +323,32 @@ fn worker_loop(
                 ),
                 Ok(StoredOutcome::Done | StoredOutcome::Stale) | Err(_) => pending.done(),
             },
+            IndexJob::Reindex(path) => {
+                let mut attempts = 0u32;
+                let ready = loop {
+                    match index_stored_full(&mut db, &root, &path, true) {
+                        Ok(StoredOutcome::Ready(snapshot)) => break Some(snapshot),
+                        Ok(StoredOutcome::Done) | Err(_) => break None,
+                        Ok(StoredOutcome::Stale) if attempts < 20 => {
+                            attempts += 1;
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(StoredOutcome::Stale) => break None,
+                    }
+                };
+                match ready {
+                    Some(snapshot) => spawn_display_calc(
+                        tx.clone(),
+                        Arc::clone(&calculations),
+                        snapshot,
+                        IndexCalcMode::All,
+                        true,
+                        Arc::clone(&pending),
+                        Arc::clone(&cancel),
+                    ),
+                    None => pending.done(),
+                }
+            }
             IndexJob::Edit(edit) => match process_edit(&mut db, &root, &mut owed, edit, &pending) {
                 Ok(()) => {}
                 Err(_) => pending.done(),
@@ -734,6 +775,7 @@ fn index_stored_full(
     db: &mut VaultIndex,
     root: &Path,
     path: &SpreadsheetPath,
+    force: bool,
 ) -> Result<StoredOutcome, VaultError> {
     let abs = root.join(path.to_relative_path());
     let meta = std::fs::metadata(&abs)?;
@@ -743,7 +785,8 @@ fn index_stored_full(
     let digest_hex = hex_encode(&digest_bytes);
     let existing_digest = db.spreadsheet_digest(path)?;
     let stored_indexed = db.spreadsheet_stored_indexed(path)?;
-    if let Some(existing) = &existing_digest
+    if !force
+        && let Some(existing) = &existing_digest
         && !existing.is_empty()
         && *existing != digest_hex
     {
@@ -755,7 +798,10 @@ fn index_stored_full(
         .and_then(|text| Spreadsheet::parse(&text).ok());
     let already_stored =
         stored_indexed == Some(true) && existing_digest.as_deref() == Some(digest_hex.as_str());
-    if !already_stored {
+    if force {
+        db.reset_spreadsheet_for_reindex(path, &digest_hex, mtime_ns, size_bytes)?;
+    }
+    if force || !already_stored {
         let (sheet_names, rows) = match &parsed {
             Some(spreadsheet) => index_sheets_from_spreadsheet(spreadsheet),
             None => (Vec::new(), Vec::new()),
