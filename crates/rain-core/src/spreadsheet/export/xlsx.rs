@@ -1,0 +1,2020 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::Hash;
+use std::io::{Cursor, Write as _};
+
+use ironcalc_base::expressions::token::get_error_by_english_name;
+
+use super::super::engine::spreadsheet_date_serial;
+use super::super::import::date_from_serial;
+use super::super::import::formula::has_external_reference;
+use super::super::import::xlsx::{DateSystem, is_date_number_format};
+use super::super::{
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
+    FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, ResolvedCellFormat, Sheet, Spreadsheet,
+    SpreadsheetDate, format_number, resolve_format,
+};
+use super::formula::{PreparedFormula, prepare_formula};
+use super::{
+    ExportCellResult, ExportError, ExportFormat, ExportNoticeKind, ExportReport, ExportResults,
+    ExportedSpreadsheet, SheetExportResults,
+};
+
+const XML_DECL: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#;
+const MAX_CELL_TEXT: usize = 32_767;
+const MAX_FORMULA: usize = 8_192;
+const MAX_NUMBER_FORMAT: usize = 255;
+const MAX_EXCEL_WIDTH: f64 = 255.0;
+const MAX_ROW_STYLE_ROWS: u64 = 100_000;
+const MAX_CELL_STYLE_CELLS: u64 = 250_000;
+const MAX_TOTAL_CELL_STYLE_CELLS: u64 = 500_000;
+const THEME_XML: &str = include_str!("theme.xml");
+const METADATA_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><metadata xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:xda="http://schemas.microsoft.com/office/spreadsheetml/2017/dynamicarray"><metadataTypes count="1"><metadataType name="XLDAPR" minSupportedVersion="120000" copy="1" pasteAll="1" pasteValues="1" merge="1" splitFirst="1" rowColShift="1" clearFormats="1" clearComments="1" assign="1" coerce="1" cellMeta="1"/></metadataTypes><futureMetadata name="XLDAPR" count="1"><bk><extLst><ext uri="{bdbb8cdc-fa1e-496e-a857-3c3f30c029c3}"><xda:dynamicArrayProperties fDynamic="1" fCollapsed="0"/></ext></extLst></bk></futureMetadata><cellMetadata count="1"><bk><rc t="1" v="0"/></bk></cellMetadata></metadata>"#;
+
+pub(crate) fn write(
+    spreadsheet: &Spreadsheet,
+    results: &ExportResults,
+) -> Result<ExportedSpreadsheet, ExportError> {
+    let mut report = ExportReport::new(ExportFormat::Xlsx);
+    report.note("Excel date system: 1900");
+    if let Some(problem) = &results.calculation_problem {
+        report.notice(
+            ExportNoticeKind::CalculationFailed,
+            "workbook",
+            problem.clone(),
+        );
+        report.require_recalculation(format!("calculation failed ({problem})"));
+    }
+    let names = plan_sheet_names(spreadsheet, &mut report);
+    let mut styles = StyleBook::default();
+    let mut shared = SharedStrings::default();
+    let mut has_dynamic_arrays = false;
+    let mut sheets_xml = Vec::with_capacity(spreadsheet.sheets.len());
+    for (index, sheet) in spreadsheet.sheets.iter().enumerate() {
+        let sheet_results = results.sheet(index, &sheet.name);
+        let xml = build_sheet(
+            sheet,
+            sheet_results,
+            &names,
+            &names.exported[index],
+            &mut styles,
+            &mut shared,
+            &mut report,
+            &mut has_dynamic_arrays,
+        )?;
+        sheets_xml.push(xml);
+    }
+
+    let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+    parts.push((
+        "[Content_Types].xml".to_owned(),
+        content_types_xml(spreadsheet.sheets.len(), has_dynamic_arrays).into_bytes(),
+    ));
+    parts.push((
+        "_rels/.rels".to_owned(),
+        format!(
+            "{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"
+        )
+        .into_bytes(),
+    ));
+    parts.push((
+        "xl/workbook.xml".to_owned(),
+        workbook_xml(&names, &report).into_bytes(),
+    ));
+    parts.push((
+        "xl/_rels/workbook.xml.rels".to_owned(),
+        workbook_rels_xml(spreadsheet.sheets.len(), has_dynamic_arrays).into_bytes(),
+    ));
+    parts.push(("xl/styles.xml".to_owned(), styles.to_xml().into_bytes()));
+    parts.push((
+        "xl/sharedStrings.xml".to_owned(),
+        shared.to_xml().into_bytes(),
+    ));
+    parts.push((
+        "xl/theme/theme1.xml".to_owned(),
+        THEME_XML.as_bytes().to_vec(),
+    ));
+    if has_dynamic_arrays {
+        parts.push((
+            "xl/metadata.xml".to_owned(),
+            METADATA_XML.as_bytes().to_vec(),
+        ));
+    }
+    for (index, xml) in sheets_xml.into_iter().enumerate() {
+        parts.push((
+            format!("xl/worksheets/sheet{}.xml", index + 1),
+            xml.into_bytes(),
+        ));
+    }
+
+    let bytes = zip_parts(&parts)?;
+    Ok(ExportedSpreadsheet {
+        bytes,
+        report,
+        rev: None,
+    })
+}
+
+fn zip_parts(parts: &[(String, Vec<u8>)]) -> Result<Vec<u8>, ExportError> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, data) in parts {
+        writer.start_file(name, options).map_err(|error| {
+            ExportError::new(format!("cannot write xlsx entry {name}: {error}"))
+        })?;
+        writer.write_all(data).map_err(|error| {
+            ExportError::new(format!("cannot write xlsx entry {name}: {error}"))
+        })?;
+    }
+    let cursor = writer
+        .finish()
+        .map_err(|error| ExportError::new(format!("cannot finish xlsx archive: {error}")))?;
+    Ok(cursor.into_inner())
+}
+
+fn content_types_xml(sheet_count: usize, dynamic: bool) -> String {
+    let mut out = String::from(XML_DECL);
+    out.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
+    out.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
+    out.push_str("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+    out.push_str("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
+    for index in 1..=sheet_count {
+        out.push_str(&format!(
+            "<Override PartName=\"/xl/worksheets/sheet{index}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+        ));
+    }
+    out.push_str("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
+    out.push_str("<Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>");
+    out.push_str("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
+    if dynamic {
+        out.push_str("<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>");
+    }
+    out.push_str("</Types>");
+    out
+}
+
+fn workbook_xml(names: &SheetNames, report: &ExportReport) -> String {
+    let mut out = String::from(XML_DECL);
+    out.push_str("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+    out.push_str("<bookViews><workbookView activeTab=\"0\"/></bookViews>");
+    out.push_str("<sheets>");
+    for (index, name) in names.exported.iter().enumerate() {
+        out.push_str(&format!(
+            "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+            escape_attr(name),
+            index + 1,
+            index + 1
+        ));
+    }
+    out.push_str("</sheets>");
+    if report.recalculate_on_load {
+        out.push_str("<calcPr fullCalcOnLoad=\"1\"/>");
+    }
+    out.push_str("</workbook>");
+    out
+}
+
+fn workbook_rels_xml(sheet_count: usize, dynamic: bool) -> String {
+    let mut out = String::from(XML_DECL);
+    out.push_str(
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    for index in 1..=sheet_count {
+        out.push_str(&format!(
+            "<Relationship Id=\"rId{index}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{index}.xml\"/>"
+        ));
+    }
+    let mut next = sheet_count + 1;
+    out.push_str(&format!(
+        "<Relationship Id=\"rId{next}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+    ));
+    next += 1;
+    out.push_str(&format!(
+        "<Relationship Id=\"rId{next}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>"
+    ));
+    next += 1;
+    out.push_str(&format!(
+        "<Relationship Id=\"rId{next}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"theme/theme1.xml\"/>"
+    ));
+    if dynamic {
+        next += 1;
+        out.push_str(&format!(
+            "<Relationship Id=\"rId{next}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sheetMetadata\" Target=\"metadata.xml\"/>"
+        ));
+    }
+    out.push_str("</Relationships>");
+    out
+}
+
+struct SheetNames {
+    exported: Vec<String>,
+    renames: Vec<(String, String)>,
+}
+
+fn plan_sheet_names(spreadsheet: &Spreadsheet, report: &mut ExportReport) -> SheetNames {
+    let mut used: Vec<String> = Vec::new();
+    let mut exported = Vec::new();
+    let mut renames = Vec::new();
+    for sheet in &spreadsheet.sheets {
+        let name = excel_sheet_name(&sheet.name, &used);
+        if name != sheet.name {
+            report.notice(
+                ExportNoticeKind::SheetRenamed,
+                sheet.name.clone(),
+                format!("Sheet name is not valid in Excel; exported as '{name}'"),
+            );
+            renames.push((sheet.name.clone(), name.clone()));
+        }
+        used.push(name.clone());
+        exported.push(name);
+    }
+    SheetNames { exported, renames }
+}
+
+fn excel_sheet_name(original: &str, used: &[String]) -> String {
+    let mut base: String = original
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, ':' | '\\' | '/' | '?' | '*' | '[' | ']') {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    base = base.trim_matches('\'').to_owned();
+    base = base.chars().take(31).collect();
+    if base.trim().is_empty() {
+        base = "Sheet".to_owned();
+    }
+    let unique = |candidate: &str| !used.iter().any(|name| name.eq_ignore_ascii_case(candidate));
+    if unique(&base) {
+        return base;
+    }
+    for suffix_index in 2u32..=100_000 {
+        let suffix = format!(" ({suffix_index})");
+        let max_base = 31usize.saturating_sub(suffix.chars().count());
+        let mut prefix: String = base.chars().take(max_base).collect();
+        prefix.push_str(&suffix);
+        if unique(&prefix) {
+            return prefix;
+        }
+    }
+    "Sheet".to_owned()
+}
+
+#[derive(Default)]
+struct SharedStrings {
+    strings: Vec<String>,
+    index: HashMap<String, usize>,
+    count: usize,
+}
+
+impl SharedStrings {
+    fn intern(&mut self, text: &str) -> usize {
+        self.count += 1;
+        if let Some(&index) = self.index.get(text) {
+            return index;
+        }
+        let index = self.strings.len();
+        self.strings.push(text.to_owned());
+        self.index.insert(text.to_owned(), index);
+        index
+    }
+
+    fn to_xml(&self) -> String {
+        let mut out = String::from(XML_DECL);
+        out.push_str(&format!(
+            "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{}\" uniqueCount=\"{}\">",
+            self.count,
+            self.strings.len()
+        ));
+        for text in &self.strings {
+            out.push_str("<si><t xml:space=\"preserve\">");
+            out.push_str(&escape_text(text));
+            out.push_str("</t></si>");
+        }
+        out.push_str("</sst>");
+        out
+    }
+}
+
+fn named_color_byte(color: NamedColor) -> u8 {
+    match color {
+        NamedColor::Rose => 0,
+        NamedColor::Amber => 1,
+        NamedColor::Green => 2,
+        NamedColor::Blue => 3,
+        NamedColor::Violet => 4,
+        NamedColor::Grey => 5,
+    }
+}
+
+fn named_color_rgb(color: NamedColor, text: bool) -> (u8, u8, u8) {
+    match (color, text) {
+        (NamedColor::Rose, false) => (0xFA, 0xE3, 0xE7),
+        (NamedColor::Rose, true) => (0xB0, 0x3A, 0x48),
+        (NamedColor::Amber, false) => (0xFC, 0xF0, 0xD0),
+        (NamedColor::Amber, true) => (0x8A, 0x61, 0x00),
+        (NamedColor::Green, false) => (0xDE, 0xF3, 0xE4),
+        (NamedColor::Green, true) => (0x25, 0x6B, 0x3F),
+        (NamedColor::Blue, false) => (0xDD, 0xE8, 0xFA),
+        (NamedColor::Blue, true) => (0x2B, 0x5D, 0xA8),
+        (NamedColor::Violet, false) => (0xE9, 0xE2, 0xFA),
+        (NamedColor::Violet, true) => (0x70, 0x44, 0xAA),
+        (NamedColor::Grey, false) => (0xE6, 0xE6, 0xE8),
+        (NamedColor::Grey, true) => (0x52, 0x55, 0x5C),
+    }
+}
+
+fn rgb_hex(rgb: (u8, u8, u8)) -> String {
+    format!("FF{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
+}
+
+fn align_byte(align: Alignment) -> u8 {
+    match align {
+        Alignment::Auto => 0,
+        Alignment::Left => 1,
+        Alignment::Center => 2,
+        Alignment::Right => 3,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StyleSpec {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    text: Option<NamedColor>,
+    fill: Option<NamedColor>,
+    align: Alignment,
+    number_format: Option<String>,
+}
+
+impl Default for StyleSpec {
+    fn default() -> Self {
+        Self {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            text: None,
+            fill: None,
+            align: Alignment::Auto,
+            number_format: None,
+        }
+    }
+}
+
+impl StyleSpec {
+    fn from_rule(format: &CellFormat) -> Self {
+        let number_format = format.number_format.as_ref().and_then(|code| {
+            if code.is_empty() || code.eq_ignore_ascii_case("general") {
+                None
+            } else {
+                Some(code.clone())
+            }
+        });
+        Self {
+            bold: format.bold.unwrap_or(false),
+            italic: format.italic.unwrap_or(false),
+            underline: format.underline.unwrap_or(false),
+            strike: format.strike.unwrap_or(false),
+            text: match format.text {
+                Some(ColorChoice::Named(color)) => Some(color),
+                _ => None,
+            },
+            fill: match format.fill {
+                Some(ColorChoice::Named(color)) => Some(color),
+                _ => None,
+            },
+            align: format.align.unwrap_or(Alignment::Auto),
+            number_format,
+        }
+    }
+
+    fn from_resolved(resolved: &ResolvedCellFormat) -> Self {
+        let number_format = resolved.number_format.as_ref().and_then(|code| {
+            if code.is_empty() || code.eq_ignore_ascii_case("general") {
+                None
+            } else {
+                Some(code.clone())
+            }
+        });
+        Self {
+            bold: resolved.bold,
+            italic: resolved.italic,
+            underline: resolved.underline,
+            strike: resolved.strike,
+            text: resolved.text,
+            fill: resolved.fill,
+            align: resolved.align,
+            number_format,
+        }
+    }
+
+    fn is_visible(&self) -> bool {
+        self.bold
+            || self.italic
+            || self.underline
+            || self.strike
+            || self.text.is_some()
+            || self.fill.is_some()
+            || self.align != Alignment::Auto
+            || self.number_format.is_some()
+    }
+
+    fn key(&self) -> StyleKey {
+        StyleKey {
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strike: self.strike,
+            text: self.text.map(named_color_byte),
+            fill: self.fill.map(named_color_byte),
+            align: align_byte(self.align),
+            number_format: self.number_format.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StyleKey {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    text: Option<u8>,
+    fill: Option<u8>,
+    align: u8,
+    number_format: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FontKey {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    text: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct FontEntry {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+    text: Option<NamedColor>,
+}
+
+#[derive(Clone, Debug)]
+struct XfEntry {
+    font_id: u32,
+    fill_id: u32,
+    num_fmt_id: u32,
+    align: Alignment,
+    spec: StyleSpec,
+}
+
+struct StyleBook {
+    fonts: Vec<FontEntry>,
+    font_ids: HashMap<FontKey, u32>,
+    custom_fills: Vec<NamedColor>,
+    fill_ids: HashMap<u8, u32>,
+    num_fmts: Vec<(u32, String)>,
+    num_fmt_ids: HashMap<String, u32>,
+    xfs: Vec<XfEntry>,
+    xf_ids: HashMap<StyleKey, u32>,
+}
+
+impl Default for StyleBook {
+    fn default() -> Self {
+        let default_font = FontEntry {
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            text: None,
+        };
+        let default_spec = StyleSpec::default();
+        Self {
+            fonts: vec![default_font],
+            font_ids: HashMap::new(),
+            custom_fills: Vec::new(),
+            fill_ids: HashMap::new(),
+            num_fmts: Vec::new(),
+            num_fmt_ids: HashMap::new(),
+            xfs: vec![XfEntry {
+                font_id: 0,
+                fill_id: 0,
+                num_fmt_id: 0,
+                align: Alignment::Auto,
+                spec: default_spec,
+            }],
+            xf_ids: HashMap::new(),
+        }
+    }
+}
+
+impl StyleBook {
+    fn intern(&mut self, spec: &StyleSpec) -> u32 {
+        if !spec.is_visible() {
+            return 0;
+        }
+        let key = spec.key();
+        if let Some(&id) = self.xf_ids.get(&key) {
+            return id;
+        }
+        let id = self.push_xf(spec);
+        self.xf_ids.insert(key, id);
+        id
+    }
+
+    fn intern_unique(&mut self, spec: &StyleSpec) -> u32 {
+        if !spec.is_visible() {
+            return 0;
+        }
+        self.push_xf(spec)
+    }
+
+    fn push_xf(&mut self, spec: &StyleSpec) -> u32 {
+        let font_key = FontKey {
+            bold: spec.bold,
+            italic: spec.italic,
+            underline: spec.underline,
+            strike: spec.strike,
+            text: spec.text.map(named_color_byte),
+        };
+        let font_id = if let Some(&id) = self.font_ids.get(&font_key) {
+            id
+        } else {
+            let id = self.fonts.len() as u32;
+            self.fonts.push(FontEntry {
+                bold: spec.bold,
+                italic: spec.italic,
+                underline: spec.underline,
+                strike: spec.strike,
+                text: spec.text,
+            });
+            self.font_ids.insert(font_key, id);
+            id
+        };
+        let fill_id = if let Some(color) = spec.fill {
+            let byte = named_color_byte(color);
+            if let Some(&id) = self.fill_ids.get(&byte) {
+                id
+            } else {
+                let id = 2 + self.custom_fills.len() as u32;
+                self.custom_fills.push(color);
+                self.fill_ids.insert(byte, id);
+                id
+            }
+        } else {
+            0
+        };
+        let num_fmt_id = if let Some(code) = &spec.number_format {
+            if let Some(&id) = self.num_fmt_ids.get(code) {
+                id
+            } else {
+                let id = 164 + self.num_fmts.len() as u32;
+                self.num_fmts.push((id, code.clone()));
+                self.num_fmt_ids.insert(code.clone(), id);
+                id
+            }
+        } else {
+            0
+        };
+        let id = self.xfs.len() as u32;
+        self.xfs.push(XfEntry {
+            font_id,
+            fill_id,
+            num_fmt_id,
+            align: spec.align,
+            spec: spec.clone(),
+        });
+        id
+    }
+
+    fn xf_spec(&self, id: u32) -> Option<&StyleSpec> {
+        self.xfs.get(id as usize).map(|entry| &entry.spec)
+    }
+
+    fn to_xml(&self) -> String {
+        let mut out = String::from(XML_DECL);
+        out.push_str(
+            "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">",
+        );
+        if !self.num_fmts.is_empty() {
+            out.push_str(&format!("<numFmts count=\"{}\">", self.num_fmts.len()));
+            for (id, code) in &self.num_fmts {
+                out.push_str(&format!(
+                    "<numFmt numFmtId=\"{id}\" formatCode=\"{}\"/>",
+                    escape_attr(code)
+                ));
+            }
+            out.push_str("</numFmts>");
+        }
+        out.push_str(&format!("<fonts count=\"{}\">", self.fonts.len()));
+        for font in &self.fonts {
+            out.push_str("<font>");
+            if font.bold {
+                out.push_str("<b/>");
+            }
+            if font.italic {
+                out.push_str("<i/>");
+            }
+            if font.strike {
+                out.push_str("<strike/>");
+            }
+            if font.underline {
+                out.push_str("<u/>");
+            }
+            out.push_str("<sz val=\"11\"/>");
+            if let Some(color) = font.text {
+                out.push_str(&format!(
+                    "<color rgb=\"{}\"/>",
+                    rgb_hex(named_color_rgb(color, true))
+                ));
+            }
+            out.push_str("<name val=\"Calibri\"/><family val=\"2\"/><scheme val=\"minor\"/>");
+            out.push_str("</font>");
+        }
+        out.push_str("</fonts>");
+        out.push_str(&format!(
+            "<fills count=\"{}\">",
+            self.custom_fills.len() + 2
+        ));
+        out.push_str("<fill><patternFill patternType=\"none\"/></fill>");
+        out.push_str("<fill><patternFill patternType=\"gray125\"/></fill>");
+        for color in &self.custom_fills {
+            out.push_str(&format!(
+                "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"{}\"/><bgColor indexed=\"64\"/></patternFill></fill>",
+                rgb_hex(named_color_rgb(*color, false))
+            ));
+        }
+        out.push_str("</fills>");
+        out.push_str("<borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>");
+        out.push_str("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
+        out.push_str(&format!("<cellXfs count=\"{}\">", self.xfs.len()));
+        for (index, xf) in self.xfs.iter().enumerate() {
+            if index == 0 {
+                out.push_str(
+                    "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>",
+                );
+                continue;
+            }
+            out.push_str(&format!(
+                "<xf numFmtId=\"{}\" fontId=\"{}\" fillId=\"{}\" borderId=\"0\" xfId=\"0\"",
+                xf.num_fmt_id, xf.font_id, xf.fill_id
+            ));
+            if xf.num_fmt_id != 0 {
+                out.push_str(" applyNumberFormat=\"1\"");
+            }
+            if xf.font_id != 0 {
+                out.push_str(" applyFont=\"1\"");
+            }
+            if xf.fill_id != 0 {
+                out.push_str(" applyFill=\"1\"");
+            }
+            if xf.align != Alignment::Auto {
+                out.push_str(" applyAlignment=\"1\"");
+            }
+            if xf.align == Alignment::Auto {
+                out.push_str("/>");
+            } else {
+                let horizontal = match xf.align {
+                    Alignment::Left => "left",
+                    Alignment::Center => "center",
+                    Alignment::Right => "right",
+                    Alignment::Auto => "left",
+                };
+                out.push_str(&format!("><alignment horizontal=\"{horizontal}\"/></xf>"));
+            }
+        }
+        out.push_str("</cellXfs>");
+        out.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
+        out.push_str("<dxfs count=\"0\"/>");
+        out.push_str("</styleSheet>");
+        out
+    }
+}
+
+fn intern_spec(
+    styles: &mut StyleBook,
+    report: &mut ExportReport,
+    location: &str,
+    mut spec: StyleSpec,
+) -> u32 {
+    if let Some(code) = &spec.number_format
+        && code.chars().count() > MAX_NUMBER_FORMAT
+    {
+        report.notice(
+            ExportNoticeKind::NumberFormatTooLong,
+            location.to_owned(),
+            format!(
+                "number format has {} characters; Excel allows {MAX_NUMBER_FORMAT}; general format used",
+                code.chars().count()
+            ),
+        );
+        spec.number_format = None;
+    }
+    styles.intern(&spec)
+}
+
+fn intern_spec_unique(
+    styles: &mut StyleBook,
+    report: &mut ExportReport,
+    location: &str,
+    mut spec: StyleSpec,
+) -> u32 {
+    if let Some(code) = &spec.number_format
+        && code.chars().count() > MAX_NUMBER_FORMAT
+    {
+        report.notice(
+            ExportNoticeKind::NumberFormatTooLong,
+            location.to_owned(),
+            format!(
+                "number format has {} characters; Excel allows {MAX_NUMBER_FORMAT}; general format used",
+                code.chars().count()
+            ),
+        );
+        spec.number_format = None;
+    }
+    styles.intern_unique(&spec)
+}
+
+struct SheetLayout {
+    cell_styles: BTreeMap<CellRef, u32>,
+    row_styles: BTreeMap<u32, u32>,
+    col_styles: BTreeMap<u32, u32>,
+}
+
+fn positive_format(format: &CellFormat) -> bool {
+    format.bold != Some(false)
+        && format.italic != Some(false)
+        && format.underline != Some(false)
+        && format.strike != Some(false)
+        && format.align != Some(Alignment::Auto)
+        && !matches!(format.text, Some(ColorChoice::Auto))
+        && !matches!(format.fill, Some(ColorChoice::Auto))
+        && format
+            .number_format
+            .as_deref()
+            .is_none_or(|code| !code.is_empty() && !code.eq_ignore_ascii_case("general"))
+}
+
+fn canonical_layout_possible(rules: &[FormatRule]) -> bool {
+    let mut phase = 0u8;
+    let mut last_col = 0u32;
+    let mut last_row = 0u32;
+    let mut row_total = 0u64;
+    let mut cell_total = 0u64;
+    for rule in rules {
+        if !positive_format(&rule.format) {
+            return false;
+        }
+        match &rule.target {
+            FormatRange::Columns { from, to } => {
+                if phase > 0 || *from == 0 || *to < *from || *to > MAX_COLUMNS || *from <= last_col
+                {
+                    return false;
+                }
+                last_col = *to;
+            }
+            FormatRange::Rows { from, to } => {
+                if phase > 1 || *from == 0 || *to < *from || *to > MAX_ROWS || *from <= last_row {
+                    return false;
+                }
+                phase = 1;
+                last_row = *to;
+                row_total = row_total.saturating_add(u64::from(*to - *from + 1));
+                if row_total > MAX_ROW_STYLE_ROWS {
+                    return false;
+                }
+            }
+            FormatRange::Cells(range) => {
+                phase = 2;
+                if range.start.row == 1 && range.end.row >= MAX_ROWS {
+                    return false;
+                }
+                if range.start.column == 1 && range.end.column >= MAX_COLUMNS {
+                    return false;
+                }
+                let rows = u64::from(range.end.row - range.start.row + 1);
+                let cols = u64::from(range.end.column - range.start.column + 1);
+                let area = rows.saturating_mul(cols);
+                cell_total = cell_total.saturating_add(area);
+                if area > MAX_CELL_STYLE_CELLS || cell_total > MAX_TOTAL_CELL_STYLE_CELLS {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn build_layout(sheet: &Sheet, styles: &mut StyleBook, report: &mut ExportReport) -> SheetLayout {
+    let mut layout = SheetLayout {
+        cell_styles: BTreeMap::new(),
+        row_styles: BTreeMap::new(),
+        col_styles: BTreeMap::new(),
+    };
+    if canonical_layout_possible(&sheet.formats) {
+        let mut last_cell: Option<(u32, u32, CellFormat, u32, u32)> = None;
+        for rule in &sheet.formats {
+            let spec = StyleSpec::from_rule(&rule.format);
+            let location = format!("{}!{}", sheet.name, rule.target);
+            match &rule.target {
+                FormatRange::Columns { from, to } => {
+                    last_cell = None;
+                    let id = intern_spec_unique(styles, report, &location, spec);
+                    for column in *from..=*to {
+                        layout.col_styles.insert(column, id);
+                    }
+                }
+                FormatRange::Rows { from, to } => {
+                    last_cell = None;
+                    let id = intern_spec_unique(styles, report, &location, spec);
+                    for row in *from..=*to {
+                        layout.row_styles.insert(row, id);
+                    }
+                }
+                FormatRange::Cells(range) => {
+                    let reusable = last_cell.as_ref().is_some_and(
+                        |(start_col, end_col, format, last_end, _)| {
+                            *start_col == range.start.column
+                                && *end_col == range.end.column
+                                && *format == rule.format
+                                && range.start.row > last_end.saturating_add(1)
+                        },
+                    );
+                    let id = if reusable {
+                        let (_, _, _, _, id) = last_cell.as_ref().expect("checked");
+                        *id
+                    } else {
+                        intern_spec_unique(styles, report, &location, spec)
+                    };
+                    for row in range.start.row..=range.end.row {
+                        for column in range.start.column..=range.end.column {
+                            layout.cell_styles.insert(CellRef::new(row, column), id);
+                        }
+                    }
+                    last_cell = Some((
+                        range.start.column,
+                        range.end.column,
+                        rule.format.clone(),
+                        range.end.row,
+                        id,
+                    ));
+                }
+            }
+        }
+    } else {
+        build_fallback_layout(sheet, styles, report, &mut layout);
+    }
+    force_date_cells(sheet, styles, report, &mut layout);
+    layout
+}
+
+fn apply_format_to_resolved(resolved: &mut ResolvedCellFormat, format: &CellFormat) {
+    if let Some(value) = format.bold {
+        resolved.bold = value;
+    }
+    if let Some(value) = format.italic {
+        resolved.italic = value;
+    }
+    if let Some(value) = format.underline {
+        resolved.underline = value;
+    }
+    if let Some(value) = format.strike {
+        resolved.strike = value;
+    }
+    if let Some(value) = format.align {
+        resolved.align = value;
+    }
+    if let Some(choice) = format.text {
+        resolved.text = match choice {
+            ColorChoice::Auto => None,
+            ColorChoice::Named(color) => Some(color),
+        };
+    }
+    if let Some(choice) = format.fill {
+        resolved.fill = match choice {
+            ColorChoice::Auto => None,
+            ColorChoice::Named(color) => Some(color),
+        };
+    }
+    if let Some(code) = &format.number_format {
+        resolved.number_format = if code.is_empty() || code.eq_ignore_ascii_case("general") {
+            None
+        } else {
+            Some(code.clone())
+        };
+    }
+}
+
+fn build_fallback_layout(
+    sheet: &Sheet,
+    styles: &mut StyleBook,
+    report: &mut ExportReport,
+    layout: &mut SheetLayout,
+) {
+    enum Target<'a> {
+        Columns(u32, u32, &'a CellFormat),
+        Rows(u32, u32, &'a CellFormat),
+        Cells(CellRange, &'a CellFormat),
+    }
+    let mut column_like: Vec<(u32, u32, &CellFormat)> = Vec::new();
+    let mut row_like: Vec<(u32, u32, &CellFormat)> = Vec::new();
+    let mut bounded: Vec<(CellRange, &CellFormat)> = Vec::new();
+    let mut targets: Vec<Target> = Vec::new();
+    for rule in &sheet.formats {
+        match &rule.target {
+            FormatRange::Columns { from, to } => {
+                targets.push(Target::Columns(*from, *to, &rule.format));
+            }
+            FormatRange::Rows { from, to } => {
+                if *from == 1 && *to >= MAX_ROWS {
+                    targets.push(Target::Columns(1, MAX_COLUMNS, &rule.format));
+                } else {
+                    targets.push(Target::Rows(*from, *to, &rule.format));
+                }
+            }
+            FormatRange::Cells(range) => {
+                let full_height = range.start.row == 1 && range.end.row >= MAX_ROWS;
+                let full_width = range.start.column == 1 && range.end.column >= MAX_COLUMNS;
+                if full_height && full_width {
+                    targets.push(Target::Columns(1, MAX_COLUMNS, &rule.format));
+                } else if full_height {
+                    targets.push(Target::Columns(
+                        range.start.column,
+                        range.end.column,
+                        &rule.format,
+                    ));
+                } else if full_width {
+                    targets.push(Target::Rows(range.start.row, range.end.row, &rule.format));
+                } else {
+                    targets.push(Target::Cells(*range, &rule.format));
+                }
+            }
+        }
+    }
+    for target in targets {
+        match target {
+            Target::Columns(from, to, format) => {
+                column_like.push((from.min(to), from.max(to), format));
+            }
+            Target::Rows(from, to, format) => {
+                row_like.push((from.min(to), from.max(to), format));
+            }
+            Target::Cells(range, format) => {
+                bounded.push((range, format));
+            }
+        }
+    }
+    for column in 1..=MAX_COLUMNS {
+        let mut resolved = ResolvedCellFormat::default();
+        for (from, to, format) in &column_like {
+            if column >= *from && column <= *to {
+                apply_format_to_resolved(&mut resolved, format);
+            }
+        }
+        let spec = StyleSpec::from_resolved(&resolved);
+        if spec.is_visible() {
+            let location = format!(
+                "{}!{}:{}",
+                sheet.name,
+                column_letter(column),
+                column_letter(column)
+            );
+            let id = intern_spec(styles, report, &location, spec);
+            layout.col_styles.insert(column, id);
+        }
+    }
+    let mut row_rules: BTreeMap<u32, Vec<&CellFormat>> = BTreeMap::new();
+    let mut row_total = 0u64;
+    for (from, to, format) in &row_like {
+        row_total = row_total.saturating_add(u64::from(*to - *from + 1));
+        if row_total > MAX_ROW_STYLE_ROWS {
+            report.notice(
+                ExportNoticeKind::StyleRangeTooLarge,
+                format!("{}!{}:{}", sheet.name, from, to),
+                "row formatting spans too many rows to write compactly; it was not written",
+            );
+            continue;
+        }
+        for row in *from..=*to {
+            row_rules.entry(row).or_default().push(*format);
+        }
+    }
+    for (row, formats) in row_rules {
+        let mut resolved = ResolvedCellFormat::default();
+        for format in formats {
+            apply_format_to_resolved(&mut resolved, format);
+        }
+        let spec = StyleSpec::from_resolved(&resolved);
+        if spec.is_visible() {
+            let location = format!("{}!{row}:{row}", sheet.name);
+            let id = intern_spec(styles, report, &location, spec);
+            layout.row_styles.insert(row, id);
+        }
+    }
+    for (range, _format) in bounded {
+        let rows = u64::from(range.end.row - range.start.row + 1);
+        let cols = u64::from(range.end.column - range.start.column + 1);
+        let area = rows.saturating_mul(cols);
+        if area > MAX_CELL_STYLE_CELLS {
+            report.notice(
+                ExportNoticeKind::StyleRangeTooLarge,
+                format!("{}!{range}", sheet.name),
+                format!(
+                    "cell formatting covers {area} cells, too many to write; it was not written"
+                ),
+            );
+            continue;
+        }
+        for row in range.start.row..=range.end.row {
+            for column in range.start.column..=range.end.column {
+                let cell = CellRef::new(row, column);
+                let resolved = resolve_format(&sheet.formats, cell);
+                let spec = StyleSpec::from_resolved(&resolved);
+                if !spec.is_visible() {
+                    continue;
+                }
+                let location = format!("{}!{}", sheet.name, cell.to_a1());
+                let id = intern_spec(styles, report, &location, spec);
+                layout.cell_styles.insert(cell, id);
+            }
+        }
+    }
+}
+
+fn force_date_cells(
+    sheet: &Sheet,
+    styles: &mut StyleBook,
+    report: &mut ExportReport,
+    layout: &mut SheetLayout,
+) {
+    let mut cells: BTreeSet<CellRef> = BTreeSet::new();
+    for (cell, value) in &sheet.cells {
+        if matches!(value, CellValue::Date(_)) {
+            cells.insert(*cell);
+        }
+    }
+    for cell in cells {
+        let is_literal_date = matches!(sheet.cells.get(&cell), Some(CellValue::Date(_)));
+        let existing = layout.cell_styles.get(&cell).copied().unwrap_or(0);
+        let existing_spec = styles.xf_spec(existing).cloned().unwrap_or_default();
+        let existing_has_date = existing_spec
+            .number_format
+            .as_deref()
+            .is_some_and(is_date_number_format);
+        if is_literal_date && existing_has_date {
+            continue;
+        }
+        let resolved = sheet.cell_format(cell);
+        let resolved_date = resolved
+            .number_format
+            .as_deref()
+            .is_some_and(is_date_number_format);
+        if !is_literal_date && resolved_date {
+            continue;
+        }
+        let mut spec = existing_spec;
+        if resolved_date {
+            if let Some(code) = &resolved.number_format {
+                spec.number_format = Some(code.clone());
+            }
+        } else {
+            if let Some(code) = &resolved.number_format {
+                report.notice(
+                    ExportNoticeKind::DateFormatAdded,
+                    format!("{}!{}", sheet.name, cell.to_a1()),
+                    format!("date cell had number format \"{code}\"; exported with \"yyyy-mm-dd\""),
+                );
+            }
+            spec.number_format = Some("yyyy-mm-dd".to_owned());
+        }
+        let location = format!("{}!{}", sheet.name, cell.to_a1());
+        let id = intern_spec(styles, report, &location, spec);
+        layout.cell_styles.insert(cell, id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sheet(
+    sheet: &Sheet,
+    sheet_results: Option<&SheetExportResults>,
+    names: &SheetNames,
+    exported_sheet_name: &str,
+    styles: &mut StyleBook,
+    shared: &mut SharedStrings,
+    report: &mut ExportReport,
+    has_dynamic_arrays: &mut bool,
+) -> Result<String, ExportError> {
+    let layout = build_layout(sheet, styles, report);
+    let mut spill_cells: BTreeSet<CellRef> = BTreeSet::new();
+    if let Some(results) = sheet_results {
+        for extent in results.spill_extents.values() {
+            for row in extent.start.row..=extent.end.row {
+                for column in extent.start.column..=extent.end.column {
+                    let cell = CellRef::new(row, column);
+                    if cell != extent.start {
+                        spill_cells.insert(cell);
+                    }
+                }
+            }
+        }
+    }
+    let mut coords: BTreeSet<CellRef> = BTreeSet::new();
+    coords.extend(sheet.cells.keys().copied());
+    coords.extend(sheet.kept_values.keys().copied());
+    coords.extend(layout.cell_styles.keys().copied());
+    if let Some(results) = sheet_results {
+        for (&anchor, extent) in &results.spill_extents {
+            coords.insert(anchor);
+            for row in extent.start.row..=extent.end.row {
+                for column in extent.start.column..=extent.end.column {
+                    coords.insert(CellRef::new(row, column));
+                }
+            }
+        }
+    }
+
+    let mut cells_by_row: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
+    for cell in coords {
+        let style_id = layout.cell_styles.get(&cell).copied().unwrap_or(0);
+        let xml = if let Some(formula) = sheet.kept_values.get(&cell) {
+            build_kept_cell(
+                sheet,
+                cell,
+                formula,
+                style_id,
+                names,
+                exported_sheet_name,
+                shared,
+                report,
+            )
+        } else if let Some(value) = sheet.cells.get(&cell) {
+            build_stored_cell(
+                sheet,
+                cell,
+                value,
+                style_id,
+                sheet_results,
+                names,
+                exported_sheet_name,
+                shared,
+                report,
+                has_dynamic_arrays,
+            )
+        } else if spill_cells.contains(&cell) {
+            build_spilled_cell(sheet, cell, style_id, sheet_results, report)
+        } else if style_id != 0 {
+            format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
+        } else {
+            continue;
+        };
+        if !xml.is_empty() {
+            cells_by_row
+                .entry(cell.row)
+                .or_default()
+                .push((cell.column, xml));
+        }
+    }
+    for row in layout.row_styles.keys() {
+        cells_by_row.entry(*row).or_default();
+    }
+
+    let mut min_row = u32::MAX;
+    let mut max_row = 0u32;
+    let mut min_col = u32::MAX;
+    let mut max_col = 0u32;
+    for (&row, cells) in &cells_by_row {
+        if cells.is_empty() {
+            continue;
+        }
+        min_row = min_row.min(row);
+        max_row = max_row.max(row);
+        for &(column, _) in cells {
+            min_col = min_col.min(column);
+            max_col = max_col.max(column);
+        }
+    }
+    let dimension = if max_row == 0 {
+        "A1".to_owned()
+    } else {
+        format!(
+            "{}{}:{}{}",
+            column_letter(min_col),
+            min_row,
+            column_letter(max_col),
+            max_row
+        )
+    };
+
+    let mut out = String::from(XML_DECL);
+    out.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+    out.push_str(&format!("<dimension ref=\"{dimension}\"/>"));
+    out.push_str(&sheet_views_xml(sheet.frozen, report));
+    out.push_str(&cols_xml(sheet, &layout, report));
+    out.push_str("<sheetData>");
+    for (row, mut cells) in cells_by_row {
+        cells.sort_by_key(|(column, _)| *column);
+        let row_style = layout.row_styles.get(&row).copied();
+        let style_attr = row_style
+            .filter(|id| *id != 0)
+            .map(|id| format!(" s=\"{id}\" customFormat=\"1\""))
+            .unwrap_or_default();
+        if cells.is_empty() {
+            out.push_str(&format!("<row r=\"{row}\"{style_attr}/>"));
+        } else {
+            out.push_str(&format!("<row r=\"{row}\"{style_attr}>"));
+            for (_, cell_xml) in cells {
+                out.push_str(&cell_xml);
+            }
+            out.push_str("</row>");
+        }
+    }
+    out.push_str("</sheetData></worksheet>");
+    Ok(out)
+}
+
+fn sheet_views_xml(frozen: FrozenPanes, report: &mut ExportReport) -> String {
+    let mut rows = frozen.rows;
+    let mut columns = frozen.columns;
+    if rows >= MAX_ROWS {
+        report.notice(
+            ExportNoticeKind::FrozenPanesClamped,
+            "frozen panes",
+            format!("frozen row count {rows} clamped to {}", MAX_ROWS - 1),
+        );
+        rows = MAX_ROWS - 1;
+    }
+    if columns >= MAX_COLUMNS {
+        report.notice(
+            ExportNoticeKind::FrozenPanesClamped,
+            "frozen panes",
+            format!(
+                "frozen column count {columns} clamped to {}",
+                MAX_COLUMNS - 1
+            ),
+        );
+        columns = MAX_COLUMNS - 1;
+    }
+    let mut out = String::from("<sheetViews><sheetView workbookViewId=\"0\">");
+    if rows == 0 && columns == 0 {
+        out.push_str("<selection activeCell=\"A1\" sqref=\"A1\"/>");
+    } else {
+        let top_left_col = column_letter(columns + 1);
+        let top_left_row = rows + 1;
+        let top_left = format!("{top_left_col}{top_left_row}");
+        let mut pane = String::from("<pane");
+        if columns > 0 {
+            pane.push_str(&format!(" xSplit=\"{columns}\""));
+        }
+        if rows > 0 {
+            pane.push_str(&format!(" ySplit=\"{rows}\""));
+        }
+        let active_pane = match (rows > 0, columns > 0) {
+            (true, true) => "bottomRight",
+            (true, false) => "bottomLeft",
+            (false, true) => "topRight",
+            (false, false) => "topLeft",
+        };
+        pane.push_str(&format!(
+            " topLeftCell=\"{top_left}\" activePane=\"{active_pane}\" state=\"frozen\"/>"
+        ));
+        out.push_str(&pane);
+        if rows > 0 && columns > 0 {
+            let top_right = format!("{}1", column_letter(columns + 1));
+            let bottom_left = format!("A{}", rows + 1);
+            out.push_str(&format!(
+                "<selection pane=\"topRight\" activeCell=\"{top_right}\" sqref=\"{top_right}\"/>"
+            ));
+            out.push_str(&format!(
+                "<selection pane=\"bottomLeft\" activeCell=\"{bottom_left}\" sqref=\"{bottom_left}\"/>"
+            ));
+            out.push_str(&format!(
+                "<selection pane=\"bottomRight\" activeCell=\"{top_left}\" sqref=\"{top_left}\"/>"
+            ));
+        } else {
+            out.push_str(&format!(
+                "<selection pane=\"{active_pane}\" activeCell=\"{top_left}\" sqref=\"{top_left}\"/>"
+            ));
+        }
+    }
+    out.push_str("</sheetView></sheetViews>");
+    out
+}
+
+fn cols_xml(sheet: &Sheet, layout: &SheetLayout, report: &mut ExportReport) -> String {
+    let mut widths: BTreeMap<u32, u32> = BTreeMap::new();
+    for (&column, &pixels) in &sheet.column_widths {
+        if column == 0 || column > MAX_COLUMNS {
+            continue;
+        }
+        let max_pixels = (MAX_EXCEL_WIDTH * 9.0).round() as u32;
+        if pixels == 0 {
+            report.notice(
+                ExportNoticeKind::ColumnWidthClamped,
+                format!("column {}", column_letter(column)),
+                "column width 0 pixels cannot be written to Excel; default width used",
+            );
+            continue;
+        }
+        let clamped = pixels.min(max_pixels);
+        if clamped != pixels {
+            report.notice(
+                ExportNoticeKind::ColumnWidthClamped,
+                format!("column {}", column_letter(column)),
+                format!(
+                    "column width {pixels} pixels exceeds Excel's maximum; clamped to {max_pixels} pixels"
+                ),
+            );
+        }
+        widths.insert(column, clamped);
+    }
+    let mut columns: BTreeSet<u32> = BTreeSet::new();
+    columns.extend(widths.keys().copied());
+    columns.extend(layout.col_styles.keys().copied());
+    if columns.is_empty() {
+        return String::new();
+    }
+    let mut spans: Vec<(u32, u32, Option<u32>, Option<u32>)> = Vec::new();
+    let mut current: Option<(u32, u32, Option<u32>, Option<u32>)> = None;
+    let mut previous = 0u32;
+    for column in columns {
+        let style = layout
+            .col_styles
+            .get(&column)
+            .copied()
+            .filter(|id| *id != 0);
+        let width = widths.get(&column).copied();
+        match current {
+            Some((start, end, cur_style, cur_width))
+                if column == previous + 1 && cur_style == style && cur_width == width =>
+            {
+                current = Some((start, column, cur_style, cur_width));
+                let _ = end;
+            }
+            Some(span) => {
+                spans.push(span);
+                current = Some((column, column, style, width));
+            }
+            None => current = Some((column, column, style, width)),
+        }
+        previous = column;
+    }
+    if let Some(span) = current {
+        spans.push(span);
+    }
+    let mut out = String::from("<cols>");
+    for (min, max, style, width) in spans {
+        out.push_str(&format!("<col min=\"{min}\" max=\"{max}\""));
+        if let Some(pixels) = width {
+            let chars = f64::from(pixels) / 9.0;
+            let mut formatted = format!("{chars:.6}");
+            while formatted.ends_with('0') {
+                formatted.pop();
+            }
+            if formatted.ends_with('.') {
+                formatted.pop();
+            }
+            out.push_str(&format!(" width=\"{formatted}\" customWidth=\"1\""));
+        }
+        if let Some(id) = style {
+            out.push_str(&format!(" style=\"{id}\""));
+        }
+        out.push_str("/>");
+    }
+    out.push_str("</cols>");
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_kept_cell(
+    sheet: &Sheet,
+    cell: CellRef,
+    formula: &str,
+    style_id: u32,
+    names: &SheetNames,
+    exported_sheet_name: &str,
+    shared: &mut SharedStrings,
+    report: &mut ExportReport,
+) -> String {
+    let location = format!("{}!{}", sheet.name, cell.to_a1());
+    let stored = sheet.cells.get(&cell).cloned();
+    if has_external_reference(formula) {
+        report.notice(
+            ExportNoticeKind::KeptValueExternalWorkbook,
+            location,
+            "Kept Value formula refers to another workbook; its value was written instead",
+        );
+        return match stored {
+            Some(value) => build_literal_cell(cell, &value, style_id, shared, report),
+            None => String::new(),
+        };
+    }
+    let (exported, single_cell_array) = match prepare_formula(
+        formula,
+        &names.renames,
+        &names.exported,
+        exported_sheet_name,
+        cell,
+        false,
+    ) {
+        PreparedFormula::Normal(text) => (text, false),
+        PreparedFormula::Array(text) => (text, true),
+    };
+    if exported.chars().count() > MAX_FORMULA {
+        report.notice(
+            ExportNoticeKind::FormulaTooLong,
+            format!("{}!{}", sheet.name, cell.to_a1()),
+            format!(
+                "Kept Value formula has {} characters; Excel allows {MAX_FORMULA}; its value was written instead",
+                exported.chars().count()
+            ),
+        );
+        return match stored {
+            Some(value) => build_literal_cell(cell, &value, style_id, shared, report),
+            None => String::new(),
+        };
+    }
+    let mut cell_xml = format!("<c r=\"{}\"", cell.to_a1());
+    if style_id != 0 {
+        cell_xml.push_str(&format!(" s=\"{style_id}\""));
+    }
+    let cached = match stored {
+        Some(CellValue::Text(text)) => {
+            cell_xml.push_str(" t=\"str\"");
+            Some((
+                Some("str"),
+                escape_text(&truncate_text(&text, &location, report)),
+            ))
+        }
+        Some(CellValue::Number(number)) => Some((None, format_number(number))),
+        Some(CellValue::Bool(value)) => {
+            cell_xml.push_str(" t=\"b\"");
+            Some((
+                Some("b"),
+                if value {
+                    "1".to_owned()
+                } else {
+                    "0".to_owned()
+                },
+            ))
+        }
+        Some(CellValue::Date(date)) => match spreadsheet_date_serial(date) {
+            Some(serial) => {
+                check_date_precision(date, serial, &location, report);
+                Some((None, format_number(serial)))
+            }
+            None => {
+                report.notice(
+                    ExportNoticeKind::DateOutOfRange,
+                    location,
+                    "date is outside Excel's 1900 date range; value was not written",
+                );
+                None
+            }
+        },
+        Some(CellValue::Formula(text)) => {
+            let code = text.strip_prefix('=').unwrap_or(&text).trim().to_owned();
+            if is_xlsx_error(&code) {
+                cell_xml.push_str(" t=\"e\"");
+                Some((Some("e"), code))
+            } else {
+                report.require_recalculation("a Kept Value has no usable saved result");
+                None
+            }
+        }
+        None => {
+            report.require_recalculation("a Kept Value has no saved result");
+            None
+        }
+    };
+    cell_xml.push('>');
+    if single_cell_array {
+        cell_xml.push_str(&format!(
+            "<f t=\"array\" ref=\"{}\">{}</f>",
+            cell.to_a1(),
+            escape_formula_text(&exported)
+        ));
+    } else {
+        cell_xml.push_str(&format!("<f>{}</f>", escape_formula_text(&exported)));
+    }
+    if let Some((_, value)) = cached {
+        cell_xml.push_str(&format!("<v>{value}</v>"));
+    }
+    cell_xml.push_str("</c>");
+    cell_xml
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_stored_cell(
+    sheet: &Sheet,
+    cell: CellRef,
+    value: &CellValue,
+    style_id: u32,
+    sheet_results: Option<&SheetExportResults>,
+    names: &SheetNames,
+    exported_sheet_name: &str,
+    shared: &mut SharedStrings,
+    report: &mut ExportReport,
+    has_dynamic_arrays: &mut bool,
+) -> String {
+    let CellValue::Formula(formula) = value else {
+        return build_literal_cell(cell, value, style_id, shared, report);
+    };
+    let location = format!("{}!{}", sheet.name, cell.to_a1());
+    if is_error_literal(formula) {
+        let code = formula
+            .strip_prefix('=')
+            .unwrap_or(formula)
+            .trim()
+            .to_owned();
+        if is_xlsx_error(&code) {
+            let mut out = format!("<c r=\"{}\"", cell.to_a1());
+            if style_id != 0 {
+                out.push_str(&format!(" s=\"{style_id}\""));
+            }
+            out.push_str(&format!(" t=\"e\"><v>{code}</v></c>"));
+            return out;
+        }
+    }
+    if has_external_reference(formula) {
+        report.notice(
+            ExportNoticeKind::KeptValueExternalWorkbook,
+            location,
+            "formula refers to another workbook; its value was written instead",
+        );
+        let result = sheet_results.and_then(|results| results.cells.get(&cell));
+        return match result {
+            Some(result) => build_result_literal_cell(cell, result, style_id, shared, report),
+            None => String::new(),
+        };
+    }
+    let result = sheet_results.and_then(|results| results.cells.get(&cell));
+    let extent = sheet_results
+        .and_then(|results| results.spill_extents.get(&cell))
+        .copied();
+    let dynamic = extent.is_some();
+    let prepared = prepare_formula(
+        formula,
+        &names.renames,
+        &names.exported,
+        exported_sheet_name,
+        cell,
+        dynamic,
+    );
+    let (exported, single_cell_array) = match prepared {
+        PreparedFormula::Normal(text) => (text, false),
+        PreparedFormula::Array(text) => (text, true),
+    };
+    if exported.chars().count() > MAX_FORMULA {
+        report.notice(
+            ExportNoticeKind::FormulaTooLong,
+            format!("{}!{}", sheet.name, cell.to_a1()),
+            format!(
+                "formula has {} characters; Excel allows {MAX_FORMULA}; its value was written instead",
+                exported.chars().count()
+            ),
+        );
+        return match result {
+            Some(result) => build_result_literal_cell(cell, result, style_id, shared, report),
+            None => String::new(),
+        };
+    }
+    if dynamic {
+        *has_dynamic_arrays = true;
+    }
+    let mut out = format!("<c r=\"{}\"", cell.to_a1());
+    if style_id != 0 {
+        out.push_str(&format!(" s=\"{style_id}\""));
+    }
+    let mut cached: Option<(Option<&'static str>, String)> = None;
+    if let Some(result) = result {
+        match cached_result(result, &location, report) {
+            CachedOutcome::Value(t, v) => cached = Some((t, v)),
+            CachedOutcome::NoValue => {}
+            CachedOutcome::Unsupported => {
+                report.notice(
+                    ExportNoticeKind::FormulaErrorUnsupported,
+                    location.clone(),
+                    "formula result is an error code Excel does not support; cached result omitted",
+                );
+                report.require_recalculation(
+                    "a formula result was an error code Excel does not support",
+                );
+            }
+        }
+    } else {
+        report.notice(
+            ExportNoticeKind::FormulaResultMissing,
+            location.clone(),
+            "no calculated result was available; Excel will calculate this formula",
+        );
+        report.require_recalculation("a formula result was not available");
+    }
+    if let Some((t, _)) = &cached
+        && let Some(t) = t
+    {
+        out.push_str(&format!(" t=\"{t}\""));
+    }
+    if dynamic {
+        out.push_str(" cm=\"1\"");
+    }
+    out.push('>');
+    if let Some(extent) = extent {
+        out.push_str(&format!(
+            "<f t=\"array\" ref=\"{}\">{}</f>",
+            extent,
+            escape_formula_text(&exported)
+        ));
+    } else if single_cell_array {
+        out.push_str(&format!(
+            "<f t=\"array\" ref=\"{}\">{}</f>",
+            cell.to_a1(),
+            escape_formula_text(&exported)
+        ));
+    } else {
+        out.push_str(&format!("<f>{}</f>", escape_formula_text(&exported)));
+    }
+    if let Some((_, value)) = cached {
+        out.push_str(&format!("<v>{value}</v>"));
+    }
+    out.push_str("</c>");
+    out
+}
+
+enum CachedOutcome {
+    Value(Option<&'static str>, String),
+    NoValue,
+    Unsupported,
+}
+
+fn cached_result(
+    result: &ExportCellResult,
+    location: &str,
+    report: &mut ExportReport,
+) -> CachedOutcome {
+    match result.value_type {
+        super::super::CellValueType::Error => {
+            let code = result
+                .error
+                .as_deref()
+                .unwrap_or(result.displayed.as_str())
+                .trim()
+                .to_owned();
+            if is_xlsx_error(&code) {
+                CachedOutcome::Value(Some("e"), code)
+            } else {
+                CachedOutcome::Unsupported
+            }
+        }
+        super::super::CellValueType::Number | super::super::CellValueType::Date => {
+            let number = match &result.value {
+                CellValue::Number(number) => *number,
+                _ => match result.displayed.trim().parse::<f64>() {
+                    Ok(number) => number,
+                    Err(_) => return CachedOutcome::Unsupported,
+                },
+            };
+            if !number.is_finite() {
+                return CachedOutcome::Unsupported;
+            }
+            CachedOutcome::Value(None, format_number(number))
+        }
+        super::super::CellValueType::Text => {
+            let text = match &result.value {
+                CellValue::Text(text) => text.clone(),
+                _ => result.displayed.clone(),
+            };
+            let text = truncate_text(&text, location, report);
+            CachedOutcome::Value(Some("str"), escape_text(&text))
+        }
+        super::super::CellValueType::Boolean => {
+            let value = match &result.value {
+                CellValue::Bool(value) => *value,
+                _ => result.displayed.eq_ignore_ascii_case("true"),
+            };
+            CachedOutcome::Value(
+                Some("b"),
+                if value {
+                    "1".to_owned()
+                } else {
+                    "0".to_owned()
+                },
+            )
+        }
+        super::super::CellValueType::Empty => CachedOutcome::NoValue,
+    }
+}
+
+fn build_result_literal_cell(
+    cell: CellRef,
+    result: &ExportCellResult,
+    style_id: u32,
+    shared: &mut SharedStrings,
+    report: &mut ExportReport,
+) -> String {
+    let location = format!("{}!{}", "Sheet", cell.to_a1());
+    match result.value_type {
+        super::super::CellValueType::Text => {
+            let text = match &result.value {
+                CellValue::Text(text) => text.clone(),
+                _ => result.displayed.clone(),
+            };
+            build_literal_cell(cell, &CellValue::Text(text), style_id, shared, report)
+        }
+        super::super::CellValueType::Boolean => {
+            let value = matches!(result.value, CellValue::Bool(true));
+            build_literal_cell(cell, &CellValue::Bool(value), style_id, shared, report)
+        }
+        super::super::CellValueType::Number | super::super::CellValueType::Date => {
+            let number = match &result.value {
+                CellValue::Number(number) => Some(*number),
+                _ => result.displayed.trim().parse::<f64>().ok(),
+            };
+            match number {
+                Some(number) if number.is_finite() => {
+                    build_literal_cell(cell, &CellValue::Number(number), style_id, shared, report)
+                }
+                _ => String::new(),
+            }
+        }
+        super::super::CellValueType::Error => {
+            let code = result
+                .error
+                .as_deref()
+                .unwrap_or(result.displayed.as_str())
+                .trim()
+                .to_owned();
+            if is_xlsx_error(&code) {
+                let mut out = format!("<c r=\"{}\"", cell.to_a1());
+                if style_id != 0 {
+                    out.push_str(&format!(" s=\"{style_id}\""));
+                }
+                out.push_str(&format!(" t=\"e\"><v>{code}</v></c>"));
+                out
+            } else {
+                let _ = location;
+                String::new()
+            }
+        }
+        super::super::CellValueType::Empty => String::new(),
+    }
+}
+
+fn build_spilled_cell(
+    sheet: &Sheet,
+    cell: CellRef,
+    style_id: u32,
+    sheet_results: Option<&SheetExportResults>,
+    report: &mut ExportReport,
+) -> String {
+    let Some(result) = sheet_results.and_then(|results| results.cells.get(&cell)) else {
+        let location = format!("{}!{}", sheet.name, cell.to_a1());
+        report.notice(
+            ExportNoticeKind::FormulaResultMissing,
+            location,
+            "a spilled result was not available; Excel will recalculate it",
+        );
+        report.require_recalculation("a spilled cell result was not available");
+        return if style_id != 0 {
+            format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
+        } else {
+            String::new()
+        };
+    };
+    let location = format!("{}!{}", sheet.name, cell.to_a1());
+    let mut out = format!("<c r=\"{}\"", cell.to_a1());
+    if style_id != 0 {
+        out.push_str(&format!(" s=\"{style_id}\""));
+    }
+    match cached_result(result, &location, report) {
+        CachedOutcome::Value(t, value) => {
+            if let Some(t) = t {
+                out.push_str(&format!(" t=\"{t}\""));
+            }
+            out.push_str(&format!("><v>{value}</v></c>"));
+            out
+        }
+        CachedOutcome::NoValue => {
+            if style_id != 0 {
+                format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
+            } else {
+                String::new()
+            }
+        }
+        CachedOutcome::Unsupported => {
+            report.require_recalculation(
+                "a spilled cell result was an error code Excel does not support",
+            );
+            if style_id != 0 {
+                format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+fn build_literal_cell(
+    cell: CellRef,
+    value: &CellValue,
+    style_id: u32,
+    shared: &mut SharedStrings,
+    report: &mut ExportReport,
+) -> String {
+    let mut out = format!("<c r=\"{}\"", cell.to_a1());
+    if style_id != 0 {
+        out.push_str(&format!(" s=\"{style_id}\""));
+    }
+    match value {
+        CellValue::Text(text) => {
+            let text = truncate_text(text, &format!("cell {}", cell.to_a1()), report);
+            let index = shared.intern(&text);
+            out.push_str(&format!(" t=\"s\"><v>{index}</v></c>"));
+        }
+        CellValue::Number(number) => {
+            if !number.is_finite() {
+                report.notice(
+                    ExportNoticeKind::FormulaResultMissing,
+                    format!("cell {}", cell.to_a1()),
+                    "non-finite number cannot be written to Excel; cell left empty",
+                );
+                out.push_str("/>");
+            } else {
+                out.push_str(&format!("><v>{}</v></c>", format_number(*number)));
+            }
+        }
+        CellValue::Bool(value) => {
+            out.push_str(&format!(
+                " t=\"b\"><v>{}</v></c>",
+                if *value { "1" } else { "0" }
+            ));
+        }
+        CellValue::Date(date) => match spreadsheet_date_serial(*date) {
+            Some(serial) => {
+                check_date_precision(*date, serial, &format!("cell {}", cell.to_a1()), report);
+                out.push_str(&format!("><v>{}</v></c>", format_number(serial)));
+            }
+            None => {
+                report.notice(
+                    ExportNoticeKind::DateOutOfRange,
+                    format!("cell {}", cell.to_a1()),
+                    "date is outside Excel's 1900 date range; cell left empty",
+                );
+                out.push_str("/>");
+            }
+        },
+        CellValue::Formula(formula) => {
+            let code = formula
+                .strip_prefix('=')
+                .unwrap_or(formula)
+                .trim()
+                .to_owned();
+            if is_xlsx_error(&code) {
+                out.push_str(&format!(" t=\"e\"><v>{code}</v></c>"));
+            } else {
+                out.push_str("/>");
+            }
+        }
+    }
+    out
+}
+
+fn truncate_text(text: &str, location: &str, report: &mut ExportReport) -> String {
+    let count = text.chars().count();
+    if count <= MAX_CELL_TEXT {
+        return text.to_owned();
+    }
+    report.notice(
+        ExportNoticeKind::CellTextTruncated,
+        location.to_owned(),
+        format!("text has {count} characters; Excel allows {MAX_CELL_TEXT}; truncated to {MAX_CELL_TEXT}"),
+    );
+    text.chars().take(MAX_CELL_TEXT).collect()
+}
+
+fn check_date_precision(
+    date: SpreadsheetDate,
+    serial: f64,
+    location: &str,
+    report: &mut ExportReport,
+) {
+    if date_from_serial(serial, DateSystem::Excel1900) != Some(date) {
+        report.notice(
+            ExportNoticeKind::DatePrecision,
+            location.to_owned(),
+            "date or time is more precise than an Excel serial number can hold",
+        );
+    }
+}
+
+fn is_error_literal(formula: &str) -> bool {
+    formula
+        .strip_prefix('=')
+        .is_some_and(|name| get_error_by_english_name(name.trim()).is_some())
+}
+
+fn is_xlsx_error(code: &str) -> bool {
+    matches!(
+        code,
+        "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
+    )
+}
+
+fn column_letter(mut column: u32) -> String {
+    let mut letters = Vec::new();
+    while column > 0 {
+        let rem = (column - 1) % 26;
+        letters.push((b'A' + rem as u8) as char);
+        column = (column - 1) / 26;
+    }
+    letters.iter().rev().collect()
+}
+
+fn is_xml_invalid(ch: char) -> bool {
+    matches!(ch as u32, 0x0..=0x8 | 0xB | 0xC | 0xE..=0x1F | 0xFFFE | 0xFFFF)
+}
+
+fn starts_x_escape(chars: &[char], index: usize) -> bool {
+    if index + 6 >= chars.len() {
+        return false;
+    }
+    chars[index] == '_'
+        && chars[index + 1] == 'x'
+        && chars[index + 6] == '_'
+        && chars[index + 2..index + 6]
+            .iter()
+            .all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn escape_text(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if is_xml_invalid(ch) {
+            out.push_str(&format!("_x{:04X}_", ch as u32));
+        } else if ch == '_' && starts_x_escape(&chars, index) {
+            out.push_str("_x005F_");
+        } else {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\r' => out.push_str("_x000D_"),
+                _ => out.push(ch),
+            }
+        }
+        index += 1;
+    }
+    out
+}
+
+fn escape_formula_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_xml_invalid(ch) {
+            out.push_str(&format!("_x{:04X}_", ch as u32));
+        } else {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '\r' => out.push_str("&#xD;"),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
+fn escape_attr(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if is_xml_invalid(ch) {
+            out.push_str(&format!("_x{:04X}_", ch as u32));
+        } else {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '"' => out.push_str("&quot;"),
+                '\n' => out.push_str("&#xA;"),
+                '\r' => out.push_str("&#xD;"),
+                '\t' => out.push_str("&#x9;"),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}

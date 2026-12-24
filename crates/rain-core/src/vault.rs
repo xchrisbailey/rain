@@ -25,11 +25,12 @@ use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult,
     CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
-    EditOp, IndexCalcMode, IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PrecomputedStructural,
-    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef,
-    Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot,
-    SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
-    file_validator, structural_changed_ranges, verify_formula_references,
+    EditOp, ExportFormat, ExportResults, ExportedSpreadsheet, IndexCalcMode, IndexCalcOutcome,
+    MAX_EDIT_BODY_BYTES, PrecomputedStructural, PreparedSpreadsheetRead,
+    PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef, Spreadsheet,
+    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
+    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange, export_csv,
+    export_xlsx, file_validator, structural_changed_ranges, verify_formula_references,
 };
 
 enum LoadedSpreadsheet {
@@ -515,6 +516,61 @@ pub enum VaultError {
         /// Requested zero-based block index.
         block_index: usize,
     },
+}
+
+/// A Spreadsheet snapshot and revision prepared for export.
+pub struct PreparedSpreadsheetExport {
+    path: SpreadsheetPath,
+    rev: SpreadsheetRevision,
+    spreadsheet: Arc<Spreadsheet>,
+    digest: CalcDigest,
+    validator: crate::spreadsheet::Validator,
+    calculations: Arc<SpreadsheetCalculations>,
+}
+
+/// Outcome of running a prepared Spreadsheet export.
+pub enum PreparedSpreadsheetExportOutcome {
+    /// Exported bytes and report from one revision.
+    Exported(ExportedSpreadsheet),
+    /// The file changed during calculation; discard and prepare again.
+    FileChanged,
+}
+
+impl PreparedSpreadsheetExport {
+    /// Revision of the snapshot being exported.
+    #[must_use]
+    pub fn rev(&self) -> SpreadsheetRevision {
+        self.rev
+    }
+
+    /// Calculates results and exports outside the vault lock.
+    pub fn export(
+        self,
+        format: ExportFormat,
+        sheet: Option<&str>,
+    ) -> Result<PreparedSpreadsheetExportOutcome, VaultError> {
+        let (timeout, timezone) = self.calculations.export_settings();
+        let results = match crate::spreadsheet::export::results::calculate_in_worker(
+            Arc::clone(&self.spreadsheet),
+            timezone,
+            timeout,
+            Arc::clone(&self.validator),
+            self.digest,
+        ) {
+            Ok(Some(results)) => results,
+            Ok(None) => return Ok(PreparedSpreadsheetExportOutcome::FileChanged),
+            Err(message) => ExportResults::failed(message),
+        };
+        let mut output = match format {
+            ExportFormat::Xlsx => export_xlsx(&self.spreadsheet, &results),
+            ExportFormat::Csv => export_csv(&self.spreadsheet, &results, sheet),
+        }
+        .map_err(|error| {
+            VaultError::InvalidEdit(format!("cannot export {}: {}", self.path, error.message))
+        })?;
+        output.rev = Some(self.rev.value());
+        Ok(PreparedSpreadsheetExportOutcome::Exported(output))
+    }
 }
 
 /// Short-lived cache of SHA-256 content hashes written by Rain itself so the
@@ -1933,6 +1989,67 @@ impl Vault {
                 PreparedSpreadsheetReadOutcome::Cells(_)
                 | PreparedSpreadsheetReadOutcome::Stats(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
+    }
+
+    /// Takes a snapshot of a Spreadsheet and its revision for an export,
+    /// so calculation can run outside the vault lock and the exported contents
+    /// and results always come from the same revision.
+    pub fn prepare_spreadsheet_export(
+        &self,
+        path: &SpreadsheetPath,
+    ) -> Result<PreparedSpreadsheetExport, VaultError> {
+        self.prepare_revisions(false, false)?;
+        let abs = self.root.join(path.to_relative_path());
+        let bytes = self.read_spreadsheet_bytes(path)?;
+        let digest: CalcDigest = Sha256::digest(&bytes).into();
+        let (spreadsheet, rev) = {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = store.touch_and_update(path, &bytes)?;
+            let rev = outcome.rev;
+            let Some(content) = store.contents.get(path) else {
+                return Err(VaultError::NotFound(path.to_string()));
+            };
+            match &content.state {
+                CachedSpreadsheetState::Valid { spreadsheet } => (Arc::clone(spreadsheet), rev),
+                CachedSpreadsheetState::Invalid { error, .. } => {
+                    return Err(VaultError::SpreadsheetDamaged {
+                        path: path.clone(),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        };
+        let validator = file_validator(abs);
+        Ok(PreparedSpreadsheetExport {
+            path: path.clone(),
+            rev,
+            spreadsheet,
+            digest,
+            validator,
+            calculations: Arc::clone(&self.calculations),
+        })
+    }
+
+    /// Exports a Spreadsheet with results calculated from the same revision.
+    pub fn export_spreadsheet(
+        &self,
+        path: &SpreadsheetPath,
+        format: ExportFormat,
+        sheet: Option<&str>,
+    ) -> Result<ExportedSpreadsheet, VaultError> {
+        for _ in 0..8 {
+            let prepared = self.prepare_spreadsheet_export(path)?;
+            match prepared.export(format, sheet)? {
+                PreparedSpreadsheetExportOutcome::Exported(output) => return Ok(output),
+                PreparedSpreadsheetExportOutcome::FileChanged => {}
             }
         }
         Err(VaultError::Io(std::io::Error::other(

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
@@ -11,9 +11,10 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, EdgeDirection, EditBatch, FolderPath, Frontmatter, MAX_CHANGED_RESULTS,
-    MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision, PreparedSpreadsheetReadOutcome,
-    SpreadsheetPath, TodoFilter, VaultError, VaultEvent, VaultItemPath, parse_markdown,
+    CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, FolderPath, Frontmatter,
+    MAX_CHANGED_RESULTS, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
+    PreparedSpreadsheetExportOutcome, PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter,
+    VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -34,6 +35,18 @@ use crate::protocol::{
     VaultInfoResponse,
 };
 use rain_core::sheet_index::EditDisplayUpdate;
+
+fn percent_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorResponse { error: msg.into() })).into_response()
@@ -255,6 +268,7 @@ pub(crate) struct SpreadsheetReadQuery {
     limit: Option<usize>,
     cell: Option<String>,
     direction: Option<String>,
+    format: Option<String>,
 }
 
 pub(crate) async fn get_spreadsheet(
@@ -262,6 +276,82 @@ pub(crate) async fn get_spreadsheet(
     Path(raw_path): Path<String>,
     Query(query): Query<SpreadsheetReadQuery>,
 ) -> Response {
+    if let Some(raw) = raw_path.strip_suffix("/export") {
+        let path = match SpreadsheetPath::new(raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let format = match query.format.as_deref() {
+            Some("xlsx") => ExportFormat::Xlsx,
+            Some("csv") => ExportFormat::Csv,
+            _ => return json_error(StatusCode::BAD_REQUEST, "format must be xlsx or csv"),
+        };
+        for _ in 0..8 {
+            let prepared = {
+                let vault = state.vault.lock().await;
+                match vault.prepare_spreadsheet_export(&path) {
+                    Ok(prepared) => prepared,
+                    Err(e) => return map_vault_error(e),
+                }
+            };
+            let sheet = query.sheet.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                prepared.export(format, sheet.as_deref())
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Spreadsheet export task failed",
+                    );
+                }
+            };
+            match outcome {
+                Ok(PreparedSpreadsheetExportOutcome::Exported(output)) => {
+                    let content_type = match format {
+                        ExportFormat::Xlsx => {
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                        }
+                        ExportFormat::Csv => "text/csv; charset=utf-8",
+                    };
+                    let report_json = match serde_json::to_string(&output.report) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            return json_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("cannot encode export report: {e}"),
+                            );
+                        }
+                    };
+                    let mut builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(
+                            "x-rain-export-report",
+                            percent_encode(report_json.as_bytes()),
+                        );
+                    if let Some(rev) = output.rev {
+                        builder = builder.header("x-rain-export-rev", rev.to_string());
+                    }
+                    return builder.body(Body::from(output.bytes)).unwrap_or_else(|_| {
+                        json_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "cannot build export response",
+                        )
+                    });
+                }
+                Ok(PreparedSpreadsheetExportOutcome::FileChanged) => {}
+                Err(e) => return map_vault_error(e),
+            }
+        }
+        return json_error(
+            StatusCode::CONFLICT,
+            "Spreadsheet kept changing while calculating",
+        );
+    }
+
     if let Some(raw) = raw_path.strip_suffix("/edge") {
         let path = match SpreadsheetPath::new(raw) {
             Ok(p) => p,

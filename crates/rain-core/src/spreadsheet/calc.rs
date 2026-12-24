@@ -167,6 +167,15 @@ impl SpreadsheetCalculations {
         state.entries.clear();
     }
 
+    pub(crate) fn export_settings(&self) -> (Duration, String) {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.timeout, state.timezone.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn spawned_workers(&self) -> usize {
         self.inner

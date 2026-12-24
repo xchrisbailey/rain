@@ -45,6 +45,10 @@ use sheet::{ParsedWorksheet, RawCell, parse_range};
 use styles::{FormatKind, Styles};
 use theme::ThemeColors;
 
+pub(crate) fn is_date_number_format(code: &str) -> bool {
+    matches!(styles::classify_format(code), styles::FormatKind::Date)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DateSystem {
     Excel1900,
@@ -1488,7 +1492,7 @@ fn normalize_formula(
     format!("={expanded}")
 }
 
-fn has_automatic_intersection(node: &Node) -> bool {
+pub(crate) fn has_automatic_intersection(node: &Node) -> bool {
     match node {
         Node::ImplicitIntersection { automatic, child } => {
             *automatic || has_automatic_intersection(child)
