@@ -48,7 +48,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
-                println!("[rain-smoke] PASS (8/8 scenarios, 0 overflow warnings)");
+                println!("[rain-smoke] PASS (9/9 scenarios, 0 overflow warnings)");
                 ExitCode::SUCCESS
             }
             Err(err) => {

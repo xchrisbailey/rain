@@ -58,6 +58,16 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
             s.create_untitled_page();
         },
     );
+    app = add_item(
+        app,
+        "file.new_spreadsheet",
+        "File",
+        "New Spreadsheet",
+        Some("mod+shift+n"),
+        |s| {
+            s.create_untitled_spreadsheet();
+        },
+    );
     app = add_item(app, "file.save", "File", "Save", Some("mod+s"), |s| {
         s.flush_save(false);
     });
@@ -92,8 +102,8 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
         "Toggle Sidebar",
         Some("mod+backslash"),
         |s| {
-            s.sidebar_open = !s.sidebar_open;
-            s.settings.sidebar_open = s.sidebar_open;
+            let next = !s.sidebar_open;
+            s.set_sidebar_open(next);
         },
     );
     app = add_item(

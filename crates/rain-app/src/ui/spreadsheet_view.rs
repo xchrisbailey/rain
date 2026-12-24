@@ -28,8 +28,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         .hover(palette.surface_hover),
                 )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.sidebar_open = true;
-                    app.settings.sidebar_open = true;
+                    app.set_sidebar_open(true);
                 })
                 .child(
                     row()

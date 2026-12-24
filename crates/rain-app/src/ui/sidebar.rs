@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rain_core::{
-    ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, SpreadsheetSummary,
-    ThemeMode, ThemePreset,
+    ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, SpreadsheetPath,
+    SpreadsheetSummary, ThemeMode, ThemePreset, VaultItemPath,
 };
 use rune::{
     Color, El, Family, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx, col,
@@ -15,27 +15,46 @@ use rune::{
 };
 
 use crate::app::{ActiveView, DropTarget, RainApp, TITLEBAR_HEIGHT, WindowChrome};
+use crate::ui::delete_modal::DeleteTarget;
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
+use crate::vault_items::{self, VaultItemInfo};
 
 const SIDEBAR_WIDTH: f32 = 260.0;
 const TABULAR: &str = "'tnum' 1";
 
-/// In-app drag payload carried when dragging a page row onto a folder or Vault Root.
+/// In-app drag payload carried when dragging a Page or Spreadsheet row onto a Folder or Root.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DraggedPage(pub PagePath);
+pub struct DraggedItem(pub VaultItemPath);
+
+/// Compatibility alias for callers that used the old Page-only payload name.
+pub type DraggedPage = DraggedItem;
 
 struct FolderTreeNode<'a> {
     path: FolderPath,
     icon: Option<String>,
     color: Option<String>,
     pages: Vec<&'a PageSummary>,
+    spreadsheets: Vec<&'a SpreadsheetSummary>,
     children: BTreeMap<String, FolderTreeNode<'a>>,
 }
 
 impl<'a> FolderTreeNode<'a> {
     fn total_pages(&self) -> usize {
         self.pages.len() + self.children.values().map(Self::total_pages).sum::<usize>()
+    }
+
+    fn total_spreadsheets(&self) -> usize {
+        self.spreadsheets.len()
+            + self
+                .children
+                .values()
+                .map(Self::total_spreadsheets)
+                .sum::<usize>()
+    }
+
+    fn total_items(&self) -> usize {
+        self.total_pages() + self.total_spreadsheets()
     }
 }
 
@@ -63,8 +82,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .hover(palette.surface_hover)
         .center()
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.sidebar_open = false;
-            app.settings.sidebar_open = false;
+            app.set_sidebar_open(false);
         })
         .child(icon(&icons::PANEL_LEFT, 14.0).color(palette.fg_muted));
 
@@ -150,6 +168,29 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         )
         .child(text("⌘N").font(kbd_style).color(palette.cta_fg_muted));
+
+    let new_sheet_btn = palette
+        .style_control(
+            row()
+                .key("sidebar-new-spreadsheet")
+                .role("button")
+                .label("New Spreadsheet")
+                .w_full()
+                .px(12.0)
+                .py(6.5)
+                .gap(7.0)
+                .justify_center()
+                .center_y(),
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.create_untitled_spreadsheet();
+        })
+        .child(icon(&icons::SHEET, 13.0).color(palette.fg_muted))
+        .child(
+            text("New spreadsheet")
+                .font(palette.ui_font(12.0, 520.0))
+                .color(palette.fg_muted),
+        );
 
     // Sleek search trigger bar (Cmd+K)
     let search_btn = palette
@@ -421,8 +462,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     }
 
     // Inline rename bar when active
-    let rename_bar = state.renaming_page.as_ref().map(|(target_path, edit)| {
+    let rename_bar = state.renaming_item.as_ref().map(|(target_path, edit)| {
         let from = target_path.clone();
+        let kind_label = if target_path.is_spreadsheet() {
+            "spreadsheet"
+        } else {
+            "page"
+        };
         col()
             .key("sidebar-rename-bar")
             .w_full()
@@ -441,7 +487,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .child(
                 text_input(edit, body_style)
                     .key("sidebar-rename-input")
-                    .label("Rename page")
+                    .label(format!("Rename {kind_label}"))
                     .w_full()
                     .px(6.0)
                     .py(4.0)
@@ -452,26 +498,21 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     .single_line()
                     .autofocus()
                     .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
-                        app.renaming_page.as_mut().map(|(_, e)| e)
+                        app.renaming_item.as_mut().map(|(_, e)| e)
                     }))
                     .on_submit(move |app: &mut RainApp, _tx| {
-                        if let Some((orig, ed)) = app.renaming_page.take() {
-                            let next_raw = ed.text.trim().to_owned();
-                            if !next_raw.is_empty()
-                                && let Ok(to) = PagePath::normalize_with_extension(&next_raw)
-                                && to != orig
-                            {
-                                app.rename_page(orig, to);
-                            }
-                        }
+                        submit_rename_bar(app);
                     })
-                    .on_input_key(|app: &mut RainApp, ev, _tx| {
-                        if ev.key == Key::Escape {
-                            app.renaming_page = None;
+                    .on_input_key(|app: &mut RainApp, ev, _tx| match ev.key {
+                        Key::Escape => {
+                            app.renaming_item = None;
                             true
-                        } else {
-                            false
                         }
+                        Key::Enter => {
+                            submit_rename_bar(app);
+                            true
+                        }
+                        _ => false,
                     }),
             )
             .child(
@@ -482,9 +523,10 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             )
     });
 
-    // Scrollable workspace tree: PAGES (root drop zone), FOLDERS (recursive tree), RECENT
+    // Scrollable workspace tree: PAGES (root drop zone), SPREADSHEETS at root, FOLDERS, RECENT
     let mut tree = col().key("sidebar-tree").w_full().gap(2.0);
-    let (root_pages, folder_tree) = build_folder_tree(&state.folders, &state.pages);
+    let (root_pages, root_sheets, folder_tree) =
+        build_folder_tree(&state.folders, &state.pages, &state.spreadsheets);
 
     // PAGES section header — doubles as drop target to move pages back to vault root.
     let root_drop_active = state.drag_over_target == Some(DropTarget::Root);
@@ -519,9 +561,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 }
             }
         })
-        .on_payload_drop_as::<RainApp, DraggedPage>(|app, dragged, _pt, _tx| {
+        .on_payload_drop_as::<RainApp, DraggedItem>(|app, dragged, _pt, _tx| {
             app.drag_over_target = None;
-            app.move_page_to_folder(dragged.0.clone(), None);
+            app.move_item_to_folder(dragged.0.clone(), None);
         })
         .child(
             text("PAGES")
@@ -534,16 +576,18 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         )
         .child(
             text(root_pages.len().to_string())
+                .key("sidebar-pages-count")
                 .font(count_style)
                 .color(palette.fg_subtle),
         );
     tree = tree.child(pages_header);
 
     for page in root_pages {
-        let is_active = state.active_view == ActiveView::Editor && active_path == Some(&page.path);
-        let is_pinned = state.is_page_pinned(&page.path);
-        tree = tree.child(page_row(
-            page,
+        let info = VaultItemInfo::from_page(page);
+        let is_active = item_is_active(state, &info.item);
+        let is_pinned = state.is_item_pinned(&info.item);
+        tree = tree.child(item_row(
+            &info,
             is_active,
             is_pinned,
             palette,
@@ -553,7 +597,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         ));
     }
 
-    if !state.spreadsheets.is_empty() {
+    if !root_sheets.is_empty() {
         tree = tree.child(
             row()
                 .key("sidebar-spreadsheets-header")
@@ -569,20 +613,24 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         .color(palette.fg_subtle),
                 )
                 .child(
-                    text(state.spreadsheets.len().to_string())
+                    text(root_sheets.len().to_string())
+                        .key("sidebar-spreadsheets-count")
                         .font(count_style)
                         .color(palette.fg_subtle),
                 ),
         );
-        for sheet in &state.spreadsheets {
-            let is_active = state.active_view == ActiveView::Spreadsheet
-                && state.spreadsheet.path.as_ref() == Some(&sheet.path);
-            tree = tree.child(spreadsheet_row(
-                sheet,
+        for sheet in root_sheets {
+            let info = VaultItemInfo::from_spreadsheet(sheet);
+            let is_active = item_is_active(state, &info.item);
+            let is_pinned = state.is_item_pinned(&info.item);
+            tree = tree.child(item_row(
+                &info,
                 is_active,
+                is_pinned,
                 palette,
                 body_style,
                 active_style,
+                count_style,
             ));
         }
     }
@@ -602,7 +650,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text(folder_tree.len().to_string())
+                    text(state.folders.len().to_string())
+                        .key("sidebar-folders-count")
                         .font(count_style)
                         .color(palette.fg_subtle),
                 )
@@ -652,7 +701,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 tree,
                 node,
                 state,
-                active_path,
                 palette,
                 body_style,
                 active_style,
@@ -662,12 +710,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         }
     }
 
-    // RECENT section (up to 3 most recently updated pages)
-    let recent = recent_pages(&state.pages, 3);
+    // RECENT section (up to 3 recently opened/updated Vault Items)
+    let recent = vault_items::recent_items(state, 3);
     if !recent.is_empty() {
         let now = Utc::now();
         tree = tree.child(el().w_full().h(12.0)).child(
             row()
+                .key("sidebar-recent-header")
                 .w_full()
                 .px(8.0)
                 .pb(4.0)
@@ -676,44 +725,49 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .child(text("RECENT").font(section_style).color(palette.fg_subtle))
                 .child(icon(&icons::CLOCK, 11.5).color(palette.fg_subtle)),
         );
-        for (page, age) in recent {
-            let p_open = page.path.as_str().to_owned();
-            let age_label = format_relative_age(now, age);
-            tree = tree.child(
-                row()
-                    .key(format!("sidebar-recent-{}", page.path))
-                    .role("button")
-                    .label(format!("Recent: {}", page.title))
-                    .w_full()
-                    .min_w(0.0)
-                    .px(8.0)
-                    .py(4.5)
-                    .gap(7.0)
-                    .radius(6.0)
-                    .hover(palette.surface_hover)
-                    .justify_between()
-                    .center_y()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.open_page(&p_open);
-                    })
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(7.0)
-                            .center_y()
-                            .child(icon(&icons::FILE_TEXT, 12.5).color(palette.fg_subtle))
-                            .child(
-                                el().grow(1.0).min_w(0.0).clip_x().child(
-                                    text(&page.title)
-                                        .font(TextStyle::new(12.5, 440.0).family(Family::Sans))
-                                        .color(palette.fg_muted)
-                                        .truncate(),
-                                ),
+        for info in recent {
+            let item_open = info.item.clone();
+            let age_label = info
+                .updated_at
+                .map(|age| format_relative_age(now, age))
+                .unwrap_or_default();
+            let mut recent_row = row()
+                .key(format!("sidebar-recent-{}", info.item.as_str()))
+                .role("button")
+                .label(format!("Recent: {}", info.title))
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(4.5)
+                .gap(7.0)
+                .radius(6.0)
+                .hover(palette.surface_hover)
+                .justify_between()
+                .center_y()
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_item(&item_open);
+                })
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(7.0)
+                        .center_y()
+                        .child(icon(info.icon(), 12.5).color(palette.fg_subtle))
+                        .child(
+                            el().grow(1.0).min_w(0.0).clip_x().child(
+                                text(&info.title)
+                                    .font(TextStyle::new(12.5, 440.0).family(Family::Sans))
+                                    .color(palette.fg_muted)
+                                    .truncate(),
                             ),
-                    )
-                    .child(text(age_label).font(mono_num).color(palette.fg_subtle)),
-            );
+                        ),
+                );
+            if !age_label.is_empty() {
+                recent_row =
+                    recent_row.child(text(age_label).font(mono_num).color(palette.fg_subtle));
+            }
+            tree = tree.child(recent_row);
         }
     }
 
@@ -722,6 +776,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .px(10.0)
         .gap(7.0)
         .child(new_page_btn)
+        .child(new_sheet_btn)
         .child(search_btn)
         .child(
             col()
@@ -808,7 +863,6 @@ fn render_folder_node(
     mut container: El,
     node: &FolderTreeNode<'_>,
     state: &RainApp,
-    active_path: Option<&PagePath>,
     palette: &ThemePalette,
     body_style: TextStyle,
     active_style: TextStyle,
@@ -828,12 +882,13 @@ fn render_folder_node(
 
     let toggle_id = node.path.as_str().to_owned();
     let add_page_folder = node.path.clone();
+    let add_sheet_folder = node.path.clone();
     let edit_summary = FolderSummary {
         path: node.path.clone(),
         icon: node.icon.clone(),
         color: node.color.clone(),
         page_count: node.total_pages(),
-        spreadsheet_count: 0,
+        spreadsheet_count: node.total_spreadsheets(),
     };
     let hover_target = drop_target.clone();
     let leave_target = drop_target;
@@ -882,9 +937,9 @@ fn render_folder_node(
                 }
             }
         })
-        .on_payload_drop_as::<RainApp, DraggedPage>(move |app, dragged, _pt, _tx| {
+        .on_payload_drop_as::<RainApp, DraggedItem>(move |app, dragged, _pt, _tx| {
             app.drag_over_target = None;
-            app.move_page_to_folder(dragged.0.clone(), Some(&drop_dest));
+            app.move_item_to_folder(dragged.0.clone(), Some(&drop_dest));
         })
         .child(
             row()
@@ -915,7 +970,8 @@ fn render_folder_node(
                 .gap(2.0)
                 .center_y()
                 .child(
-                    text(node.total_pages().to_string())
+                    text(node.total_items().to_string())
+                        .key(format!("sidebar-folder-count-{}", node.path))
                         .font(count_style)
                         .color(palette.fg_subtle),
                 )
@@ -932,6 +988,20 @@ fn render_folder_node(
                             app.create_untitled_page_in_folder(Some(&add_page_folder));
                         })
                         .child(icon(&icons::PLUS, 10.5).color(palette.fg_subtle)),
+                )
+                .child(
+                    el().key(format!("sidebar-folder-add-sheet-{}", node.path))
+                        .role("button")
+                        .label(format!("New spreadsheet in {}", node.path.name()))
+                        .w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .hover(palette.surface)
+                        .center()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.create_untitled_spreadsheet_in_folder(Some(&add_sheet_folder));
+                        })
+                        .child(icon(&icons::SHEET, 10.5).color(palette.fg_subtle)),
                 )
                 .child(
                     el().key(format!("sidebar-folder-edit-{}", node.path))
@@ -965,7 +1035,7 @@ fn render_folder_node(
     container = container.child(folder_row);
 
     if !collapsed {
-        let total_entries = node.children.len() + node.pages.len();
+        let total_entries = node.children.len() + node.pages.len() + node.spreadsheets.len();
         let mut entry_idx = 0usize;
 
         for child in node.children.values() {
@@ -977,7 +1047,6 @@ fn render_folder_node(
                 container,
                 child,
                 state,
-                active_path,
                 palette,
                 body_style,
                 active_style,
@@ -989,17 +1058,40 @@ fn render_folder_node(
         for page in &node.pages {
             let is_last = entry_idx + 1 == total_entries;
             entry_idx += 1;
-            let is_active =
-                state.active_view == ActiveView::Editor && active_path == Some(&page.path);
+            let info = VaultItemInfo::from_page(page);
+            let is_active = item_is_active(state, &info.item);
             let mut r = row().w_full().min_w(0.0).center_y();
             for &continues in &ancestor_continues {
                 r = r.child(ancestor_guide_stem(continues, palette.guide_line));
             }
             r = r.child(tree_guide(is_last, palette.guide_line)).child(
-                el().grow(1.0).min_w(0.0).child(page_row(
-                    page,
+                el().grow(1.0).min_w(0.0).child(item_row(
+                    &info,
                     is_active,
-                    state.is_page_pinned(&page.path),
+                    state.is_item_pinned(&info.item),
+                    palette,
+                    body_style,
+                    active_style,
+                    count_style,
+                )),
+            );
+            container = container.child(r);
+        }
+
+        for sheet in &node.spreadsheets {
+            let is_last = entry_idx + 1 == total_entries;
+            entry_idx += 1;
+            let info = VaultItemInfo::from_spreadsheet(sheet);
+            let is_active = item_is_active(state, &info.item);
+            let mut r = row().w_full().min_w(0.0).center_y();
+            for &continues in &ancestor_continues {
+                r = r.child(ancestor_guide_stem(continues, palette.guide_line));
+            }
+            r = r.child(tree_guide(is_last, palette.guide_line)).child(
+                el().grow(1.0).min_w(0.0).child(item_row(
+                    &info,
+                    is_active,
+                    state.is_item_pinned(&info.item),
                     palette,
                     body_style,
                     active_style,
@@ -1039,56 +1131,47 @@ fn tree_guide(is_last: bool, color: Color) -> El {
         )
 }
 
-fn spreadsheet_row(
-    sheet: &SpreadsheetSummary,
-    is_active: bool,
-    palette: &ThemePalette,
-    body_style: TextStyle,
-    active_style: TextStyle,
-) -> El {
-    let path_for_open = sheet.path.clone();
-    let title = sheet.path.file_stem().to_owned();
-    let label = title.clone();
-    palette
-        .style_nav_item(
-            row()
-                .key(format!("sidebar-spreadsheet-{}", sheet.path))
-                .role("button")
-                .label(label)
-                .w_full()
-                .min_w(0.0)
-                .px(7.0)
-                .py(5.0)
-                .gap(6.0),
-            is_active,
-        )
-        .press(palette.surface_active)
-        .center_y()
-        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-            app.open_spreadsheet(path_for_open.clone());
-        })
-        .child(icon(&icons::SHEET, 13.0).color(if is_active {
-            palette.fg
-        } else {
-            palette.fg_subtle
-        }))
-        .child(
-            el().grow(1.0).min_w(0.0).clip_x().child(
-                text(&title)
-                    .font(if is_active { active_style } else { body_style })
-                    .color(if is_active {
-                        palette.fg
-                    } else {
-                        palette.fg_muted
-                    })
-                    .truncate(),
-            ),
-        )
+pub(crate) fn submit_rename_bar(app: &mut RainApp) {
+    if let Some((orig, ed)) = app.renaming_item.take() {
+        let next_raw = ed.text.trim().to_owned();
+        if next_raw.is_empty() {
+            return;
+        }
+        match orig {
+            VaultItemPath::Page(orig) => {
+                if let Ok(to) = PagePath::normalize_with_extension(&next_raw)
+                    && to != orig
+                {
+                    app.rename_page(orig, to);
+                }
+            }
+            VaultItemPath::Spreadsheet(orig) => {
+                if let Ok(to) = SpreadsheetPath::normalize_with_extension(&next_raw)
+                    && to != orig
+                {
+                    app.rename_spreadsheet(orig, to);
+                }
+            }
+        }
+    }
+}
+
+fn item_is_active(state: &RainApp, item: &VaultItemPath) -> bool {
+    match item {
+        VaultItemPath::Page(path) => {
+            state.active_view == ActiveView::Editor
+                && state.doc.as_ref().is_some_and(|d| d.path == *path)
+        }
+        VaultItemPath::Spreadsheet(path) => {
+            state.active_view == ActiveView::Spreadsheet
+                && state.spreadsheet.path.as_ref() == Some(path)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn page_row(
-    page: &PageSummary,
+fn item_row(
+    info: &VaultItemInfo,
     is_active: bool,
     is_pinned: bool,
     palette: &ThemePalette,
@@ -1096,17 +1179,27 @@ fn page_row(
     active_style: TextStyle,
     count_style: TextStyle,
 ) -> El {
-    let path_for_open = page.path.as_str().to_owned();
-    let path_for_pin = page.path.clone();
-    let path_for_move = page.path.clone();
-    let path_for_rename = page.path.clone();
-    let path_for_delete = page.path.clone();
+    let item_for_open = info.item.clone();
+    let item_for_pin = info.item.clone();
+    let item_for_move = info.item.clone();
+    let item_for_rename = info.item.clone();
+    let item_for_delete = info.item.clone();
+    let key_prefix = if info.item.is_spreadsheet() {
+        "spreadsheet"
+    } else {
+        "page"
+    };
+    let delete_label = if info.item.is_spreadsheet() {
+        "Delete spreadsheet"
+    } else {
+        "Delete page"
+    };
     let mut r = palette
         .style_nav_item(
             row()
-                .key(format!("sidebar-page-{}", page.path))
+                .key(format!("sidebar-{key_prefix}-{}", info.item.as_str()))
                 .role("button")
-                .label(page.title.clone())
+                .label(info.title.clone())
                 .w_full()
                 .min_w(0.0)
                 .px(7.0)
@@ -1116,19 +1209,19 @@ fn page_row(
         )
         .press(palette.surface_active)
         .center_y()
-        .drag_payload(DraggedPage(page.path.clone()))
-        .drag_preview_label(page.title.clone())
+        .drag_payload(DraggedItem(info.item.clone()))
+        .drag_preview_label(info.title.clone())
         .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-            app.open_page(&path_for_open);
+            app.open_item(&item_for_open);
         })
-        .child(icon(&icons::FILE_TEXT, 13.0).color(if is_active {
+        .child(icon(info.icon(), 13.0).color(if is_active {
             palette.fg
         } else {
             palette.fg_subtle
         }))
         .child(
             el().grow(1.0).min_w(0.0).clip_x().child(
-                text(&page.title)
+                text(&info.title)
                     .font(if is_active { active_style } else { body_style })
                     .color(if is_active {
                         palette.fg
@@ -1142,16 +1235,16 @@ fn page_row(
     if is_active {
         r = r
             .child(
-                el().key(format!("sidebar-pin-btn-{}", page.path))
+                el().key(format!("sidebar-pin-btn-{}", info.item.as_str()))
                     .role("button")
-                    .label(if is_pinned { "Unpin page" } else { "Pin page" })
+                    .label(if is_pinned { "Unpin item" } else { "Pin item" })
                     .w(19.0)
                     .h(19.0)
                     .radius(4.0)
                     .hover(palette.surface)
                     .center()
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.toggle_pin_page(&path_for_pin);
+                        app.toggle_pin_item(&item_for_pin);
                     })
                     .child(
                         icon(
@@ -1170,56 +1263,63 @@ fn page_row(
                     ),
             )
             .child(
-                el().key(format!("sidebar-move-btn-{}", page.path))
+                el().key(format!("sidebar-move-btn-{}", info.item.as_str()))
                     .role("button")
-                    .label("Move page")
+                    .label("Move item")
                     .w(19.0)
                     .h(19.0)
                     .radius(4.0)
                     .hover(palette.surface)
                     .center()
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.open_move_page_modal(path_for_move.clone());
+                        app.open_move_item_modal(item_for_move.clone());
                     })
                     .child(icon(&icons::MOVE_FOLDER, 11.5).color(palette.fg_muted)),
             )
             .child(
-                el().key(format!("sidebar-rename-btn-{}", page.path))
+                el().key(format!("sidebar-rename-btn-{}", info.item.as_str()))
                     .role("button")
-                    .label("Rename page")
+                    .label("Rename item")
                     .w(19.0)
                     .h(19.0)
                     .radius(4.0)
                     .hover(palette.surface)
                     .center()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        let initial = path_for_rename.as_str().to_owned();
-                        app.renaming_page = Some((path_for_rename.clone(), TextEdit::new(initial)));
+                    .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                        let initial = item_for_rename.as_str().to_owned();
+                        app.renaming_item = Some((item_for_rename.clone(), TextEdit::new(initial)));
+                        tx.focus_when_shown("sidebar-rename-input", false);
                     })
                     .child(icon(&icons::PENCIL, 11.0).color(palette.fg_muted)),
             )
             .child(
-                el().key(format!("sidebar-delete-btn-{}", page.path))
+                el().key(format!("sidebar-delete-btn-{}", info.item.as_str()))
                     .role("button")
-                    .label("Delete page")
+                    .label(delete_label)
                     .w(19.0)
                     .h(19.0)
                     .radius(4.0)
                     .hover(palette.danger_soft)
                     .center()
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.delete_page(path_for_delete.clone());
+                        let target = match &item_for_delete {
+                            VaultItemPath::Page(path) => DeleteTarget::Page(path.clone()),
+                            VaultItemPath::Spreadsheet(path) => {
+                                DeleteTarget::Spreadsheet(path.clone())
+                            }
+                        };
+                        app.open_delete_modal(target);
                     })
                     .child(icon(&icons::TRASH, 11.0).color(palette.danger)),
             );
-    } else if is_pinned || page.open_todos > 0 {
+    } else if is_pinned || info.open_todos > 0 {
         let mut trail = row().gap(4.0).center_y();
         if is_pinned {
             trail = trail.child(icon(&icons::PIN_FILLED, 10.5).color(palette.accent));
         }
-        if page.open_todos > 0 {
+        if info.open_todos > 0 {
             trail = trail.child(
-                text(page.open_todos.to_string())
+                text(info.open_todos.to_string())
                     .font(count_style)
                     .color(palette.fg_subtle),
             );
@@ -1249,6 +1349,7 @@ fn vault_footer(
     let status_word = if live { "Live" } else { "Offline" };
 
     let total_pages = state.pages.len();
+    let total_sheets = state.spreadsheets.len();
     let total_todos: usize = state.pages.iter().map(|p| p.total_todos).sum();
     let open_todos: usize = state.pages.iter().map(|p| p.open_todos).sum();
     let done_todos = total_todos.saturating_sub(open_todos);
@@ -1329,11 +1430,24 @@ fn vault_footer(
                         .justify_between()
                         .center_y()
                         .child(
-                            text(if total_pages == 1 {
-                                "1 page".to_owned()
-                            } else {
-                                format!("{total_pages} pages")
+                            text({
+                                let pages_label = if total_pages == 1 {
+                                    "1 page".to_owned()
+                                } else {
+                                    format!("{total_pages} pages")
+                                };
+                                if total_sheets == 0 {
+                                    pages_label
+                                } else {
+                                    let sheets_label = if total_sheets == 1 {
+                                        "1 sheet".to_owned()
+                                    } else {
+                                        format!("{total_sheets} sheets")
+                                    };
+                                    format!("{pages_label} · {sheets_label}")
+                                }
                             })
+                            .key("sidebar-vault-count")
                             .font(mono_num)
                             .color(palette.fg_muted),
                         )
@@ -1511,6 +1625,7 @@ fn ensure_folder_node<'r, 'a>(
             icon: None,
             color: None,
             pages: Vec::new(),
+            spreadsheets: Vec::new(),
             children: BTreeMap::new(),
         });
     for seg in parts {
@@ -1524,6 +1639,7 @@ fn ensure_folder_node<'r, 'a>(
                 icon: None,
                 color: None,
                 pages: Vec::new(),
+                spreadsheets: Vec::new(),
                 children: BTreeMap::new(),
             });
     }
@@ -1533,8 +1649,14 @@ fn ensure_folder_node<'r, 'a>(
 fn build_folder_tree<'a>(
     folders: &[FolderSummary],
     pages: &'a [PageSummary],
-) -> (Vec<&'a PageSummary>, BTreeMap<String, FolderTreeNode<'a>>) {
+    spreadsheets: &'a [SpreadsheetSummary],
+) -> (
+    Vec<&'a PageSummary>,
+    Vec<&'a SpreadsheetSummary>,
+    BTreeMap<String, FolderTreeNode<'a>>,
+) {
     let mut root_pages = Vec::new();
+    let mut root_sheets = Vec::new();
     let mut tree: BTreeMap<String, FolderTreeNode<'a>> = BTreeMap::new();
 
     for f in folders {
@@ -1553,24 +1675,17 @@ fn build_folder_tree<'a>(
         }
     }
 
-    (root_pages, tree)
-}
+    for s in spreadsheets {
+        if let Some(folder_str) = s.path.folder()
+            && let Ok(fp) = FolderPath::new(folder_str)
+        {
+            ensure_folder_node(&mut tree, &fp).spreadsheets.push(s);
+        } else {
+            root_sheets.push(s);
+        }
+    }
 
-pub(crate) fn recent_pages(
-    pages: &[PageSummary],
-    limit: usize,
-) -> Vec<(&PageSummary, DateTime<Utc>)> {
-    let mut items: Vec<(&PageSummary, DateTime<Utc>)> = pages
-        .iter()
-        .filter_map(|p| {
-            let raw = p.updated_at.as_deref()?;
-            let dt = DateTime::parse_from_rfc3339(raw).ok()?.with_timezone(&Utc);
-            Some((p, dt))
-        })
-        .collect();
-    items.sort_by_key(|a| std::cmp::Reverse(a.1));
-    items.truncate(limit);
-    items
+    (root_pages, root_sheets, tree)
 }
 
 pub(crate) fn format_relative_age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {

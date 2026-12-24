@@ -1266,8 +1266,14 @@ impl RainApp {
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Spreadsheet;
         self.status_notice = None;
+        self.pending_sheet_target = None;
+        self.set_last_open(path.as_str());
+        self.record_recent(path.as_str());
         self.spreadsheet.begin_open(path);
         self.spreadsheet.schedule_overview_refresh(Duration::ZERO);
+        if self.backlinks_open {
+            self.refresh_backlinks();
+        }
     }
 
     /// Triggers a background refresh of the sidebar Spreadsheet summaries.

@@ -12,8 +12,8 @@ use rain_core::{
     AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
     PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, VaultEvent,
-    default_settings_path, resolve_vault_path_from_env,
+    SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter,
+    TodoItem, VaultEvent, VaultItemPath, default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -71,8 +71,11 @@ use tokio::runtime::{Builder, Runtime};
 use crate::editor::inline::WIKILINK_PILL_PREFIX;
 use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
+use crate::organize::PendingSheetTarget;
+use crate::recent;
 use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
 use crate::ui::backlinks::BacklinksState;
+use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::home_view::{self, CaptureKind, HomeViewState};
 use crate::ui::pair_modal::PairModalState;
@@ -80,8 +83,8 @@ use crate::ui::palette::PaletteState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::{
-    backlinks, calendar_modal, calendar_view, editor_view, folder_modal, pair_modal, palette,
-    sidebar, spreadsheet_view, todos_view,
+    backlinks, calendar_modal, calendar_view, delete_modal, editor_view, folder_modal, pair_modal,
+    palette, sidebar, spreadsheet_view, todos_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -144,6 +147,15 @@ pub struct ConnectionInfo {
 pub enum AppMsg {
     PagesLoaded(Vec<PageSummary>),
     SpreadsheetsLoaded(Vec<SpreadsheetSummary>),
+    SpreadsheetCreated {
+        path: SpreadsheetPath,
+    },
+    SpreadsheetRenamed {
+        from: SpreadsheetPath,
+        to: SpreadsheetPath,
+        rev: SpreadsheetRevision,
+    },
+    SpreadsheetDeleted(SpreadsheetPath),
     SpreadsheetOverview {
         path: SpreadsheetPath,
         epoch: u64,
@@ -186,7 +198,16 @@ pub enum AppMsg {
     WsStatus(bool),
     SearchResults {
         query: String,
+        generation: u64,
         hits: Vec<SearchHit>,
+        indexing: bool,
+    },
+    SearchFailed {
+        generation: u64,
+    },
+    DeleteFailed {
+        target: DeleteTarget,
+        message: String,
     },
     TodosLoaded(Vec<TodoItem>),
     HomeTodosLoaded(Vec<TodoItem>),
@@ -203,7 +224,7 @@ pub enum AppMsg {
     },
     EventNoteOpened(Page),
     BacklinksLoaded {
-        path: PagePath,
+        item: VaultItemPath,
         bundle: BacklinksBundle,
     },
     PairStarted(PairStartInfo),
@@ -236,6 +257,7 @@ pub struct RainApp {
     pub pair_modal_open: bool,
     pub folder_modal: Option<FolderModalState>,
     pub move_modal: Option<MovePageModalState>,
+    pub delete_modal: Option<DeleteModalState>,
     pub drag_over_target: Option<DropTarget>,
     pub palette: PaletteState,
     pub home: HomeViewState,
@@ -247,14 +269,16 @@ pub struct RainApp {
     pub pending_focus_block: Option<usize>,
     pub collapsed_folders: BTreeSet<String>,
     pub pinned_pages: Vec<String>,
-    pub renaming_page: Option<(PagePath, TextEdit)>,
+    pub recent_items: Vec<String>,
+    pub renaming_item: Option<(VaultItemPath, TextEdit)>,
+    pub pending_sheet_target: Option<PendingSheetTarget>,
     pub status_notice: Option<String>,
     pub msg_tx: mpsc::Sender<AppMsg>,
     pub msg_rx: mpsc::Receiver<AppMsg>,
     pub waker: Option<Waker>,
     pub app_handle: Option<AppHandle<RainApp>>,
     pub ws_task: Option<tokio::task::JoinHandle<()>>,
-    new_page_seq: u64,
+    pub(crate) new_page_seq: u64,
 }
 
 impl RainApp {
@@ -376,28 +400,43 @@ impl RainApp {
             }
         };
 
-        let initial_target = settings
+        let restored_item = settings
             .last_open_page
             .as_deref()
-            .filter(|p| pages.iter().any(|s| s.path.as_str() == *p))
-            .or_else(|| {
-                pages
-                    .iter()
-                    .find(|p| p.path.as_str().eq_ignore_ascii_case("welcome.md"))
-                    .map(|p| p.path.as_str())
-            })
-            .or_else(|| pages.first().map(|p| p.path.as_str()))
-            .map(str::to_owned);
-
-        let doc = initial_target.and_then(|target| {
+            .and_then(VaultItemPath::parse)
+            .filter(|item| match item {
+                VaultItemPath::Page(path) => pages.iter().any(|p| p.path == *path),
+                VaultItemPath::Spreadsheet(path) => spreadsheets.iter().any(|s| s.path == *path),
+            });
+        let fallback_target = pages
+            .iter()
+            .find(|p| p.path.as_str().eq_ignore_ascii_case("welcome.md"))
+            .or_else(|| pages.first())
+            .map(|p| p.path.as_str().to_owned());
+        let initial_page_target = match &restored_item {
+            Some(VaultItemPath::Page(path)) => Some(path.as_str().to_owned()),
+            Some(VaultItemPath::Spreadsheet(_)) => None,
+            None => fallback_target,
+        };
+        let doc = initial_page_target.and_then(|target| {
             rt.block_on(client.read_page(&target))
                 .ok()
                 .map(EditorDoc::from_page)
         });
+        let initial_view = if matches!(restored_item, Some(VaultItemPath::Page(_))) {
+            ActiveView::Editor
+        } else {
+            ActiveView::Home
+        };
+        let restored_sheet = restored_item
+            .as_ref()
+            .and_then(VaultItemPath::as_spreadsheet)
+            .cloned();
 
         let sidebar_open = settings.sidebar_open;
         let backlinks_open = settings.backlinks_open;
         let collapsed_folders = settings.collapsed_folders.clone();
+        let recent_items = recent::load_recent(&settings_path);
         let mut pinned_pages = Vec::new();
         for p in &settings.pinned_pages {
             if !pinned_pages.contains(p) {
@@ -419,13 +458,14 @@ impl RainApp {
             spreadsheets,
             folders,
             doc,
-            active_view: ActiveView::Home,
+            active_view: initial_view,
             sidebar_open,
             backlinks_open,
             palette_open: false,
             pair_modal_open: false,
             folder_modal: None,
             move_modal: None,
+            delete_modal: None,
             drag_over_target: None,
             palette: PaletteState::default(),
             home,
@@ -437,7 +477,9 @@ impl RainApp {
             pending_focus_block: None,
             collapsed_folders,
             pinned_pages,
-            renaming_page: None,
+            recent_items,
+            renaming_item: None,
+            pending_sheet_target: None,
             status_notice: None,
             msg_tx,
             msg_rx,
@@ -446,6 +488,12 @@ impl RainApp {
             ws_task: None,
             new_page_seq: 1,
         };
+        if let Some(path) = restored_sheet {
+            app.open_spreadsheet(path);
+        }
+        if app.backlinks_open && app.active_view == ActiveView::Editor {
+            app.refresh_backlinks();
+        }
         app.start_ws_forwarder();
         Ok(app)
     }
@@ -514,7 +562,7 @@ impl RainApp {
     }
 
     /// Background reload triggered by a WebSocket event; never overwrites dirty/in-flight edits.
-    fn reload_page_if_clean(&self, target: &str) {
+    pub(crate) fn reload_page_if_clean(&self, target: &str) {
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
@@ -529,39 +577,60 @@ impl RainApp {
         });
     }
 
-    /// Opens an existing page matching `target` or creates a new `<target>.md` page.
+    /// Opens an existing Page or Spreadsheet matching `target`, or creates one when missing.
     pub fn open_or_create_wikilink(&mut self, target: &str) {
-        let trimmed = target.trim();
+        let trimmed = target.trim().replace('\\', "/");
         if trimmed.is_empty() {
             return;
         }
         let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".sheet") {
+            if let Some(found) = self
+                .spreadsheets
+                .iter()
+                .find(|s| s.path.as_str().eq_ignore_ascii_case(&trimmed))
+            {
+                self.open_spreadsheet(found.path.clone());
+            } else if let Ok(path) = SpreadsheetPath::new(&trimmed) {
+                self.create_spreadsheet(path);
+            }
+            return;
+        }
         let with_md = if lower.ends_with(".md") {
             lower.clone()
         } else {
             format!("{lower}.md")
         };
         if let Some(found) = self.pages.iter().find(|p| {
-            p.path.as_str().eq_ignore_ascii_case(trimmed)
+            p.path.as_str().eq_ignore_ascii_case(&trimmed)
                 || p.path.as_str().eq_ignore_ascii_case(&with_md)
                 || p.title.to_ascii_lowercase() == lower
-                || p.path.file_stem().eq_ignore_ascii_case(trimmed)
+                || p.path.file_stem().eq_ignore_ascii_case(&trimmed)
         }) {
             let path = found.path.as_str().to_owned();
             self.open_page(&path);
             return;
         }
-        if let Ok(path) = PagePath::normalize_with_extension(trimmed) {
+        if !lower.ends_with(".md")
+            && let Some(found) = self.spreadsheets.iter().find(|s| {
+                s.path.as_str().eq_ignore_ascii_case(&trimmed)
+                    || s.path
+                        .as_str()
+                        .eq_ignore_ascii_case(&format!("{trimmed}.sheet"))
+                    || s.path.file_stem().eq_ignore_ascii_case(&trimmed)
+            })
+        {
+            self.open_spreadsheet(found.path.clone());
+            return;
+        }
+        if let Ok(path) = PagePath::normalize_with_extension(&trimmed) {
             self.create_page(path, Some(trimmed.to_owned()), None);
         }
     }
 
-    /// Creates a new untitled page inside the active page's folder (or vault root) and opens it.
+    /// Creates a new untitled page inside the current item's folder (or vault root) and opens it.
     pub fn create_untitled_page(&mut self) {
-        let folder = (self.active_view == ActiveView::Editor)
-            .then(|| self.doc.as_ref().and_then(|d| d.path.folder()))
-            .flatten()
-            .and_then(|f| FolderPath::new(f).ok());
+        let folder = self.context_folder();
         self.create_untitled_page_in_folder(folder.as_ref());
     }
 
@@ -577,6 +646,15 @@ impl RainApp {
             .pages
             .iter()
             .any(|p| p.path.as_str().eq_ignore_ascii_case(&candidate))
+            || self.spreadsheets.iter().any(|s| {
+                s.path.file_stem().eq_ignore_ascii_case(
+                    candidate
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&candidate)
+                        .trim_end_matches(".md"),
+                )
+            })
         {
             candidate = make_path(self.new_page_seq);
             self.new_page_seq += 1;
@@ -634,12 +712,9 @@ impl RainApp {
         ));
     }
 
-    /// Opens the Move Page picker modal for `page`.
+    /// Opens the Move picker modal for a Page.
     pub fn open_move_page_modal(&mut self, page: PagePath) {
-        self.palette_open = false;
-        self.pair_modal_open = false;
-        self.folder_modal = None;
-        self.move_modal = Some(MovePageModalState { page });
+        self.open_move_item_modal(VaultItemPath::Page(page));
     }
 
     /// Creates a real vault folder with optional icon/color metadata.
@@ -724,7 +799,10 @@ impl RainApp {
                     let _ = tx.send(AppMsg::FolderDeleted(path));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppMsg::Notice(format!("delete folder failed: {e}")));
+                    let _ = tx.send(AppMsg::DeleteFailed {
+                        target: DeleteTarget::Folder(path),
+                        message: e.to_string(),
+                    });
                 }
             }
             if let Some(w) = waker {
@@ -735,21 +813,7 @@ impl RainApp {
 
     /// Moves a page into `dest_folder` (or back to vault root when `None`).
     pub fn move_page_to_folder(&mut self, from: PagePath, dest_folder: Option<&FolderPath>) {
-        let file_name = from.file_name();
-        let target_str = match dest_folder {
-            Some(f) => format!("{}/{file_name}", f.as_str()),
-            None => file_name.to_owned(),
-        };
-        let Ok(to) = PagePath::new(target_str) else {
-            return;
-        };
-        if to == from {
-            return;
-        }
-        if let Some(f) = dest_folder {
-            self.collapsed_folders.remove(f.as_str());
-        }
-        self.rename_page(from, to);
+        self.move_item_to_folder(VaultItemPath::Page(from), dest_folder);
     }
 
     /// Creates a page on the server and switches focus to it.
@@ -787,7 +851,10 @@ impl RainApp {
                     let _ = tx.send(AppMsg::PageDeleted(path));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppMsg::Notice(format!("delete failed: {e}")));
+                    let _ = tx.send(AppMsg::DeleteFailed {
+                        target: DeleteTarget::Page(path),
+                        message: e.to_string(),
+                    });
                 }
             }
             if let Some(w) = waker {
@@ -927,22 +994,40 @@ impl RainApp {
         self.pair_modal_open = false;
         self.palette_open = true;
         self.palette.query.clear();
+        self.palette.hits.clear();
         self.palette.selected = 0;
+        self.palette.indexing = false;
+        self.palette.search_pending = false;
+        self.palette.next_refresh = None;
         self.refresh_palette_search();
     }
 
     /// Queries server FTS5 for the current palette query string.
-    pub fn refresh_palette_search(&self) {
+    pub fn refresh_palette_search(&mut self) {
         let query = self.palette.query.text.trim().to_owned();
+        self.palette.search_generation = self.palette.search_generation.wrapping_add(1);
+        let generation = self.palette.search_generation;
+        self.palette.search_pending = true;
+        self.palette.next_refresh = None;
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
-            if let Ok(hits) = client.search(&query, 15).await {
-                let _ = tx.send(AppMsg::SearchResults { query, hits });
-                if let Some(w) = waker {
-                    w();
+            match client.search_results(&query, 15).await {
+                Ok(results) => {
+                    let _ = tx.send(AppMsg::SearchResults {
+                        query,
+                        generation,
+                        hits: results.hits,
+                        indexing: results.indexing,
+                    });
                 }
+                Err(_) => {
+                    let _ = tx.send(AppMsg::SearchFailed { generation });
+                }
+            }
+            if let Some(w) = waker {
+                w();
             }
         });
     }
@@ -974,23 +1059,16 @@ impl RainApp {
     /// Returns `true` when `path` is pinned to the Home dashboard.
     #[must_use]
     pub fn is_page_pinned(&self, path: &PagePath) -> bool {
-        self.pinned_pages.iter().any(|p| p == path.as_str())
+        self.is_item_path_pinned(path.as_str())
     }
 
     /// Toggles whether `path` is pinned to the Home dashboard and persists it to settings.
     pub fn toggle_pin_page(&mut self, path: &PagePath) {
-        let target = path.as_str();
-        if let Some(pos) = self.pinned_pages.iter().position(|p| p == target) {
-            self.pinned_pages.remove(pos);
-        } else {
-            self.pinned_pages.push(target.to_owned());
-        }
-        self.settings.pinned_pages = self.pinned_pages.clone();
-        let _ = self.settings.save(&self.settings_path);
+        self.toggle_pin_item(&VaultItemPath::Page(path.clone()));
     }
 
     /// Opens a folder from the Home dashboard: uncollapses it in the sidebar and opens its most
-    /// recently updated page (or creates a new untitled page inside it when empty).
+    /// recently updated Page, else its first Spreadsheet, else creates an untitled Page.
     pub fn open_folder_from_home(&mut self, folder: &FolderPath) {
         self.collapsed_folders.remove(folder.as_str());
         self.settings.collapsed_folders = self.collapsed_folders.clone();
@@ -1011,9 +1089,19 @@ impl RainApp {
 
         if let Some(page_path) = target {
             self.open_page(&page_path);
-        } else {
-            self.create_untitled_page_in_folder(Some(folder));
+            return;
         }
+        if let Some(sheet) = self
+            .spreadsheets
+            .iter()
+            .filter(|s| s.path.as_str().starts_with(&prefix))
+            .min_by(|a, b| a.path.cmp(&b.path))
+            .map(|s| s.path.clone())
+        {
+            self.open_spreadsheet(sheet);
+            return;
+        }
+        self.create_untitled_page_in_folder(Some(folder));
     }
 
     /// Captures a note or todo straight into `Inbox.md` from the Home dashboard.
@@ -1402,24 +1490,37 @@ impl RainApp {
 
     /// Toggles the collapsible right-hand Backlinks panel (`Cmd+Shift+B`).
     pub fn toggle_backlinks(&mut self) {
-        self.backlinks_open = !self.backlinks_open;
-        self.settings.backlinks_open = self.backlinks_open;
-        if self.backlinks_open {
+        let next = !self.backlinks_open;
+        self.set_backlinks_open(next);
+        if next {
             self.refresh_backlinks();
         }
     }
 
-    /// Fetches incoming backlinks and outgoing links for the active page.
+    /// Fetches incoming backlinks and outgoing links for the active Page or Spreadsheet.
     pub fn refresh_backlinks(&self) {
-        let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) else {
+        let item = match self.active_view {
+            ActiveView::Editor => self
+                .doc
+                .as_ref()
+                .map(|d| VaultItemPath::Page(d.path.clone())),
+            ActiveView::Spreadsheet => self
+                .spreadsheet
+                .path
+                .clone()
+                .map(VaultItemPath::Spreadsheet),
+            _ => None,
+        };
+        let Some(item) = item else {
             return;
         };
+        let target = item.clone();
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
-            if let Ok(bundle) = client.backlinks(path.as_str()).await {
-                let _ = tx.send(AppMsg::BacklinksLoaded { path, bundle });
+            if let Ok(bundle) = client.backlinks(target.as_str()).await {
+                let _ = tx.send(AppMsg::BacklinksLoaded { item, bundle });
                 if let Some(w) = waker {
                     w();
                 }
@@ -1600,9 +1701,10 @@ impl RainApp {
         self.pair_modal_open = false;
         self.folder_modal = None;
         self.move_modal = None;
+        self.delete_modal = None;
         self.calendar.modal_open = false;
         self.drag_over_target = None;
-        self.renaming_page = None;
+        self.renaming_item = None;
         if let Some(doc) = self.doc.as_mut() {
             doc.slash_menu = None;
             doc.wikilink_menu = None;
@@ -1616,10 +1718,29 @@ impl RainApp {
             changed = true;
             match msg {
                 AppMsg::PagesLoaded(pages) => {
-                    self.pages = pages;
+                    self.apply_pages_loaded(pages);
                 }
                 AppMsg::SpreadsheetsLoaded(list) => {
-                    self.spreadsheets = list;
+                    self.apply_spreadsheets_loaded(list);
+                }
+                AppMsg::SpreadsheetCreated { path } => {
+                    self.refresh_spreadsheets();
+                    self.record_recent(path.as_str());
+                    self.open_spreadsheet(path);
+                    self.refresh_home_todos();
+                }
+                AppMsg::SpreadsheetRenamed { from, to, rev } => {
+                    self.refresh_spreadsheets();
+                    self.apply_spreadsheet_renamed(from, to, rev);
+                    self.refresh_home_todos();
+                }
+                AppMsg::SpreadsheetDeleted(path) => {
+                    self.spreadsheets.retain(|s| s.path != path);
+                    self.apply_spreadsheet_deleted(&path);
+                    self.refresh_home_todos();
+                }
+                AppMsg::DeleteFailed { target, message } => {
+                    self.apply_delete_failed(target, message);
                 }
                 AppMsg::SpreadsheetOverview {
                     path,
@@ -1671,27 +1792,17 @@ impl RainApp {
                             }
                         })
                         .collect();
-                    let mut pins_changed = false;
-                    let mut next_pins = Vec::with_capacity(self.pinned_pages.len());
-                    for p in &self.pinned_pages {
-                        let mapped = if let Some(rel) = p.strip_prefix(&prefix) {
-                            pins_changed = true;
-                            format!("{}/{rel}", to.as_str())
-                        } else {
-                            p.clone()
-                        };
-                        if !next_pins.contains(&mapped) {
-                            next_pins.push(mapped);
-                        }
-                    }
-                    if pins_changed {
-                        self.pinned_pages = next_pins;
-                        self.settings.pinned_pages = self.pinned_pages.clone();
-                    }
+                    self.follow_folder_renamed(&from, &to);
                     self.settings.collapsed_folders = self.collapsed_folders.clone();
                     let _ = self.settings.save(&self.settings_path);
+                    if let Some(modal) = self.delete_modal.as_ref()
+                        && modal.target == DeleteTarget::Folder(from.clone())
+                    {
+                        self.delete_modal = None;
+                    }
                     self.refresh_folders();
                     self.refresh_pages();
+                    self.refresh_spreadsheets();
                     self.refresh_home_todos();
                 }
                 AppMsg::FolderDeleted(path) => {
@@ -1701,11 +1812,7 @@ impl RainApp {
                     self.pages.retain(|p| !p.path.as_str().starts_with(&prefix));
                     self.collapsed_folders
                         .retain(|k| k != path.as_str() && !k.starts_with(&prefix));
-                    let prev_pin_len = self.pinned_pages.len();
-                    self.pinned_pages.retain(|p| !p.starts_with(&prefix));
-                    if self.pinned_pages.len() != prev_pin_len {
-                        self.settings.pinned_pages = self.pinned_pages.clone();
-                    }
+                    self.follow_folder_deleted(&path);
                     self.settings.collapsed_folders = self.collapsed_folders.clone();
                     let _ = self.settings.save(&self.settings_path);
                     if self
@@ -1718,12 +1825,19 @@ impl RainApp {
                             self.open_page(&next);
                         }
                     }
+                    if let Some(modal) = self.delete_modal.as_ref()
+                        && modal.target == DeleteTarget::Folder(path)
+                    {
+                        self.delete_modal = None;
+                    }
                     self.refresh_folders();
                     self.refresh_pages();
                     self.refresh_home_todos();
                 }
                 AppMsg::PageLoaded(page) => {
-                    self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                    self.pending_sheet_target = None;
+                    self.set_last_open(page.path.as_str());
+                    self.record_recent(page.path.as_str());
                     self.doc = Some(EditorDoc::from_page(page));
                     self.active_view = ActiveView::Editor;
                     if self.backlinks_open {
@@ -1736,7 +1850,13 @@ impl RainApp {
                         && !doc.save_in_flight
                         && (doc.path != page.path || page.rev > doc.rev)
                     {
-                        self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                        let renamed = doc.path != page.path;
+                        let old_path = doc.path.as_str().to_owned();
+                        self.set_last_open(page.path.as_str());
+                        if renamed {
+                            self.remap_pins_exact(&old_path, page.path.as_str());
+                            self.remap_recent_exact(&old_path, page.path.as_str());
+                        }
                         self.doc = Some(EditorDoc::from_page(page));
                         if self.backlinks_open {
                             self.refresh_backlinks();
@@ -1744,7 +1864,9 @@ impl RainApp {
                     }
                 }
                 AppMsg::PageCreated(page) => {
-                    self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                    self.pending_sheet_target = None;
+                    self.set_last_open(page.path.as_str());
+                    self.record_recent(page.path.as_str());
                     self.doc = Some(EditorDoc::from_page(page));
                     self.active_view = ActiveView::Editor;
                     self.refresh_pages();
@@ -1784,11 +1906,12 @@ impl RainApp {
                 }
                 AppMsg::PageDeleted(path) => {
                     self.pages.retain(|p| p.path != path);
-                    let prev_pin_len = self.pinned_pages.len();
-                    self.pinned_pages.retain(|p| p != path.as_str());
-                    if self.pinned_pages.len() != prev_pin_len {
-                        self.settings.pinned_pages = self.pinned_pages.clone();
-                        let _ = self.settings.save(&self.settings_path);
+                    self.remove_pin_exact(path.as_str());
+                    self.remove_recent_exact(path.as_str());
+                    if let Some(modal) = self.delete_modal.as_ref()
+                        && modal.target == DeleteTarget::Page(path.clone())
+                    {
+                        self.delete_modal = None;
                     }
                     if self.doc.as_ref().is_some_and(|d| d.path == path) {
                         let next = self.pages.first().map(|p| p.path.as_str().to_owned());
@@ -1796,29 +1919,17 @@ impl RainApp {
                         if let Some(target) = next {
                             self.open_page(&target);
                         }
+                    } else if self.settings.last_open_page.as_deref() == Some(path.as_str()) {
+                        self.settings.last_open_page = None;
+                        let _ = self.settings.save(&self.settings_path);
                     }
                     self.refresh_home_todos();
                 }
                 AppMsg::PageRenamed { from, page } => {
-                    let mut pins_changed = false;
-                    let mut next_pins = Vec::with_capacity(self.pinned_pages.len());
-                    for p in &self.pinned_pages {
-                        let mapped = if p == from.as_str() {
-                            pins_changed = true;
-                            page.path.as_str().to_owned()
-                        } else {
-                            p.clone()
-                        };
-                        if !next_pins.contains(&mapped) {
-                            next_pins.push(mapped);
-                        }
-                    }
-                    if pins_changed {
-                        self.pinned_pages = next_pins;
-                        self.settings.pinned_pages = self.pinned_pages.clone();
-                        let _ = self.settings.save(&self.settings_path);
-                    }
+                    self.remap_pins_exact(from.as_str(), page.path.as_str());
+                    self.remap_recent_exact(from.as_str(), page.path.as_str());
                     if self.doc.as_ref().is_some_and(|d| d.path == from) {
+                        self.set_last_open(page.path.as_str());
                         self.doc = Some(EditorDoc::from_page(page));
                     }
                     self.refresh_pages();
@@ -1850,6 +1961,13 @@ impl RainApp {
                             }
                         }
                         VaultEvent::PageDeleted { path } => {
+                            self.remove_pin_exact(path.as_str());
+                            self.remove_recent_exact(path.as_str());
+                            if let Some(modal) = self.delete_modal.as_ref()
+                                && modal.target == DeleteTarget::Page(path.clone())
+                            {
+                                self.delete_modal = None;
+                            }
                             if let Some((cur, _, _, _)) = active_path
                                 && cur == path
                             {
@@ -1857,6 +1975,8 @@ impl RainApp {
                             }
                         }
                         VaultEvent::PageRenamed { from, to, .. } => {
+                            self.remap_pins_exact(from.as_str(), to.as_str());
+                            self.remap_recent_exact(from.as_str(), to.as_str());
                             if let Some((cur, dirty, in_flight, _)) = active_path
                                 && cur == from
                                 && !dirty
@@ -1874,6 +1994,9 @@ impl RainApp {
                             {
                                 self.reload_page_if_clean(cur.as_str());
                             }
+                            if self.palette_open && !self.palette.query.text.trim().is_empty() {
+                                self.refresh_palette_search();
+                            }
                         }
                         VaultEvent::FoldersChanged => {
                             self.refresh_folders();
@@ -1884,6 +2007,9 @@ impl RainApp {
                         VaultEvent::SpreadsheetCreated { path, rev } => {
                             self.refresh_spreadsheets();
                             self.handle_spreadsheet_created(path, rev);
+                            if self.palette_open && !self.palette.query.text.trim().is_empty() {
+                                self.refresh_palette_search();
+                            }
                         }
                         VaultEvent::SpreadsheetUpdated {
                             path,
@@ -1891,14 +2017,30 @@ impl RainApp {
                             changed_ranges,
                         } => {
                             self.handle_spreadsheet_updated(path, rev, changed_ranges);
+                            if self.palette_open && !self.palette.query.text.trim().is_empty() {
+                                self.refresh_palette_search();
+                            }
                         }
                         VaultEvent::SpreadsheetDeleted { path } => {
                             self.refresh_spreadsheets();
-                            self.handle_spreadsheet_deleted(&path);
+                            self.apply_spreadsheet_deleted(&path);
+                            self.refresh_home_todos();
+                            if let Some(modal) = self.delete_modal.as_ref()
+                                && modal.target == DeleteTarget::Spreadsheet(path.clone())
+                            {
+                                self.delete_modal = None;
+                            }
+                            if self.palette_open && !self.palette.query.text.trim().is_empty() {
+                                self.refresh_palette_search();
+                            }
                         }
                         VaultEvent::SpreadsheetRenamed { from, to, rev } => {
                             self.refresh_spreadsheets();
-                            self.handle_spreadsheet_renamed(&from, &to, rev);
+                            self.apply_spreadsheet_renamed(from, to, rev);
+                            self.refresh_home_todos();
+                            if self.palette_open && !self.palette.query.text.trim().is_empty() {
+                                self.refresh_palette_search();
+                            }
                         }
                     }
                 }
@@ -1909,11 +2051,16 @@ impl RainApp {
                         self.handle_spreadsheet_reconnect();
                     }
                 }
-                AppMsg::SearchResults { query, hits } => {
-                    if self.palette.query.text.trim() == query {
-                        self.palette.hits = hits;
-                        self.palette.selected = 0;
-                    }
+                AppMsg::SearchResults {
+                    query,
+                    generation,
+                    hits,
+                    indexing,
+                } => {
+                    self.apply_search_results(query, generation, hits, indexing);
+                }
+                AppMsg::SearchFailed { generation } => {
+                    self.apply_search_failed(generation);
                 }
                 AppMsg::TodosLoaded(items) => {
                     self.todos.items = items;
@@ -1959,16 +2106,28 @@ impl RainApp {
                     self.calendar.syncing = false;
                 }
                 AppMsg::EventNoteOpened(page) => {
-                    self.settings.last_open_page = Some(page.path.as_str().to_owned());
+                    self.set_last_open(page.path.as_str());
+                    self.record_recent(page.path.as_str());
                     self.doc = Some(EditorDoc::from_page(page));
                     self.active_view = ActiveView::Editor;
                     self.refresh_pages();
                     self.refresh_folders();
                     self.refresh_calendar();
                 }
-                AppMsg::BacklinksLoaded { path, bundle } => {
-                    if self.doc.as_ref().is_some_and(|d| d.path == path) {
-                        self.backlinks.for_path = Some(path);
+                AppMsg::BacklinksLoaded { item, bundle } => {
+                    let matches = match &item {
+                        VaultItemPath::Page(path) => {
+                            self.active_view == ActiveView::Editor
+                                && self.doc.as_ref().is_some_and(|d| d.path == *path)
+                        }
+                        VaultItemPath::Spreadsheet(path) => {
+                            self.active_view == ActiveView::Spreadsheet
+                                && self.spreadsheet.path.as_ref() == Some(path)
+                        }
+                    };
+                    if matches {
+                        self.backlinks.for_path = item.as_page().cloned();
+                        self.backlinks.for_item = Some(item);
                         self.backlinks.backlinks = bundle.backlinks;
                         self.backlinks.outgoing = bundle.outgoing;
                     }
@@ -2025,6 +2184,10 @@ impl RainApp {
 
     /// Global key shortcut handler.
     pub fn handle_global_key(&mut self, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+        if self.renaming_item.is_some() && ev.key == Key::Enter {
+            sidebar::submit_rename_bar(self);
+            return true;
+        }
         if ev.key == Key::Escape {
             self.close_overlays();
             return true;
@@ -2044,13 +2207,17 @@ impl RainApp {
                 self.create_untitled_page();
                 true
             }
+            ('n', true) => {
+                self.create_untitled_spreadsheet();
+                true
+            }
             ('s', false) => {
                 self.flush_save(false);
                 true
             }
             ('\\', false) => {
-                self.sidebar_open = !self.sidebar_open;
-                self.settings.sidebar_open = self.sidebar_open;
+                let next = !self.sidebar_open;
+                self.set_sidebar_open(next);
                 true
             }
             ('z', false) => {
@@ -2170,6 +2337,12 @@ fn setup(app: &mut RainApp, waker: Waker) {
 
 fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
     let mut changed = app.drain_messages();
+    if app.resolve_pending_spreadsheet_target() {
+        changed = true;
+    }
+    if app.tick_palette() {
+        changed = true;
+    }
     if app.tick_spreadsheet(tx) {
         changed = true;
     }
@@ -2254,7 +2427,22 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     };
     layout = layout.child(main_pane);
 
-    if state.backlinks_open && state.active_view == ActiveView::Editor {
+    let show_backlinks = state.backlinks_open
+        && match state.active_view {
+            ActiveView::Editor => true,
+            ActiveView::Spreadsheet => {
+                let active_item = state
+                    .spreadsheet
+                    .path
+                    .clone()
+                    .map(VaultItemPath::Spreadsheet);
+                active_item.is_some()
+                    && state.backlinks.for_item == active_item
+                    && !state.backlinks.backlinks.is_empty()
+            }
+            _ => false,
+        };
+    if show_backlinks {
         if !palette.floating_sidebar {
             layout = layout.child(el().w(1.0).h_full().fill(palette.border));
         }
@@ -2275,6 +2463,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(folder_modal::view_folder_modal(state, &palette));
     } else if state.move_modal.is_some() {
         root = root.child(folder_modal::view_move_modal(state, &palette));
+    } else if state.delete_modal.is_some() {
+        root = root.child(delete_modal::view(state, &palette));
     } else if state.calendar.modal_open {
         root = root.child(calendar_modal::view(state, &palette));
     }
