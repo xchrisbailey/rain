@@ -307,6 +307,28 @@ Colours: rose, amber, green, blue, violet, grey, none, auto. Align: auto, left, 
         #[arg(long)]
         all_text: bool,
     },
+    /// Export a Spreadsheet to a new .xlsx file, or one Sheet to CSV.
+    Export {
+        /// Vault-relative path (appends .sheet if omitted).
+        target: String,
+        /// Output .xlsx or .csv path.
+        output: Option<PathBuf>,
+        /// Output path (same as the positional output).
+        #[arg(long = "to", value_name = "PATH")]
+        to: Option<PathBuf>,
+        /// Sheet to export as CSV (required when the Spreadsheet has several Sheets).
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Overwrite the output file if it already exists.
+        #[arg(long, short = 'f', visible_alias = "overwrite")]
+        force: bool,
+        /// Prefix CSV text cells that could be run as formulas with an apostrophe.
+        #[arg(
+            long,
+            visible_aliases = ["protect-formulas", "excel-safe", "apostrophe"]
+        )]
+        escape_formulas: bool,
+    },
     /// Rename or move a Spreadsheet.
     Rename {
         /// Existing vault-relative path (appends .sheet if omitted).

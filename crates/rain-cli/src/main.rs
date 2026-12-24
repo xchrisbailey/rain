@@ -7,17 +7,22 @@ mod mcp_stdio;
 mod output;
 
 use std::collections::HashMap;
+use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
-    EditOp, EditSpreadsheetResponse, FolderPath, ImportFormat, ImportNotice, ImportOptions,
-    ImportReport, MAX_READ_CELLS, NoticeKind, PagePath, SpreadsheetPath, SpreadsheetRevision,
-    TodoFilter, VaultError, free_import_target, plan_import_file_with_options, serialize_page,
+    EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, FolderPath,
+    ImportFormat, ImportNotice, ImportOptions, ImportReport, MAX_READ_CELLS, NoticeKind, PagePath,
+    SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError, free_import_target,
+    plan_import_file_with_options, serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -60,7 +65,11 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("error: {msg}");
             }
-            ExitCode::FAILURE
+            if msg.starts_with("export interrupted") {
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -247,6 +256,37 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                     to.as_deref(),
                     yes,
                     all_text,
+                    json_out,
+                )
+                .await
+            }
+            SheetCmd::Export {
+                target,
+                output,
+                to,
+                sheet,
+                force,
+                escape_formulas,
+            } => {
+                let output = match (output, to) {
+                    (Some(path), None) | (None, Some(path)) => path,
+                    (Some(_), Some(_)) => {
+                        return Err(
+                            "pass the output path either positionally or with --to, not both"
+                                .to_owned(),
+                        );
+                    }
+                    (None, None) => return Err("export needs an output path".to_owned()),
+                };
+                handle_sheet_export(
+                    vault_flag,
+                    server_flag,
+                    token_flag,
+                    &target,
+                    &output,
+                    sheet.as_deref(),
+                    force,
+                    escape_formulas,
                     json_out,
                 )
                 .await
@@ -719,6 +759,373 @@ async fn handle_sheet_import(
     Ok(())
 }
 
+fn render_export_report(report: &ExportReport) -> String {
+    let mut out = String::new();
+    if !report.notices.is_empty() {
+        out.push_str(&format!(
+            "Export report ({}):
+",
+            report.notices.len()
+        ));
+        for notice in report.notices.iter().take(20) {
+            out.push_str(&format!(
+                "  {}: {}: {}
+",
+                notice.kind, notice.location, notice.detail
+            ));
+        }
+        if report.notices.len() > 20 {
+            out.push_str(&format!(
+                "  ... and {} more
+",
+                report.notices.len() - 20
+            ));
+        }
+    }
+    if !report.notes.is_empty() {
+        out.push_str(
+            "Notes:
+",
+        );
+        for note in &report.notes {
+            out.push_str(&format!(
+                "  {note}
+"
+            ));
+        }
+    }
+    if report.truncated {
+        out.push_str(
+            "  (report was truncated)
+",
+        );
+    }
+    out
+}
+
+fn absolute_output_path(path: &Path) -> Result<std::path::PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(path))
+            .map_err(|error| format!("cannot resolve output path: {error}"))
+    }
+}
+
+fn output_is_inside_vault(path: &Path, vault_root: &Path) -> bool {
+    let root = fs::canonicalize(vault_root).unwrap_or_else(|_| vault_root.to_path_buf());
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    parent.join(name).starts_with(root)
+}
+
+static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+struct InterruptWatcher(tokio::task::JoinHandle<()>);
+
+impl Drop for InterruptWatcher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn watch_interrupts() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut stream) = signal(SignalKind::interrupt()) {
+            while stream.recv().await.is_some() {
+                INTERRUPTED.store(true, Ordering::SeqCst);
+                INTERRUPT_NOTIFY.notify_waiters();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+            INTERRUPT_NOTIFY.notify_waiters();
+        }
+    }
+}
+
+async fn interrupted() {
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = INTERRUPT_NOTIFY.notified();
+        tokio::pin!(notified);
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_sheet_export(
+    vault_flag: Option<&Path>,
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    target: &str,
+    output: &Path,
+    sheet: Option<&str>,
+    force: bool,
+    escape_formulas: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    let _watcher = InterruptWatcher(tokio::spawn(watch_interrupts()));
+    tokio::task::yield_now().await;
+    let extension = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let vault_root = resolve_vault_dir(vault_flag);
+    let dest = absolute_output_path(output)?;
+    if matches!(extension.as_str(), "sheet" | "md") && output_is_inside_vault(&dest, &vault_root) {
+        return Err(format!(
+            "refusing to write a .{extension} file inside the vault; export writes .xlsx or .csv"
+        ));
+    }
+    let format = match extension.as_str() {
+        "xlsx" => ExportFormat::Xlsx,
+        "csv" => ExportFormat::Csv,
+        _ => return Err("output path must end in .xlsx or .csv".to_owned()),
+    };
+    if format == ExportFormat::Xlsx && sheet.is_some() {
+        return Err("--sheet chooses a CSV Sheet; use a .csv output".to_owned());
+    }
+    if format == ExportFormat::Xlsx && escape_formulas {
+        return Err("--escape-formulas only applies to CSV export".to_owned());
+    }
+    if let Some(parent) = dest.parent()
+        && !parent.is_dir()
+    {
+        return Err(format!(
+            "output directory does not exist: {}",
+            parent.display()
+        ));
+    }
+    if !force && fs::symlink_metadata(&dest).is_ok() {
+        return Err(format!(
+            "output file already exists: {}; pass --force to overwrite",
+            output.display()
+        ));
+    }
+    let path = SpreadsheetPath::normalize_with_extension(target).map_err(|e| e.to_string())?;
+    let options = ExportOptions {
+        csv_escape_formulas: escape_formulas,
+    };
+    let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+    let exported = match backend {
+        Backend::Remote(client) => {
+            let request = client.export_spreadsheet_with_options(&path, format, sheet, &options);
+            tokio::select! {
+                result = request => result.map_err(|e| e.to_string())?,
+                _ = interrupted() => {
+                    return Err("export interrupted; no file was written".to_owned());
+                }
+            }
+        }
+        Backend::Local(vault) => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_task = Arc::clone(&cancel);
+            let path_task = path.clone();
+            let sheet_task = sheet.map(str::to_owned);
+            let mut handle = tokio::task::spawn_blocking(move || {
+                vault.export_spreadsheet_cancellable(
+                    &path_task,
+                    format,
+                    sheet_task.as_deref(),
+                    &options,
+                    Some(cancel_task),
+                )
+            });
+            tokio::select! {
+                result = &mut handle => {
+                    match result {
+                        Ok(Ok(output)) => output,
+                        Ok(Err(error)) => {
+                            let message = error.to_string();
+                            if message.starts_with("export interrupted") {
+                                return Err("export interrupted; no file was written".to_owned());
+                            }
+                            return Err(message);
+                        }
+                        Err(error) => return Err(format!("export task failed: {error}")),
+                    }
+                }
+                _ = interrupted() => {
+                    cancel.store(true, Ordering::SeqCst);
+                    let _ = handle.await;
+                    return Err("export interrupted; no file was written".to_owned());
+                }
+            }
+        }
+    };
+    let byte_count = exported.bytes.len();
+    write_export_file(&dest, exported.bytes, force).await?;
+    if json_out {
+        emit_json_ok(&json!({
+            "path": output.display().to_string(),
+            "format": format,
+            "rev": exported.rev,
+            "bytes": byte_count,
+            "report": exported.report,
+        }));
+    } else {
+        println!(
+            "Exported {} to {} ({} bytes)",
+            target,
+            output.display(),
+            byte_count
+        );
+        print!("{}", render_export_report(&exported.report));
+    }
+    Ok(())
+}
+
+async fn write_export_file(dest: &Path, bytes: Vec<u8>, force: bool) -> Result<(), String> {
+    if !force && fs::symlink_metadata(dest).is_ok() {
+        return Err(format!(
+            "output file already exists: {}; pass --force to overwrite",
+            dest.display()
+        ));
+    }
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let dest = dest.to_path_buf();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_task = Arc::clone(&cancel);
+    let mut handle = tokio::task::spawn_blocking(move || {
+        write_temp_and_commit(&parent, &dest, &bytes, force, &cancel_task)
+    });
+    tokio::select! {
+        result = &mut handle => result
+            .map_err(|error| format!("export write task failed: {error}"))
+            .and_then(|inner| inner),
+        _ = interrupted() => {
+            cancel.store(true, Ordering::SeqCst);
+            let _ = handle.await;
+            Err("export interrupted; no file was written".to_owned())
+        }
+    }
+}
+
+fn write_temp_and_commit(
+    parent: &Path,
+    dest: &Path,
+    bytes: &[u8],
+    force: bool,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let counter = EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let mut temp_path = None;
+    let mut file = None;
+    for attempt in 0..100u32 {
+        let candidate = parent.join(format!(
+            ".rain-export-{pid}-{nanos}-{counter}-{attempt}.tmp"
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(opened) => {
+                temp_path = Some(candidate);
+                file = Some(opened);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot create a temporary file in {}: {error}",
+                    parent.display()
+                ));
+            }
+        }
+    }
+    let Some(temp) = temp_path else {
+        return Err(format!(
+            "cannot find a free temporary file name in {}",
+            parent.display()
+        ));
+    };
+    let mut file = file.expect("temp file opened");
+    let cleanup = || {
+        let _ = fs::remove_file(&temp);
+    };
+    for chunk in bytes.chunks(64 * 1024) {
+        if cancel.load(Ordering::SeqCst) {
+            drop(file);
+            cleanup();
+            return Err("export interrupted; no file was written".to_owned());
+        }
+        if let Err(error) = file.write_all(chunk) {
+            drop(file);
+            cleanup();
+            return Err(format!("cannot write temporary export file: {error}"));
+        }
+    }
+    if let Err(error) = file.sync_all() {
+        drop(file);
+        cleanup();
+        return Err(format!("cannot flush temporary export file: {error}"));
+    }
+    drop(file);
+    if cancel.load(Ordering::SeqCst) {
+        cleanup();
+        return Err("export interrupted; no file was written".to_owned());
+    }
+    if force {
+        if let Err(error) = fs::rename(&temp, dest) {
+            cleanup();
+            return Err(format!("cannot write {}: {error}", dest.display()));
+        }
+    } else {
+        match fs::hard_link(&temp, dest) {
+            Ok(()) => {
+                if let Err(error) = fs::remove_file(&temp) {
+                    return Err(format!(
+                        "wrote {} but could not remove temporary file {}: {error}",
+                        dest.display(),
+                        temp.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                cleanup();
+                return Err(format!(
+                    "output file already exists: {}; pass --force to overwrite",
+                    dest.display()
+                ));
+            }
+            Err(error) => {
+                cleanup();
+                return Err(format!("cannot write {}: {error}", dest.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_sheet_cmd(
     backend: &mut Backend,
     cmd: SheetCmd,
@@ -906,7 +1313,9 @@ async fn handle_sheet_cmd(
             }
             Ok(())
         }
-        SheetCmd::Import { .. } => Err("internal error: import handled elsewhere".to_owned()),
+        SheetCmd::Import { .. } | SheetCmd::Export { .. } => {
+            Err("internal error: import/export handled elsewhere".to_owned())
+        }
         SheetCmd::Rename {
             target,
             to,

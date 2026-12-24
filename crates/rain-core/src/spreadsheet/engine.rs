@@ -166,6 +166,7 @@ impl Engine {
         guarded(|| {
             let mut engine = build(Arc::clone(&spreadsheet), timezone)?;
             engine.model.evaluate();
+            engine.sync_spill_formats(&spreadsheet)?;
             engine.baseline = snapshot_results(&engine.model, engine.sheet_names.len())?;
             Ok(engine)
         })
@@ -245,9 +246,13 @@ impl Engine {
     }
 
     /// Recalculates every formula and lists the cells whose results changed.
-    pub(crate) fn recalculate(&mut self) -> Result<Vec<ChangedCell>, EngineError> {
+    pub(crate) fn recalculate(
+        &mut self,
+        spreadsheet: &Spreadsheet,
+    ) -> Result<Vec<ChangedCell>, EngineError> {
         guarded(|| {
             self.model.evaluate();
+            self.sync_spill_formats(spreadsheet)?;
             let new_snapshot = snapshot_results(&self.model, self.sheet_names.len())?;
             let mut changed = Vec::new();
             for (key, result) in &new_snapshot {
@@ -456,6 +461,71 @@ impl Engine {
             }
             Ok(())
         })
+    }
+
+    /// Sheet name for an engine sheet index.
+    pub(super) fn sheet_name(&self, sheet_index: u32) -> Option<&str> {
+        self.sheet_names
+            .get(sheet_index as usize)
+            .map(String::as_str)
+    }
+
+    /// Returns every spilled cell in the engine together with its anchor cell.
+    pub(super) fn spilled_cells(&self) -> Result<Vec<(u32, CellRef, CellRef)>, String> {
+        let mut out = Vec::new();
+        for sheet_index in 0..self.sheet_names.len() {
+            let worksheet = self.model.workbook.worksheet(sheet_index as u32)?;
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                if let IronCell::SpillCell { a, .. } = &*cell
+                    && row >= 1
+                    && column >= 1
+                    && a.0 >= 1
+                    && a.1 >= 1
+                {
+                    out.push((
+                        sheet_index as u32,
+                        CellRef::new(row as u32, column as u32),
+                        CellRef::new(a.0 as u32, a.1 as u32),
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn sync_spill_formats(&mut self, spreadsheet: &Spreadsheet) -> Result<(), String> {
+        let mut updates = Vec::new();
+        for sheet_index in 0..self.sheet_names.len() {
+            let Some(sheet) = spreadsheet.sheets.get(sheet_index) else {
+                continue;
+            };
+            let worksheet = self.model.workbook.worksheet(sheet_index as u32)?;
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                let IronCell::SpillCell { a, .. } = &*cell else {
+                    continue;
+                };
+                if row < 1 || column < 1 || a.0 < 1 || a.1 < 1 {
+                    continue;
+                }
+                let cell_ref = CellRef::new(row as u32, column as u32);
+                let anchor = CellRef::new(a.0 as u32, a.1 as u32);
+                let target = sheet
+                    .cell_format(cell_ref)
+                    .number_format
+                    .or_else(|| sheet.cell_format(anchor).number_format)
+                    .unwrap_or_else(|| "general".to_owned());
+                updates.push((sheet_index as u32, row, column, target));
+            }
+        }
+        for (sheet_index, row, column, target) in updates {
+            let mut style = self.model.get_style_for_cell(sheet_index, row, column)?;
+            if style.num_fmt != target {
+                style.num_fmt = target;
+                self.model
+                    .set_cell_style(sheet_index, row, column, &style)?;
+            }
+        }
+        Ok(())
     }
 
     /// Stores one cell's current displayed result in the baseline used by later edits.
@@ -3037,7 +3107,7 @@ mod tests {
         engine
             .set_cell("Sheet1", cell("A1"), &CellValue::Number(10.0))
             .expect("set cell");
-        let changed = engine.recalculate().expect("recalculate");
+        let changed = engine.recalculate(&spreadsheet).expect("recalculate");
         let a1 = changed
             .iter()
             .find(|change| change.cell == cell("A1"))
@@ -3051,7 +3121,9 @@ mod tests {
         assert_eq!(b1.result.displayed, "12");
 
         engine.clear_cell("Sheet1", cell("A1")).expect("clear cell");
-        let changed = engine.recalculate().expect("recalculate after clear");
+        let changed = engine
+            .recalculate(&spreadsheet)
+            .expect("recalculate after clear");
         let b1 = changed
             .iter()
             .find(|change| change.cell == cell("B1"))
@@ -3070,7 +3142,9 @@ mod tests {
                 &CellValue::Formula("=TEXT(LAMBDA(x,x),\"0\")".into()),
             )
             .expect("set panic formula");
-        let error = engine.recalculate().expect_err("panic is contained");
+        let error = engine
+            .recalculate(&spreadsheet)
+            .expect_err("panic is contained");
         assert!(matches!(error, EngineError::Panicked(_)), "{error:?}");
     }
 
@@ -3094,7 +3168,7 @@ mod tests {
             .set_cell("Bench", cell("A1"), &CellValue::Number(2.0))
             .expect("set A1");
         let started = std::time::Instant::now();
-        let changed = engine.recalculate().expect("recalculate");
+        let changed = engine.recalculate(&spreadsheet).expect("recalculate");
         let wrapper_elapsed = started.elapsed();
         assert_eq!(changed.len(), rows as usize);
 
