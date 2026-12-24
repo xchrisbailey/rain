@@ -16,7 +16,9 @@ use rain_core::{
     EditBatch, EditOp, FolderPath, PagePath, SearchHit, SpreadsheetPath, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
-use rune::{App, Chrome, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::{
+    App, Chrome, Env, FileDialogKind, Ime, Key, KeyEvent, Mods, Runtime, SaveFileChoice, TextEdit,
+};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
@@ -131,6 +133,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 12: Row insert above a formula, Sheet rename in place, and undo both.
     scenario_11_sheet_menus(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
+    // Scenario 13: Import a workbook, cancel one, export and import the export back.
+    scenario_11_import_export(&mut rt, tmp.path())?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -2929,6 +2934,193 @@ fn scenario_10_sheet_formatting(
     })?;
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 10 (formatted sheet)")?;
+    Ok(())
+}
+
+const SMOKE_EXPORT_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130\n@format A1:B1 bold\n@format B2:B3 \"$#,##0.00\"\n@rows 1\nName\tAmount\nRent\t1450\nFood\t600\nTotal\t=SUM(B2:B3)\n";
+
+fn smoke_vault_files(dir: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == ".rain" {
+            continue;
+        }
+        if path.is_dir() {
+            smoke_vault_files(&path, out);
+        } else if let Ok(bytes) = fs::read(&path) {
+            out.push((path.to_string_lossy().into_owned(), bytes));
+        }
+    }
+}
+
+fn scenario_11_import_export(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    let incoming = TempDir::new().map_err(|e| format!("scenario 11: temp dir: {e}"))?;
+    let out_dir = TempDir::new().map_err(|e| format!("scenario 11: out dir: {e}"))?;
+
+    // Successful import of a workbook with every report group.
+    let groups = incoming.path().join("import_groups.xlsx");
+    fs::write(
+        &groups,
+        include_bytes!("../tests/fixtures/import_groups.xlsx"),
+    )
+    .map_err(|e| format!("scenario 11: fixture: {e}"))?;
+    rt.update(|app, _tx| app.begin_import_path(groups.clone(), None));
+    pump_until(rt, "scenario 11: import report", |app| {
+        app.import_modal().is_some_and(|modal| modal.report_ready())
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt
+        .elements()
+        .iter()
+        .all(|e| e.key.as_deref() != Some("import-modal"))
+    {
+        return Err("scenario 11: import report dialog not mounted".into());
+    }
+    assert_no_overflows(rt, "scenario 11 (import report)")?;
+    rt.click("import-confirm");
+    pump_until(rt, "scenario 11: imported sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref().map(SpreadsheetPath::as_str)
+                == Some("import_groups.sheet")
+            && app.spreadsheet.overview.is_some()
+    })?;
+    if !vault.join("import_groups.sheet").is_file() {
+        return Err("scenario 11: successful import did not write a Spreadsheet".into());
+    }
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 11 (imported sheet)")?;
+
+    // Cancelled import leaves the vault as it was.
+    let cancel_csv = incoming.path().join("cancel.csv");
+    fs::write(&cancel_csv, b"Name,Amount\nRent,1450\n")
+        .map_err(|e| format!("scenario 11: cancel csv: {e}"))?;
+    let mut before = Vec::new();
+    smoke_vault_files(vault, &mut before);
+    before.sort();
+    rt.update(|app, _tx| app.begin_import_path(cancel_csv.clone(), None));
+    pump_until(rt, "scenario 11: cancel report", |app| {
+        app.import_modal().is_some_and(|modal| modal.report_ready())
+    })?;
+    rt.frame(1.0 / 60.0);
+    rt.click("import-cancel");
+    pump_until(rt, "scenario 11: import cancelled", |app| {
+        app.file_transfer.modal.is_none()
+    })?;
+    let mut after = Vec::new();
+    smoke_vault_files(vault, &mut after);
+    after.sort();
+    if after != before {
+        return Err("scenario 11: cancelled import changed the vault".into());
+    }
+
+    // Export a fresh Roundtrip.sheet to .xlsx, import it again, and check it equals the
+    // original.
+    fs::write(vault.join("Roundtrip.sheet"), SMOKE_EXPORT_SHEET)
+        .map_err(|e| format!("scenario 11: write Roundtrip.sheet: {e}"))?;
+    rt.update(|app, _tx| app.refresh_spreadsheets());
+    pump_until(rt, "scenario 11: Roundtrip listed", |app| {
+        app.spreadsheets
+            .iter()
+            .any(|s| s.path.as_str() == "Roundtrip.sheet")
+    })?;
+    let budget = SpreadsheetPath::new("Roundtrip.sheet").map_err(|e| e.to_string())?;
+    let budget_clone = budget.clone();
+    rt.update(move |app, _tx| app.open_spreadsheet(budget_clone));
+    pump_until(rt, "scenario 11: Roundtrip open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(&budget)
+            && app.spreadsheet.overview.is_some()
+            && app.spreadsheet.active_sheet_name().is_some()
+    })?;
+    rt.frame(1.0 / 60.0);
+    send_cmd(rt, 'e', true);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        rt.frame(1.0 / 60.0);
+        if let Some((kind, options)) = rt.file_dialog() {
+            if kind != FileDialogKind::Save {
+                return Err(format!("scenario 11: expected save dialog, got {kind:?}"));
+            }
+            if options.file_name.as_deref() != Some("Roundtrip.xlsx") {
+                return Err(format!(
+                    "scenario 11: save dialog suggested {:?}",
+                    options.file_name
+                ));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err("scenario 11: export save dialog did not open".into());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let exported = out_dir.path().join("Roundtrip.xlsx");
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: exported.clone(),
+        filter_index: Some(0),
+    }))
+    .map_err(|e| format!("scenario 11: resolve save dialog: {e}"))?;
+    pump_until(rt, "scenario 11: export done", |app| {
+        app.export_done_modal().is_some()
+    })?;
+    rt.frame(1.0 / 60.0);
+    if !exported.is_file() {
+        return Err("scenario 11: export did not write a file".into());
+    }
+    if rt
+        .elements()
+        .iter()
+        .all(|e| e.key.as_deref() != Some("export-show-in-finder"))
+    {
+        return Err("scenario 11: export message has no Show in Finder button".into());
+    }
+    assert_no_overflows(rt, "scenario 11 (export message)")?;
+    rt.click("export-done");
+    pump_until(rt, "scenario 11: export message closed", |app| {
+        app.file_transfer.modal.is_none()
+    })?;
+
+    rt.update(|app, _tx| app.begin_import_path(exported.clone(), None));
+    pump_until(rt, "scenario 11: reimport report", |app| {
+        app.import_modal().is_some_and(|modal| modal.report_ready())
+    })?;
+    let original = rain_core::Spreadsheet::parse(SMOKE_EXPORT_SHEET)
+        .map_err(|e| format!("scenario 11: parse original: {e}"))?;
+    let planned = rt
+        .state
+        .import_modal()
+        .and_then(|modal| modal.plan.as_ref())
+        .map(|plan| plan.spreadsheet.clone())
+        .ok_or_else(|| "scenario 11: reimport plan missing".to_owned())?;
+    if planned != original {
+        return Err(format!(
+            "scenario 11: exported workbook did not import back to the original: {:?}",
+            planned.sheet_names()
+        ));
+    }
+    rt.click("import-confirm");
+    pump_until(rt, "scenario 11: reimported sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref().map(SpreadsheetPath::as_str)
+                == Some("Roundtrip (2).sheet")
+            && app.spreadsheet.overview.is_some()
+    })?;
+    let saved = fs::read_to_string(vault.join("Roundtrip (2).sheet"))
+        .map_err(|e| format!("scenario 11: read reimported file: {e}"))?;
+    let reparsed = rain_core::Spreadsheet::parse(&saved)
+        .map_err(|e| format!("scenario 11: parse reimported file: {e}"))?;
+    if reparsed != original {
+        return Err("scenario 11: saved reimport does not equal the original Spreadsheet".into());
+    }
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 11 (reimported sheet)")?;
     Ok(())
 }
 

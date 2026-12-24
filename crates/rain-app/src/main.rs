@@ -23,6 +23,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if args.iter().any(|a| a == "--import-bench") {
+        return match rain_app::import_bench::run_import_bench() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[rain-import-bench] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--grid-bench") {
         return match rain_app::grid_proof::run_bench() {
             Ok(()) => {
@@ -57,7 +66,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
-                println!("[rain-smoke] PASS (12/12 scenarios, 0 overflow warnings)");
+                println!("[rain-smoke] PASS (13/13 scenarios, 0 overflow warnings)");
                 ExitCode::SUCCESS
             }
             Err(err) => {

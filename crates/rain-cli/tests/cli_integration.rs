@@ -1908,7 +1908,7 @@ fn cli_sheet_import_local_csv_xlsx_names_and_confirmation() {
         "{report_out}"
     );
     assert!(
-        report_out.contains("Nothing was changed or dropped."),
+        report_out.contains("Nothing in this file needed changing."),
         "{report_out}"
     );
     assert!(String::from_utf8_lossy(&refused.stderr).contains("terminal"));
@@ -2002,8 +2002,8 @@ fn cli_sheet_import_local_csv_xlsx_names_and_confirmation() {
     );
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("Import Budget.csv (csv)"));
-    assert!(stdout.contains("Nothing was changed or dropped."));
-    assert!(stdout.contains("Notes:"));
+    assert!(stdout.contains("Nothing in this file needed changing."));
+    assert!(!stdout.contains("Notes:") && !stdout.contains("CSV encoding"));
     assert!(stdout.contains("Imported Human.sheet at revision"));
 
     // --all-text keeps typed CSV cells as text.

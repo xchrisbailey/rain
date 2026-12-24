@@ -7,6 +7,7 @@
 mod csv;
 pub(crate) mod formula;
 mod package;
+pub mod report_text;
 pub(crate) mod xlsx;
 mod xml;
 
@@ -214,6 +215,34 @@ pub struct ResultDifference {
     pub reason: Option<String>,
 }
 
+/// How one CSV column was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CsvColumnOutcome {
+    /// Read as dates.
+    Dates,
+    /// Read as numbers, with a decimal comma when `decimal_comma` is true.
+    Numbers {
+        /// True for a decimal comma (for example `12,50`).
+        decimal_comma: bool,
+    },
+    /// Kept as text because Rain could not tell what it was.
+    KeptText {
+        /// Plain reason shown in the report.
+        reason: String,
+    },
+}
+
+/// One CSV column mentioned in the report (not part of the JSON report shape).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvColumnSummary {
+    /// Column letter, such as `A`.
+    pub column: String,
+    /// Heading from the first row, if any.
+    pub header: String,
+    /// How the column was read.
+    pub outcome: CsvColumnOutcome,
+}
+
 /// Everything imported or left behind, before anything is saved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
@@ -245,6 +274,12 @@ pub struct ImportReport {
     /// True when a notice list reached its cap and later entries were summarised.
     #[serde(default)]
     pub truncated: bool,
+    /// CSV columns that were converted or kept as text (internal display data).
+    #[serde(skip)]
+    pub csv_columns: Vec<CsvColumnSummary>,
+    /// True when every CSV cell was kept as text.
+    #[serde(skip)]
+    pub csv_all_text: bool,
 }
 
 impl ImportReport {
@@ -260,7 +295,22 @@ impl ImportReport {
             result_differences: Vec::new(),
             notes: Vec::new(),
             truncated: false,
+            csv_columns: Vec::new(),
+            csv_all_text: false,
         }
+    }
+
+    pub(crate) fn csv_column(
+        &mut self,
+        column: impl Into<String>,
+        header: impl Into<String>,
+        outcome: CsvColumnOutcome,
+    ) {
+        self.csv_columns.push(CsvColumnSummary {
+            column: column.into(),
+            header: header.into(),
+            outcome,
+        });
     }
 
     fn cap<T>(list: &mut [T], truncated: &mut bool) {
