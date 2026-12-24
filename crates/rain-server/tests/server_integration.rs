@@ -1092,7 +1092,7 @@ async fn reversing_a_sort_keeps_later_changes_and_cached_results_match_the_file(
         .json()
         .await
         .unwrap();
-    assert_eq!(later["rev"].as_u64().is_some(), true, "{later}");
+    assert!(later["rev"].as_u64().is_some(), "{later}");
     let reversed = client
         .post(format!("{base}/v1/spreadsheets/{path}/edit"))
         .bearer_auth(tok)

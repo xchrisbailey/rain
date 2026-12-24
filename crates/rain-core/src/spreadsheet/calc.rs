@@ -2642,10 +2642,9 @@ mod tests {
                 outcome.problem
             );
             // Warm engine: read every Sheet through the cached pool.
-            let mut warm: BTreeMap<
-                (String, CellRef),
-                (String, crate::CellValueType, Option<String>, bool),
-            > = BTreeMap::new();
+            type CellView = (String, crate::CellValueType, Option<String>, bool);
+            type CellMap = BTreeMap<(String, CellRef), CellView>;
+            let mut warm: CellMap = BTreeMap::new();
             for (index, sheet) in new_spreadsheet.sheets.iter().enumerate() {
                 let path = SpreadsheetPath::new("Warm.sheet").expect("path");
                 let outcome = calculations.read(CalcRequest {
@@ -2676,10 +2675,7 @@ mod tests {
             }
             // Fresh engine built from the same file contents.
             let fresh = Engine::new(Arc::clone(&new_spreadsheet), "UTC").expect("fresh engine");
-            let mut fresh_cells: BTreeMap<
-                (String, CellRef),
-                (String, crate::CellValueType, Option<String>, bool),
-            > = BTreeMap::new();
+            let mut fresh_cells: CellMap = BTreeMap::new();
             for (index, sheet) in new_spreadsheet.sheets.iter().enumerate() {
                 for cell in fresh.all_occupied_cells(index as u32).expect("occupied") {
                     if let Some(result) = fresh.result_at(index as u32, cell).expect("result") {

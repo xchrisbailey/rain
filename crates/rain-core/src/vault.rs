@@ -168,21 +168,19 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                 sheet,
                 row,
                 count,
-                restore,
+                restore: Some(restore),
             } => {
-                if let Some(restore) = restore {
-                    regions.push(ConflictRegion::Rows {
+                regions.push(ConflictRegion::Rows {
+                    sheet: sheet.clone(),
+                    start: *row,
+                    end: row.saturating_add(*count).saturating_sub(1),
+                });
+                push_restored_formula_regions(&mut regions, &restore.formulas);
+                for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                    regions.push(ConflictRegion::Cell {
                         sheet: sheet.clone(),
-                        start: *row,
-                        end: row.saturating_add(*count).saturating_sub(1),
+                        cell: *cell,
                     });
-                    push_restored_formula_regions(&mut regions, &restore.formulas);
-                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
-                        regions.push(ConflictRegion::Cell {
-                            sheet: sheet.clone(),
-                            cell: *cell,
-                        });
-                    }
                 }
             }
             EditOp::DeleteColumns {
@@ -210,21 +208,19 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                 sheet,
                 column,
                 count,
-                restore,
+                restore: Some(restore),
             } => {
-                if let Some(restore) = restore {
-                    regions.push(ConflictRegion::Columns {
+                regions.push(ConflictRegion::Columns {
+                    sheet: sheet.clone(),
+                    start: *column,
+                    end: column.saturating_add(*count).saturating_sub(1),
+                });
+                push_restored_formula_regions(&mut regions, &restore.formulas);
+                for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                    regions.push(ConflictRegion::Cell {
                         sheet: sheet.clone(),
-                        start: *column,
-                        end: column.saturating_add(*count).saturating_sub(1),
+                        cell: *cell,
                     });
-                    push_restored_formula_regions(&mut regions, &restore.formulas);
-                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
-                        regions.push(ConflictRegion::Cell {
-                            sheet: sheet.clone(),
-                            cell: *cell,
-                        });
-                    }
                 }
             }
             EditOp::DeleteSheet { sheet, restore } => {
@@ -243,10 +239,11 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                     push_restored_formula_regions(&mut regions, &restore.formulas);
                 }
             }
-            EditOp::RenameSheet { restore, .. } => {
-                if let Some(restore) = restore {
-                    push_restored_formula_regions(&mut regions, &restore.formulas);
-                }
+            EditOp::RenameSheet {
+                restore: Some(restore),
+                ..
+            } => {
+                push_restored_formula_regions(&mut regions, &restore.formulas);
             }
             EditOp::Sort { sheet, range, .. } => {
                 regions.push(ConflictRegion::Rect {

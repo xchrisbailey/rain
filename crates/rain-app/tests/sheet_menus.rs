@@ -3593,7 +3593,7 @@ fn run_second_writer_round(seed: u64) {
         let choice = rng.range(10);
         let mut app_overwrites = false;
         let mut app_token: Option<String> = None;
-        let reported: bool;
+        let mut reported = false;
         let mut external_target_rev: Option<u64> = None;
         let mut ran_external_concurrently = false;
         let action_label = if choice < 6 {
@@ -3680,7 +3680,7 @@ fn run_second_writer_round(seed: u64) {
                     .ok()
                     .map(|overview| overview.rev.0);
             }
-            reported = settle_second_writer(
+            reported |= settle_second_writer(
                 &mut rt,
                 &format!("app typing step {step}"),
                 external_target_rev,
@@ -3719,10 +3719,10 @@ fn run_second_writer_round(seed: u64) {
                 None,
             );
             record_random_step(outcome);
-            reported = settle_second_writer(&mut rt, &format!("app op step {step}"), None);
+            reported |= settle_second_writer(&mut rt, &format!("app op step {step}"), None);
         } else if choice == 8 {
             rt.update(|app, _tx| app.request_sheet_history(false));
-            reported = settle_second_writer(&mut rt, &format!("app undo step {step}"), None);
+            reported |= settle_second_writer(&mut rt, &format!("app undo step {step}"), None);
         } else {
             let op = rain_core::EditOp::SetColumnWidths {
                 sheet: "Data".into(),
@@ -3734,7 +3734,7 @@ fn run_second_writer_round(seed: u64) {
             };
             let path_for_op = path.clone();
             rt.update(move |app, _tx| app.enqueue_sheet_ops(path_for_op, vec![op]));
-            reported = settle_second_writer(&mut rt, &format!("app width step {step}"), None);
+            reported |= settle_second_writer(&mut rt, &format!("app width step {step}"), None);
         }
 
         let text = file_text(&path);

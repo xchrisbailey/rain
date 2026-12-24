@@ -2607,8 +2607,7 @@ fn too_wide_number_aria_label_has_the_full_value_not_hashes() {
     pump_until(&mut rt, "cell loaded", Duration::from_secs(4), |app| {
         app.spreadsheet
             .cells
-            .get(&CellRef::parse_a1("A1").unwrap())
-            .is_some()
+            .contains_key(&CellRef::parse_a1("A1").unwrap())
     });
     rt.update(|app, _tx| {
         app.spreadsheet.set_selection(GridSelection::single(0, 0));

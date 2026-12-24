@@ -4072,8 +4072,6 @@ impl RainApp {
             Err(ClientError::NotFound(_)) if path != sent_path => {
                 // The file was renamed before this request reached the server, so
                 // it never applied; send it once more to the new path.
-                let id = entry.id;
-                entry.id = id;
                 entry.batch = Some(EditBatch {
                     base_rev: sent_batch.base_rev,
                     ops: sent_batch.ops.clone(),
