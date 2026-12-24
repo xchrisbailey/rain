@@ -4,10 +4,8 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Local, Timelike, Utc};
-use rain_core::{CalendarPermission, PageSummary, TodoItem};
-use rune::{
-    Color, El, Family, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input,
-};
+use rain_core::{CalendarPermission, TodoItem};
+use rune::{El, Family, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text, text_input};
 
 use crate::app::{ActiveView, RainApp, WindowChrome};
 use crate::ui::calendar_view::{event_local_date, format_event_time_range};
@@ -243,8 +241,7 @@ fn build_topbar(
                         .hover(palette.surface_hover),
                 )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.sidebar_open = true;
-                    app.settings.sidebar_open = true;
+                    app.set_sidebar_open(true);
                 })
                 .child(
                     row()
@@ -477,11 +474,7 @@ fn build_pinned_card(
     small_style: TextStyle,
     count_style: TextStyle,
 ) -> El {
-    let pinned: Vec<&PageSummary> = state
-        .pinned_pages
-        .iter()
-        .filter_map(|raw| state.pages.iter().find(|p| p.path.as_str() == raw))
-        .collect();
+    let pinned = crate::vault_items::pinned_items(state);
 
     let mut card = card_shell("home-pinned-card", palette).child(
         row()
@@ -504,11 +497,11 @@ fn build_pinned_card(
 
     if pinned.is_empty() {
         let mut suggestions = row().gap(6.0).center_y();
-        for p in state.pages.iter().take(2) {
-            let p_pin = p.path.clone();
-            let chip_label = format!("Pin {}", p.title);
+        for info in crate::vault_items::recent_items(state, 2) {
+            let item_pin = info.item.clone();
+            let chip_label = format!("Pin {}", info.title);
             suggestions = suggestions.child(
-                el().key(format!("home-pin-suggest-{}", p.path))
+                el().key(format!("home-pin-suggest-{}", info.item.as_str()))
                     .role("button")
                     .label(chip_label.clone())
                     .max_w(160.0)
@@ -519,7 +512,7 @@ fn build_pinned_card(
                     .border(1.0, palette.border)
                     .hover(palette.surface_hover)
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.toggle_pin_page(&p_pin);
+                        app.toggle_pin_item(&item_pin);
                     })
                     .child(
                         el().w_full().clip_x().child(
@@ -539,7 +532,7 @@ fn build_pinned_card(
                 .center_y()
                 .child(
                     el().grow(1.0).min_w(0.0).clip_x().child(
-                        text("Pin important pages to keep them handy here.")
+                        text("Pin important items to keep them handy here.")
                             .font(body_style)
                             .color(palette.fg_subtle)
                             .truncate(),
@@ -552,24 +545,38 @@ fn build_pinned_card(
 
     for chunk in pinned.chunks(2) {
         let mut grid_row = row().w_full().gap(10.0);
-        for page in chunk {
-            let p_open = page.path.as_str().to_owned();
-            let p_unpin = page.path.clone();
-            let (badge_fg, badge_bg, badge_icon) = folder_badge(state, palette, page.path.folder());
-            let sub = if let Some(folder) = page.path.folder() {
-                folder.to_owned()
-            } else if page.open_todos > 0 {
-                format!("{} open", page.open_todos)
+        for info in chunk {
+            let item_open = info.item.clone();
+            let item_unpin = info.item.clone();
+            let (badge_fg, badge_bg, badge_icon) =
+                crate::vault_items::item_badge(state, palette, info);
+            let sub = if let Some(folder) = info.folder.clone() {
+                folder
+            } else if info.open_todos > 0 {
+                format!("{} open", info.open_todos)
+            } else if info.is_spreadsheet() {
+                "Spreadsheet".to_owned()
             } else {
-                page.path.file_name().to_owned()
+                info.item.file_name().to_owned()
+            };
+            let title = info.title.clone();
+            let kind_label = if info.is_spreadsheet() {
+                "Open pinned spreadsheet"
+            } else {
+                "Open pinned page"
+            };
+            let unpin_label = if info.is_spreadsheet() {
+                "Unpin spreadsheet"
+            } else {
+                "Unpin page"
             };
 
             let tile = palette
                 .style_well(
                     row()
-                        .key(format!("home-pinned-{}", page.path))
+                        .key(format!("home-pinned-{}", info.item.as_str()))
                         .role("button")
-                        .label(format!("Open pinned page {}", page.title))
+                        .label(format!("{kind_label} {title}"))
                         .grow(1.0)
                         .min_w(0.0)
                         .px(10.0)
@@ -580,7 +587,7 @@ fn build_pinned_card(
                         .center_y(),
                 )
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_page(&p_open);
+                    app.open_item(&item_open);
                 })
                 .child(
                     row()
@@ -603,7 +610,7 @@ fn build_pinned_card(
                                 .gap(1.0)
                                 .child(
                                     el().w_full().clip_x().child(
-                                        text(&page.title)
+                                        text(&title)
                                             .font(TextStyle::new(13.0, 560.0).family(Family::Sans))
                                             .color(palette.fg)
                                             .truncate(),
@@ -620,16 +627,16 @@ fn build_pinned_card(
                         ),
                 )
                 .child(
-                    el().key(format!("home-unpin-{}", page.path))
+                    el().key(format!("home-unpin-{}", info.item.as_str()))
                         .role("button")
-                        .label("Unpin page")
+                        .label(unpin_label)
                         .w(22.0)
                         .h(22.0)
                         .radius(5.0)
                         .hover(palette.surface)
                         .center()
                         .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                            app.toggle_pin_page(&p_unpin);
+                            app.toggle_pin_item(&item_unpin);
                         })
                         .child(icon(&icons::PIN_FILLED, 11.5).color(palette.accent)),
                 );
@@ -810,20 +817,7 @@ fn build_recent_card(
     small_style: TextStyle,
     mono_num: TextStyle,
 ) -> El {
-    let mut recent: Vec<(&PageSummary, Option<DateTime<Utc>>)> = state
-        .pages
-        .iter()
-        .map(|p| {
-            let dt = p
-                .updated_at
-                .as_deref()
-                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
-                .map(|d| d.with_timezone(&Utc));
-            (p, dt)
-        })
-        .collect();
-    recent.sort_by(|(pa, ta), (pb, tb)| tb.cmp(ta).then_with(|| pa.path.cmp(&pb.path)));
-    recent.truncate(MAX_RECENT_PAGES);
+    let recent = crate::vault_items::recent_items(state, MAX_RECENT_PAGES);
 
     let mut card = palette
         .style_card(
@@ -844,11 +838,7 @@ fn build_recent_card(
                         .gap(7.0)
                         .center_y()
                         .child(icon(&icons::CLOCK, 14.0).color(palette.fg_muted))
-                        .child(
-                            text("Recent Pages")
-                                .font(card_title_style)
-                                .color(palette.fg),
-                        ),
+                        .child(text("Recent").font(card_title_style).color(palette.fg)),
                 )
                 .child(
                     el().key("home-recent-new-page")
@@ -872,7 +862,7 @@ fn build_recent_card(
                 .py(18.0)
                 .center()
                 .child(
-                    text("No pages yet.")
+                    text("No items yet.")
                         .font(body_style)
                         .color(palette.fg_subtle),
                 ),
@@ -880,27 +870,31 @@ fn build_recent_card(
         return card;
     }
 
-    for (page, dt) in recent {
-        let p_open = page.path.as_str().to_owned();
-        let p_pin = page.path.clone();
-        let is_pinned = state.is_page_pinned(&page.path);
-        let (badge_fg, badge_bg, badge_icon) = folder_badge(state, palette, page.path.folder());
-        let age = dt.map(|t| format_relative_age(now, t)).unwrap_or_default();
-        let sub = if let Some(f) = page.path.folder() {
-            f.to_owned()
-        } else if page.open_todos > 0 {
-            format!("{} open", page.open_todos)
+    for info in recent {
+        let item_open = info.item.clone();
+        let item_pin = info.item.clone();
+        let is_pinned = state.is_item_pinned(&info.item);
+        let (badge_fg, badge_bg, badge_icon) =
+            crate::vault_items::item_badge(state, palette, &info);
+        let age_label = info
+            .updated_at
+            .map(|t| format_relative_age(now, t))
+            .unwrap_or_default();
+        let sub = if let Some(f) = info.folder.clone() {
+            f
+        } else if info.open_todos > 0 {
+            format!("{} open", info.open_todos)
+        } else if info.is_spreadsheet() {
+            "Spreadsheet".to_owned()
         } else {
             String::new()
         };
+        let title = info.title.clone();
 
         let mut text_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
-            el().w_full().clip_x().child(
-                text(&page.title)
-                    .font(body_style)
-                    .color(palette.fg)
-                    .truncate(),
-            ),
+            el().w_full()
+                .clip_x()
+                .child(text(&title).font(body_style).color(palette.fg).truncate()),
         );
         if !sub.is_empty() {
             text_col = text_col.child(
@@ -914,20 +908,30 @@ fn build_recent_card(
         }
 
         let mut trailing = row().gap(4.0).center_y();
-        if !age.is_empty() {
-            trailing = trailing.child(text(age).font(mono_num).color(palette.fg_subtle));
+        if !age_label.is_empty() {
+            trailing = trailing.child(text(age_label).font(mono_num).color(palette.fg_subtle));
         }
         trailing = trailing.child(
-            el().key(format!("home-recent-pin-{}", page.path))
+            el().key(format!("home-recent-pin-{}", info.item.as_str()))
                 .role("button")
-                .label(if is_pinned { "Unpin page" } else { "Pin page" })
+                .label(if is_pinned {
+                    if info.is_spreadsheet() {
+                        "Unpin spreadsheet"
+                    } else {
+                        "Unpin page"
+                    }
+                } else if info.is_spreadsheet() {
+                    "Pin spreadsheet"
+                } else {
+                    "Pin page"
+                })
                 .w(20.0)
                 .h(20.0)
                 .radius(4.0)
                 .hover(palette.surface)
                 .center()
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                    app.toggle_pin_page(&p_pin);
+                    app.toggle_pin_item(&item_pin);
                 })
                 .child(
                     icon(
@@ -948,9 +952,9 @@ fn build_recent_card(
 
         card = card.child(
             row()
-                .key(format!("home-recent-{}", page.path))
+                .key(format!("home-recent-{}", info.item.as_str()))
                 .role("button")
-                .label(format!("Open {}", page.title))
+                .label(format!("Open {}", info.title))
                 .w_full()
                 .min_w(0.0)
                 .px(6.0)
@@ -961,7 +965,7 @@ fn build_recent_card(
                 .justify_between()
                 .center_y()
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_page(&p_open);
+                    app.open_item(&item_open);
                 })
                 .child(
                     row()
@@ -994,13 +998,24 @@ fn build_folders_card(
     small_style: TextStyle,
     count_style: TextStyle,
 ) -> El {
-    // Count pages per folder (including descendants) and track most recent page inside each folder.
-    let mut folder_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    // Count Pages and Spreadsheets per folder (including descendants).
+    let mut folder_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for p in &state.pages {
         if let Some(f_str) = p.path.folder() {
             let mut cur = Some(f_str);
             while let Some(seg_path) = cur {
-                *folder_counts.entry(seg_path).or_insert(0) += 1;
+                let entry = folder_counts.entry(seg_path).or_insert((0, 0));
+                entry.0 += 1;
+                cur = seg_path.rsplit_once('/').map(|(parent, _)| parent);
+            }
+        }
+    }
+    for s in &state.spreadsheets {
+        if let Some(f_str) = s.path.folder() {
+            let mut cur = Some(f_str);
+            while let Some(seg_path) = cur {
+                let entry = folder_counts.entry(seg_path).or_insert((0, 0));
+                entry.1 += 1;
                 cur = seg_path.rsplit_once('/').map(|(parent, _)| parent);
             }
         }
@@ -1051,7 +1066,7 @@ fn build_folders_card(
                 .center_y()
                 .child(
                     el().grow(1.0).min_w(0.0).clip_x().child(
-                        text("Organize pages into folders with custom icons and colors.")
+                        text("Organize pages and spreadsheets into folders with custom icons and colors.")
                             .font(body_style)
                             .color(palette.fg_subtle)
                             .truncate(),
@@ -1085,14 +1100,24 @@ fn build_folders_card(
         for folder in chunk {
             let (fg, soft_bg) = palette.folder_color(folder.color.as_deref());
             let ic = icons::folder_icon_by_slug(folder.icon.as_deref());
-            let count = folder_counts
+            let (page_count, sheet_count) = folder_counts
                 .get(folder.path.as_str())
                 .copied()
-                .unwrap_or(0);
-            let count_label = if count == 1 {
+                .unwrap_or((0, 0));
+            let pages_label = if page_count == 1 {
                 "1 page".to_owned()
             } else {
-                format!("{count} pages")
+                format!("{page_count} pages")
+            };
+            let count_label = if sheet_count == 0 {
+                pages_label
+            } else {
+                let sheets_label = if sheet_count == 1 {
+                    "1 spreadsheet".to_owned()
+                } else {
+                    format!("{sheet_count} spreadsheets")
+                };
+                format!("{pages_label} · {sheets_label}")
             };
             let f_open = folder.path.clone();
             let f_add = folder.path.clone();
@@ -1172,21 +1197,6 @@ fn build_folders_card(
     }
 
     card
-}
-
-fn folder_badge(
-    state: &RainApp,
-    palette: &ThemePalette,
-    folder_str: Option<&str>,
-) -> (Color, Color, &'static rune::Icon) {
-    if let Some(f_str) = folder_str {
-        let meta = state.folders.iter().find(|f| f.path.as_str() == f_str);
-        let (fg, bg) = palette.folder_color(meta.and_then(|m| m.color.as_deref()));
-        let ic = icons::folder_icon_by_slug(meta.and_then(|m| m.icon.as_deref()));
-        (fg, bg, ic)
-    } else {
-        (palette.fg_muted, palette.well, &icons::FILE_TEXT)
-    }
 }
 
 fn build_schedule_card(

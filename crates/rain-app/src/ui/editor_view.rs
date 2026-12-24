@@ -46,8 +46,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         .hover(palette.surface_hover),
                 )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.sidebar_open = true;
-                    app.settings.sidebar_open = true;
+                    app.set_sidebar_open(true);
                 })
                 .child(
                     row()
@@ -734,6 +733,7 @@ fn render_slash_menu(query: &str, selected: usize, palette: &ThemePalette) -> El
 
 fn wikilink_candidates(state: &RainApp, query: &str) -> Vec<String> {
     let q = query.trim().to_ascii_lowercase();
+    let page_slots = if state.spreadsheets.is_empty() { 8 } else { 6 };
     let mut out: Vec<String> = state
         .pages
         .iter()
@@ -742,9 +742,22 @@ fn wikilink_candidates(state: &RainApp, query: &str) -> Vec<String> {
                 || p.title.to_ascii_lowercase().contains(&q)
                 || p.path.as_str().to_ascii_lowercase().contains(&q)
         })
-        .take(8)
+        .take(page_slots)
         .map(|p| p.title.clone())
         .collect();
+    let remaining = 8usize.saturating_sub(out.len());
+    for sheet in state
+        .spreadsheets
+        .iter()
+        .filter(|s| {
+            q.is_empty()
+                || s.path.file_stem().to_ascii_lowercase().contains(&q)
+                || s.path.as_str().to_ascii_lowercase().contains(&q)
+        })
+        .take(remaining)
+    {
+        out.push(format!("{}.sheet", sheet.path.file_stem()));
+    }
     if out.is_empty() && !query.trim().is_empty() {
         out.push(query.trim().to_owned());
     }

@@ -1,6 +1,6 @@
 //! Collapsible right-hand Backlinks and Outgoing Links panel (`Cmd+Shift+B`).
 
-use rain_core::{Backlink, OutgoingLink, PagePath};
+use rain_core::{Backlink, OutgoingLink, PagePath, VaultItemPath};
 use rune::{El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::app::{RainApp, TITLEBAR_HEIGHT, WindowChrome};
@@ -10,6 +10,7 @@ use crate::ui::theme::ThemePalette;
 #[derive(Clone, Debug, Default)]
 pub struct BacklinksState {
     pub for_path: Option<PagePath>,
+    pub for_item: Option<VaultItemPath>,
     pub backlinks: Vec<Backlink>,
     pub outgoing: Vec<OutgoingLink>,
 }
@@ -85,12 +86,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             let resolved = link.resolved_path.clone();
             let resolved_sheet = link.resolved_spreadsheet_path.clone();
             let is_resolved = resolved.is_some() || resolved_sheet.is_some();
-            let sheet_notice = resolved_sheet.as_ref().map(|path| {
-                format!(
-                    "{} is a Spreadsheet (opening Spreadsheets comes later)",
-                    path.as_str()
-                )
-            });
             outgoing_col = outgoing_col.child(
                 palette
                     .style_well(
@@ -107,8 +102,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                         if let Some(ref p) = resolved {
                             app.open_page(p.as_str());
-                        } else if let Some(notice) = sheet_notice.clone() {
-                            app.status_notice = Some(notice);
+                        } else if let Some(ref sheet) = resolved_sheet {
+                            app.open_spreadsheet(sheet.clone());
                         } else {
                             app.open_or_create_wikilink(&target_raw);
                         }
@@ -170,7 +165,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         .py(2.0)
                         .radius(4.0)
                         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                            app.backlinks_open = false;
+                            app.set_backlinks_open(false);
                         })
                         .child(text("×").font(header_style).color(palette.fg_subtle)),
                 ),

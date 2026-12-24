@@ -1,6 +1,6 @@
 //! Folder Create/Edit modal (with icon picker & OKLCH color swatches) and Move Page modal.
 
-use rain_core::{FolderPath, PagePath};
+use rain_core::{FolderPath, VaultItemPath};
 use rune::{
     Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row,
     text, text_input,
@@ -57,7 +57,7 @@ impl FolderModalState {
 /// Interactive state for moving a page into Vault Root or any existing folder.
 #[derive(Clone, Debug)]
 pub struct MovePageModalState {
-    pub page: PagePath,
+    pub item: VaultItemPath,
 }
 
 fn submit_folder_modal(app: &mut RainApp) {
@@ -348,7 +348,9 @@ pub fn view_folder_modal(state: &RainApp, palette: &ThemePalette) -> El {
                     .border(1.0, palette.danger)
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                         app.folder_modal = None;
-                        app.delete_folder(del_path.clone());
+                        app.open_delete_modal(crate::ui::delete_modal::DeleteTarget::Folder(
+                            del_path.clone(),
+                        ));
                     })
                     .child(text("Delete").font(small_style).color(palette.danger)),
             );
@@ -628,7 +630,7 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
     let title_style = TextStyle::new(15.0, 650.0).family(Family::Sans);
     let body_style = TextStyle::new(13.0, 480.0).family(Family::Sans);
     let small_style = TextStyle::new(11.5, 450.0).family(Family::Sans);
-    let cur_folder = modal.page.folder();
+    let cur_folder = modal.item.folder();
 
     let mut list = col()
         .key("move-modal-list")
@@ -640,7 +642,12 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
 
     // Vault Root option
     let is_root = cur_folder.is_none();
-    let page_for_root = modal.page.clone();
+    let item_for_root = modal.item.clone();
+    let root_icon = if modal.item.is_spreadsheet() {
+        &icons::SHEET
+    } else {
+        &icons::FILE_TEXT
+    };
     list = list.child(
         row()
             .key("move-target-root")
@@ -661,13 +668,13 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
             .center_y()
             .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                 app.move_modal = None;
-                app.move_page_to_folder(page_for_root.clone(), None);
+                app.move_item_to_folder(item_for_root.clone(), None);
             })
             .child(
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(icon(&icons::FILE_TEXT, 14.0).color(palette.fg_muted))
+                    .child(icon(root_icon, 14.0).color(palette.fg_muted))
                     .child(text("Vault Root").font(body_style).color(palette.fg)),
             )
             .child(
@@ -682,7 +689,7 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
         let is_cur = cur_folder == Some(folder.path.as_str());
         let (fg_color, soft_bg) = palette.folder_color(folder.color.as_deref());
         let ic = icons::folder_icon_by_slug(folder.icon.as_deref());
-        let page_clone = modal.page.clone();
+        let item_clone = modal.item.clone();
         let dest = folder.path.clone();
         let indent = (folder.path.depth() as f32) * 16.0;
 
@@ -708,7 +715,7 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
                 .center_y()
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                     app.move_modal = None;
-                    app.move_page_to_folder(page_clone.clone(), Some(&dest));
+                    app.move_item_to_folder(item_clone.clone(), Some(&dest));
                 })
                 .child(
                     row()
@@ -746,7 +753,11 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
             col()
                 .key("move-modal")
                 .role("dialog")
-                .label("Move page")
+                .label(if modal.item.is_spreadsheet() {
+                    "Move spreadsheet"
+                } else {
+                    "Move page"
+                })
                 .w(380.0)
                 .padding(14.0)
                 .gap(10.0),
@@ -772,9 +783,17 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
                         .grow(1.0)
                         .min_w(0.0)
                         .gap(2.0)
-                        .child(text("Move page").font(title_style).color(palette.fg))
                         .child(
-                            text(modal.page.as_str())
+                            text(if modal.item.is_spreadsheet() {
+                                "Move spreadsheet"
+                            } else {
+                                "Move page"
+                            })
+                            .font(title_style)
+                            .color(palette.fg),
+                        )
+                        .child(
+                            text(modal.item.as_str())
                                 .font(small_style)
                                 .color(palette.fg_subtle)
                                 .truncate(),
