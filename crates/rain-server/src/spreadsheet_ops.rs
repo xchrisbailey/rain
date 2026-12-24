@@ -9,8 +9,10 @@ use std::sync::Arc;
 use rain_core::sheet_index::EditDisplayUpdate;
 use rain_core::spreadsheet::SpreadsheetErrors;
 use rain_core::{
-    CellRange, CellRef, EditBatch, EditSpreadsheetResponse, MAX_CHANGED_RESULTS,
-    PreparedSpreadsheetReadOutcome, SpreadsheetCells, SpreadsheetPath, VaultError, VaultEvent,
+    CellRange, CellRef, ClipboardBlock, EdgeDirection, EditBatch, EditSpreadsheetResponse,
+    MAX_CHANGED_RESULTS, PREPARED_READ_ATTEMPTS, PreparedReadSelection,
+    PreparedSpreadsheetReadOutcome, SpreadsheetCells, SpreadsheetEdge, SpreadsheetPath,
+    SpreadsheetStats, VaultError, VaultEvent,
 };
 
 use crate::AppState;
@@ -144,6 +146,77 @@ pub(crate) async fn edit_spreadsheet(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReadQuery {
+    Cells {
+        range: Option<CellRange>,
+        from: Option<CellRef>,
+        limit: usize,
+    },
+    Stats {
+        range: CellRange,
+    },
+    Edge {
+        from: CellRef,
+        direction: EdgeDirection,
+    },
+    Errors {
+        limit: usize,
+    },
+    Clipboard {
+        range: CellRange,
+    },
+}
+
+async fn read_expecting<T>(
+    state: Arc<AppState>,
+    path: SpreadsheetPath,
+    sheet_name: Option<String>,
+    query: ReadQuery,
+    unexpected: &'static str,
+    mut select: impl FnMut(PreparedSpreadsheetReadOutcome) -> PreparedReadSelection<T>,
+) -> Result<T, ReadError> {
+    for _ in 0..PREPARED_READ_ATTEMPTS {
+        let prepared = {
+            let vault = state.vault.lock().await;
+            match query {
+                ReadQuery::Cells { range, from, limit } => {
+                    vault.prepare_spreadsheet_read(&path, sheet_name.as_deref(), range, from, limit)
+                }
+                ReadQuery::Stats { range } => {
+                    vault.prepare_spreadsheet_stats(&path, sheet_name.as_deref(), range)
+                }
+                ReadQuery::Edge { from, direction } => {
+                    vault.prepare_spreadsheet_edge(&path, sheet_name.as_deref(), from, direction)
+                }
+                ReadQuery::Errors { limit } => {
+                    vault.prepare_spreadsheet_errors(&path, sheet_name.as_deref(), limit)
+                }
+                ReadQuery::Clipboard { range } => {
+                    vault.prepare_spreadsheet_clipboard(&path, sheet_name.as_deref(), range)
+                }
+            }
+        }
+        .map_err(ReadError::Vault)?;
+        let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                return Err(ReadError::TaskFailed("Spreadsheet calculation task failed"));
+            }
+        };
+        let selection = match outcome {
+            PreparedSpreadsheetReadOutcome::FileChanged => continue,
+            outcome => select(outcome),
+        };
+        match selection {
+            PreparedReadSelection::Value(value) => return Ok(value),
+            PreparedReadSelection::Retry => {}
+            PreparedReadSelection::Unexpected => return Err(ReadError::TaskFailed(unexpected)),
+        }
+    }
+    Err(ReadError::Changing)
+}
+
 /// Reads cells after preparing under the vault lock and calculating outside it.
 pub(crate) async fn read_spreadsheet_cells(
     state: Arc<AppState>,
@@ -153,31 +226,18 @@ pub(crate) async fn read_spreadsheet_cells(
     from: Option<CellRef>,
     limit: usize,
 ) -> Result<SpreadsheetCells, ReadError> {
-    for _ in 0..4 {
-        let prepared = {
-            let vault = state.vault.lock().await;
-            vault
-                .prepare_spreadsheet_read(&path, sheet_name.as_deref(), range, from, limit)
-                .map_err(ReadError::Vault)?
-        };
-        let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                return Err(ReadError::TaskFailed("Spreadsheet calculation task failed"));
-            }
-        };
-        match outcome {
-            PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
-            PreparedSpreadsheetReadOutcome::Stats(_)
-            | PreparedSpreadsheetReadOutcome::Edge(_)
-            | PreparedSpreadsheetReadOutcome::Errors(_)
-            | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
-                return Err(ReadError::TaskFailed("unexpected reply for cell read"));
-            }
-            PreparedSpreadsheetReadOutcome::FileChanged => {}
-        }
-    }
-    Err(ReadError::Changing)
+    read_expecting(
+        state,
+        path,
+        sheet_name,
+        ReadQuery::Cells { range, from, limit },
+        "unexpected reply for cell read",
+        |outcome| match outcome {
+            PreparedSpreadsheetReadOutcome::Cells(cells) => PreparedReadSelection::Value(cells),
+            _ => PreparedReadSelection::Unexpected,
+        },
+    )
+    .await
 }
 
 /// Finds formula errors after preparing under the vault lock and calculating outside it.
@@ -187,29 +247,93 @@ pub(crate) async fn read_spreadsheet_errors(
     sheet_name: Option<String>,
     limit: usize,
 ) -> Result<SpreadsheetErrors, ReadError> {
-    for _ in 0..4 {
-        let prepared = {
-            let vault = state.vault.lock().await;
-            vault
-                .prepare_spreadsheet_errors(&path, sheet_name.as_deref(), limit)
-                .map_err(ReadError::Vault)?
-        };
-        let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                return Err(ReadError::TaskFailed("Spreadsheet calculation task failed"));
+    read_expecting(
+        state,
+        path,
+        sheet_name,
+        ReadQuery::Errors { limit },
+        "unexpected reply for error read",
+        |outcome| match outcome {
+            PreparedSpreadsheetReadOutcome::Errors(errors) => PreparedReadSelection::Value(errors),
+            _ => PreparedReadSelection::Unexpected,
+        },
+    )
+    .await
+}
+
+/// Reads selection stats after preparing under the vault lock and calculating outside it.
+pub(crate) async fn read_spreadsheet_stats(
+    state: Arc<AppState>,
+    path: SpreadsheetPath,
+    sheet_name: Option<String>,
+    range: CellRange,
+) -> Result<SpreadsheetStats, ReadError> {
+    read_expecting(
+        state,
+        path,
+        sheet_name,
+        ReadQuery::Stats { range },
+        "unexpected cell reply for stats",
+        |outcome| match outcome {
+            PreparedSpreadsheetReadOutcome::Stats(stats) => PreparedReadSelection::Value(stats),
+            _ => PreparedReadSelection::Unexpected,
+        },
+    )
+    .await
+}
+
+/// Finds a data edge after preparing under the vault lock and calculating outside it.
+pub(crate) async fn read_spreadsheet_edge(
+    state: Arc<AppState>,
+    path: SpreadsheetPath,
+    sheet_name: Option<String>,
+    from: CellRef,
+    direction: EdgeDirection,
+) -> Result<SpreadsheetEdge, ReadError> {
+    read_expecting(
+        state,
+        path,
+        sheet_name,
+        ReadQuery::Edge { from, direction },
+        "unexpected reply for edge read",
+        |outcome| match outcome {
+            PreparedSpreadsheetReadOutcome::Edge(edge) => PreparedReadSelection::Value(edge),
+            _ => PreparedReadSelection::Unexpected,
+        },
+    )
+    .await
+}
+
+/// Copies a block after preparing under the vault lock and calculating outside it.
+pub(crate) async fn read_spreadsheet_clipboard(
+    state: Arc<AppState>,
+    path: SpreadsheetPath,
+    sheet_name: String,
+    range: CellRange,
+) -> Result<ClipboardBlock, ReadError> {
+    let copied = read_expecting(
+        Arc::clone(&state),
+        path.clone(),
+        Some(sheet_name),
+        ReadQuery::Clipboard { range },
+        "unexpected reply for clipboard read",
+        |outcome| match outcome {
+            PreparedSpreadsheetReadOutcome::Clipboard(result) => {
+                PreparedReadSelection::Value(result)
             }
-        };
-        match outcome {
-            PreparedSpreadsheetReadOutcome::Errors(errors) => return Ok(errors),
-            PreparedSpreadsheetReadOutcome::Cells(_)
-            | PreparedSpreadsheetReadOutcome::Stats(_)
-            | PreparedSpreadsheetReadOutcome::Edge(_)
-            | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
-                return Err(ReadError::TaskFailed("unexpected reply for error read"));
+            _ => PreparedReadSelection::Unexpected,
+        },
+    )
+    .await?;
+    match copied {
+        Ok(mut block) => {
+            if let Some(source) = &mut block.source {
+                source.path = Some(path.to_string());
             }
-            PreparedSpreadsheetReadOutcome::FileChanged => {}
+            Ok(block)
         }
+        Err(reason) => Err(ReadError::Vault(VaultError::InvalidEdit(format!(
+            "cannot copy because the spilled results were not calculated: {reason}"
+        )))),
     }
-    Err(ReadError::Changing)
 }

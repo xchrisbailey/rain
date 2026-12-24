@@ -12,8 +12,8 @@ use axum::response::{IntoResponse, Response};
 use rain_core::{
     CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, ExportOptions, FolderPath,
     Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS,
-    PagePath, PageRevision, PreparedSpreadsheetExportOutcome, PreparedSpreadsheetReadOutcome,
-    SpreadsheetPath, TodoFilter, VaultError, VaultEvent, VaultItemPath, parse_markdown,
+    PagePath, PageRevision, PreparedSpreadsheetExportOutcome, SpreadsheetPath, TodoFilter,
+    VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -121,6 +121,18 @@ fn map_vault_error(err: VaultError) -> Response {
             format!("block index {block_index} in {path} is not a todo"),
         ),
         other => json_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+    }
+}
+
+fn read_error_response(error: crate::spreadsheet_ops::ReadError) -> Response {
+    use crate::spreadsheet_ops::ReadError;
+    match error {
+        ReadError::Vault(error) => map_vault_error(error),
+        ReadError::Changing => json_error(
+            StatusCode::CONFLICT,
+            "Spreadsheet kept changing while calculating",
+        ),
+        ReadError::TaskFailed(message) => json_error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 
@@ -376,44 +388,18 @@ pub(crate) async fn get_spreadsheet(
             Some("right") => EdgeDirection::Right,
             _ => return json_error(StatusCode::BAD_REQUEST, "invalid direction"),
         };
-        for _ in 0..4 {
-            let prepared = {
-                let vault = state.vault.lock().await;
-                match vault.prepare_spreadsheet_edge(&path, query.sheet.as_deref(), from, direction)
-                {
-                    Ok(prepared) => prepared,
-                    Err(e) => return map_vault_error(e),
-                }
-            };
-            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Spreadsheet calculation task failed",
-                    );
-                }
-            };
-            match outcome {
-                PreparedSpreadsheetReadOutcome::Edge(edge) => {
-                    return Json(edge).into_response();
-                }
-                PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_)
-                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "unexpected reply for edge read",
-                    );
-                }
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        return json_error(
-            StatusCode::CONFLICT,
-            "Spreadsheet kept changing while calculating",
-        );
+        return match crate::spreadsheet_ops::read_spreadsheet_edge(
+            Arc::clone(&state),
+            path,
+            query.sheet.clone(),
+            from,
+            direction,
+        )
+        .await
+        {
+            Ok(edge) => Json(edge).into_response(),
+            Err(error) => read_error_response(error),
+        };
     }
 
     if let Some(raw) = raw_path.strip_suffix("/stats") {
@@ -428,43 +414,17 @@ pub(crate) async fn get_spreadsheet(
             Ok(r) => r,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
         };
-        for _ in 0..4 {
-            let prepared = {
-                let vault = state.vault.lock().await;
-                match vault.prepare_spreadsheet_stats(&path, query.sheet.as_deref(), range) {
-                    Ok(prepared) => prepared,
-                    Err(e) => return map_vault_error(e),
-                }
-            };
-            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Spreadsheet calculation task failed",
-                    );
-                }
-            };
-            match outcome {
-                PreparedSpreadsheetReadOutcome::Stats(stats) => {
-                    return Json(stats).into_response();
-                }
-                PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_)
-                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "unexpected cell reply for stats",
-                    );
-                }
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        return json_error(
-            StatusCode::CONFLICT,
-            "Spreadsheet kept changing while calculating",
-        );
+        return match crate::spreadsheet_ops::read_spreadsheet_stats(
+            Arc::clone(&state),
+            path,
+            query.sheet.clone(),
+            range,
+        )
+        .await
+        {
+            Ok(stats) => Json(stats).into_response(),
+            Err(error) => read_error_response(error),
+        };
     }
 
     if let Some(raw) = raw_path.strip_suffix("/clipboard") {
@@ -483,54 +443,17 @@ pub(crate) async fn get_spreadsheet(
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
         };
         let sheet = sheet.to_owned();
-        for _ in 0..4 {
-            let prepared = {
-                let vault = state.vault.lock().await;
-                match vault.prepare_spreadsheet_clipboard(&path, Some(&sheet), range) {
-                    Ok(prepared) => prepared,
-                    Err(e) => return map_vault_error(e),
-                }
-            };
-            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
-                Ok(outcome) => outcome,
-                Err(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Spreadsheet calculation task failed",
-                    );
-                }
-            };
-            match outcome {
-                PreparedSpreadsheetReadOutcome::Clipboard(Ok(mut block)) => {
-                    if let Some(source) = &mut block.source {
-                        source.path = Some(path.to_string());
-                    }
-                    return Json(block).into_response();
-                }
-                PreparedSpreadsheetReadOutcome::Clipboard(Err(reason)) => {
-                    return json_error(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "cannot copy because the spilled results were not calculated: {reason}"
-                        ),
-                    );
-                }
-                PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_) => {
-                    return json_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "unexpected reply for clipboard read",
-                    );
-                }
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        return json_error(
-            StatusCode::CONFLICT,
-            "Spreadsheet kept changing while calculating",
-        );
+        return match crate::spreadsheet_ops::read_spreadsheet_clipboard(
+            Arc::clone(&state),
+            path,
+            sheet,
+            range,
+        )
+        .await
+        {
+            Ok(block) => Json(block).into_response(),
+            Err(error) => read_error_response(error),
+        };
     }
 
     if let Some(raw) = raw_path.strip_suffix("/read") {
@@ -564,14 +487,7 @@ pub(crate) async fn get_spreadsheet(
         .await
         {
             Ok(cells) => Json(cells).into_response(),
-            Err(crate::spreadsheet_ops::ReadError::Vault(error)) => map_vault_error(error),
-            Err(crate::spreadsheet_ops::ReadError::Changing) => json_error(
-                StatusCode::CONFLICT,
-                "Spreadsheet kept changing while calculating",
-            ),
-            Err(crate::spreadsheet_ops::ReadError::TaskFailed(message)) => {
-                json_error(StatusCode::INTERNAL_SERVER_ERROR, message)
-            }
+            Err(error) => read_error_response(error),
         };
     }
 

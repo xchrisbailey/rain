@@ -2061,6 +2061,16 @@ struct CalcRequest {
     validator: Validator,
 }
 
+/// How many times a prepared read retries when the file changes during calculation.
+pub const PREPARED_READ_ATTEMPTS: usize = 8;
+
+/// What pulling the expected value out of a prepared read produced.
+pub enum PreparedReadSelection<T> {
+    Value(T),
+    Retry,
+    Unexpected,
+}
+
 /// Outcome of running a prepared Spreadsheet read.
 pub enum PreparedSpreadsheetReadOutcome {
     /// Calculated cells or a calculation failure with stored contents.
@@ -2124,6 +2134,18 @@ pub(crate) fn calculate_cells_once(
 }
 
 impl PreparedSpreadsheetRead {
+    /// Runs the read and pulls out the expected reply; a file change asks for a retry.
+    #[must_use]
+    pub fn select<T>(
+        self,
+        select: impl FnOnce(PreparedSpreadsheetReadOutcome) -> PreparedReadSelection<T>,
+    ) -> PreparedReadSelection<T> {
+        match self.read() {
+            PreparedSpreadsheetReadOutcome::FileChanged => PreparedReadSelection::Retry,
+            outcome => select(outcome),
+        }
+    }
+
     pub(crate) fn immediate(cells: SpreadsheetCells) -> Self {
         Self {
             kind: PreparedKind::Immediate(Box::new(cells)),

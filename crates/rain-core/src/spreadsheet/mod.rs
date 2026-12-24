@@ -71,8 +71,8 @@ mod structure;
 
 pub(crate) use calc::{CalcQuery, PrecomputedStructural};
 pub use calc::{
-    CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
-    SpreadsheetDisplaySnapshot,
+    CommittedSpreadsheetEdit, PREPARED_READ_ATTEMPTS, PreparedReadSelection,
+    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, SpreadsheetDisplaySnapshot,
 };
 pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, IndexCalcMode, IndexCalcOutcome,

@@ -26,10 +26,11 @@ use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult,
     ClipboardBlock, CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest,
     EditCellChange, EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet,
-    IndexCalcMode, IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PrecomputedStructural,
-    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef,
-    Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot,
-    SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
+    IndexCalcMode, IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PREPARED_READ_ATTEMPTS,
+    PrecomputedStructural, PreparedReadSelection, PreparedSpreadsheetRead,
+    PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef, Spreadsheet,
+    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
+    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
     export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
     verify_formula_references,
 };
@@ -2101,6 +2102,21 @@ impl Vault {
         }
     }
 
+    fn read_spreadsheet_retrying<T>(
+        mut prepare: impl FnMut() -> Result<PreparedSpreadsheetRead, VaultError>,
+        mut select: impl FnMut(PreparedSpreadsheetReadOutcome) -> PreparedReadSelection<T>,
+    ) -> Result<T, VaultError> {
+        for _ in 0..PREPARED_READ_ATTEMPTS {
+            match prepare()?.select(&mut select) {
+                PreparedReadSelection::Value(value) => return Ok(value),
+                PreparedReadSelection::Retry | PreparedReadSelection::Unexpected => {}
+            }
+        }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
+    }
+
     /// Captures a copied range as a compact clipboard block, including spilled
     /// results and their shown formatting.
     pub fn read_spreadsheet_clipboard(
@@ -2109,30 +2125,23 @@ impl Vault {
         sheet_name: &str,
         range: CellRange,
     ) -> Result<ClipboardBlock, VaultError> {
-        for _ in 0..8 {
-            let prepared = self.prepare_spreadsheet_clipboard(path, Some(sheet_name), range)?;
-            match prepared.read() {
+        Self::read_spreadsheet_retrying(
+            || self.prepare_spreadsheet_clipboard(path, Some(sheet_name), range),
+            |outcome| match outcome {
                 PreparedSpreadsheetReadOutcome::Clipboard(Ok(mut block)) => {
                     if let Some(source) = &mut block.source {
                         source.path = Some(path.to_string());
                     }
-                    return Ok(block);
+                    PreparedReadSelection::Value(Ok(block))
                 }
                 PreparedSpreadsheetReadOutcome::Clipboard(Err(reason)) => {
-                    return Err(VaultError::InvalidEdit(format!(
+                    PreparedReadSelection::Value(Err(VaultError::InvalidEdit(format!(
                         "cannot copy because the spilled results were not calculated: {reason}"
-                    )));
+                    ))))
                 }
-                PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        Err(VaultError::Io(std::io::Error::other(
-            "Spreadsheet kept changing while calculating",
-        )))
+                _ => PreparedReadSelection::Unexpected,
+            },
+        )?
     }
 
     /// Sets the time limit used for Spreadsheet calculations (default 10 s).
@@ -2324,20 +2333,13 @@ impl Vault {
         from: Option<CellRef>,
         limit: usize,
     ) -> Result<SpreadsheetCells, VaultError> {
-        for _ in 0..8 {
-            let prepared = self.prepare_spreadsheet_read(path, sheet_name, range, from, limit)?;
-            match prepared.read() {
-                PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
-                PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_)
-                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        Err(VaultError::Io(std::io::Error::other(
-            "Spreadsheet kept changing while calculating",
-        )))
+        Self::read_spreadsheet_retrying(
+            || self.prepare_spreadsheet_read(path, sheet_name, range, from, limit),
+            |outcome| match outcome {
+                PreparedSpreadsheetReadOutcome::Cells(cells) => PreparedReadSelection::Value(cells),
+                _ => PreparedReadSelection::Unexpected,
+            },
+        )
     }
 
     /// Computes sum, average and filled-cell count for a Sheet range.
@@ -2347,20 +2349,13 @@ impl Vault {
         sheet_name: Option<&str>,
         range: CellRange,
     ) -> Result<SpreadsheetStats, VaultError> {
-        for _ in 0..8 {
-            let prepared = self.prepare_spreadsheet_stats(path, sheet_name, range)?;
-            match prepared.read() {
-                PreparedSpreadsheetReadOutcome::Stats(stats) => return Ok(stats),
-                PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_)
-                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        Err(VaultError::Io(std::io::Error::other(
-            "Spreadsheet kept changing while calculating",
-        )))
+        Self::read_spreadsheet_retrying(
+            || self.prepare_spreadsheet_stats(path, sheet_name, range),
+            |outcome| match outcome {
+                PreparedSpreadsheetReadOutcome::Stats(stats) => PreparedReadSelection::Value(stats),
+                _ => PreparedReadSelection::Unexpected,
+            },
+        )
     }
 
     /// Finds a keyboard data-edge destination in a Sheet.
@@ -2371,20 +2366,13 @@ impl Vault {
         from: CellRef,
         direction: EdgeDirection,
     ) -> Result<SpreadsheetEdge, VaultError> {
-        for _ in 0..8 {
-            let prepared = self.prepare_spreadsheet_edge(path, sheet_name, from, direction)?;
-            match prepared.read() {
-                PreparedSpreadsheetReadOutcome::Edge(edge) => return Ok(edge),
-                PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_)
-                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        Err(VaultError::Io(std::io::Error::other(
-            "Spreadsheet kept changing while calculating",
-        )))
+        Self::read_spreadsheet_retrying(
+            || self.prepare_spreadsheet_edge(path, sheet_name, from, direction),
+            |outcome| match outcome {
+                PreparedSpreadsheetReadOutcome::Edge(edge) => PreparedReadSelection::Value(edge),
+                _ => PreparedReadSelection::Unexpected,
+            },
+        )
     }
 
     /// Finds the first few formula errors in a Sheet without modifying the file.
@@ -2394,20 +2382,15 @@ impl Vault {
         sheet_name: Option<&str>,
         limit: usize,
     ) -> Result<crate::spreadsheet::SpreadsheetErrors, VaultError> {
-        for _ in 0..8 {
-            let prepared = self.prepare_spreadsheet_errors(path, sheet_name, limit)?;
-            match prepared.read() {
-                PreparedSpreadsheetReadOutcome::Errors(errors) => return Ok(errors),
-                PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
-                PreparedSpreadsheetReadOutcome::FileChanged => {}
-            }
-        }
-        Err(VaultError::Io(std::io::Error::other(
-            "Spreadsheet kept changing while calculating",
-        )))
+        Self::read_spreadsheet_retrying(
+            || self.prepare_spreadsheet_errors(path, sheet_name, limit),
+            |outcome| match outcome {
+                PreparedSpreadsheetReadOutcome::Errors(errors) => {
+                    PreparedReadSelection::Value(errors)
+                }
+                _ => PreparedReadSelection::Unexpected,
+            },
+        )
     }
 
     /// Takes a snapshot of a Spreadsheet and its revision for an export,
