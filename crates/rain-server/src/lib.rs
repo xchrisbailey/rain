@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod pairing;
 pub mod protocol;
 mod routes;
+mod spreadsheet_ops;
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

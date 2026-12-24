@@ -496,6 +496,17 @@ use crate::seed;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const SELF_WRITE_TTL: Duration = Duration::from_secs(5);
 
+/// Result of an edit through the vault, including the first event's ranges.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpreadsheetEditReport {
+    /// Reply returned to the caller (without the reverse batch when omitted).
+    pub response: crate::spreadsheet::EditSpreadsheetResponse,
+    /// Compact ranges covering the edited cells and structural moves at commit.
+    pub touched_ranges: Vec<crate::spreadsheet::ChangedRange>,
+    /// Structural change made by the edit, when any.
+    pub structure: Option<crate::spreadsheet::StructureChange>,
+}
+
 /// Errors returned by vault storage and indexing operations.
 #[derive(Debug, Error)]
 pub enum VaultError {
@@ -1781,11 +1792,31 @@ impl Vault {
         path: &SpreadsheetPath,
         batch: &EditBatch,
     ) -> Result<crate::spreadsheet::EditSpreadsheetResponse, VaultError> {
+        self.edit_spreadsheet_report(path, batch)
+            .map(|report| report.response)
+    }
+
+    /// Applies an Edit Batch and returns the reply plus the ranges edited at commit.
+    ///
+    /// The first event an open client receives should carry `touched_ranges`;
+    /// the second carries the changed-result ranges from `response`.
+    pub fn edit_spreadsheet_report(
+        &mut self,
+        path: &SpreadsheetPath,
+        batch: &EditBatch,
+    ) -> Result<SpreadsheetEditReport, VaultError> {
         let full_reindex = batch.requires_full_reindex();
         let committed = self.commit_spreadsheet_edit(path, batch)?;
         let snapshot = committed.display_index_snapshot();
         let touched = committed.touched_cells().to_vec();
+        let touched_ranges = committed.touched_ranges();
+        let structure = committed.structure().cloned();
         let outcome = committed.calculate();
+        let report = |response| SpreadsheetEditReport {
+            response,
+            touched_ranges,
+            structure,
+        };
         let meta = fs::metadata(self.root.join(path.to_relative_path()))?;
         let (mtime_ns, size_bytes) = stat_tuple(&meta);
         let digest = hex::encode(snapshot.digest);
@@ -1814,7 +1845,7 @@ impl Vault {
                         .apply_spreadsheet_displayed_updates(path, &digest, &updates, true)?;
                 }
             }
-            return Ok(outcome);
+            return Ok(report(outcome));
         }
         let incremental = self.index.update_spreadsheet_stored_after_edit(
             path,
@@ -1848,7 +1879,7 @@ impl Vault {
                 }
             }
         }
-        Ok(outcome)
+        Ok(report(outcome))
     }
 
     /// Applies already-calculated displayed results to the search index.
@@ -1952,6 +1983,16 @@ impl Vault {
         self.prepare_spreadsheet_query(path, sheet_name, CalcQuery::Edge { from, direction })
     }
 
+    /// Prepares a search for the first few formula errors in a Sheet.
+    pub fn prepare_spreadsheet_errors(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        limit: usize,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_spreadsheet_query(path, sheet_name, CalcQuery::Errors { limit })
+    }
+
     fn prepare_spreadsheet_query(
         &self,
         path: &SpreadsheetPath,
@@ -1999,6 +2040,17 @@ impl Vault {
                             calculation_problem: None,
                         };
                         return Ok(PreparedSpreadsheetRead::immediate_edge(edge));
+                    }
+                    CalcQuery::Errors { .. } => {
+                        let errors = crate::spreadsheet::SpreadsheetErrors {
+                            path: path.clone(),
+                            sheet: sheet_name.unwrap_or_default().to_owned(),
+                            cells: Vec::new(),
+                            problem: Some(error.clone()),
+                            text: Some(text.clone()),
+                            calculation_problem: None,
+                        };
+                        return Ok(PreparedSpreadsheetRead::immediate_errors(errors));
                     }
                     CalcQuery::Cells { range, .. } => {
                         let cells = SpreadsheetCells {
@@ -2064,7 +2116,8 @@ impl Vault {
             match prepared.read() {
                 PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
                 PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_) => {}
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }
@@ -2085,7 +2138,8 @@ impl Vault {
             match prepared.read() {
                 PreparedSpreadsheetReadOutcome::Stats(stats) => return Ok(stats),
                 PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_) => {}
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }
@@ -2107,7 +2161,30 @@ impl Vault {
             match prepared.read() {
                 PreparedSpreadsheetReadOutcome::Edge(edge) => return Ok(edge),
                 PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_) => {}
+                | PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
+    }
+
+    /// Finds the first few formula errors in a Sheet without modifying the file.
+    pub fn read_spreadsheet_errors(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::spreadsheet::SpreadsheetErrors, VaultError> {
+        for _ in 0..8 {
+            let prepared = self.prepare_spreadsheet_errors(path, sheet_name, limit)?;
+            match prepared.read() {
+                PreparedSpreadsheetReadOutcome::Errors(errors) => return Ok(errors),
+                PreparedSpreadsheetReadOutcome::Cells(_)
+                | PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Edge(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }

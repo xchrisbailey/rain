@@ -425,7 +425,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .unwrap();
     assert!(init.result.unwrap()["protocolVersion"].is_string());
 
-    // tools/list returns all 18 tools.
+    // tools/list returns all 23 tools (including the five Spreadsheet tools).
     let tools_resp: JsonRpcResponse = client
         .post(&mcp_url)
         .bearer_auth(tok)
@@ -446,7 +446,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 23);
     for expected in [
         "list_pages",
         "read_page",
@@ -466,10 +466,26 @@ async fn streamable_http_mcp_tools_and_resources() {
         "list_calendars",
         "list_calendar_events",
         "create_event_note",
+        "list_spreadsheets",
+        "read_spreadsheet",
+        "read_cells",
+        "create_spreadsheet",
+        "edit_spreadsheet",
     ] {
         assert!(
             tools.contains(&expected.to_owned()),
             "missing tool {expected}"
+        );
+    }
+    for forbidden in [
+        "import_spreadsheet",
+        "export_spreadsheet",
+        "rename_spreadsheet",
+        "delete_spreadsheet",
+    ] {
+        assert!(
+            !tools.contains(&forbidden.to_owned()),
+            "spreadsheet tool should not be offered: {forbidden}"
         );
     }
 

@@ -1799,6 +1799,9 @@ impl RainApp {
         self.drag_over_target = None;
         self.dismiss_file_overlays();
         self.renaming_item = None;
+        self.spreadsheet.chrome.menu = None;
+        self.spreadsheet.chrome.rename = None;
+        self.spreadsheet.toolbar.menu = None;
         if let Some(doc) = self.doc.as_mut() {
             doc.slash_menu = None;
             doc.wikilink_menu = None;
