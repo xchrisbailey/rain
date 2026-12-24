@@ -31,7 +31,7 @@
 //! its time limit and large stack; if it cannot finish, check (a) still saves
 //! the edit and the reply says results were not compared.
 
-use super::{MAX_COLUMNS, MAX_ROWS};
+use super::{CellRange, CellRef, MAX_COLUMNS, MAX_ROWS};
 
 /// One structural reference edit applied to formulas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,6 +54,185 @@ pub(crate) struct RewriteOutcome {
     pub(crate) out_of_bounds: bool,
     /// True when a changed reference used unusual letter case or leading zero digits.
     pub(crate) noncanonical: bool,
+}
+
+/// One cell endpoint of a formula reference, with its absolute markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceCell {
+    pub row: u32,
+    pub column: u32,
+    pub abs_column: bool,
+    pub abs_row: bool,
+}
+
+/// Kind and parsed address of a formula reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceKind {
+    Cells {
+        start: ReferenceCell,
+        end: Option<ReferenceCell>,
+    },
+    Columns {
+        start: u32,
+        end: u32,
+        start_abs: bool,
+        end_abs: bool,
+    },
+    Rows {
+        start: u32,
+        end: u32,
+        start_abs: bool,
+        end_abs: bool,
+    },
+}
+
+/// One reference token in a formula, with byte positions in the formula text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormulaReference {
+    /// Byte offset of the first character of the reference (including any Sheet prefix).
+    pub start: usize,
+    /// Byte offset one past the last character (including a trailing spill marker).
+    pub end: usize,
+    /// Sheet name prefix without quotes or doubled apostrophes.
+    pub sheet: Option<String>,
+    /// Parsed address.
+    pub kind: ReferenceKind,
+    /// True for a spill reference such as A1#.
+    pub spill: bool,
+}
+
+impl FormulaReference {
+    /// Bounding cell range on its target Sheet (whole columns and rows span the full Sheet).
+    #[must_use]
+    pub fn cell_range(&self) -> CellRange {
+        match &self.kind {
+            ReferenceKind::Cells { start, end } => {
+                let end = end.unwrap_or(*start);
+                CellRange {
+                    start: CellRef::new(start.row.min(end.row), start.column.min(end.column)),
+                    end: CellRef::new(start.row.max(end.row), start.column.max(end.column)),
+                }
+            }
+            ReferenceKind::Columns { start, end, .. } => CellRange {
+                start: CellRef::new(1, (*start).min(*end)),
+                end: CellRef::new(MAX_ROWS, (*start).max(*end)),
+            },
+            ReferenceKind::Rows { start, end, .. } => CellRange {
+                start: CellRef::new((*start).min(*end), 1),
+                end: CellRef::new((*start).max(*end), MAX_COLUMNS),
+            },
+        }
+    }
+}
+
+/// Scans a formula string for cell, range, whole-column and whole-row references.
+///
+/// Quoted strings and quoted Sheet names are not mistaken for references; array braces and
+/// semicolon separators are ignored as syntax. Byte positions cover the whole token including
+/// a Sheet prefix and trailing spill marker.
+#[must_use]
+pub fn formula_references(text: &str) -> Vec<FormulaReference> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut byte_offsets = Vec::with_capacity(chars.len() + 1);
+    let mut byte = 0usize;
+    for ch in &chars {
+        byte_offsets.push(byte);
+        byte += ch.len_utf8();
+    }
+    byte_offsets.push(byte);
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '"' {
+            index = skip_double_quoted(&chars, index);
+            continue;
+        }
+        if ch == '\'' {
+            let quoted_end = skip_quoted_end(&chars, index);
+            if !is_boundary_before(&chars, index) {
+                index = quoted_end;
+                continue;
+            }
+            match parse_token_with_quoted_prefix(&chars, index) {
+                Some(token) => {
+                    let (end, spill) = spill_end(&chars, token.span_end);
+                    out.push(convert_reference(&token, end, spill, &byte_offsets));
+                    index = end.max(quoted_end);
+                }
+                None => index = quoted_end,
+            }
+            continue;
+        }
+        if !is_boundary_before(&chars, index) {
+            index += 1;
+            continue;
+        }
+        if let Some(token) = parse_token_with_unquoted_prefix(&chars, index) {
+            let (end, spill) = spill_end(&chars, token.span_end);
+            out.push(convert_reference(&token, end, spill, &byte_offsets));
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    out
+}
+
+fn spill_end(chars: &[char], end: usize) -> (usize, bool) {
+    if chars.get(end) == Some(&'#') && is_ref_boundary_after(chars, end + 1) {
+        (end + 1, true)
+    } else {
+        (end, false)
+    }
+}
+
+fn convert_reference(
+    token: &RefToken,
+    end_char: usize,
+    spill: bool,
+    byte_offsets: &[usize],
+) -> FormulaReference {
+    let sheet = token.prefixes.first().map(|prefix| prefix.name.clone());
+    let kind = match &token.kind {
+        RefKind::Cell(ep) => ReferenceKind::Cells {
+            start: convert_endpoint(ep),
+            end: None,
+        },
+        RefKind::CellRange(first, second) => ReferenceKind::Cells {
+            start: convert_endpoint(first),
+            end: Some(convert_endpoint(second)),
+        },
+        RefKind::WholeColumns(first, second) => ReferenceKind::Columns {
+            start: first.col,
+            end: second.col,
+            start_abs: first.abs,
+            end_abs: second.abs,
+        },
+        RefKind::WholeRows(first, second) => ReferenceKind::Rows {
+            start: first.row,
+            end: second.row,
+            start_abs: first.abs,
+            end_abs: second.abs,
+        },
+    };
+    let last = byte_offsets.len().saturating_sub(1);
+    FormulaReference {
+        start: byte_offsets[token.span_start.min(last)],
+        end: byte_offsets[end_char.min(last)],
+        sheet,
+        kind,
+        spill,
+    }
+}
+
+fn convert_endpoint(ep: &CellEndpoint) -> ReferenceCell {
+    ReferenceCell {
+        row: ep.row,
+        column: ep.col,
+        abs_column: ep.abs_col,
+        abs_row: ep.abs_row,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1294,7 +1473,9 @@ fn sheet_name_needs_quotes(name: &str) -> bool {
         && name[letters_end..].chars().all(|ch| ch.is_ascii_digit())
 }
 
-fn quote_sheet_name(name: &str) -> String {
+/// Quotes a Sheet name for a formula reference when needed, doubling apostrophes.
+#[must_use]
+pub fn quote_sheet_name(name: &str) -> String {
     if sheet_name_needs_quotes(name) {
         format!("'{}'", name.replace('\'', "''"))
     } else {
@@ -1517,5 +1698,75 @@ mod tests {
             },
         );
         assert_eq!(cols.text, "=SUM(B1:XFD1)");
+    }
+
+    #[test]
+    fn scans_formula_references_with_positions_across_syntax() {
+        let text = r#"=SUM(A1:B2,'My Sheet'!$C$3,Data!A1#,"A1",{1,2;3,4},SUM('It''s'!D:D),2:4)"#;
+        let refs = formula_references(text);
+        assert_eq!(refs.len(), 5, "{refs:?}");
+        assert_eq!(refs[0].sheet, None);
+        assert_eq!(&text[refs[0].start..refs[0].end], "A1:B2");
+        assert_eq!(
+            refs[0].kind,
+            ReferenceKind::Cells {
+                start: ReferenceCell {
+                    row: 1,
+                    column: 1,
+                    abs_column: false,
+                    abs_row: false
+                },
+                end: Some(ReferenceCell {
+                    row: 2,
+                    column: 2,
+                    abs_column: false,
+                    abs_row: false
+                }),
+            }
+        );
+        assert_eq!(refs[1].sheet.as_deref(), Some("My Sheet"));
+        assert_eq!(&text[refs[1].start..refs[1].end], "'My Sheet'!$C$3");
+        assert_eq!(
+            refs[1].kind,
+            ReferenceKind::Cells {
+                start: ReferenceCell {
+                    row: 3,
+                    column: 3,
+                    abs_column: true,
+                    abs_row: true
+                },
+                end: None,
+            }
+        );
+        assert_eq!(refs[2].sheet.as_deref(), Some("Data"));
+        assert_eq!(&text[refs[2].start..refs[2].end], "Data!A1#");
+        assert!(refs[2].spill);
+        assert_eq!(refs[3].sheet.as_deref(), Some("It's"));
+        assert_eq!(&text[refs[3].start..refs[3].end], "'It''s'!D:D");
+        assert_eq!(
+            refs[3].kind,
+            ReferenceKind::Columns {
+                start: 4,
+                end: 4,
+                start_abs: false,
+                end_abs: false
+            }
+        );
+        assert_eq!(&text[refs[4].start..refs[4].end], "2:4");
+        assert_eq!(
+            refs[4].kind,
+            ReferenceKind::Rows {
+                start: 2,
+                end: 4,
+                start_abs: false,
+                end_abs: false
+            }
+        );
+        let semi = "=IF(A1>0;'A B'!B2,\"x A1\")";
+        let spans: Vec<&str> = formula_references(semi)
+            .iter()
+            .map(|r| &semi[r.start..r.end])
+            .collect();
+        assert_eq!(spans, vec!["A1", "'A B'!B2"]);
     }
 }

@@ -82,6 +82,9 @@ pub use edit::{
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
+pub use formula::{
+    FormulaReference, ReferenceCell, ReferenceKind, formula_references, quote_sheet_name,
+};
 pub use structure::{
     ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
     StructureChange, StructureMove,

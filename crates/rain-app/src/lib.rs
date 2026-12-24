@@ -8,6 +8,7 @@ pub mod icon;
 pub mod organize;
 pub mod persistence;
 pub mod recent;
+pub mod reference_pick;
 pub mod screenshots;
 pub mod sheet_actions;
 pub mod sheet_bench;
