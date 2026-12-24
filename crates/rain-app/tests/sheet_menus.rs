@@ -1,0 +1,2142 @@
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::spreadsheet_edit::{DateOrder, DecimalMark, SheetRegion};
+use rain_app::ui::grid::{GridCellPos, GridSelection, GridSelectionKind};
+use rain_client::RainClient;
+use rain_core::{AppSettings, CellRef, ConnectionMode, SpreadsheetPath};
+use rain_server::{RainServer, ServerConfig};
+use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+use tempfile::TempDir;
+use tokio::runtime::Builder;
+
+fn start_app(
+    files: &[(&str, &str)],
+) -> (
+    TempDir,
+    Arc<tokio::runtime::Runtime>,
+    RainClient,
+    Runtime<RainApp>,
+) {
+    start_app_with_size(files, (1280.0, 820.0))
+}
+
+fn start_app_with_size(
+    files: &[(&str, &str)],
+    size: (f32, f32),
+) -> (
+    TempDir,
+    Arc<tokio::runtime::Runtime>,
+    RainClient,
+    Runtime<RainApp>,
+) {
+    let tmp = TempDir::new().unwrap();
+    for (path, contents) in files {
+        let abs = tmp.path().join(path);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(abs, contents).unwrap();
+    }
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    cfg.seed_if_empty = false;
+    cfg.enable_watcher = true;
+    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Local,
+        server_url: handle.base_url().to_owned(),
+        ws_connected: false,
+        embedded_server: Some(handle),
+    };
+    let app_state = RainApp::from_existing_client(
+        Arc::clone(&tokio_rt),
+        client.clone(),
+        conn,
+        AppSettings::default(),
+        tmp.path().join(".rain/settings.json"),
+    )
+    .unwrap();
+    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime(size, Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    std::thread::sleep(Duration::from_millis(120));
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
+    });
+    (tmp, tokio_rt, client, rt)
+}
+
+fn stop(mut rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
+    if let Some(task) = rt.state.ws_task.take() {
+        task.abort();
+    }
+    let server = rt.state.connection.embedded_server.take();
+    drop(rt);
+    if let Some(server) = server {
+        tokio_rt.block_on(server.shutdown());
+    }
+}
+
+fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&RainApp) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if pred(&rt.state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label}: path={:?} rev={:?} mode={:?} notice={:?} failure={:?} menu={:?}",
+            rt.state.spreadsheet.path,
+            rt.state.spreadsheet.rev,
+            rt.state.spreadsheet.edit.mode,
+            rt.state.spreadsheet.edit.notice,
+            rt.state.spreadsheet.edit.failure,
+            rt.state
+                .spreadsheet
+                .chrome
+                .menu
+                .as_ref()
+                .map(|m| m.target.clone()),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
+    let p = path.clone();
+    rt.update(move |app, _tx| app.open_spreadsheet(p));
+    pump_until(rt, "sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(path)
+            && app.spreadsheet.overview.is_some()
+            && app.spreadsheet.active_sheet_name().is_some()
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
+    pump_until(rt, label, |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app.spreadsheet.edit.failed_edits.is_empty()
+            && app.spreadsheet.edit.notice.is_none()
+            && app.spreadsheet.chrome.result_refusal.is_none()
+    });
+    pump_until(rt, label, |app| {
+        !app.spreadsheet.loading_overview
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|overview| app.spreadsheet.rev == Some(overview.rev))
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn element_rect(rt: &Runtime<RainApp>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+        .unwrap_or_else(|| panic!("missing element {key}"))
+}
+
+fn click_key(rt: &mut Runtime<RainApp>, key: &str) {
+    let r = element_rect(rt, key);
+    let x = r[0] + r[2] * 0.5;
+    let y = r[1] + r[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn right_click_key(rt: &mut Runtime<RainApp>, key: &str) {
+    let r = element_rect(rt, key);
+    let x = r[0] + r[2] * 2.0 / 5.0;
+    let y = r[1] + r[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_cmd(rt: &mut Runtime<RainApp>, ch: char, shift: bool) {
+    rt.key(KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn menu_labels(rt: &Runtime<RainApp>) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sheet-menu-"))
+        })
+        .filter_map(|e| e.label.or(e.text))
+        .collect()
+}
+
+#[test]
+fn row_heading_menu_inserts_and_deletes_with_undo_and_keeps_formatting() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96\n@frozen rows=1 columns=1\n@format A1:B1 bold\n@rows 1\nHead\tValue\nr2\t2\nr3\t3\nr4\t4\nr5\t5\nr6\t6\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    right_click_key(&mut rt, "sheet-grid-rowhead-3");
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.contains(&"Insert 1 row above".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Insert 1 row below".to_owned()),
+        "{labels:?}"
+    );
+    assert!(labels.contains(&"Delete row 4".to_owned()), "{labels:?}");
+    rt.click("sheet-menu-row-insert-above");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "row inserted");
+    let after_insert = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        after_insert.contains("@rows 1\nHead\tValue\nr2\t2\nr3\t3\n@rows 5\nr4\t4\nr5\t5\nr6\t6\n"),
+        "{after_insert}"
+    );
+    assert_eq!(rt.state.spreadsheet.selection.kind, GridSelectionKind::Rows);
+    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 4);
+
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "row insert undone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    send_cmd(&mut rt, 'z', true);
+    wait_idle(&mut rt, "row insert redone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        after_insert
+    );
+
+    // Delete the row again through the menu.
+    rt.update(|app, _tx| {
+        app.spreadsheet.set_selection(GridSelection {
+            anchor: GridCellPos::new(4, 0),
+            focus: GridCellPos::new(4, 0),
+            kind: GridSelectionKind::Rows,
+        });
+    });
+    rt.frame(1.0 / 60.0);
+    right_click_key(&mut rt, "sheet-grid-rowhead-4");
+    assert!(menu_labels(&rt).contains(&"Delete row 5".to_owned()));
+    rt.click("sheet-menu-row-delete");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "row deleted");
+    let after_delete = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(!after_delete.contains("r4\t4"), "{after_delete}");
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "delete undone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        after_insert
+    );
+    stop(rt, &tokio_rt);
+}
+
+fn send_key(rt: &mut Runtime<RainApp>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+}
+
+fn start_typing(rt: &mut Runtime<RainApp>, text: &str) {
+    let text = text.to_owned();
+    rt.update(move |app, tx| {
+        if let Some(first) = text.chars().next() {
+            let head = first.to_string();
+            app.handle_sheet_key_preview(
+                &KeyEvent {
+                    key: Key::Text(head),
+                    mods: Mods::default(),
+                },
+                tx,
+            );
+            if text.len() > first.len_utf8() {
+                app.spreadsheet.edit.buffer.replace_text(text.clone());
+                app.spreadsheet
+                    .edit
+                    .formula_buffer
+                    .replace_text(text.clone());
+                app.handle_sheet_editor_changed_from(rain_app::spreadsheet_edit::EditOrigin::Cell);
+            }
+        }
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn commit_edit(rt: &mut Runtime<RainApp>) {
+    rt.update(|app, tx| {
+        let _ = app.handle_sheet_key_preview(
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn select_rows(rt: &mut Runtime<RainApp>, first0: usize, last0: usize) {
+    rt.update(move |app, _tx| {
+        app.spreadsheet.set_selection(GridSelection {
+            anchor: GridCellPos::new(first0, 0),
+            focus: GridCellPos::new(last0, 0),
+            kind: GridSelectionKind::Rows,
+        });
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn select_cols(rt: &mut Runtime<RainApp>, first0: usize, last0: usize) {
+    rt.update(move |app, _tx| {
+        app.spreadsheet.set_selection(GridSelection {
+            anchor: GridCellPos::new(0, first0),
+            focus: GridCellPos::new(0, last0),
+            kind: GridSelectionKind::Columns,
+        });
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn select_cells(rt: &mut Runtime<RainApp>, r1: usize, c1: usize, r2: usize, c2: usize) {
+    rt.update(move |app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::cells(
+            GridCellPos::new(r1, c1),
+            GridCellPos::new(r2, c2),
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn multi_row_column_and_keyboard_menus_close_and_act_by_selection() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96 C=80\n@frozen rows=1 columns=1\n@format A1:C1 bold\n@rows 1\nH1\tH2\tH3\nr2\tr2b\tr2c\nr3\tr3b\tr3c\nr4\tr4b\tr4c\nr5\tr5b\tr5c\nr6\tr6b\tr6c\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // Right-click inside a multi-row selection keeps it; labels carry the count and span.
+    select_rows(&mut rt, 2, 4);
+    right_click_key(&mut rt, "sheet-grid-rowhead-3");
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.contains(&"Insert 3 rows above".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Insert 3 rows below".to_owned()),
+        "{labels:?}"
+    );
+    assert!(labels.contains(&"Delete rows 3-5".to_owned()), "{labels:?}");
+    assert_eq!(rt.state.spreadsheet.selection.kind, GridSelectionKind::Rows);
+    rt.click("sheet-menu-row-insert-below");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "3 rows inserted below");
+    let after_below = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        after_below.contains("@rows 9\nr6\tr6b\tr6c\n"),
+        "{after_below}"
+    );
+    assert!(
+        after_below.contains("@columns A=130 B=96 C=80"),
+        "{after_below}"
+    );
+    assert!(
+        after_below.contains("@frozen rows=1 columns=1"),
+        "{after_below}"
+    );
+    assert!(after_below.contains("@format A1:C1 bold"), "{after_below}");
+    assert_eq!(rt.state.spreadsheet.selection.kind, GridSelectionKind::Rows);
+    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 2);
+    assert_eq!(rt.state.spreadsheet.selection.focus.row, 4);
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "insert below undone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Right-click outside the selection selects that heading first.
+    select_cells(&mut rt, 1, 1, 2, 2);
+    right_click_key(&mut rt, "sheet-grid-rowhead-0");
+    assert_eq!(rt.state.spreadsheet.selection.kind, GridSelectionKind::Rows);
+    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 0);
+    assert!(menu_labels(&rt).contains(&"Delete row 1".to_owned()));
+    // Escape closes the menu without changing anything else.
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.menu.is_none());
+
+    // Right-click inside a cell range keeps the range and acts on its rows.
+    select_cells(&mut rt, 1, 1, 2, 2);
+    right_click_key(&mut rt, "sheet-grid-rowhead-1");
+    assert_eq!(
+        rt.state.spreadsheet.selection.kind,
+        GridSelectionKind::Cells
+    );
+    assert_eq!(
+        rt.state.spreadsheet.selection.anchor,
+        GridCellPos::new(1, 1)
+    );
+    assert!(menu_labels(&rt).contains(&"Insert 2 rows above".to_owned()));
+
+    // Keyboard reaches the same row and column menu from the grid.
+    send_key(&mut rt, Key::Escape, Mods::default());
+    rt.update(|app, tx| {
+        app.open_selection_menu_keyboard(tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.contains(&"Insert 2 rows above".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Insert 2 columns left".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label == "Delete columns B-C"),
+        "{labels:?}"
+    );
+    // A click elsewhere closes the menu.
+    rt.click("sheet-menu-backdrop");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.chrome.menu.is_none());
+
+    // Column menus use column letters and operate on every selected column.
+    select_cols(&mut rt, 1, 2);
+    right_click_key(&mut rt, "sheet-grid-colhead-2");
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.contains(&"Insert 2 columns left".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Insert 2 columns right".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Delete columns B-C".to_owned()),
+        "{labels:?}"
+    );
+    rt.click("sheet-menu-col-insert-left");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "columns inserted left");
+    let after_cols = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        after_cols.contains("@columns A=130 D=96 E=80"),
+        "{after_cols}"
+    );
+    assert!(after_cols.contains("@format A1:E1 bold"), "{after_cols}");
+    assert_eq!(
+        rt.state.spreadsheet.selection.kind,
+        GridSelectionKind::Columns
+    );
+    assert_eq!(rt.state.spreadsheet.selection.anchor.col, 3);
+    assert_eq!(rt.state.spreadsheet.selection.focus.col, 4);
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "column insert undone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Delete selected rows and columns; undo restores them.
+    select_rows(&mut rt, 3, 5);
+    right_click_key(&mut rt, "sheet-grid-rowhead-4");
+    rt.click("sheet-menu-row-delete");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "rows 4-6 deleted");
+    let after_rows = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(!after_rows.contains("r4\t"), "{after_rows}");
+    assert!(!after_rows.contains("r6\t"), "{after_rows}");
+    assert_eq!(rt.state.spreadsheet.selection.kind, GridSelectionKind::Rows);
+    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 3);
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "rows restored");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    select_cols(&mut rt, 1, 2);
+    right_click_key(&mut rt, "sheet-grid-colhead-1");
+    rt.click("sheet-menu-col-delete");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "columns B-C deleted");
+    let after_delete_cols = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        after_delete_cols.contains("@columns A=130"),
+        "{after_delete_cols}"
+    );
+    assert!(
+        after_delete_cols.contains("@format A1 bold"),
+        "{after_delete_cols}"
+    );
+    assert_eq!(
+        rt.state.spreadsheet.selection.kind,
+        GridSelectionKind::Columns
+    );
+    assert_eq!(rt.state.spreadsheet.selection.anchor.col, 1);
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "columns restored");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn quick_inserts_and_typing_after_insert_never_hit_the_wrong_rows() {
+    use rain_app::sheet_actions::SheetMenuAction;
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\tr1b\nr2\tr2b\nr3\tr3b\nr4\tr4b\nr5\tr5b\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // Press "Insert 1 row above" three times quickly without waiting for replies.
+    select_rows(&mut rt, 3, 3);
+    rt.update(|app, tx| {
+        for _ in 0..3 {
+            app.open_row_heading_menu(3, [300.0, 300.0], tx);
+            app.run_sheet_menu_action(SheetMenuAction::InsertRowsAbove, tx);
+        }
+    });
+    pump_until(&mut rt, "three rows inserted", |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.rev.0 >= 4)
+    });
+    let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        text.contains("@rows 1\nr1\tr1b\nr2\tr2b\nr3\tr3b\n@rows 7\nr4\tr4b\nr5\tr5b\n"),
+        "{text}"
+    );
+    assert!(rt.state.spreadsheet.edit.failed_edits.is_empty());
+    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 6);
+    stop(rt, &tokio_rt);
+
+    // Insert above and type at once: the typed text lands in the moved cell.
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select_rows(&mut rt, 1, 1);
+    rt.update(|app, tx| {
+        app.open_row_heading_menu(1, [300.0, 300.0], tx);
+        app.run_sheet_menu_action(SheetMenuAction::InsertRowsAbove, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    start_typing(&mut rt, "typed");
+    commit_edit(&mut rt);
+    wait_idle(&mut rt, "insert then typing");
+    let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        text.contains("@rows 1\nr1\tr1b\n@rows 3\ntyped\tr2b\nr3\tr3b\nr4\tr4b\nr5\tr5b\n"),
+        "{text}"
+    );
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("A3").unwrap())
+            .map(|c| c.displayed.as_str()),
+        Some("typed")
+    );
+    stop(rt, &tokio_rt);
+}
+
+fn external_op(
+    client: &RainClient,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    path: &SpreadsheetPath,
+    op: rain_core::EditOp,
+) -> rain_core::SpreadsheetRevision {
+    let overview = tokio_rt
+        .block_on(client.read_spreadsheet(path))
+        .expect("overview");
+    let batch = rain_core::EditBatch {
+        base_rev: overview.rev,
+        ops: vec![op],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(path, &batch))
+        .expect("external edit")
+        .rev
+}
+
+#[test]
+fn external_insert_delete_rename_and_delete_sheet_while_typing_keep_text_safe() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\nr2\nr3\n\n@sheet Other\n@rows 1\n=Data!A1\n";
+    // Insert above the cell being edited.
+    {
+        let (_tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+        let path = SpreadsheetPath::new("S.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        rt.update(|app, _tx| app.spreadsheet.set_selection(GridSelection::single(1, 0)));
+        rt.frame(1.0 / 60.0);
+        start_typing(&mut rt, "draft");
+        external_op(
+            &client,
+            &tokio_rt,
+            &path,
+            rain_core::EditOp::InsertRows {
+                sheet: "Data".into(),
+                row: 2,
+                count: 1,
+                restore: None,
+            },
+        );
+        pump_until(&mut rt, "draft follows insert", |app| {
+            app.spreadsheet.edit.edit_cell == Some(CellRef::parse_a1("A3").unwrap())
+                && app.spreadsheet.edit.buffer.text == "draft"
+        });
+        commit_edit(&mut rt);
+        wait_idle(&mut rt, "moved draft saved");
+        let text = fs::read_to_string(
+            rt.state
+                .spreadsheet
+                .path
+                .as_ref()
+                .map(|_| _tmp.path().join("S.sheet"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(text.contains("@rows 1\nr1\n@rows 3\ndraft\nr3\n"), "{text}");
+        stop(rt, &tokio_rt);
+    }
+
+    // Delete the edited row: text stays, is not saved elsewhere, commit refuses safely.
+    {
+        let (tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+        let path = SpreadsheetPath::new("S.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        rt.update(|app, _tx| app.spreadsheet.set_selection(GridSelection::single(1, 0)));
+        rt.frame(1.0 / 60.0);
+        start_typing(&mut rt, "lost");
+        external_op(
+            &client,
+            &tokio_rt,
+            &path,
+            rain_core::EditOp::DeleteRows {
+                sheet: "Data".into(),
+                row: 2,
+                count: 1,
+                restore: None,
+            },
+        );
+        pump_until(&mut rt, "deleted row notice", |app| {
+            app.spreadsheet.edit.edit_deleted
+                && app
+                    .spreadsheet
+                    .edit
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("deleted"))
+        });
+        assert_eq!(rt.state.spreadsheet.edit.buffer.text, "lost");
+        commit_edit(&mut rt);
+        assert_eq!(rt.state.spreadsheet.edit.buffer.text, "lost");
+        assert_ne!(
+            rt.state.spreadsheet.edit.mode,
+            rain_app::spreadsheet_edit::EditMode::Select
+        );
+        let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+        assert!(!text.contains("lost"), "{text}");
+        assert!(text.contains("@rows 1\nr1\nr3\n"), "{text}");
+        stop(rt, &tokio_rt);
+    }
+
+    // Rename the Sheet while typing: draft and formula links follow it.
+    {
+        let (tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+        let path = SpreadsheetPath::new("S.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        rt.update(|app, _tx| app.spreadsheet.set_selection(GridSelection::single(0, 0)));
+        rt.frame(1.0 / 60.0);
+        start_typing(&mut rt, "kept");
+        external_op(
+            &client,
+            &tokio_rt,
+            &path,
+            rain_core::EditOp::RenameSheet {
+                sheet: "Data".into(),
+                name: "Renamed".into(),
+                restore: None,
+            },
+        );
+        pump_until(&mut rt, "draft follows sheet rename", |app| {
+            app.spreadsheet.edit.edit_sheet.as_deref() == Some("Renamed")
+                && app.spreadsheet.active_sheet_name() == Some("Renamed")
+                && app.spreadsheet.edit.buffer.text == "kept"
+        });
+        assert_eq!(
+            rt.state.spreadsheet.selection.anchor,
+            GridCellPos::new(0, 0)
+        );
+        commit_edit(&mut rt);
+        wait_idle(&mut rt, "draft saved in renamed sheet");
+        let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+        assert!(
+            text.contains("@sheet Renamed\n@rows 1\nkept\nr2\nr3\n"),
+            "{text}"
+        );
+        assert!(text.contains("=Renamed!A1"), "{text}");
+        assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Renamed"));
+        assert_eq!(
+            rt.state.spreadsheet.selection.anchor,
+            GridCellPos::new(1, 0)
+        );
+        stop(rt, &tokio_rt);
+    }
+
+    // Delete the Sheet while typing: text stays, is not saved, and a neighbour opens.
+    {
+        let (tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+        let path = SpreadsheetPath::new("S.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        rt.update(|app, _tx| app.spreadsheet.set_selection(GridSelection::single(0, 0)));
+        rt.frame(1.0 / 60.0);
+        start_typing(&mut rt, "gone");
+        external_op(
+            &client,
+            &tokio_rt,
+            &path,
+            rain_core::EditOp::DeleteSheet {
+                sheet: "Data".into(),
+                restore: None,
+            },
+        );
+        pump_until(&mut rt, "sheet deleted while typing", |app| {
+            app.spreadsheet.edit.edit_deleted
+                && app.spreadsheet.active_sheet_name() == Some("Other")
+                && app
+                    .spreadsheet
+                    .edit
+                    .notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("deleted"))
+        });
+        assert_eq!(rt.state.spreadsheet.edit.buffer.text, "gone");
+        commit_edit(&mut rt);
+        assert_eq!(rt.state.spreadsheet.edit.buffer.text, "gone");
+        let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+        assert!(!text.contains("gone"), "{text}");
+        assert!(!text.contains("@sheet Data"), "{text}");
+        stop(rt, &tokio_rt);
+    }
+}
+
+fn set_rename_text(rt: &mut Runtime<RainApp>, text: &str) {
+    let text = text.to_owned();
+    rt.update(move |app, _tx| {
+        if let Some(rename) = app.spreadsheet.chrome.rename.as_mut() {
+            rename.edit.replace_text(text);
+            rename.error = None;
+        }
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn sheet_tabs_add_rename_validate_cancel_and_undo() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nvalue\n\n@sheet Second\n@rows 1\nother\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // The + button adds a Sheet and opens it; undo removes it and returns to a neighbour.
+    click_key(&mut rt, "sheet-tab-add");
+    pump_until(&mut rt, "sheet added and opened", |app| {
+        app.spreadsheet.overview.as_ref().is_some_and(|overview| {
+            overview.sheets.len() == 3 && app.spreadsheet.active_sheet_name() == Some("Sheet1")
+        }) && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    let added = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(added.contains("@sheet Sheet1"), "{added}");
+    send_cmd(&mut rt, 'z', false);
+    pump_until(&mut rt, "added sheet undone", |app| {
+        app.spreadsheet.overview.as_ref().is_some_and(|overview| {
+            overview.sheets.len() == 2 && app.spreadsheet.active_sheet_name() != Some("Sheet1")
+        }) && app.spreadsheet.edit.queue.is_empty()
+            && app.spreadsheet.edit.in_flight.is_none()
+    });
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Right-clicking a tab opens the Sheet menu; Rename focuses the inline field.
+    right_click_key(&mut rt, "sheet-tab-1");
+    let labels = menu_labels(&rt);
+    assert!(labels.contains(&"Rename Sheet".to_owned()), "{labels:?}");
+    assert!(labels.contains(&"Move Sheet Left".to_owned()), "{labels:?}");
+    assert!(
+        labels.contains(&"Move Sheet Right".to_owned()),
+        "{labels:?}"
+    );
+    assert!(labels.contains(&"Delete Sheet".to_owned()), "{labels:?}");
+    rt.click("sheet-menu-sheet-rename");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-tab-rename").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-tab-rename") && e.focused)
+    );
+
+    // Invalid and duplicate names keep the field open and show the reason.
+    set_rename_text(&mut rt, "   ");
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.rename.is_some());
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .chrome
+            .rename
+            .as_ref()
+            .and_then(|r| r.error.clone())
+            .as_deref(),
+        Some("A Sheet name cannot be empty.")
+    );
+    assert!(rt.find("sheet-rename-error").is_some());
+    set_rename_text(&mut rt, "data");
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.rename.is_some());
+    assert!(
+        rt.state
+            .spreadsheet
+            .chrome
+            .rename
+            .as_ref()
+            .and_then(|r| r.error.as_deref())
+            .is_some_and(|e| e.contains("already exists"))
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Escape cancels without changing the Sheet.
+    set_rename_text(&mut rt, "Cancelled");
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.rename.is_none());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Double-click also starts renaming in place; Return commits.
+    let tab = element_rect(&rt, "sheet-tab-1");
+    let x = tab[0] + tab[2] * 0.5;
+    let y = tab[1] + tab[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.spreadsheet.chrome.rename.is_some(),
+        "double-click should start rename"
+    );
+    set_rename_text(&mut rt, "Renamed");
+    send_key(&mut rt, Key::Enter, Mods::default());
+    wait_idle(&mut rt, "sheet renamed");
+    let renamed = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(renamed.contains("@sheet Renamed"), "{renamed}");
+    assert!(!renamed.contains("@sheet Second"), "{renamed}");
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Renamed"));
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "sheet rename undone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    send_cmd(&mut rt, 'z', true);
+    wait_idle(&mut rt, "sheet rename redone");
+    assert!(
+        fs::read_to_string(tmp.path().join("S.sheet"))
+            .unwrap()
+            .contains("@sheet Renamed")
+    );
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "rename undone again");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn sheet_tabs_reorder_by_drag_and_menu_and_delete_with_neighbours_and_refs() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nvalue\nsecond\n\n@sheet Second\n@rows 1\nother\n\n@sheet Third\n@rows 1\nthird\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|app, _tx| app.spreadsheet.set_selection(GridSelection::single(1, 0)));
+    rt.frame(1.0 / 60.0);
+
+    // Drag tab 1 (Second) to the left of tab 0 (Data): visible gap state then drop.
+    let first = element_rect(&rt, "sheet-tab-0");
+    let second = element_rect(&rt, "sheet-tab-1");
+    let (sx, sy) = (second[0] + second[2] * 0.5, second[1] + second[3] * 0.5);
+    let (tx, ty) = (first[0] + 4.0, first[1] + first[3] * 0.5);
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx + 12.0, sy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.spreadsheet.chrome.drag.target_gap, Some(0));
+    assert!(rt.find("sheet-tab-drop-0").is_some());
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "sheet dragged");
+    let names: Vec<String> = rt
+        .state
+        .spreadsheet
+        .overview
+        .as_ref()
+        .unwrap()
+        .sheets
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(names, vec!["Second", "Data", "Third"]);
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Data"));
+    assert_eq!(
+        rt.state.spreadsheet.selection.anchor,
+        GridCellPos::new(1, 0)
+    );
+
+    // Sheet menu can move it back; undo/redo keep the active Sheet.
+    right_click_key(&mut rt, "sheet-tab-1");
+    rt.click("sheet-menu-sheet-left");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "sheet moved left");
+    let names: Vec<String> = rt
+        .state
+        .spreadsheet
+        .overview
+        .as_ref()
+        .unwrap()
+        .sheets
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(names, vec!["Data", "Second", "Third"]);
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "move left undone");
+    assert!(
+        fs::read_to_string(tmp.path().join("S.sheet"))
+            .unwrap()
+            .contains("@sheet Second\n@rows 1\nother\n\n@sheet Data")
+    );
+    send_cmd(&mut rt, 'z', true);
+    wait_idle(&mut rt, "move left redone");
+    let redone = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        redone.contains("@sheet Data\n@rows 1\nvalue\nsecond\n\n@sheet Second"),
+        "{redone}"
+    );
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "move left undone again");
+
+    // Deleting the open Sheet opens its neighbour; undo brings it back and opens it.
+    // Current order is Second, Data, Third and Data is open.
+    let before_delete = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    right_click_key(&mut rt, "sheet-tab-1");
+    rt.click("sheet-menu-sheet-delete");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "active sheet deleted");
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Third"));
+    assert!(
+        !fs::read_to_string(tmp.path().join("S.sheet"))
+            .unwrap()
+            .contains("@sheet Data")
+    );
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "deleted sheet restored");
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Data"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        before_delete
+    );
+    stop(rt, &tokio_rt);
+
+    // Last Sheet cannot be deleted; the reason is shown in the menu.
+    let single = "# rain-spreadsheet 1\n\n@sheet Only\n@rows 1\nvalue\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("One.sheet", single)]);
+    let path = SpreadsheetPath::new("One.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    right_click_key(&mut rt, "sheet-tab-0");
+    assert!(
+        menu_labels(&rt).contains(&"Delete Sheet".to_owned()),
+        "{:?}",
+        menu_labels(&rt)
+    );
+    let reason = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-menu-sheet-delete-reason"))
+        .and_then(|e| e.text)
+        .unwrap_or_default();
+    assert!(reason.contains("last Sheet cannot be deleted"), "{reason}");
+    send_key(&mut rt, Key::Escape, Mods::default());
+    stop(rt, &tokio_rt);
+
+    // Deleting a Sheet that formulas elsewhere point at says so, and undo restores.
+    let refs =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n5\n\n@sheet Summary\n@rows 1\n=Data!A1\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("Refs.sheet", refs)]);
+    let path = SpreadsheetPath::new("Refs.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.click("sheet-tab-1");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, "summary open", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Summary")
+    });
+    right_click_key(&mut rt, "sheet-tab-0");
+    rt.click("sheet-menu-sheet-delete");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, "sheet deleted with refs notice", |app| {
+        app.spreadsheet
+            .sheet_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("Deleted Sheet \"Data\"") && n.contains("#REF!"))
+    });
+    let deleted = fs::read_to_string(tmp.path().join("Refs.sheet")).unwrap();
+    assert!(!deleted.contains("@sheet Data"), "{deleted}");
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "referenced sheet restored");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Refs.sheet")).unwrap(),
+        refs
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn many_tabs_and_long_names_fit_a_narrow_window() {
+    let mut text = String::from("# rain-spreadsheet 1\n");
+    for index in 0..12 {
+        text.push_str(&format!(
+            "\n@sheet Long Sheet Name {index}\n@rows 1\ncell {index}\n"
+        ));
+    }
+    let (_tmp, tokio_rt, _client, mut rt) =
+        start_app_with_size(&[("Wide.sheet", text.as_str())], (760.0, 560.0));
+    let path = SpreadsheetPath::new("Wide.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    // Activate a tab near the end so the strip must handle scrolling/clipping.
+    rt.update(|app, _tx| app.switch_sheet(10));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflow warnings: {:?} calc={:?} rev={:?}",
+        rt.overflow_warnings(),
+        rt.state.spreadsheet.calculation_problem,
+        rt.state.spreadsheet.rev
+    );
+    let add = element_rect(&rt, "sheet-tab-add");
+    assert!(
+        add[0] >= 0.0 && add[0] + add[2] <= 760.5,
+        "add button out of window: {add:?}"
+    );
+    let footer = element_rect(&rt, "sheet-footer");
+    assert!(
+        footer[0] + footer[2] <= 760.5,
+        "footer overflow: {footer:?}"
+    );
+    assert!(rt.find("sheet-tabs-scroll").is_some());
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn result_change_refusal_explains_cell_and_insert_anyway_is_one_undo() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1 H\n=SUM(A3:INDEX(A:F,4,2))\n@rows 3\n5\t4\n@rows 4\n\t7\n";
+    let (tmp, tokio_rt, client, mut rt) = start_app(&[("Data.sheet", initial)]);
+    let path = SpreadsheetPath::new("Data.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    let canonical = rain_core::Spreadsheet::parse(initial).unwrap().to_text();
+
+    select_rows(&mut rt, 1, 1);
+    right_click_key(&mut rt, "sheet-grid-rowhead-1");
+    rt.click("sheet-menu-row-insert-above");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, "result refusal banner", |app| {
+        app.spreadsheet.chrome.result_refusal.is_some()
+    });
+    let banner = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-result-refusal-text"))
+        .and_then(|e| e.text)
+        .unwrap_or_default();
+    assert!(banner.contains("Data!H1"), "{banner}");
+    assert!(banner.contains('9') && banner.contains("16"), "{banner}");
+    assert!(banner.contains("INDEX"), "{banner}");
+    assert!(rt.state.spreadsheet.chrome.menu.is_none());
+    let apply_btn = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-refusal-apply"))
+        .unwrap();
+    assert_eq!(apply_btn.label.as_deref(), Some("Insert anyway"));
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("sheet-refusal-cancel"))
+            .and_then(|e| e.label),
+        Some("Cancel".to_owned())
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Data.sheet")).unwrap(),
+        initial
+    );
+
+    // Cancel leaves the file and history untouched.
+    rt.click("sheet-refusal-cancel");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.chrome.result_refusal.is_none());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Data.sheet")).unwrap(),
+        initial
+    );
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .histories
+            .get(&path)
+            .is_none_or(|h| h.undo.is_empty())
+    );
+
+    // Insert anyway accepts with allow_changed_results and adds one undo step.
+    right_click_key(&mut rt, "sheet-grid-rowhead-1");
+    rt.click("sheet-menu-row-insert-above");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, "second refusal", |app| {
+        app.spreadsheet.chrome.result_refusal.is_some()
+    });
+    rt.click("sheet-refusal-apply");
+    pump_until(&mut rt, "insert anyway applied", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("H1").unwrap())
+            .is_some_and(|cell| cell.displayed == "9")
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    let applied = fs::read_to_string(tmp.path().join("Data.sheet")).unwrap();
+    assert!(applied.contains("=SUM(A4:INDEX(A:F,4,2))"), "{applied}");
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .edit
+            .histories
+            .get(&path)
+            .map(|h| h.undo.len()),
+        Some(1)
+    );
+    send_cmd(&mut rt, 'z', false);
+    pump_until(&mut rt, "insert anyway undone", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("H1").unwrap())
+            .is_some_and(|cell| cell.displayed == "16")
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Data.sheet")).unwrap(),
+        canonical
+    );
+    let cells = tokio_rt
+        .block_on(client.read_spreadsheet_cells(
+            &path,
+            Some("Data"),
+            Some(rain_core::CellRange::parse_a1("H1:H1").unwrap()),
+            None,
+            Some(10),
+        ))
+        .unwrap();
+    assert_eq!(cells.cells[0].displayed, "16");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn limits_last_row_column_broken_formula_and_stale_revision_have_clear_messages() {
+    use rain_app::sheet_actions::SheetMenuAction;
+    // Inserting above a filled last row is refused by the server with a limit message.
+    let last_row = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1048576\nx\n";
+    {
+        let (tmp, tokio_rt, _client, mut rt) = start_app(&[("Last.sheet", last_row)]);
+        let path = SpreadsheetPath::new("Last.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        rt.update(|app, tx| {
+            app.spreadsheet.set_selection(GridSelection {
+                anchor: GridCellPos::new(1_048_575, 0),
+                focus: GridCellPos::new(1_048_575, 0),
+                kind: GridSelectionKind::Rows,
+            });
+            app.open_row_heading_menu(1_048_575, [200.0, 200.0], tx);
+            app.run_sheet_menu_action(SheetMenuAction::InsertRowsAbove, tx);
+        });
+        pump_until(&mut rt, "last row limit notice", |app| {
+            app.spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("push filled cells past the last row"))
+        });
+        assert!(rt.state.spreadsheet.edit.failed_edits.is_empty());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("Last.sheet")).unwrap(),
+            last_row
+        );
+
+        // Inserting below the last row is disabled with a reason and changes nothing.
+        rt.update(|app, tx| {
+            app.open_row_heading_menu(1_048_575, [200.0, 200.0], tx);
+            let entries = app.sheet_menu_entries();
+            let below = entries
+                .iter()
+                .find(|e| e.action == SheetMenuAction::InsertRowsBelow)
+                .unwrap();
+            assert!(below.disabled);
+            assert_eq!(
+                below.reason.as_deref(),
+                Some("Cannot insert rows below the last row.")
+            );
+            app.run_sheet_menu_action(SheetMenuAction::InsertRowsBelow, tx);
+        });
+        assert!(
+            rt.state
+                .spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Cannot insert rows below the last row"))
+        );
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("Last.sheet")).unwrap(),
+            last_row
+        );
+
+        // Same for the last column via the column menu.
+        rt.update(|app, tx| {
+            app.spreadsheet.set_selection(GridSelection {
+                anchor: GridCellPos::new(0, 16_383),
+                focus: GridCellPos::new(0, 16_383),
+                kind: GridSelectionKind::Columns,
+            });
+            app.open_column_heading_menu(16_383, [400.0, 200.0], tx);
+            let entries = app.sheet_menu_entries();
+            let right = entries
+                .iter()
+                .find(|e| e.action == SheetMenuAction::InsertColumnsRight)
+                .unwrap();
+            assert!(right.disabled);
+            assert_eq!(
+                right.reason.as_deref(),
+                Some("Cannot insert columns to the right of the last column.")
+            );
+            app.run_sheet_menu_action(SheetMenuAction::InsertColumnsRight, tx);
+        });
+        assert!(
+            rt.state.spreadsheet.edit.notice.as_deref().is_some_and(
+                |n| n.contains("Cannot insert columns to the right of the last column")
+            )
+        );
+        stop(rt, &tokio_rt);
+    }
+
+    // A formula that cannot be rewritten safely is refused with its cell, never accepted.
+    let broken = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n=INVALID(A1\n";
+    {
+        let (tmp, tokio_rt, _client, mut rt) = start_app(&[("Broken.sheet", broken)]);
+        let path = SpreadsheetPath::new("Broken.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        select_rows(&mut rt, 0, 0);
+        right_click_key(&mut rt, "sheet-grid-rowhead-0");
+        rt.click("sheet-menu-row-insert-above");
+        rt.frame(1.0 / 60.0);
+        pump_until(&mut rt, "broken formula notice", |app| {
+            app.spreadsheet.edit.notice.is_some()
+        });
+        let notice = rt.state.spreadsheet.edit.notice.clone().unwrap();
+        assert!(notice.contains("break a formula"), "{notice}");
+        assert!(notice.contains("S!A2"), "{notice}");
+        assert!(rt.state.spreadsheet.edit.failed_edits.is_empty());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("Broken.sheet")).unwrap(),
+            broken
+        );
+        stop(rt, &tokio_rt);
+    }
+
+    // A stale structural edit is refused with a clear message and the newer file stays.
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\nr2\n";
+    {
+        let (tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+        let path = SpreadsheetPath::new("S.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        let newer = external_op(
+            &client,
+            &tokio_rt,
+            &path,
+            rain_core::EditOp::InsertRows {
+                sheet: "Data".into(),
+                row: 1,
+                count: 1,
+                restore: None,
+            },
+        );
+        rt.update(|app, tx| {
+            app.open_row_heading_menu(0, [300.0, 300.0], tx);
+            app.run_sheet_menu_action(SheetMenuAction::InsertRowsAbove, tx);
+        });
+        pump_until(&mut rt, "stale structure notice", |app| {
+            app.spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("not applied") && n.contains("moved"))
+        });
+        assert!(rt.state.spreadsheet.edit.failed_edits.is_empty());
+        assert!(rt.state.spreadsheet.rev.is_some_and(|rev| rev.0 >= newer.0));
+        let text = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+        // Only the external insert happened: r1 and r2 moved down one row.
+        assert!(text.contains("@rows 2\nr1\nr2\n"), "{text}");
+        assert_eq!(text.matches("r1").count(), 1, "{text}");
+        stop(rt, &tokio_rt);
+    }
+}
+
+#[test]
+fn deleting_all_rows_or_all_columns_is_handled_and_undo_restores() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na\tb\nc\td\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // Select every column through its heading and delete them all.
+    select_cols(&mut rt, 0, 16_383);
+    right_click_key(&mut rt, "sheet-grid-colhead-0");
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.iter().any(|l| l.starts_with("Delete columns A-")),
+        "{labels:?}"
+    );
+    rt.click("sheet-menu-col-delete");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "all columns deleted");
+    let no_cols = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        !no_cols.contains("@rows") && !no_cols.contains('\t'),
+        "{no_cols}"
+    );
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "all columns restored");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Select every row and delete them all; undo restores.
+    select_rows(&mut rt, 0, 1_048_575);
+    right_click_key(&mut rt, "sheet-grid-rowhead-0");
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.iter().any(|l| l == "Delete rows 1-1048576"),
+        "{labels:?}"
+    );
+    rt.click("sheet-menu-row-delete");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "all rows deleted");
+    let no_rows = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        !no_rows.contains("@rows") && !no_rows.contains('\t'),
+        "{no_rows}"
+    );
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "all rows restored");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn undo_and_redo_cover_typed_and_menu_actions_and_open_the_affected_sheet() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\n\n@sheet Other\n@rows 1\nh\nx\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // Type in Data.
+    rt.update(|app, _tx| app.spreadsheet.set_selection(GridSelection::single(0, 0)));
+    rt.frame(1.0 / 60.0);
+    start_typing(&mut rt, "typed");
+    commit_edit(&mut rt);
+    wait_idle(&mut rt, "typed cell saved");
+    assert!(
+        fs::read_to_string(tmp.path().join("S.sheet"))
+            .unwrap()
+            .contains("@sheet Data\n@rows 1\ntyped\n")
+    );
+
+    // Switch to Other and insert a row above row 2.
+    rt.click("sheet-tab-1");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, "Other open", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Other")
+    });
+    select_rows(&mut rt, 1, 1);
+    right_click_key(&mut rt, "sheet-grid-rowhead-1");
+    rt.click("sheet-menu-row-insert-above");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "Other row inserted");
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Other"));
+    let after_both = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        after_both.contains("@sheet Other\n@rows 1\nh\n@rows 3\nx\n"),
+        "{after_both}"
+    );
+
+    // Undo the insert in Other, then undo the typed cell in Data: the app opens Data.
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "Other insert undone");
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Other"));
+    send_cmd(&mut rt, 'z', false);
+    pump_until(&mut rt, "typed edit undone on Data", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .is_some_and(|cell| cell.displayed == "1")
+    });
+    wait_idle(&mut rt, "undo idle");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Redo both: redo the typed cell in Data, then the row insert and open Other.
+    send_cmd(&mut rt, 'z', true);
+    wait_idle(&mut rt, "typed edit redone");
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Data"));
+    send_cmd(&mut rt, 'z', true);
+    pump_until(&mut rt, "row insert redone on Other", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Other")
+            && app.spreadsheet.overview.as_ref().is_some_and(|overview| {
+                overview.sheets.iter().any(|sheet| {
+                    sheet.name == "Other"
+                        && sheet.used_range.is_some_and(|range| range.end.row == 3)
+                })
+            })
+    });
+    wait_idle(&mut rt, "redo idle");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        after_both
+    );
+    stop(rt, &tokio_rt);
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn range(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+}
+
+fn settle(rt: &mut Runtime<RainApp>, label: &str) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        let idle = {
+            let app = &rt.state;
+            let spread = &app.spreadsheet;
+            spread.edit.in_flight.is_none()
+                && spread.edit.queue.is_empty()
+                && spread.edit.failed_edits.is_empty()
+                && spread.edit.conflicts.is_empty()
+                && spread.chrome.result_refusal.is_none()
+                && spread.edit.notice.is_none()
+                && spread.chrome.pending_open_sheet.is_none()
+                && spread.chrome.pending_history_sheet.is_none()
+                && spread
+                    .overview
+                    .as_ref()
+                    .is_some_and(|overview| app.spreadsheet.rev == Some(overview.rev))
+                && !spread.loading_overview
+        };
+        if idle {
+            for _ in 0..2 {
+                rt.update(|state, _tx| {
+                    state.drain_messages();
+                    state.pump_sheet_edits();
+                });
+                rt.frame(1.0 / 60.0);
+            }
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "settle timed out for {label}: mode={:?} notice={:?} failure={:?} refusal={:?} conflicts={} failed={} queue={} inflight={} rev={:?} overview_rev={:?} pending_open={:?}",
+            rt.state.spreadsheet.edit.mode,
+            rt.state.spreadsheet.edit.notice,
+            rt.state.spreadsheet.edit.failure,
+            rt.state
+                .spreadsheet
+                .chrome
+                .result_refusal
+                .as_ref()
+                .map(|r| r.apply_label.clone()),
+            rt.state.spreadsheet.edit.conflicts.len(),
+            rt.state.spreadsheet.edit.failed_edits.len(),
+            rt.state.spreadsheet.edit.queue.len(),
+            rt.state.spreadsheet.edit.in_flight.is_some(),
+            rt.state.spreadsheet.rev,
+            rt.state.spreadsheet.overview.as_ref().map(|o| o.rev),
+            rt.state.spreadsheet.chrome.pending_open_sheet,
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[test]
+fn random_menu_typing_undo_redo_restores_bytes_and_matches_server() {
+    use rain_app::sheet_actions::SheetMenuAction;
+    let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96\n@frozen rows=1\n@format A1:B1 bold\n@rows 1\nh1\th2\n1\t2\n3\t4\n5\t6\n\n@sheet Other\n@rows 1\nhello\tworld\n";
+    let original = rain_core::Spreadsheet::parse(raw).unwrap().to_text();
+    let (tmp, tokio_rt, client, mut rt) = start_app(&[("Random.sheet", original.as_str())]);
+    let path = SpreadsheetPath::new("Random.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut step = 0usize;
+    for _ in 0..36 {
+        step += 1;
+        let kind = rng.range(100);
+        if kind < 14 {
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target = rng.range(sheet_count);
+            let row = rng.range(8);
+            let col = rng.range(4);
+            rt.update(move |app, _tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet
+                    .set_selection(GridSelection::single(row, col));
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            let text = match rng.range(4) {
+                0 => format!("{}", rng.range(1000)),
+                1 => format!("t{step}"),
+                2 => format!("=A1+{}", rng.range(5)),
+                _ => format!("note {step}"),
+            };
+            start_typing(&mut rt, &text);
+            commit_edit(&mut rt);
+            settle(&mut rt, &format!("step {step} typed {text}"));
+        } else if kind < 28 {
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target = rng.range(sheet_count);
+            let first = rng.range(7);
+            let last = (first + rng.range(2)).min(8);
+            let action = if rng.range(2) == 0 {
+                SheetMenuAction::InsertRowsAbove
+            } else {
+                SheetMenuAction::InsertRowsBelow
+            };
+            rt.update(move |app, tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet.set_selection(GridSelection {
+                    anchor: GridCellPos::new(first, 0),
+                    focus: GridCellPos::new(last, 0),
+                    kind: GridSelectionKind::Rows,
+                });
+                app.open_row_heading_menu(first, [200.0, 200.0], tx);
+                app.run_sheet_menu_action(action, tx);
+            });
+            settle(&mut rt, &format!("step {step} row insert"));
+        } else if kind < 40 {
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target = rng.range(sheet_count);
+            let first = rng.range(7);
+            let last = (first + rng.range(2)).min(8);
+            rt.update(move |app, tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet.set_selection(GridSelection {
+                    anchor: GridCellPos::new(first, 0),
+                    focus: GridCellPos::new(last, 0),
+                    kind: GridSelectionKind::Rows,
+                });
+                app.open_row_heading_menu(first, [200.0, 200.0], tx);
+                app.run_sheet_menu_action(SheetMenuAction::DeleteRows, tx);
+            });
+            settle(&mut rt, &format!("step {step} row delete"));
+        } else if kind < 53 {
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target = rng.range(sheet_count);
+            let first = rng.range(5);
+            let last = (first + rng.range(2)).min(6);
+            let action = if rng.range(2) == 0 {
+                SheetMenuAction::InsertColumnsLeft
+            } else {
+                SheetMenuAction::InsertColumnsRight
+            };
+            rt.update(move |app, tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet.set_selection(GridSelection {
+                    anchor: GridCellPos::new(0, first),
+                    focus: GridCellPos::new(0, last),
+                    kind: GridSelectionKind::Columns,
+                });
+                app.open_column_heading_menu(first, [200.0, 100.0], tx);
+                app.run_sheet_menu_action(action, tx);
+            });
+            settle(&mut rt, &format!("step {step} column insert"));
+        } else if kind < 64 {
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target = rng.range(sheet_count);
+            let first = rng.range(5);
+            let last = (first + rng.range(2)).min(6);
+            rt.update(move |app, tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet.set_selection(GridSelection {
+                    anchor: GridCellPos::new(0, first),
+                    focus: GridCellPos::new(0, last),
+                    kind: GridSelectionKind::Columns,
+                });
+                app.open_column_heading_menu(first, [200.0, 100.0], tx);
+                app.run_sheet_menu_action(SheetMenuAction::DeleteColumns, tx);
+            });
+            settle(&mut rt, &format!("step {step} column delete"));
+        } else if kind < 72 {
+            let count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            if count < 4 {
+                rt.update(|app, tx| app.add_sheet(tx));
+                settle(&mut rt, &format!("step {step} add sheet"));
+            }
+        } else if kind < 80 {
+            let new_name = format!("Renamed{step}");
+            rt.update(move |app, tx| {
+                if let Some(name) = app.spreadsheet.active_sheet_name().map(str::to_owned) {
+                    app.start_sheet_rename_named(&name, tx);
+                    if let Some(rename) = app.spreadsheet.chrome.rename.as_mut() {
+                        rename.edit.replace_text(new_name);
+                    }
+                    app.submit_sheet_rename(tx);
+                }
+            });
+            settle(&mut rt, &format!("step {step} rename sheet"));
+        } else if kind < 86 {
+            let count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            if count > 1 {
+                let index = rng.range(count);
+                let can_left = index > 0;
+                let can_right = index + 1 < count;
+                let left = if can_left && can_right {
+                    rng.range(2) == 0
+                } else {
+                    can_left
+                };
+                rt.update(move |app, tx| {
+                    app.open_sheet_menu(index, [300.0, 700.0], tx);
+                    app.run_sheet_menu_action(
+                        if left {
+                            SheetMenuAction::MoveSheetLeft
+                        } else {
+                            SheetMenuAction::MoveSheetRight
+                        },
+                        tx,
+                    );
+                });
+                settle(&mut rt, &format!("step {step} move sheet"));
+            }
+        } else if kind < 92 {
+            let count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            if count > 1 {
+                let index = rng.range(count);
+                let name = rt
+                    .state
+                    .spreadsheet
+                    .overview
+                    .as_ref()
+                    .and_then(|overview| overview.sheets.get(index))
+                    .map(|sheet| sheet.name.clone())
+                    .unwrap();
+                rt.update(move |app, tx| {
+                    app.open_sheet_menu(index, [300.0, 700.0], tx);
+                    app.run_sheet_menu_action(SheetMenuAction::DeleteSheet, tx);
+                });
+                settle(&mut rt, &format!("step {step} delete sheet {name}"));
+            }
+        } else if kind < 97 {
+            rt.update(|app, _tx| app.request_sheet_history(false));
+            settle(&mut rt, &format!("step {step} undo"));
+        } else {
+            rt.update(|app, _tx| app.request_sheet_history(true));
+            settle(&mut rt, &format!("step {step} redo"));
+        }
+    }
+
+    // Undo everything left; the file must equal the original bytes.
+    let mut undos = 0;
+    loop {
+        let undo_len = rt
+            .state
+            .spreadsheet
+            .edit
+            .histories
+            .get(&path)
+            .map(|history| history.undo.len())
+            .unwrap_or(0);
+        if undo_len == 0 {
+            break;
+        }
+        undos += 1;
+        assert!(undos < 200, "undo loop did not finish");
+        rt.update(|app, _tx| app.request_sheet_history(false));
+        settle(&mut rt, &format!("final undo {undos}"));
+    }
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Random.sheet")).unwrap(),
+        original
+    );
+
+    // Every cell the app shows matches what the server returns for that Sheet.
+    let sheets: Vec<String> = rt
+        .state
+        .spreadsheet
+        .overview
+        .as_ref()
+        .unwrap()
+        .sheets
+        .iter()
+        .map(|sheet| sheet.name.clone())
+        .collect();
+    let range = rain_core::CellRange::parse_a1("A1:J30").unwrap();
+    for (index, name) in sheets.into_iter().enumerate() {
+        rt.update(move |app, _tx| {
+            if app.spreadsheet.active_sheet != index {
+                app.switch_sheet(index);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        let server_cells = tokio_rt
+            .block_on(client.read_spreadsheet_cells(&path, Some(&name), Some(range), None, None))
+            .unwrap();
+        let expected: std::collections::HashMap<CellRef, String> = server_cells
+            .cells
+            .iter()
+            .map(|cell| (cell.cell, cell.displayed.clone()))
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt.update(|app, _tx| {
+                app.drain_messages();
+            });
+            rt.frame(1.0 / 60.0);
+            let app = &rt.state;
+            let mut ok = app.spreadsheet.active_sheet_name() == Some(name.as_str());
+            if ok {
+                for (cell, displayed) in &expected {
+                    if let Some(shown) = app.spreadsheet.cells.get(cell) {
+                        if shown.displayed != *displayed {
+                            ok = false;
+                            break;
+                        }
+                    } else if !displayed.is_empty() {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                for cell in app.spreadsheet.cells.keys() {
+                    if cell.row <= 30 && cell.column <= 10 {
+                        let want = expected.get(cell).map(String::as_str).unwrap_or("");
+                        let got = app
+                            .spreadsheet
+                            .cells
+                            .get(cell)
+                            .map(|c| c.displayed.as_str())
+                            .unwrap_or("");
+                        if got != want {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ok {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "app cells did not match server on sheet {name}: expected={expected:?} app={:?}",
+                rt.state.spreadsheet.cells
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn frozen_panes_widths_formatting_selection_and_scroll_stay_right_after_structure_edits() {
+    use rain_app::sheet_actions::SheetMenuAction;
+    let mut initial = String::from(
+        "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96 C=80\n@frozen rows=2 columns=2\n@format A1:C2 bold\n@rows 1\n",
+    );
+    for row in 1..=40 {
+        initial.push_str(&format!("r{row}a\tr{row}b\tr{row}c\n"));
+    }
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial.as_str())]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // Insert above row 2 (inside the frozen rows): frozen count, formatting and selection follow.
+    select_rows(&mut rt, 1, 1);
+    right_click_key(&mut rt, "sheet-grid-rowhead-1");
+    rt.click("sheet-menu-row-insert-above");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "frozen row inserted");
+    let after = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(after.contains("@frozen rows=3 columns=2"), "{after}");
+    assert!(after.contains("@format A1:C3 bold"), "{after}");
+    assert!(after.contains("@columns A=130 B=96 C=80"), "{after}");
+    assert_eq!(rt.state.spreadsheet.frozen().rows, 3);
+    assert_eq!(rt.state.spreadsheet.frozen().columns, 2);
+    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 2);
+    assert_eq!(rt.state.spreadsheet.selection.kind, GridSelectionKind::Rows);
+
+    // Insert columns left of column B (inside frozen columns): widths and format move right.
+    select_cols(&mut rt, 1, 1);
+    right_click_key(&mut rt, "sheet-grid-colhead-1");
+    rt.click("sheet-menu-col-insert-left");
+    rt.frame(1.0 / 60.0);
+    wait_idle(&mut rt, "frozen column inserted");
+    let after_col = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        after_col.contains("@frozen rows=3 columns=3"),
+        "{after_col}"
+    );
+    assert!(
+        after_col.contains("@columns A=130 C=96 D=80"),
+        "{after_col}"
+    );
+    assert!(after_col.contains("@format A1:D3 bold"), "{after_col}");
+    assert_eq!(rt.state.spreadsheet.frozen().columns, 3);
+    assert_eq!(rt.state.spreadsheet.selection.anchor.col, 2);
+    assert_eq!(
+        rt.state.spreadsheet.selection.kind,
+        GridSelectionKind::Columns
+    );
+
+    // Scroll down and insert above a visible row: scroll stays near the same place and selection follows.
+    rt.update(|_app, tx| {
+        tx.scroll_to_instant_f64(
+            rain_app::ui::grid::viewport_key(rain_app::spreadsheet::SHEET_GRID_KEY),
+            0.0,
+            300.0,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, tx| {
+        app.spreadsheet.set_selection(GridSelection::single(12, 1));
+        app.spreadsheet.sync_edit_to_selection();
+        app.open_row_heading_menu(12, [300.0, 400.0], tx);
+        app.run_sheet_menu_action(SheetMenuAction::InsertRowsAbove, tx);
+    });
+    wait_idle(&mut rt, "scrolled row inserted");
+    let (_, scroll_y) = rt.state.spreadsheet.grid.scroll_offset();
+    assert!(scroll_y > 100.0, "scroll reset to {scroll_y}");
+    assert_eq!(rt.state.spreadsheet.selection.anchor.row, 13);
+    let after_scroll = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        after_scroll.contains("@frozen rows=3 columns=3"),
+        "{after_scroll}"
+    );
+
+    // Undoing all three returns the exact original file and frozen panes.
+    for _ in 0..3 {
+        send_cmd(&mut rt, 'z', false);
+        wait_idle(&mut rt, "structure undo");
+    }
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    pump_until(&mut rt, "frozen panes restored in overview", |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .is_some_and(|sheet| sheet.frozen.rows == 2 && sheet.frozen.columns == 2)
+    });
+    assert_eq!(rt.state.spreadsheet.frozen().rows, 2);
+    assert_eq!(rt.state.spreadsheet.frozen().columns, 2);
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn keyboard_reaches_grid_and_sheet_menus_and_actions() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\tr1b\nr2\tr2b\n\n@sheet Second\n@rows 1\ns1\n";
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|app, _tx| app.spreadsheet.set_selection(GridSelection::single(0, 0)));
+    rt.update(|_app, tx| tx.focus(rain_app::spreadsheet::SHEET_GRID_KEY, false));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Context menu on the grid opens the selection menu; Enter runs the focused action.
+    send_key(&mut rt, Key::ContextMenu, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.menu.is_some());
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.contains(&"Insert 1 row above".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Insert 1 column left".to_owned()),
+        "{labels:?}"
+    );
+    send_key(&mut rt, Key::Enter, Mods::default());
+    pump_until(&mut rt, "keyboard row insert", |app| {
+        fs::read_to_string(tmp.path().join("S.sheet"))
+            .is_ok_and(|text| text.contains("@rows 2\nr1\tr1b\nr2\tr2b\n"))
+            && app.spreadsheet.edit.in_flight.is_none()
+    });
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "keyboard insert undone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Shift+F10 also opens the grid menu.
+    send_key(&mut rt, Key::Function(10), Mods::SHIFT);
+    assert!(rt.state.spreadsheet.chrome.menu.is_some());
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.menu.is_none());
+
+    // Focusing a Sheet tab and pressing the Context Menu key opens the Sheet menu;
+    // keyboard arrows and Return move it left.
+    rt.update(|_app, tx| tx.focus("sheet-tab-1", false));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.spreadsheet.chrome.focused_tab, Some(1));
+    send_key(&mut rt, Key::ContextMenu, Mods::default());
+    let menu_target = rt
+        .state
+        .spreadsheet
+        .chrome
+        .menu
+        .as_ref()
+        .map(|m| m.target.clone());
+    assert!(
+        matches!(
+            menu_target,
+            Some(rain_app::sheet_actions::SheetMenuTarget::Sheet { index: 1, .. })
+        ),
+        "{menu_target:?}"
+    );
+    let labels = menu_labels(&rt);
+    assert!(labels.contains(&"Rename Sheet".to_owned()), "{labels:?}");
+    assert!(labels.contains(&"Move Sheet Left".to_owned()), "{labels:?}");
+    send_key(&mut rt, Key::Down, Mods::default());
+    send_key(&mut rt, Key::Enter, Mods::default());
+    pump_until(&mut rt, "keyboard sheet move left", |app| {
+        std::fs::read_to_string(tmp.path().join("S.sheet"))
+            .is_ok_and(|text| text.starts_with("# rain-spreadsheet 1\n\n@sheet Second"))
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+    });
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "keyboard sheet move undone");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+
+    // Keyboard can rename from the Sheet menu too: Escape cancels and restores focus.
+    rt.update(|_app, tx| tx.focus("sheet-tab-1", false));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    send_key(&mut rt, Key::ContextMenu, Mods::default());
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.rename.is_some());
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.rename.is_none());
+
+    // The + button is a keyboard stop that adds a Sheet with Return.
+    rt.update(|_app, tx| tx.focus("sheet-tab-add", false));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    send_key(&mut rt, Key::Enter, Mods::default());
+    pump_until(&mut rt, "keyboard add sheet", |app| {
+        app.spreadsheet
+            .overview
+            .as_ref()
+            .is_some_and(|overview| overview.sheets.len() == 3)
+            && app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.chrome.pending_open_sheet.is_none()
+    });
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn keyboard_on_sheet_tab_switches_sheet_with_return() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na\n\n@sheet Second\n@rows 1\nb\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|_app, tx| tx.focus("sheet-tab-1", false));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.spreadsheet.chrome.focused_tab, Some(1));
+    send_key(&mut rt, Key::Enter, Mods::default());
+    pump_until(&mut rt, "tab return switches sheet", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Second")
+    });
+    stop(rt, &tokio_rt);
+}

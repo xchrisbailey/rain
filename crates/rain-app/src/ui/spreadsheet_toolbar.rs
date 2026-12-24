@@ -225,6 +225,8 @@ pub(crate) fn handle_format_shortcut(app: &mut RainApp, letter: char, tx: &mut T
 
 fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
     if let ToolbarAction::OpenMenu(menu) = action {
+        app.spreadsheet.chrome.menu = None;
+        app.spreadsheet.chrome.rename = None;
         app.spreadsheet.toolbar.menu = if app.spreadsheet.toolbar.menu == Some(menu) {
             None
         } else {

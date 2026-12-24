@@ -129,6 +129,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 11: Formatting toolbar, shortcuts, column resizing/fitting and freezing.
     scenario_10_sheet_formatting(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
+    // Scenario 12: Row insert above a formula, Sheet rename in place, and undo both.
+    scenario_11_sheet_menus(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -651,8 +654,12 @@ pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), 
     .map_err(|e| format!("scenario 8: write Bottom.sheet: {e}"))?;
     fs::write(vault.join("Edit.sheet"), EDIT_SHEET)
         .map_err(|e| format!("scenario 9: write Edit.sheet: {e}"))?;
+    fs::write(vault.join("Menus.sheet"), MENUS_SHEET)
+        .map_err(|e| format!("scenario 11: write Menus.sheet: {e}"))?;
     Ok(())
 }
+
+const MENUS_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=120 B=90 C=90\n@frozen rows=1\n@rows 1\nLabel\tTotal\tCheck\nItem 1\t10\t=B2*2\nItem 2\t20\t=B3*2\nSum\t=SUM(B2:B3)\t=B4*2\n\n@sheet Notes\n@rows 1\nHello\n";
 
 fn send_key(rt: &mut Runtime<RainApp>, key: Key, mods: Mods) {
     rt.key(KeyEvent { key, mods });
@@ -2922,6 +2929,124 @@ fn scenario_10_sheet_formatting(
     })?;
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 10 (formatted sheet)")?;
+    Ok(())
+}
+
+fn scenario_11_sheet_menus(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    let path = SpreadsheetPath::new("Menus.sheet").map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(rt, "scenario 11: Menus sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("C2").unwrap())
+                .is_some_and(|cell| cell.displayed == "20")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 11 (open Menus.sheet)")?;
+
+    // Right-click row 1 and insert a row above it; the formula moves and still shows 20.
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection {
+                anchor: crate::ui::grid::GridCellPos::new(0, 0),
+                focus: crate::ui::grid::GridCellPos::new(0, 0),
+                kind: crate::ui::grid::GridSelectionKind::Rows,
+            });
+    });
+    rt.frame(1.0 / 60.0);
+    let rowhead = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-rowhead-0"))
+        .map(|e| e.rect)
+        .ok_or_else(|| "scenario 11: row heading missing".to_owned())?;
+    let rx = rowhead[0] + rowhead[2] * 0.5;
+    let ry = rowhead[1] + rowhead[3] * 0.5;
+    rt.pointer_move(rx, ry);
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    rt.frame(1.0 / 60.0);
+    let insert_label = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-menu-row-insert-above"))
+        .and_then(|e| e.label.or(e.text))
+        .unwrap_or_default();
+    if insert_label != "Insert 1 row above" {
+        return Err(format!("scenario 11: row menu label {insert_label:?}"));
+    }
+    rt.click("sheet-menu-row-insert-above");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 11: row inserted above formula", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("C3").unwrap())
+            .is_some_and(|cell| cell.displayed == "20")
+            && std::fs::read_to_string(vault.join("Menus.sheet"))
+                .is_ok_and(|text| text.contains("=B3*2"))
+    })?;
+
+    // Right-click the tab, Rename Sheet in place, type Ledger and commit with Return.
+    let tab = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-tab-0"))
+        .map(|e| e.rect)
+        .ok_or_else(|| "scenario 11: tab missing".to_owned())?;
+    let txp = tab[0] + tab[2] * 0.5;
+    let typ = tab[1] + tab[3] * 0.5;
+    rt.pointer_move(txp, typ);
+    rt.secondary_down(txp, typ);
+    rt.secondary_up(txp, typ);
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-menu-sheet-rename");
+    rt.frame(1.0 / 60.0);
+    if rt.find("sheet-tab-rename").is_none() {
+        return Err("scenario 11: rename field did not open".into());
+    }
+    rt.update(|app, _tx| {
+        if let Some(rename) = app.spreadsheet.chrome.rename.as_mut() {
+            rename.edit.replace_text("Ledger");
+        }
+    });
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 11: Sheet renamed", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Ledger")
+            && std::fs::read_to_string(vault.join("Menus.sheet"))
+                .is_ok_and(|text| text.contains("@sheet Ledger"))
+    })?;
+
+    // Undo the rename, then the inserted row; the file returns to its original bytes.
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 11: rename undone", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data")
+            && std::fs::read_to_string(vault.join("Menus.sheet"))
+                .is_ok_and(|text| text.contains("@sheet Data"))
+    })?;
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 11: row undo restores file", |app| {
+        std::fs::read_to_string(vault.join("Menus.sheet")).is_ok_and(|text| text == MENUS_SHEET)
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("C2").unwrap())
+                .is_some_and(|cell| cell.displayed == "20")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 11 (undone)")?;
+    let _ = (tokio_rt, client);
     Ok(())
 }
 
