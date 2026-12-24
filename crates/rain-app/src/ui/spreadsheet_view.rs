@@ -191,7 +191,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         return shell;
     }
 
-    let address = state.spreadsheet.selection_address();
+    let address = state.spreadsheet.name_box_address();
     let reason = state.spreadsheet.formula_reason();
     let mono = TextStyle::new(12.5, 450.0).family(Family::Mono);
     let mono_small = TextStyle::new(11.5, 500.0).family(Family::Mono);

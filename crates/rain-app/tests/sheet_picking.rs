@@ -871,6 +871,67 @@ fn random_focus_grid(rt: &mut Runtime<RainApp>) {
 }
 
 #[test]
+fn picking_on_another_sheet_marks_the_edited_cell_and_hides_its_selection() {
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Pick.sheet", SHEET)]);
+    let path = SpreadsheetPath::new("Pick.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, 3, 0); // A4 blank on Data
+    start_typing(&mut rt, "=");
+    click_cell(&mut rt, 0, 0); // A1 on Data
+    type_text(&mut rt, "+");
+    click_key(&mut rt, "sheet-tab-1");
+    click_cell(&mut rt, 1, 1); // B2 on My Sheet
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "=A1+'My Sheet'!B2");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let elements = rt.elements();
+    let address = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-address"))
+        .and_then(|e| e.text.clone());
+    assert_eq!(address.as_deref(), Some("Data!A4"));
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-tab-editing-0")),
+        "edited Sheet tab is not marked"
+    );
+    let picked = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-cell-1-1"))
+        .expect("picked cell");
+    assert!(!picked.item_selected, "other Sheet drew a selected cell");
+    let col0 = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-colhead-0"))
+        .and_then(|e| e.text_color);
+    let col1 = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-colhead-1"))
+        .and_then(|e| e.text_color);
+    assert_eq!(col0, col1, "other Sheet highlighted a column heading");
+    let row0 = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-rowhead-0"))
+        .and_then(|e| e.text_color);
+    let row1 = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-rowhead-1"))
+        .and_then(|e| e.text_color);
+    assert_eq!(row0, row1, "other Sheet highlighted a row heading");
+    assert!(
+        elements
+            .iter()
+            .any(|e| e.key.as_deref() == Some("sheet-ref-outline-1-0")),
+        "picked reference outline missing"
+    );
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(rt.state.spreadsheet.active_sheet_name(), Some("Data"));
+    assert_eq!(rt.state.spreadsheet.selection_address(), "A4");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
 fn clicking_the_edited_cell_is_allowed_and_warns_about_circular_references() {
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("Pick.sheet", SHEET)]);
     let path = SpreadsheetPath::new("Pick.sheet").unwrap();

@@ -793,6 +793,7 @@ struct RowRender<S: 'static> {
     sizes: Rc<[f32]>,
     selection: GridSelection,
     bounds: (usize, usize, usize, usize),
+    show_selection: bool,
     row_count: usize,
     col_count: usize,
     row_height: f32,
@@ -869,10 +870,11 @@ impl<S: 'static> RowRender<S> {
         let cell = (self.cell)(s, r, col);
         let style = &cell.style;
         let pos = GridCellPos::new(r, col);
-        let is_active = self.selection.anchor == pos;
-        let is_selected = self
-            .selection
-            .contains(r, col, self.row_count, self.col_count);
+        let is_active = self.show_selection && self.selection.anchor == pos;
+        let is_selected = self.show_selection
+            && self
+                .selection
+                .contains(r, col, self.row_count, self.col_count);
         let base_fill = style
             .fill
             .map(opaque)
@@ -1230,6 +1232,7 @@ pub struct Grid<S: 'static> {
     overlay: Option<OverlayFn<S>>,
     reference_layer: Option<OverlayFn<S>>,
     pointer_pick: Option<PointerPickFn<S>>,
+    hide_selection: Option<GateFn<S>>,
     double_press: Option<DoublePressFn<S>>,
     keyboard_when: Option<GateFn<S>>,
     column_resize: Option<OnColumnResizeFn<S>>,
@@ -1259,6 +1262,7 @@ impl<S: 'static> Grid<S> {
             overlay: None,
             reference_layer: None,
             pointer_pick: None,
+            hide_selection: None,
             double_press: None,
             keyboard_when: None,
             column_resize: None,
@@ -1346,6 +1350,13 @@ impl<S: 'static> Grid<S> {
         f: impl Fn(&mut S, GridPointerPick, &mut Tx) -> bool + 'static,
     ) -> Self {
         self.pointer_pick = Some(Rc::new(f));
+        self
+    }
+
+    /// Hides the drawn selection and heading highlight while still reporting pointer selections.
+    #[must_use]
+    pub fn hide_selection(mut self, f: impl Fn(&S) -> bool + 'static) -> Self {
+        self.hide_selection = Some(Rc::new(f));
         self
     }
 
@@ -1437,6 +1448,7 @@ impl<S: 'static> Grid<S> {
             overlay,
             reference_layer,
             pointer_pick,
+            hide_selection,
             double_press,
             keyboard_when,
             column_resize,
@@ -1477,6 +1489,8 @@ impl<S: 'static> Grid<S> {
 
         let selection = (selection_fn)(s);
         let bounds = selection.bounds(rows, cols);
+        let show_selection = hide_selection.as_ref().is_none_or(|hide| !hide(s));
+        let highlight_bounds = if show_selection { bounds } else { (1, 0, 1, 0) };
         let cell_font = palette.ui_font(12.0, 450.0);
         let header_font = palette.ui_font(11.0, 600.0);
         let heading_font = palette.ui_font(11.0, 500.0);
@@ -1486,7 +1500,8 @@ impl<S: 'static> Grid<S> {
             plan: Rc::clone(&plan),
             sizes: Rc::clone(&sizes),
             selection,
-            bounds,
+            bounds: highlight_bounds,
+            show_selection,
             row_count: rows,
             col_count: cols,
             row_height,
@@ -1503,7 +1518,7 @@ impl<S: 'static> Grid<S> {
             palette,
             plan: &plan,
             sizes: &sizes,
-            bounds,
+            bounds: highlight_bounds,
             heading_width,
             heading_height,
             frozen_cols,

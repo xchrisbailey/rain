@@ -645,6 +645,29 @@ impl SpreadsheetState {
         .ok()
     }
 
+    /// True while a formula is being edited from another Sheet's view.
+    #[must_use]
+    pub fn editing_on_other_sheet(&self) -> bool {
+        self.edit.mode != EditMode::Select
+            && self
+                .edit
+                .edit_sheet
+                .as_deref()
+                .is_some_and(|sheet| Some(sheet) != self.active_sheet_name())
+    }
+
+    /// Name box address: the edited cell with its Sheet while picking elsewhere.
+    #[must_use]
+    pub fn name_box_address(&self) -> String {
+        if self.editing_on_other_sheet()
+            && let (Some(sheet), Some(cell)) =
+                (self.edit.edit_sheet.as_deref(), self.edit.edit_cell)
+        {
+            return format!("{}!{}", rain_core::quote_sheet_name(sheet), cell.to_a1());
+        }
+        self.selection_address()
+    }
+
     #[must_use]
     pub fn selection_address(&self) -> String {
         let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
@@ -2184,6 +2207,7 @@ impl RainApp {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
             })
             .on_pointer_pick(|app: &mut RainApp, pick, tx| app.handle_grid_pointer_pick(pick, tx))
+            .hide_selection(|app: &RainApp| app.spreadsheet.editing_on_other_sheet())
             .reference_layer(move |app: &RainApp| {
                 crate::ui::formula_outline::reference_layer(app, &palette_copy)
             })
