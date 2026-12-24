@@ -113,6 +113,12 @@ pub const MAX_READ_CELLS: usize = 2_000;
 pub const MAX_EDIT_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Current on-disk format version.
 pub const FILE_VERSION: u32 = 1;
+
+/// Every formula error code Rain can show in a cell.
+pub const FORMULA_ERROR_CODES: &[&str] = &[
+    "#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#ERROR!", "#N/IMPL",
+    "#SPILL!", "#CALC!", "#CIRC!",
+];
 /// Maximum characters allowed in one cell value.
 pub const CELL_TEXT_LIMIT: usize = 32_767;
 /// Maximum changed results and new errors returned by one edit reply.
@@ -976,6 +982,12 @@ pub struct SheetCell {
     /// Error code shown by the cell, when it is an error.
     #[serde(default)]
     pub error: Option<String>,
+    /// Cell where the error started, when the engine knows it (for example Sheet1!B2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_origin: Option<String>,
+    /// Engine-provided detail for the error, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
     /// True for a live result; false for a Kept Value or failed calculation.
     pub live: bool,
     /// True when this cell's result was calculated (or is a normal literal).
@@ -1318,6 +1330,12 @@ pub struct ChangedResult {
     /// Error code shown by the cell, when it is an error.
     #[serde(default)]
     pub error: Option<String>,
+    /// Cell where the error started, when the engine knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_origin: Option<String>,
+    /// Engine-provided detail for the error, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
     /// True for a live result; false for a Kept Value or failed calculation.
     pub live: bool,
     /// True when this cell's result was calculated.
@@ -1866,9 +1884,11 @@ fn build_sheet_cell(
     let engine_result = engine.result_at(sheet_index, cell)?;
 
     if let Some(formula) = sheet.kept_values.get(&cell) {
-        let (mut displayed, mut value_type, mut error, spilled) = (
+        let (mut displayed, mut value_type, mut error, mut error_origin, mut error_detail, spilled) = (
             String::new(),
             CellValueType::Empty,
+            None,
+            None,
             None,
             engine_result.as_ref().is_some_and(|result| result.spilled),
         );
@@ -1882,6 +1902,8 @@ fn build_sheet_cell(
                     displayed.clone_from(&result.displayed);
                     value_type = result.value_type;
                     error.clone_from(&result.error);
+                    error_origin.clone_from(&result.error_origin);
+                    error_detail.clone_from(&result.error_detail);
                 } else {
                     let fallback = fallback_result(stored);
                     displayed = fallback.displayed;
@@ -1891,6 +1913,8 @@ fn build_sheet_cell(
                 displayed.clone_from(&result.displayed);
                 value_type = result.value_type;
                 error.clone_from(&result.error);
+                error_origin.clone_from(&result.error_origin);
+                error_detail.clone_from(&result.error_detail);
             }
         }
         return Ok(SheetCell {
@@ -1899,6 +1923,8 @@ fn build_sheet_cell(
             displayed,
             value_type,
             error,
+            error_origin,
+            error_detail,
             live: false,
             calculated: false,
             spilled,
@@ -1915,6 +1941,8 @@ fn build_sheet_cell(
                 displayed,
                 value_type,
                 error: None,
+                error_origin: None,
+                error_detail: None,
                 live: true,
                 calculated: true,
                 spilled: false,
@@ -1939,6 +1967,8 @@ fn build_sheet_cell(
             displayed: result.displayed,
             value_type: result.value_type,
             error: result.error,
+            error_origin: result.error_origin,
+            error_detail: result.error_detail,
             live: true,
             calculated: true,
             spilled: result.spilled,
@@ -1952,6 +1982,8 @@ fn build_sheet_cell(
         displayed: result.displayed,
         value_type: result.value_type,
         error: result.error,
+        error_origin: result.error_origin,
+        error_detail: result.error_detail,
         live: true,
         calculated: true,
         spilled: result.spilled,
@@ -1978,6 +2010,8 @@ fn fallback_result(value: &CellValue) -> EngineResult {
             displayed: text.clone(),
             value_type: CellValueType::Text,
             error: None,
+            error_origin: None,
+            error_detail: None,
             value: CellValue::Text(text.clone()),
             spilled: false,
         },
@@ -1985,6 +2019,8 @@ fn fallback_result(value: &CellValue) -> EngineResult {
             displayed: format_number(*number),
             value_type: CellValueType::Number,
             error: None,
+            error_origin: None,
+            error_detail: None,
             value: CellValue::Number(*number),
             spilled: false,
         },
@@ -1992,6 +2028,8 @@ fn fallback_result(value: &CellValue) -> EngineResult {
             displayed: if *value { "TRUE" } else { "FALSE" }.to_owned(),
             value_type: CellValueType::Boolean,
             error: None,
+            error_origin: None,
+            error_detail: None,
             value: CellValue::Bool(*value),
             spilled: false,
         },
@@ -1999,6 +2037,8 @@ fn fallback_result(value: &CellValue) -> EngineResult {
             displayed: date.to_iso(),
             value_type: CellValueType::Date,
             error: None,
+            error_origin: None,
+            error_detail: None,
             value: CellValue::Date(*date),
             spilled: false,
         },
@@ -2011,6 +2051,8 @@ fn empty_result() -> EngineResult {
         displayed: String::new(),
         value_type: CellValueType::Empty,
         error: None,
+        error_origin: None,
+        error_detail: None,
         value: CellValue::Text(String::new()),
         spilled: false,
     }
@@ -2074,6 +2116,8 @@ pub(crate) fn uncalculated_cells(
             displayed,
             value_type,
             error: None,
+            error_origin: None,
+            error_detail: None,
             live: false,
             calculated: false,
             spilled: false,

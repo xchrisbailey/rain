@@ -695,10 +695,13 @@ impl SpreadsheetState {
                 .map(|reason| format!("Not calculated: {reason}"));
         };
         if let Some(error) = &cell.error {
-            return Some(error_explanation(error));
+            return Some(formula_error_explanation(
+                error,
+                cell.error_origin.as_deref(),
+            ));
         }
         if self.is_kept(cell.cell) {
-            return Some("Kept Value: Rain cannot calculate this formula".to_owned());
+            return Some(KEPT_VALUE_EXPLANATION.to_owned());
         }
         if is_not_calculated(cell) {
             return Some(match &self.calculation_problem {
@@ -1164,6 +1167,8 @@ impl SpreadsheetState {
                             displayed: changed.displayed.clone(),
                             value_type: changed.value_type,
                             error: changed.error.clone(),
+                            error_origin: changed.error_origin.clone(),
+                            error_detail: changed.error_detail.clone(),
                             live: changed.live,
                             calculated: changed.calculated,
                             spilled: changed.spilled,
@@ -1664,20 +1669,62 @@ pub fn is_not_calculated(cell: &SheetCell) -> bool {
     matches!(cell.contents, CellValue::Formula(_)) && !cell.live && !cell.calculated
 }
 
+/// Plain explanation for a Kept Value in the formula bar.
+pub const KEPT_VALUE_EXPLANATION: &str = "Kept Value: Rain cannot calculate this formula. The saved value is shown; edit the cell to replace it or export to Excel to keep it.";
+
+/// Plain explanation of a formula error code, with what to do about it.
 pub fn error_explanation(error: &str) -> String {
     let code = error.trim();
     let reason = match code {
-        "#DIV/0!" => "divides by zero or an empty cell",
-        "#REF!" => "points at a cell that no longer exists",
-        "#NAME?" => "unknown function or name",
-        "#VALUE!" => "needs a number but found text",
-        "#CIRC!" => "this formula depends on itself",
-        "#ERROR!" => "this formula is not finished",
-        "#N/A" => "value not available",
-        "#NUM!" => "number is not valid",
-        _ => "calculation error",
+        "#NULL!" => {
+            "two ranges have no cells in common. Use a comma to join ranges or check the cell addresses"
+        }
+        "#DIV/0!" => {
+            "a number divides by zero or an empty cell. Check the divisor or wrap the formula in IFERROR"
+        }
+        "#VALUE!" => {
+            "a function or operator needs a number but found text. Check the cell types and quote text"
+        }
+        "#REF!" => {
+            "a reference points at a cell or Sheet that no longer exists. Choose a new cell or undo the change"
+        }
+        "#NAME?" => {
+            "an unknown function or name was used. Check the spelling and use English function names"
+        }
+        "#NUM!" => {
+            "a number is out of range or invalid for this calculation. Check the values passed in"
+        }
+        "#N/A" => {
+            "a lookup could not find the value. Check the lookup value and the range it searches"
+        }
+        "#ERROR!" => {
+            "the formula is not finished or cannot be read. Check brackets, quotes and operators"
+        }
+        "#N/IMPL" | "#N/IMPL!" => {
+            "Rain cannot calculate this function yet. Simplify the formula or use a supported function"
+        }
+        "#SPILL!" => {
+            "the result would spill over cells that are not empty. Clear the cells in the way or move the formula"
+        }
+        "#CALC!" => {
+            "the calculation could not produce a result. Check the function arguments for an empty or unsupported value"
+        }
+        "#CIRC!" => {
+            "circular reference: the formula depends on its own cell. Change or remove the reference to break the loop"
+        }
+        _ => "the calculation failed. Check the formula and its inputs",
     };
     format!("{code}: {reason}")
+}
+
+/// Error explanation with the cell where the error started, when known.
+#[must_use]
+pub fn formula_error_explanation(error: &str, origin: Option<&str>) -> String {
+    let mut text = error_explanation(error);
+    if let Some(origin) = origin.map(str::trim).filter(|origin| !origin.is_empty()) {
+        text.push_str(&format!(" Error starts at {origin}."));
+    }
+    text
 }
 
 /// Spreadsheet screen actions, background fetching and event handling on the app.
@@ -2211,6 +2258,8 @@ mod tests {
             displayed: displayed.to_owned(),
             value_type,
             error: None,
+            error_origin: None,
+            error_detail: None,
             live: true,
             calculated: true,
             spilled: false,
@@ -2393,6 +2442,8 @@ mod tests {
                     displayed: "1".to_owned(),
                     value_type: CellValueType::Number,
                     error: None,
+                    error_origin: None,
+                    error_detail: None,
                     live: true,
                     calculated: true,
                     spilled: false,
@@ -2418,6 +2469,8 @@ mod tests {
                 displayed: "42".into(),
                 value_type: CellValueType::Number,
                 error: None,
+                error_origin: None,
+                error_detail: None,
                 live: false,
                 calculated: false,
                 spilled: false,
@@ -2431,6 +2484,8 @@ mod tests {
                 displayed: "#DIV/0!".into(),
                 value_type: CellValueType::Error,
                 error: Some("#DIV/0!".into()),
+                error_origin: None,
+                error_detail: None,
                 live: true,
                 calculated: true,
                 spilled: false,
@@ -2444,6 +2499,8 @@ mod tests {
                 displayed: String::new(),
                 value_type: CellValueType::Empty,
                 error: None,
+                error_origin: None,
+                error_detail: None,
                 live: false,
                 calculated: false,
                 spilled: false,
@@ -2705,6 +2762,8 @@ mod tests {
                     displayed: "1".to_owned(),
                     value_type: CellValueType::Number,
                     error: None,
+                    error_origin: None,
+                    error_detail: None,
                     live: true,
                     calculated: true,
                     spilled: false,
@@ -2869,5 +2928,44 @@ mod tests {
             state.plan_overview().is_none(),
             "only one overview refresh in flight at a time"
         );
+    }
+
+    #[test]
+    fn every_formula_error_code_and_kept_values_have_plain_explanations() {
+        for required in [
+            "#SPILL!", "#CIRC!", "#N/IMPL", "#ERROR!", "#REF!", "#DIV/0!", "#NAME?", "#VALUE!",
+            "#NUM!", "#N/A", "#NULL!", "#CALC!",
+        ] {
+            assert!(
+                rain_core::FORMULA_ERROR_CODES.contains(&required),
+                "missing {required}"
+            );
+        }
+        let fallback = error_explanation("#UNKNOWN!")
+            .split_once(": ")
+            .map(|(_, reason)| reason.to_owned())
+            .unwrap_or_default();
+        assert!(!fallback.is_empty());
+        for code in rain_core::FORMULA_ERROR_CODES {
+            let text = error_explanation(code);
+            assert!(text.starts_with(code), "{code}: {text}");
+            let reason = text
+                .strip_prefix(code)
+                .unwrap_or_default()
+                .trim_start_matches(": ");
+            assert!(!reason.is_empty(), "empty explanation for {code}");
+            assert_ne!(reason, fallback, "generic fallback for {code}");
+            let with_origin = formula_error_explanation(code, Some("Data!B3"));
+            assert!(
+                with_origin.contains("Error starts at Data!B3."),
+                "{code}: {with_origin}"
+            );
+        }
+        assert_ne!(
+            error_explanation("#N/IMPL!"),
+            error_explanation("#UNKNOWN!")
+        );
+        assert!(KEPT_VALUE_EXPLANATION.contains("Kept Value"));
+        assert!(KEPT_VALUE_EXPLANATION.contains("edit the cell"));
     }
 }
