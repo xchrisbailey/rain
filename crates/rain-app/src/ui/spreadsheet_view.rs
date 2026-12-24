@@ -815,9 +815,7 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         // In Select mode the visible text is the formatted result; a transparent input
         // remains mounted so IME composition and direct typing still start an edit.
         let anchor = state.spreadsheet.selection.anchor;
-        let shown = state
-            .spreadsheet
-            .grid_cell(anchor.row, anchor.col, palette);
+        let shown = state.spreadsheet.grid_cell(anchor.row, anchor.col, palette);
         let shown_style = shown.style;
         let mut shown_font = palette.ui_font(12.0, if shown_style.bold { 650.0 } else { 450.0 });
         if shown_style.italic {

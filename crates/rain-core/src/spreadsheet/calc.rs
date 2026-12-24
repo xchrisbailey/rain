@@ -1519,10 +1519,7 @@ impl SpreadsheetCalculations {
                     }
                     if let Some(mut engine) = old_engine {
                         if !number_format_ranges.is_empty() {
-                            engine.apply_format_styles(
-                                &new_spreadsheet,
-                                &number_format_ranges,
-                            )?;
+                            engine.apply_format_styles(&new_spreadsheet, &number_format_ranges)?;
                         }
                         for change in &changes {
                             match &change.value {
@@ -1560,10 +1557,8 @@ impl SpreadsheetCalculations {
                             && let Ok(Ok(mut engine)) = rx.recv_timeout(budget)
                         {
                             if !number_format_ranges.is_empty() {
-                                engine.apply_format_styles(
-                                    &new_spreadsheet,
-                                    &number_format_ranges,
-                                )?;
+                                engine
+                                    .apply_format_styles(&new_spreadsheet, &number_format_ranges)?;
                             }
                             for change in &changes {
                                 match &change.value {

@@ -1419,11 +1419,16 @@ fn narrow_window_toolbar_fits_and_keyboard_reaches_formatting() {
     rt.frame(1.0 / 60.0);
     let path = SpreadsheetPath::new("Narrow.sheet").unwrap();
     open_sheet(&mut rt, &path);
-    pump_until(&mut rt, "narrow cell loaded", Duration::from_secs(4), |app| {
-        app.spreadsheet
-            .cells
-            .contains_key(&CellRef::parse_a1("A1").unwrap())
-    });
+    pump_until(
+        &mut rt,
+        "narrow cell loaded",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A1").unwrap())
+        },
+    );
     for _ in 0..4 {
         rt.frame(1.0 / 60.0);
     }
@@ -1455,10 +1460,15 @@ fn narrow_window_toolbar_fits_and_keyboard_reaches_formatting() {
         mods: Mods::default(),
     });
     rt.frame(1.0 / 60.0);
-    pump_until(&mut rt, "keyboard bold saved", Duration::from_secs(4), |_| {
-        fs::read_to_string(tmp.path().join("Narrow.sheet"))
-            .is_ok_and(|text| text.contains("@format A1 bold"))
-    });
+    pump_until(
+        &mut rt,
+        "keyboard bold saved",
+        Duration::from_secs(4),
+        |_| {
+            fs::read_to_string(tmp.path().join("Narrow.sheet"))
+                .is_ok_and(|text| text.contains("@format A1 bold"))
+        },
+    );
     assert!(rt.overflow_warnings().is_empty());
     rt.click("sheet-tool-more");
     for _ in 0..3 {
@@ -1476,6 +1486,36 @@ fn narrow_window_toolbar_fits_and_keyboard_reaches_formatting() {
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.state.spreadsheet.toolbar.menu.is_none());
+    // Freezing far down is limited to what fits in the narrow window, with a notice.
+    select(&mut rt, 40, 0);
+    rt.click("sheet-tool-more");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-freeze-selection");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let frozen = rt
+        .state
+        .spreadsheet
+        .active_sheet_overview()
+        .map(|sheet| sheet.frozen)
+        .unwrap_or_default();
+    assert!(
+        frozen.rows > 0 && frozen.rows < 40,
+        "frozen rows {}",
+        frozen.rows
+    );
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("limited")),
+        "missing freeze limit notice: {:?}",
+        rt.state.spreadsheet.edit.notice
+    );
+    assert!(rt.overflow_warnings().is_empty());
     if let Some(task) = rt.state.ws_task.take() {
         task.abort();
     }

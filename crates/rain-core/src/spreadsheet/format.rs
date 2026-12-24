@@ -302,10 +302,13 @@ pub fn simplify_format_rules(rules: &[FormatRule]) -> Vec<FormatRule> {
     for (rect, number_format) in regions(
         rules,
         |format| {
-            format
-                .number_format
-                .as_ref()
-                .map(|raw| if raw.is_empty() { None } else { Some(raw.clone()) })
+            format.number_format.as_ref().map(|raw| {
+                if raw.is_empty() {
+                    None
+                } else {
+                    Some(raw.clone())
+                }
+            })
         },
         None,
     ) {

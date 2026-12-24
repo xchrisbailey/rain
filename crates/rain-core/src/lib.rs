@@ -33,16 +33,17 @@ pub use seed::seed_starter_vault;
 pub use spreadsheet::{
     Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,
     CellRange, CellRef, CellValue, CellValueType, ChangedRange, ChangedResult, ClearCell,
-    ClearTargets, ColorChoice, ColumnWidth, ColumnWidthsRestore, CommittedSpreadsheetEdit, CreateSpreadsheetResponse,
-    EdgeDirection, EditBatch, EditError, EditOp, EditSpreadsheetResponse, FormatRange, FormatRule,
-    FormatsRestore, FrozenPanes, MAX_CHANGED_RESULTS, MAX_COLUMNS, MAX_COLUMN_WIDTH,
-    MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS, MAX_ROWS, MIN_COLUMN_WIDTH, NamedColor,
-    NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResolvedCellFormat,
-    ResultChange, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet, SpreadsheetCells,
-    SpreadsheetDate, SpreadsheetDisplaySnapshot, SpreadsheetEdge, SpreadsheetOverview,
-    SpreadsheetParseError, SpreadsheetStats, SpreadsheetSummary, StructureChange, StructureMove,
-    apply_format_rule, encode_typed_cell, parse_typed_cell, resolve_format, simplify_format_rules,
-    typed_cell_text, whole_sheet_target,
+    ClearTargets, ColorChoice, ColumnWidth, ColumnWidthsRestore, CommittedSpreadsheetEdit,
+    CreateSpreadsheetResponse, EdgeDirection, EditBatch, EditError, EditOp,
+    EditSpreadsheetResponse, FormatRange, FormatRule, FormatsRestore, FrozenPanes,
+    MAX_CHANGED_RESULTS, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS,
+    MAX_READ_CELLS, MAX_ROWS, MIN_COLUMN_WIDTH, NamedColor, NewCellError, PreparedSpreadsheetRead,
+    PreparedSpreadsheetReadOutcome, ResolvedCellFormat, ResultChange, Sheet, SheetCell,
+    SheetCellRef, SheetOverview, Spreadsheet, SpreadsheetCells, SpreadsheetDate,
+    SpreadsheetDisplaySnapshot, SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError,
+    SpreadsheetStats, SpreadsheetSummary, StructureChange, StructureMove, apply_format_rule,
+    encode_typed_cell, parse_typed_cell, resolve_format, simplify_format_rules, typed_cell_text,
+    whole_sheet_target,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

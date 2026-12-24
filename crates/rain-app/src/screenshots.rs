@@ -58,7 +58,11 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
             (Shot::Home, None, "home"),
             (Shot::Palette, None, "palette"),
             (Shot::Backlinks, Some("Budget.sheet"), "backlinks"),
-            (Shot::ToolbarFormatted, Some("Budget.sheet"), "toolbar-formatted"),
+            (
+                Shot::ToolbarFormatted,
+                Some("Budget.sheet"),
+                "toolbar-formatted",
+            ),
             (Shot::ColorMenu, Some("Budget.sheet"), "color-menu"),
             (Shot::NarrowWindow, Some("Budget.sheet"), "narrow"),
         ] {

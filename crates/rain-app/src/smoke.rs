@@ -2517,8 +2517,6 @@ fn scenario_9_organise_spreadsheets(
     Ok(())
 }
 
-
-
 fn scenario_10_sheet_formatting(
     rt: &mut Runtime<RainApp>,
     vault: &std::path::Path,
@@ -2536,6 +2534,7 @@ fn scenario_10_sheet_formatting(
         ("B2", "1450"),
         ("A3", "Rate"),
         ("B3", "0.05"),
+        ("A6", "2026-03-14"),
         ("A50", "A much wider hidden cell"),
     ];
     let batch = EditBatch {
@@ -2674,11 +2673,38 @@ fn scenario_10_sheet_formatting(
             .is_ok_and(|text| text.contains("align=center"))
     })?;
 
-    // Number formats: currency, percentage, and typing 5 in a percent cell.
+    // Number formats: dates, currency, decimals, percentage, and typing 5 in a percent cell.
+    select(rt, crate::ui::grid::GridSelection::single(5, 0));
+    rt.click("sheet-tool-date");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-date-slash");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: date display", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("A6").unwrap())
+            .is_some_and(|cell| cell.displayed == "2026/03/14")
+    })?;
     select(rt, crate::ui::grid::GridSelection::single(1, 1));
     rt.click("sheet-tool-currency");
     rt.frame(1.0 / 60.0);
     pump_until(rt, "scenario 10: currency display", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+            .is_some_and(|cell| cell.displayed == "$1,450.00")
+    })?;
+    rt.click("sheet-tool-decimals-more");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: more decimals", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+            .is_some_and(|cell| cell.displayed == "$1,450.000")
+    })?;
+    rt.click("sheet-tool-decimals-fewer");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: fewer decimals", |app| {
         app.spreadsheet
             .cells
             .get(&CellRef::parse_a1("B2").unwrap())
@@ -2706,7 +2732,9 @@ fn scenario_10_sheet_formatting(
     })?;
     let text = read_file()?;
     if text.matches("0.05").count() < 2 {
-        return Err(format!("scenario 10: percent typing not stored as 0.05:\n{text}"));
+        return Err(format!(
+            "scenario 10: percent typing not stored as 0.05:\n{text}"
+        ));
     }
 
     // Formatting while editing applies to the edited cell and keeps the typed text.
@@ -2854,10 +2882,13 @@ fn scenario_10_sheet_formatting(
     rt.frame(1.0 / 60.0);
     rt.click("sheet-tool-freeze-selection");
     rt.frame(1.0 / 60.0);
-    if let Some(sheet) = rt.state.spreadsheet.active_sheet_overview() {
-        if sheet.frozen.rows != 1 || sheet.frozen.columns != 1 {
-            return Err(format!("scenario 10: freeze not optimistic: {:?}", sheet.frozen));
-        }
+    if let Some(sheet) = rt.state.spreadsheet.active_sheet_overview()
+        && (sheet.frozen.rows != 1 || sheet.frozen.columns != 1)
+    {
+        return Err(format!(
+            "scenario 10: freeze not optimistic: {:?}",
+            sheet.frozen
+        ));
     }
     pump_until(rt, "scenario 10: freeze saved", |_| {
         fs::read_to_string(vault.join("Formatting.sheet"))

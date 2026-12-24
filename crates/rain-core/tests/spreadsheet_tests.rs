@@ -4020,7 +4020,10 @@ fn formatting_thousand_neighbouring_cells_stays_tidy_and_touches_only_named_prop
             .unwrap();
     }
     let text = spreadsheet.to_text();
-    let format_lines = text.lines().filter(|line| line.starts_with("@format ")).count();
+    let format_lines = text
+        .lines()
+        .filter(|line| line.starts_with("@format "))
+        .count();
     assert!(format_lines <= 4, "format lines: {format_lines}\n{text}");
     let sheet = &spreadsheet.sheets[0];
     // Bold did not disturb the existing column fill.
@@ -4113,10 +4116,9 @@ fn format_width_and_freeze_operations_reverse_exactly_and_preserve_unknown_lines
 
 #[test]
 fn width_operation_enforces_minimum_but_restores_old_values() {
-    let mut spreadsheet = Spreadsheet::parse(
-        "# rain-spreadsheet 1\n\n@sheet S\n@columns A=1 B=130\n@rows 1\nx\n",
-    )
-    .unwrap();
+    let mut spreadsheet =
+        Spreadsheet::parse("# rain-spreadsheet 1\n\n@sheet S\n@columns A=1 B=130\n@rows 1\nx\n")
+            .unwrap();
     let too_small = rain_core::EditOp::SetColumnWidths {
         sheet: "S".to_owned(),
         widths: vec![rain_core::ColumnWidth {
@@ -4182,7 +4184,12 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
         .read_spreadsheet_cells(&path, Some("Sheet1"), None, None, 2000)
         .unwrap();
     assert_eq!(
-        before.cells.iter().find(|cell| cell.cell.to_a1() == "A1").unwrap().displayed,
+        before
+            .cells
+            .iter()
+            .find(|cell| cell.cell.to_a1() == "A1")
+            .unwrap()
+            .displayed,
         "5"
     );
     let typed_elsewhere = vault
@@ -4226,7 +4233,12 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
         .read_spreadsheet_cells(&path, Some("Sheet1"), None, None, 2000)
         .unwrap();
     assert_eq!(
-        after.cells.iter().find(|cell| cell.cell.to_a1() == "A1").unwrap().displayed,
+        after
+            .cells
+            .iter()
+            .find(|cell| cell.cell.to_a1() == "A1")
+            .unwrap()
+            .displayed,
         "500.0%"
     );
     let second_type = vault
@@ -4276,7 +4288,11 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
         )
         .unwrap_err();
     match refused {
-        VaultError::SpreadsheetConflict { current_rev, reason, .. } => {
+        VaultError::SpreadsheetConflict {
+            current_rev,
+            reason,
+            ..
+        } => {
             assert_eq!(current_rev, moved.rev);
             assert!(reason.contains("rows or columns moved"), "{reason}");
         }

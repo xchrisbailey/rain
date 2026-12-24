@@ -2591,17 +2591,16 @@ impl RainApp {
         let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
             return;
         };
-        let columns: Vec<u32> = if self.spreadsheet.selection.kind
-            == crate::ui::grid::GridSelectionKind::Columns
-        {
-            let (_, _, left, right) = self.spreadsheet.selection.bounds(
-                rain_core::MAX_ROWS as usize,
-                rain_core::MAX_COLUMNS as usize,
-            );
-            (left..=right).map(|c| c as u32 + 1).collect()
-        } else {
-            vec![clicked_column0 as u32 + 1]
-        };
+        let columns: Vec<u32> =
+            if self.spreadsheet.selection.kind == crate::ui::grid::GridSelectionKind::Columns {
+                let (_, _, left, right) = self.spreadsheet.selection.bounds(
+                    rain_core::MAX_ROWS as usize,
+                    rain_core::MAX_COLUMNS as usize,
+                );
+                (left..=right).map(|c| c as u32 + 1).collect()
+            } else {
+                vec![clicked_column0 as u32 + 1]
+            };
         let end_row = self
             .spreadsheet
             .active_sheet_overview()
@@ -2630,13 +2629,7 @@ impl RainApp {
                         break;
                     }
                     match client
-                        .read_spreadsheet_cells(
-                            &path,
-                            Some(&sheet),
-                            Some(range),
-                            from,
-                            Some(2000),
-                        )
+                        .read_spreadsheet_cells(&path, Some(&sheet), Some(range), from, Some(2000))
                         .await
                     {
                         Ok(page) => {

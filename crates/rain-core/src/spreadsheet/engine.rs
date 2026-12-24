@@ -377,8 +377,8 @@ impl Engine {
                 coords.dedup();
                 for cell in coords {
                     let row = i32::try_from(cell.row).map_err(|_| "invalid cell row".to_owned())?;
-                    let column = i32::try_from(cell.column)
-                        .map_err(|_| "invalid cell column".to_owned())?;
+                    let column =
+                        i32::try_from(cell.column).map_err(|_| "invalid cell column".to_owned())?;
                     let exists = self
                         .model
                         .workbook
@@ -396,7 +396,8 @@ impl Engine {
                         self.model.get_style_for_cell(sheet_index, row, column)?;
                     if style.num_fmt != target {
                         style.num_fmt = target;
-                        self.model.set_cell_style(sheet_index, row, column, &style)?;
+                        self.model
+                            .set_cell_style(sheet_index, row, column, &style)?;
                     }
                 }
             }

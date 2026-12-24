@@ -1593,7 +1593,9 @@ fn cli_sheet_edit_accepts_format_widths_and_freeze_with_reverse() {
     assert!(ok);
     let initial = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
     let (ok, _) = run_json(
-        &["--vault", v, "--json", "sheet", "set", "Styled", "Sheet1", "A1=5", "B1=6"],
+        &[
+            "--vault", v, "--json", "sheet", "set", "Styled", "Sheet1", "A1=5", "B1=6",
+        ],
         None,
     );
     assert!(ok);
@@ -1629,12 +1631,20 @@ fn cli_sheet_edit_accepts_format_widths_and_freeze_with_reverse() {
     let edited = fs::read_to_string(tmp.path().join("Styled.sheet")).unwrap();
     assert!(edited.contains("@columns A=140"), "{edited}");
     assert!(edited.contains("@frozen rows=1 columns=1"), "{edited}");
-    assert!(edited.contains("@format A1:B2 bold \"$#,##0.00\""), "{edited}");
+    assert!(
+        edited.contains("@format A1:B2 bold \"$#,##0.00\""),
+        "{edited}"
+    );
     let (ok, read) = run_json(
-        &["--vault", v, "--json", "sheet", "read", "Styled", "--range", "A1"],
+        &[
+            "--vault", v, "--json", "sheet", "read", "Styled", "--range", "A1",
+        ],
         None,
     );
-    assert!(ok && read["data"]["cells"][0]["displayed"] == "$5.00", "{read}");
+    assert!(
+        ok && read["data"]["cells"][0]["displayed"] == "$5.00",
+        "{read}"
+    );
     let reverse = val["data"]["reverse"].clone();
     let mut reverse_value = reverse;
     reverse_value.as_object_mut().unwrap().remove("base_rev");

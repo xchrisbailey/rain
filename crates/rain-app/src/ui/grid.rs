@@ -1123,7 +1123,9 @@ fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
                         .key(column_resize_key(key, col))
                         .role("separator")
                         .label(format!("Resize column {label}"))
-                        .help(format!("Drag to resize column {label}; double-click to fit"))
+                        .help(format!(
+                            "Drag to resize column {label}; double-click to fit"
+                        ))
                         .absolute(width - 8.0, 0.0)
                         .w(8.0)
                         .h_full()
@@ -1154,20 +1156,19 @@ fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
                         });
                     }
                     h = h.child(
-                        cell
-                            .child(
-                                text(label)
-                                    .font(header_font)
-                                    .color(if hit {
-                                        palette.accent
-                                    } else {
-                                        palette.fg_muted
-                                    })
-                                    .truncate()
-                                    .shrink()
-                                    .min_w(0.0),
-                            )
-                            .child(handle),
+                        cell.child(
+                            text(label)
+                                .font(header_font)
+                                .color(if hit {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                })
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(handle),
                     );
                 }
             }

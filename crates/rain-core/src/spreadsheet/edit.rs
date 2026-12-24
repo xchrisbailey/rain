@@ -26,11 +26,11 @@ use super::structure::{
     verify_structural_checks_sync,
 };
 use super::{
-    CELL_TEXT_LIMIT, CellFormat, ChangedRange, CellRef, CellValue, ColumnsRestore, FormatRange, FormatRule,
-    FormulaRestore, FrozenPanes, MAX_COLUMNS, MAX_COLUMN_WIDTH, MAX_ROWS, MIN_COLUMN_WIDTH,
-    PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange,
-    apply_format_rule, apply_structural, format_number, is_structural, parse_number,
-    validate_structural,
+    CELL_TEXT_LIMIT, CellFormat, CellRef, CellValue, ChangedRange, ColumnsRestore, FormatRange,
+    FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
+    MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet,
+    SpreadsheetDate, StructureChange, apply_format_rule, apply_structural, format_number,
+    is_structural, parse_number, validate_structural,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
@@ -587,10 +587,7 @@ impl EditOp {
                     .map_or(widths.as_slice(), |restore| restore.widths.as_slice());
                 for change in list {
                     if change.column == 0 || change.column > MAX_COLUMNS {
-                        return Err(EditError(format!(
-                            "column {} out of range",
-                            change.column
-                        )));
+                        return Err(EditError(format!("column {} out of range", change.column)));
                     }
                     if let Some(width) = change.width {
                         let allowed = if restoring {
@@ -606,12 +603,12 @@ impl EditOp {
                     }
                 }
             }
-            Self::SetFrozen { frozen, .. } => {
-                if frozen.rows > MAX_ROWS || frozen.columns > MAX_COLUMNS {
-                    return Err(EditError(
-                        "frozen panes are outside spreadsheet limits".to_owned(),
-                    ));
-                }
+            Self::SetFrozen { frozen, .. }
+                if frozen.rows > MAX_ROWS || frozen.columns > MAX_COLUMNS =>
+            {
+                return Err(EditError(
+                    "frozen panes are outside spreadsheet limits".to_owned(),
+                ));
             }
             _ => {}
         }

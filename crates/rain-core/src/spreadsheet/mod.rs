@@ -71,11 +71,11 @@ pub(crate) use calc::{
 };
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
-    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, MAX_EDIT_CELLS, SheetCellRef,
-    encode_typed_cell, parse_typed_cell, typed_cell_text,
+    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, MAX_EDIT_CELLS,
+    SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
 };
-pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
+pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
 pub use structure::{
     ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
     StructureChange, StructureMove,

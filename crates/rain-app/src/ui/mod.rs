@@ -13,7 +13,7 @@ pub mod pair_modal;
 pub mod palette;
 pub mod quit_modal;
 pub mod sidebar;
+pub mod spreadsheet_toolbar;
 pub mod spreadsheet_view;
 pub mod theme;
 pub mod todos_view;
-pub mod spreadsheet_toolbar;

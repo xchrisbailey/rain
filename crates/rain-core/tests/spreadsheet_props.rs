@@ -946,11 +946,8 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                                 let c1 = (aux % 5) as u32 + 1;
                                 let c2 = c1 + (*count % 3);
                                 FormatRange::Cells(
-                                    CellRange::new(
-                                        CellRef::new(r1, c1),
-                                        CellRef::new(r2, c2),
-                                    )
-                                    .expect("format range"),
+                                    CellRange::new(CellRef::new(r1, c1), CellRef::new(r2, c2))
+                                        .expect("format range"),
                                 )
                             }
                             2 => FormatRange::Columns {
@@ -1817,7 +1814,8 @@ fn random_format_sequences_match_a_per_cell_model_and_stay_tidy() {
                 for row in 1..=rows as u32 {
                     for col in 1..=cols as u32 {
                         let cell = CellRef::new(row, col);
-                        let expected = model[(row as usize - 1) * cols + (col as usize - 1)].clone();
+                        let expected =
+                            model[(row as usize - 1) * cols + (col as usize - 1)].clone();
                         let actual = sheet.cell_format(cell);
                         prop_assert_eq!(
                             &actual,

@@ -7,9 +7,7 @@ use rain_core::{
 use rune::{Color, El, Tx, el, row, text};
 
 use crate::app::RainApp;
-use crate::spreadsheet::{
-    HEADING_HEIGHT, HEADING_WIDTH, ROW_HEIGHT, named_fill, named_text,
-};
+use crate::spreadsheet::{HEADING_HEIGHT, HEADING_WIDTH, ROW_HEIGHT, named_fill, named_text};
 use crate::ui::grid::{GridSelectionKind, clamp_frozen_cols, clamp_frozen_rows};
 use crate::ui::theme::ThemePalette;
 
@@ -22,11 +20,7 @@ pub const THOUSANDS_FORMAT: &str = "#,##0.00";
 
 const DATE_OPTIONS: [(&str, &str, &str); 4] = [
     ("sheet-tool-date-iso", "yyyy-mm-dd", "Date 2026-03-14"),
-    (
-        "sheet-tool-date-slash",
-        "yyyy/mm/dd",
-        "Date 2026/03/14",
-    ),
+    ("sheet-tool-date-slash", "yyyy/mm/dd", "Date 2026/03/14"),
     (
         "sheet-tool-date-datetime",
         "yyyy-mm-dd hh:mm",
@@ -96,13 +90,21 @@ const ALL_COLORS: [NamedColor; 6] = [
 #[must_use]
 pub fn adjust_decimals(current: Option<&str>, more: bool) -> String {
     let Some(raw) = current.filter(|value| !value.is_empty()) else {
-        return if more { "0.0".to_owned() } else { "0".to_owned() };
+        return if more {
+            "0.0".to_owned()
+        } else {
+            "0".to_owned()
+        };
     };
     let (first, rest) = raw
         .split_once(';')
         .map_or((raw, None), |(first, rest)| (first, Some(rest)));
     if !first.contains('0') && !first.contains('#') {
-        return if more { "0.0".to_owned() } else { "0".to_owned() };
+        return if more {
+            "0.0".to_owned()
+        } else {
+            "0".to_owned()
+        };
     }
     let chars: Vec<char> = first.chars().collect();
     let dot = chars.iter().position(|&c| c == '.');
@@ -120,9 +122,7 @@ pub fn adjust_decimals(current: Option<&str>, more: bool) -> String {
         } else {
             return raw.to_owned();
         }
-        if count == 0 && !more {
-            out.remove(dot);
-        } else if count == 1 && !more {
+        if count == 1 && !more {
             out.remove(dot);
         }
         out.into_iter().collect::<String>()
@@ -154,8 +154,7 @@ fn format_target(app: &RainApp) -> Option<FormatRange> {
         return Some(FormatRange::Cells(CellRange::single(cell)));
     }
     let selection = app.spreadsheet.selection;
-    let (top, bottom, left, right) =
-        selection.bounds(MAX_ROWS as usize, MAX_COLUMNS as usize);
+    let (top, bottom, left, right) = selection.bounds(MAX_ROWS as usize, MAX_COLUMNS as usize);
     match selection.kind {
         GridSelectionKind::Cells => Some(FormatRange::Cells(
             CellRange::new(
@@ -221,24 +220,18 @@ pub(crate) fn handle_format_shortcut(app: &mut RainApp, letter: char, tx: &mut T
 }
 
 fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
-    match action {
-        ToolbarAction::OpenMenu(menu) => {
-            app.spreadsheet.toolbar.menu = if app.spreadsheet.toolbar.menu == Some(menu) {
-                None
-            } else {
-                Some(menu)
-            };
-            return;
-        }
-        _ => {}
+    if let ToolbarAction::OpenMenu(menu) = action {
+        app.spreadsheet.toolbar.menu = if app.spreadsheet.toolbar.menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        return;
     }
     if !app.sheet_can_edit() {
         return;
     }
-    let active = app
-        .spreadsheet
-        .prepared_formats
-        .resolve(active_cell(app));
+    let active = app.spreadsheet.prepared_formats.resolve(active_cell(app));
     match action {
         ToolbarAction::ToggleBold => apply_format(
             app,
@@ -359,9 +352,8 @@ fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
                 |col| app.spreadsheet.column_width(col),
             ) as u32;
             if rows != requested_rows || columns != requested_columns {
-                app.spreadsheet.edit.notice = Some(
-                    "Frozen panes were limited to what fits in the window.".to_owned(),
-                );
+                app.spreadsheet.edit.notice =
+                    Some("Frozen panes were limited to what fits in the window.".to_owned());
             }
             if rows == current.rows && columns == current.columns {
                 app.spreadsheet.toolbar.menu = None;
@@ -384,15 +376,7 @@ fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
         }
         ToolbarAction::OpenMenu(_) => {}
     }
-    if !matches!(
-        action,
-        ToolbarAction::ToggleBold
-            | ToolbarAction::ToggleItalic
-            | ToolbarAction::ToggleUnderline
-            | ToolbarAction::ToggleStrike
-    ) {
-        app.spreadsheet.toolbar.menu = None;
-    }
+    app.spreadsheet.toolbar.menu = None;
     let focus_key = if app.spreadsheet.edit.mode != crate::spreadsheet_edit::EditMode::Select {
         crate::spreadsheet_edit::SHEET_CELL_EDITOR_KEY
     } else {
@@ -402,53 +386,58 @@ fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
     _tx.focus_when_shown(focus_key, false);
 }
 
-fn button(
-    palette: &ThemePalette,
-    key: impl Into<String>,
-    label: impl Into<String>,
-    help: impl Into<String>,
-    width: f32,
-    pressed: bool,
-    action: ToolbarAction,
-    child: El,
-) -> El {
-    let key: String = key.into();
-    let label: String = label.into();
-    let help: String = help.into();
-    palette
-        .style_control(
-            el()
-                .key(key)
-                .role("button")
-                .label(label)
-                .help(help)
-                .focusable(true)
-                .press_on_return()
-                .w(width)
-                .h(26.0)
-                .center()
-                .fill(if pressed {
-                    palette.accent_soft
-                } else {
-                    Color::TRANSPARENT
-                })
-                .border(
-                    1.0,
-                    if pressed {
-                        palette.accent
+struct ToolbarPainter<'a> {
+    palette: &'a ThemePalette,
+}
+
+impl ToolbarPainter<'_> {
+    fn button(
+        &self,
+        key: impl Into<String>,
+        text: (impl Into<String>, impl Into<String>),
+        width: f32,
+        pressed: bool,
+        action: ToolbarAction,
+        child: El,
+    ) -> El {
+        let palette = self.palette;
+        let key: String = key.into();
+        let label: String = text.0.into();
+        let help: String = text.1.into();
+        palette
+            .style_control(
+                el().key(key)
+                    .role("button")
+                    .label(label)
+                    .help(help)
+                    .focusable(true)
+                    .press_on_return()
+                    .w(width)
+                    .h(26.0)
+                    .center()
+                    .fill(if pressed {
+                        palette.accent_soft
                     } else {
                         Color::TRANSPARENT
-                    },
-                )
-                .hover(palette.surface_hover)
-                .on_focus_change(|app: &mut RainApp, focused: bool, _tx: &mut Tx| {
-                    app.spreadsheet.toolbar.focused = focused;
-                })
-                .on_press(move |app: &mut RainApp, tx: &mut Tx| {
-                    apply_action(app, action, tx);
-                }),
-        )
-        .child(child)
+                    })
+                    .border(
+                        1.0,
+                        if pressed {
+                            palette.accent
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .hover(palette.surface_hover)
+                    .on_focus_change(|app: &mut RainApp, focused: bool, _tx: &mut Tx| {
+                        app.spreadsheet.toolbar.focused = focused;
+                    })
+                    .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                        apply_action(app, action, tx);
+                    }),
+            )
+            .child(child)
+    }
 }
 
 fn glyph(palette: &ThemePalette, value: &str, pressed: bool) -> El {
@@ -461,11 +450,7 @@ fn glyph(palette: &ThemePalette, value: &str, pressed: bool) -> El {
 }
 
 fn separator(palette: &ThemePalette) -> El {
-    el()
-        .w(1.0)
-        .h(16.0)
-        .mx(4.0)
-        .fill(palette.border)
+    el().w(1.0).h(16.0).mx(4.0).fill(palette.border)
 }
 
 fn menu_button(
@@ -477,11 +462,10 @@ fn menu_button(
     pressed: bool,
     action: ToolbarAction,
 ) -> El {
-    button(
-        palette,
+    let ui = ToolbarPainter { palette };
+    ui.button(
         key,
-        label,
-        help,
+        (label, help),
         28.0,
         pressed,
         action,
@@ -489,55 +473,59 @@ fn menu_button(
     )
 }
 
-fn color_swatch(
-    palette: &ThemePalette,
-    key: impl Into<String>,
-    label: impl Into<String>,
-    help: impl Into<String>,
-    fill: Option<Color>,
-    text_color: Option<Color>,
-    selected: bool,
-    action: ToolbarAction,
-) -> El {
-    let key: String = key.into();
-    let label: String = label.into();
-    let help: String = help.into();
-    let mut swatch = palette.style_control(
-        el()
-            .key(key)
-            .role("button")
-            .label(label.clone())
-            .help(help)
-            .focusable(true)
-            .press_on_return()
-            .w(26.0)
-            .h(24.0)
-            .center()
-            .fill(fill.unwrap_or(Color::TRANSPARENT))
-            .border(1.0, if selected { palette.accent } else { palette.border })
-            .radius(6.0)
-            .hover(palette.surface_hover)
-            .on_focus_change(|app: &mut RainApp, focused: bool, _tx: &mut Tx| {
-                app.spreadsheet.toolbar.focused = focused;
-            })
-            .on_press(move |app: &mut RainApp, tx: &mut Tx| {
-                apply_action(app, action, tx);
-            }),
-    );
-    if let Some(color) = text_color {
-        swatch = swatch.child(
-            text("A")
-                .font(palette.ui_font(11.5, 650.0))
-                .color(color),
+impl ToolbarPainter<'_> {
+    fn color_swatch(
+        &self,
+        key: impl Into<String>,
+        title: (impl Into<String>, impl Into<String>),
+        fill: Option<Color>,
+        text_color: Option<Color>,
+        selected: bool,
+        action: ToolbarAction,
+    ) -> El {
+        let palette = self.palette;
+        let key: String = key.into();
+        let label: String = title.0.into();
+        let help: String = title.1.into();
+        let mut swatch = palette.style_control(
+            el().key(key)
+                .role("button")
+                .label(label.clone())
+                .help(help)
+                .focusable(true)
+                .press_on_return()
+                .w(26.0)
+                .h(24.0)
+                .center()
+                .fill(fill.unwrap_or(Color::TRANSPARENT))
+                .border(
+                    1.0,
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                )
+                .radius(6.0)
+                .hover(palette.surface_hover)
+                .on_focus_change(|app: &mut RainApp, focused: bool, _tx: &mut Tx| {
+                    app.spreadsheet.toolbar.focused = focused;
+                })
+                .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                    apply_action(app, action, tx);
+                }),
         );
-    } else if fill.is_none() {
-        swatch = swatch.child(
-            text("—")
-                .font(palette.ui_font(11.5, 600.0))
-                .color(palette.fg_muted),
-        );
+        if let Some(color) = text_color {
+            swatch = swatch.child(text("A").font(palette.ui_font(11.5, 650.0)).color(color));
+        } else if fill.is_none() {
+            swatch = swatch.child(
+                text("—")
+                    .font(palette.ui_font(11.5, 600.0))
+                    .color(palette.fg_muted),
+            );
+        }
+        swatch
     }
-    swatch
 }
 
 fn toolbar_is_compact(state: &RainApp) -> bool {
@@ -548,6 +536,7 @@ fn toolbar_is_compact(state: &RainApp) -> bool {
 /// Builds the formatting toolbar row for the top bar.
 #[must_use]
 pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
+    let ui = ToolbarPainter { palette };
     let active = state
         .spreadsheet
         .prepared_formats
@@ -577,60 +566,61 @@ pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
 
     let mut italic_style = palette.ui_font(11.5, if italic { 700.0 } else { 560.0 });
     italic_style = italic_style.italic();
-    let mut bar = row()
-        .key("sheet-toolbar")
-        .gap(1.0)
-        .center_y()
-        .shrink();
-    bar = bar.child(button(
-        palette,
-        "sheet-tool-bold",
-        if bold { "Bold, on" } else { "Bold, off" },
-        "Bold (⌘B)",
-        26.0,
-        bold,
-        ToolbarAction::ToggleBold,
-        text("B")
-            .font(palette.ui_font(12.5, if bold { 760.0 } else { 620.0 }))
-            .color(if bold { palette.accent } else { palette.fg }),
-    ));
-    bar = bar.child(button(
-        palette,
-        "sheet-tool-italic",
-        if italic { "Italic, on" } else { "Italic, off" },
-        "Italic (⌘I)",
-        26.0,
-        italic,
-        ToolbarAction::ToggleItalic,
-        text("I")
-            .font(italic_style)
-            .color(if italic { palette.accent } else { palette.fg }),
-    ));
+    let mut bar = row().key("sheet-toolbar").gap(1.0).center_y().shrink();
+    bar = bar.child(
+        ui.button(
+            "sheet-tool-bold",
+            (if bold { "Bold, on" } else { "Bold, off" }, "Bold (⌘B)"),
+            26.0,
+            bold,
+            ToolbarAction::ToggleBold,
+            text("B")
+                .font(palette.ui_font(12.5, if bold { 760.0 } else { 620.0 }))
+                .color(if bold { palette.accent } else { palette.fg }),
+        ),
+    );
+    bar = bar.child(
+        ui.button(
+            "sheet-tool-italic",
+            (
+                if italic { "Italic, on" } else { "Italic, off" },
+                "Italic (⌘I)",
+            ),
+            26.0,
+            italic,
+            ToolbarAction::ToggleItalic,
+            text("I")
+                .font(italic_style)
+                .color(if italic { palette.accent } else { palette.fg }),
+        ),
+    );
     if !compact {
         bar = bar
-            .child(button(
-                palette,
+            .child(ui.button(
                 "sheet-tool-underline",
-                if underline {
-                    "Underline, on"
-                } else {
-                    "Underline, off"
-                },
-                "Underline (⌘U)",
+                (
+                    if underline {
+                        "Underline, on"
+                    } else {
+                        "Underline, off"
+                    },
+                    "Underline (⌘U)",
+                ),
                 26.0,
                 underline,
                 ToolbarAction::ToggleUnderline,
                 glyph(palette, "U", underline),
             ))
-            .child(button(
-                palette,
+            .child(ui.button(
                 "sheet-tool-strike",
-                if strike {
-                    "Strikethrough, on"
-                } else {
-                    "Strikethrough, off"
-                },
-                "Strikethrough",
+                (
+                    if strike {
+                        "Strikethrough, on"
+                    } else {
+                        "Strikethrough, off"
+                    },
+                    "Strikethrough",
+                ),
                 26.0,
                 strike,
                 ToolbarAction::ToggleStrike,
@@ -659,11 +649,12 @@ pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
         ));
     if !compact {
         bar = bar
-            .child(button(
-                palette,
+            .child(ui.button(
                 "sheet-tool-thousands",
-                "Number with thousands separators",
-                "Number with thousands separators (#,##0.00)",
+                (
+                    "Number with thousands separators",
+                    "Number with thousands separators (#,##0.00)",
+                ),
                 28.0,
                 thousands_on,
                 ToolbarAction::SetNumber(THOUSANDS_FORMAT),
@@ -699,11 +690,12 @@ pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
                 date_on,
                 ToolbarAction::OpenMenu(ToolbarMenu::Date),
             ))
-            .child(button(
-                palette,
+            .child(ui.button(
                 "sheet-tool-align",
-                format!("Alignment, {align_label}"),
-                format!("Alignment ({align_label})"),
+                (
+                    format!("Alignment, {align_label}"),
+                    format!("Alignment ({align_label})"),
+                ),
                 46.0,
                 active.align != Alignment::Auto,
                 ToolbarAction::OpenMenu(ToolbarMenu::Align),
@@ -711,33 +703,35 @@ pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
             ));
     }
     bar = bar
-        .child(color_swatch(
-            palette,
+        .child(ui.color_swatch(
             "sheet-tool-text-color".to_owned(),
-            format!(
+            (
+                format!(
                 "Text colour{}",
                 active
                     .text
                     .map(|color| format!(", {}", color_name(color)))
                     .unwrap_or_default()
             ),
-            "Text colour",
+                "Text colour",
+            ),
             None,
             Some(text_glyph_color),
             active.text.is_some() || menu_open == Some(ToolbarMenu::TextColor),
             ToolbarAction::OpenMenu(ToolbarMenu::TextColor),
         ))
-        .child(color_swatch(
-            palette,
+        .child(ui.color_swatch(
             "sheet-tool-fill-color".to_owned(),
-            format!(
+            (
+                format!(
                 "Fill colour{}",
                 active
                     .fill
                     .map(|color| format!(", {}", color_name(color)))
                     .unwrap_or_default()
             ),
-            "Fill colour",
+                "Fill colour",
+            ),
             fill_color,
             None,
             active.fill.is_some() || menu_open == Some(ToolbarMenu::FillColor),
@@ -750,11 +744,9 @@ pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
             .map(|sheet| sheet.frozen)
             .unwrap_or_default()
             .is_empty();
-        bar = bar.child(button(
-            palette,
+        bar = bar.child(ui.button(
             "sheet-tool-freeze",
-            "Freeze panes",
-            "Freeze rows and columns",
+            ("Freeze panes", "Freeze rows and columns"),
             50.0,
             frozen,
             ToolbarAction::OpenMenu(ToolbarMenu::Freeze),
@@ -807,7 +799,12 @@ pub fn menu_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
 }
 
 fn color_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat, fill: bool) -> El {
-    let prefix = if fill { "sheet-tool-fill" } else { "sheet-tool-text" };
+    let ui = ToolbarPainter { palette };
+    let prefix = if fill {
+        "sheet-tool-fill"
+    } else {
+        "sheet-tool-text"
+    };
     let mut row_el = row()
         .key(format!("{prefix}-menu"))
         .gap(4.0)
@@ -816,19 +813,20 @@ fn color_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat, fil
         .min_w(0.0)
         .flex_wrap();
     let selected = if fill { active.fill } else { active.text };
-    row_el = row_el.child(color_swatch(
-        palette,
+    row_el = row_el.child(ui.color_swatch(
         format!("{prefix}-none"),
-        if fill {
-            "No fill".to_owned()
-        } else {
-            "Automatic text colour".to_owned()
-        },
-        if fill {
-            "No fill".to_owned()
-        } else {
-            "Automatic text colour".to_owned()
-        },
+        (
+            if fill {
+                "No fill".to_owned()
+            } else {
+                "Automatic text colour".to_owned()
+            },
+            if fill {
+                "No fill".to_owned()
+            } else {
+                "Automatic text colour".to_owned()
+            },
+        ),
         None,
         None,
         selected.is_none(),
@@ -850,11 +848,9 @@ fn color_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat, fil
         } else {
             ToolbarAction::TextColor(Some(color))
         };
-        row_el = row_el.child(color_swatch(
-            palette,
+        row_el = row_el.child(ui.color_swatch(
             format!("{prefix}-{}", color.as_str()),
-            label.clone(),
-            label,
+            (label.clone(), label),
             fill.then(|| named_fill(palette, color)),
             (!fill).then(|| named_text(palette, color)),
             selected == Some(color),
@@ -865,6 +861,7 @@ fn color_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat, fil
 }
 
 fn date_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat) -> El {
+    let ui = ToolbarPainter { palette };
     let current = active.number_format.as_deref();
     let mut row_el = row()
         .key("sheet-tool-date-menu")
@@ -880,11 +877,9 @@ fn date_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat) -> E
         } else {
             ToolbarAction::SetNumber(code)
         };
-        row_el = row_el.child(button(
-            palette,
+        row_el = row_el.child(ui.button(
             key,
-            label,
-            label,
+            (label, label),
             if code.is_empty() { 86.0 } else { 116.0 },
             selected,
             action,
@@ -895,6 +890,7 @@ fn date_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat) -> E
 }
 
 fn align_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat) -> El {
+    let ui = ToolbarPainter { palette };
     let mut row_el = row().key("sheet-tool-align-menu").gap(4.0).center_y();
     for (key, label, alignment) in [
         ("sheet-tool-align-auto", "Auto", Alignment::Auto),
@@ -903,11 +899,9 @@ fn align_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat) -> 
         ("sheet-tool-align-right", "Right", Alignment::Right),
     ] {
         let selected = active.align == alignment;
-        row_el = row_el.child(button(
-            palette,
+        row_el = row_el.child(ui.button(
             key,
-            label,
-            label,
+            (label, label),
             62.0,
             selected,
             ToolbarAction::Align(alignment),
@@ -943,6 +937,7 @@ fn decimals_row(palette: &ThemePalette) -> El {
 }
 
 fn freeze_row(palette: &ThemePalette, state: &RainApp) -> El {
+    let ui = ToolbarPainter { palette };
     let frozen = state
         .spreadsheet
         .active_sheet_overview()
@@ -955,41 +950,36 @@ fn freeze_row(palette: &ThemePalette, state: &RainApp) -> El {
         .w_full()
         .min_w(0.0)
         .flex_wrap()
-        .child(button(
-            palette,
+        .child(ui.button(
             "sheet-tool-freeze-selection",
-            "Freeze at selection",
-            "Freeze rows above and columns left of the selection",
+            (
+                "Freeze at selection",
+                "Freeze rows above and columns left of the selection",
+            ),
             142.0,
             false,
             ToolbarAction::FreezeSelection,
             glyph(palette, "Freeze at selection", false),
         ))
-        .child(button(
-            palette,
+        .child(ui.button(
             "sheet-tool-freeze-first-row",
-            "Freeze first row",
-            "Freeze first row",
+            ("Freeze first row", "Freeze first row"),
             108.0,
             frozen.rows > 0 && frozen.columns == 0,
             ToolbarAction::FreezeFirstRow,
             glyph(palette, "First row", false),
         ))
-        .child(button(
-            palette,
+        .child(ui.button(
             "sheet-tool-freeze-first-column",
-            "Freeze first column",
-            "Freeze first column",
+            ("Freeze first column", "Freeze first column"),
             122.0,
             frozen.columns > 0 && frozen.rows == 0,
             ToolbarAction::FreezeFirstColumn,
             glyph(palette, "First column", false),
         ))
-        .child(button(
-            palette,
+        .child(ui.button(
             "sheet-tool-unfreeze",
-            "Unfreeze",
-            "Unfreeze panes",
+            ("Unfreeze", "Unfreeze panes"),
             78.0,
             frozen.is_empty(),
             ToolbarAction::Unfreeze,
@@ -1002,6 +992,7 @@ fn more_panel(
     state: &RainApp,
     active: &rain_core::ResolvedCellFormat,
 ) -> El {
+    let ui = ToolbarPainter { palette };
     let mut col_el = row()
         .key("sheet-tool-more-menu")
         .gap(10.0)
@@ -1012,29 +1003,31 @@ fn more_panel(
     // Text styles
     let mut style_row = row().gap(1.0).center_y();
     style_row = style_row
-        .child(button(
-            palette,
+        .child(ui.button(
             "sheet-more-underline",
-            if active.underline {
-                "Underline, on"
-            } else {
-                "Underline, off"
-            },
-            "Underline (⌘U)",
+            (
+                if active.underline {
+                    "Underline, on"
+                } else {
+                    "Underline, off"
+                },
+                "Underline (⌘U)",
+            ),
             26.0,
             active.underline,
             ToolbarAction::ToggleUnderline,
             glyph(palette, "U", active.underline),
         ))
-        .child(button(
-            palette,
+        .child(ui.button(
             "sheet-more-strike",
-            if active.strike {
-                "Strikethrough, on"
-            } else {
-                "Strikethrough, off"
-            },
-            "Strikethrough",
+            (
+                if active.strike {
+                    "Strikethrough, on"
+                } else {
+                    "Strikethrough, off"
+                },
+                "Strikethrough",
+            ),
             26.0,
             active.strike,
             ToolbarAction::ToggleStrike,
@@ -1042,12 +1035,7 @@ fn more_panel(
         ));
     col_el = col_el.child(style_row);
 
-    let mut numbers = row()
-        .gap(2.0)
-        .center_y()
-        .w_full()
-        .min_w(0.0)
-        .flex_wrap();
+    let mut numbers = row().gap(2.0).center_y().w_full().min_w(0.0).flex_wrap();
     numbers = numbers
         .child(menu_button(
             palette,
@@ -1064,7 +1052,10 @@ fn more_panel(
             "Percentage",
             "Percentage (0.0%)",
             "%",
-            active.number_format.as_deref().is_some_and(|f| f.contains('%')),
+            active
+                .number_format
+                .as_deref()
+                .is_some_and(|f| f.contains('%')),
             ToolbarAction::SetNumber(PERCENT_FORMAT),
         ))
         .child(menu_button(
@@ -1147,6 +1138,7 @@ fn menu_color_choices(
     active: &rain_core::ResolvedCellFormat,
     fill: bool,
 ) -> El {
+    let ui = ToolbarPainter { palette };
     let prefix = if fill {
         "sheet-more-fill"
     } else {
@@ -1154,19 +1146,20 @@ fn menu_color_choices(
     };
     let selected = if fill { active.fill } else { active.text };
     let mut row_el = row().gap(2.0).center_y();
-    row_el = row_el.child(color_swatch(
-        palette,
+    row_el = row_el.child(ui.color_swatch(
         format!("{prefix}-none"),
-        if fill {
-            "No fill".to_owned()
-        } else {
-            "Automatic text colour".to_owned()
-        },
-        if fill {
-            "No fill".to_owned()
-        } else {
-            "Automatic text colour".to_owned()
-        },
+        (
+            if fill {
+                "No fill".to_owned()
+            } else {
+                "Automatic text colour".to_owned()
+            },
+            if fill {
+                "No fill".to_owned()
+            } else {
+                "Automatic text colour".to_owned()
+            },
+        ),
         None,
         None,
         selected.is_none(),
@@ -1183,11 +1176,9 @@ fn menu_color_choices(
         } else {
             format!("Text {name}")
         };
-        row_el = row_el.child(color_swatch(
-            palette,
+        row_el = row_el.child(ui.color_swatch(
             format!("{prefix}-{}", color.as_str()),
-            label.clone(),
-            label,
+            (label.clone(), label),
             fill.then(|| named_fill(palette, color)),
             (!fill).then(|| named_text(palette, color)),
             selected == Some(color),
@@ -1236,4 +1227,3 @@ mod tests {
         assert_eq!(adjust_decimals(None, false), "0");
     }
 }
-

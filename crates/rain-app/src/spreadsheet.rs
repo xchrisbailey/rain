@@ -393,14 +393,13 @@ impl SpreadsheetState {
 
     /// Starts a width drag for the clicked column or all selected columns.
     pub fn begin_column_resize(&mut self, column0: usize) {
-        let columns: Vec<u32> = if self.selection.kind
-            == crate::ui::grid::GridSelectionKind::Columns
-        {
-            let (_, _, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
-            (left..=right).map(|col| col as u32 + 1).collect()
-        } else {
-            vec![column0 as u32 + 1]
-        };
+        let columns: Vec<u32> =
+            if self.selection.kind == crate::ui::grid::GridSelectionKind::Columns {
+                let (_, _, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+                (left..=right).map(|col| col as u32 + 1).collect()
+            } else {
+                vec![column0 as u32 + 1]
+            };
         self.column_resize = None;
         let start_widths: Vec<(u32, f32)> = columns
             .iter()
@@ -423,10 +422,8 @@ impl SpreadsheetState {
         let Some(session) = self.column_resize.as_mut() else {
             return;
         };
-        for ((column, start), current) in session
-            .start_widths
-            .iter()
-            .zip(session.current.iter_mut())
+        for ((column, start), current) in
+            session.start_widths.iter().zip(session.current.iter_mut())
         {
             let next = (start + dx).round().clamp(
                 crate::ui::grid::MIN_COLUMN_WIDTH,
