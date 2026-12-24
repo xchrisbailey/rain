@@ -712,12 +712,32 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
     assert!(ok && val["ok"] == true, "{val}");
     assert_eq!(val["data"]["path"], "Budget.sheet");
     let rev = val["data"]["rev"].as_u64().unwrap();
+    assert!(rev < (1 << 53));
     assert!(tmp.path().join("Budget.sheet").is_file());
     assert!(!tmp.path().join("Budget.sheet.md").exists());
     assert_eq!(
         fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
         created_file
     );
+    let gen_path = tmp.path().join(".rain/spreadsheet-generation");
+    let backup_path = tmp.path().join(".rain/spreadsheet-generation.bak");
+    let gen_before = fs::read(&gen_path).unwrap();
+    let backup_before = fs::read(&backup_path).unwrap();
+
+    // Read-only CLI commands must not consume a generation.
+    let (ok, _) = run_json(&["--vault", v, "--json", "sheet", "list"], None);
+    assert!(ok);
+    let (ok, info) = run_json(&["--vault", v, "--json", "sheet", "info", "Budget"], None);
+    assert!(ok && info["data"]["rev"].as_u64().unwrap() < (1 << 53));
+    let (ok, _) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "read", "Budget", "--range", "A1",
+        ],
+        None,
+    );
+    assert!(ok);
+    assert_eq!(fs::read(&gen_path).unwrap(), gen_before);
+    assert_eq!(fs::read(&backup_path).unwrap(), backup_before);
 
     let (ok, val) = run_json(
         &["--vault", v, "--json", "sheet", "create", "Budget.sheet"],
@@ -734,7 +754,19 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
         assert!(!ok && val["ok"] == false, "{bad} -> {val}");
     }
 
-    let base_arg = rev.to_string();
+    // A supplied base_rev offline is refused as from before a restart.
+    let stale_batch = serde_json::json!({
+        "base_rev": rev,
+        "ops": [{"op": "set_cells", "sheet": "Sheet1", "cells": {"A1": "1"}}]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&stale_batch.to_string()),
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    let error = val["error"].as_str().unwrap();
+    assert!(error.contains("running Rain server"), "{error}");
+    assert!(error.contains("leaving base_rev out"), "{error}");
     let (ok, val) = run_json(
         &[
             "--vault",
@@ -745,15 +777,31 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
             "Budget",
             "Sheet1",
             "A1=1",
-            "B1==A1+1",
-            "C1=02139",
             "--base-rev",
-            &base_arg,
+            &rev.to_string(),
+        ],
+        None,
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    let error = val["error"].as_str().unwrap();
+    assert!(error.contains("running Rain server"), "{error}");
+    assert!(error.contains("leaving base_rev out"), "{error}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        created_file
+    );
+
+    // Without base_rev the batch applies to the file as it is now.
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "set", "Budget", "Sheet1", "A1=1", "B1==A1+1",
+            "C1=02139",
         ],
         None,
     );
     assert!(ok && val["ok"] == true, "{val}");
     assert_eq!(val["data"]["calculated"], true);
+    assert_eq!(val["data"]["changed_results_known"], true);
     let changes = val["data"]["changed"].as_array().unwrap();
     assert!(
         changes
@@ -767,13 +815,17 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
             && c["contents"]["value"] == "02139"),
         "{val}"
     );
+    let set_file = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\t=A1+1\t02139\n";
     assert_eq!(
         fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\t=A1+1\t02139\n"
+        set_file
     );
-    let rev_after_set = val["data"]["rev"].as_u64().unwrap();
-    assert!(rev_after_set > rev);
-    let reverse = serde_json::to_string(&val["data"]["reverse"]).unwrap();
+    let reverse = val["data"]["reverse"].clone();
+    let reverse_without_rev = {
+        let mut value = reverse.clone();
+        value.as_object_mut().unwrap().remove("base_rev");
+        serde_json::to_string(&value).unwrap()
+    };
 
     // Live read sees the calculated result.
     let (ok, val) = run_json(
@@ -787,16 +839,14 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
     // Applying the reversing batch from stdin restores the file byte for byte.
     let (ok, val) = run_json(
         &["--vault", v, "--json", "sheet", "edit", "Budget"],
-        Some(&reverse),
+        Some(&reverse_without_rev),
     );
     assert!(ok && val["ok"] == true, "{val}");
     assert_eq!(
         fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
         created_file
     );
-    let rev_after_reverse = val["data"]["rev"].as_u64().unwrap();
 
-    // A --base-rev flag fills in the revision for a stdin batch.
     let set_again = serde_json::json!({
         "ops": [{
             "op": "set_cells",
@@ -809,25 +859,13 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
         }]
     });
     let (ok, val) = run_json(
-        &[
-            "--vault",
-            v,
-            "--json",
-            "sheet",
-            "edit",
-            "Budget",
-            "--base-rev",
-            &rev_after_reverse.to_string(),
-        ],
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
         Some(&set_again.to_string()),
     );
     assert!(ok && val["ok"] == true, "{val}");
-    let rev_after_set = val["data"]["rev"].as_u64().unwrap();
     let set_file = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
 
-    // edit reads a batch from stdin.
     let clear_batch = serde_json::json!({
-        "base_rev": rev_after_set,
         "ops": [
             {"op": "clear_cells", "sheet": "Sheet1", "cells": ["A1"]},
             {"op": "set_cells", "sheet": "Sheet1", "cells": {"A2": "'02139"}}
@@ -843,7 +881,11 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
         fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
         "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1 B\n=A1+1\t02139\n@rows 2\n02139\n"
     );
-    let clear_reverse = serde_json::to_string(&val["data"]["reverse"]).unwrap();
+    let clear_reverse = {
+        let mut value = val["data"]["reverse"].clone();
+        value.as_object_mut().unwrap().remove("base_rev");
+        serde_json::to_string(&value).unwrap()
+    };
     let (ok, val) = run_json(
         &["--vault", v, "--json", "sheet", "edit", "Budget"],
         Some(&clear_reverse),
@@ -862,7 +904,19 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
         None,
     );
     assert!(ok && val["ok"] == true, "{val}");
-    let rev_after_d1 = val["data"]["rev"].as_u64().unwrap();
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "set", "Budget", "Sheet1", "--clear", "D1",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        set_file
+    );
+
+    // Typed text is literal (no file escapes); JSON map numbers/bools/null work.
     let (ok, val) = run_json(
         &[
             "--vault",
@@ -872,18 +926,54 @@ fn cli_sheet_create_set_edit_offline_json_and_reverse() {
             "set",
             "Budget",
             "Sheet1",
-            "--clear",
-            "D1",
-            "--base-rev",
-            &rev_after_d1.to_string(),
+            "F1=C:\\Users",
+            "G1=C:\\new",
+            "H1=1",
+            "H2=FALSE",
+            "H3=old",
+            "H4=old",
         ],
         None,
     );
     assert!(ok && val["ok"] == true, "{val}");
-    assert_eq!(
-        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
-        set_file
+    let map_batch = serde_json::json!({
+        "ops": [{
+            "op": "set_cells",
+            "sheet": "Sheet1",
+            "cells": {
+                "H1": 1e300,
+                "H2": true,
+                "H3": null,
+                "H4": ""
+            }
+        }]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&map_batch.to_string()),
     );
+    assert!(ok && val["ok"] == true, "{val}");
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "read", "Budget", "--range", "F1:H4",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let cells = val["data"]["cells"].as_array().unwrap();
+    let cell = |a1: &str| {
+        cells
+            .iter()
+            .find(|cell| cell["cell"] == a1)
+            .unwrap_or_else(|| panic!("missing {a1}: {cells:?}"))
+    };
+    assert_eq!(cell("F1")["contents"]["value"], "C:\\Users");
+    assert_eq!(cell("G1")["contents"]["value"], "C:\\new");
+    assert_eq!(cell("H1")["contents"]["type"], "number");
+    assert_eq!(cell("H2")["contents"]["type"], "bool");
+    assert_eq!(cell("H2")["contents"]["value"], true);
+    assert!(cells.iter().all(|c| c["cell"] != "H3" && c["cell"] != "H4"));
+
     let out = rain_cmd()
         .args(["--vault", v, "sheet", "set", "Budget", "Sheet1", "E1=human"])
         .output()

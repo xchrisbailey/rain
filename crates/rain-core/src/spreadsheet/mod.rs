@@ -63,8 +63,8 @@ pub(crate) use calc::{
     file_validator,
 };
 pub use edit::{
-    AppliedEdit, CellAssignment, CellAssignments, ClearCell, ClearTargets, EditBatch, EditError,
-    EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
+    AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, EditBatch,
+    EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult};
 
@@ -1057,6 +1057,9 @@ pub struct EditSpreadsheetResponse {
     pub rev: crate::domain::SpreadsheetRevision,
     /// True when results were recalculated; false when calculation failed or timed out.
     pub calculated: bool,
+    /// False when this edit may have changed results beyond those listed in
+    /// `changed` (for example when the previous engine was unavailable).
+    pub changed_results_known: bool,
     /// Reason results were not calculated, when `calculated` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calculation_problem: Option<String>,
@@ -1097,78 +1100,151 @@ const MAX_CHANGED_RANGES_PER_SHEET: usize = 256;
 
 /// Groups changed cells into compact rectangular ranges per Sheet.
 pub(crate) fn compact_changed_ranges(coords: &[SheetCellRef]) -> Vec<ChangedRange> {
-    let mut by_sheet: BTreeMap<String, BTreeSet<CellRef>> = BTreeMap::new();
-    for item in coords {
-        by_sheet
-            .entry(item.sheet.clone())
-            .or_default()
-            .insert(item.cell);
+    if coords.is_empty() {
+        return Vec::new();
     }
+    let mut sorted: Vec<&SheetCellRef> = coords.iter().collect();
+    sorted.sort_unstable_by(|a, b| {
+        (a.sheet.as_str(), a.cell.row, a.cell.column).cmp(&(
+            b.sheet.as_str(),
+            b.cell.row,
+            b.cell.column,
+        ))
+    });
     let mut out = Vec::new();
-    for (sheet, cells) in by_sheet {
-        if cells.is_empty() {
-            continue;
+    let mut start = 0;
+    while start < sorted.len() {
+        let sheet = sorted[start].sheet.clone();
+        let mut end = start + 1;
+        while end < sorted.len() && sorted[end].sheet == sheet {
+            end += 1;
         }
-        let mut rows: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
-        for cell in &cells {
-            let segments = rows.entry(cell.row).or_default();
-            match segments.last_mut() {
-                Some((_, end)) if *end + 1 == cell.column => *end = cell.column,
-                _ => segments.push((cell.column, cell.column)),
+        out.extend(compact_sheet_ranges(&sheet, &sorted[start..end]));
+        start = end;
+    }
+    out
+}
+
+fn compact_sheet_ranges(sheet: &str, cells: &[&SheetCellRef]) -> Vec<ChangedRange> {
+    let mut done: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut active: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut index = 0;
+    while index < cells.len() {
+        let row = cells[index].cell.row;
+        let mut segments: Vec<(u32, u32)> = Vec::new();
+        while index < cells.len() && cells[index].cell.row == row {
+            let start_col = cells[index].cell.column;
+            let mut end_col = start_col;
+            index += 1;
+            while index < cells.len()
+                && cells[index].cell.row == row
+                && cells[index].cell.column == end_col + 1
+            {
+                end_col = cells[index].cell.column;
+                index += 1;
             }
+            segments.push((start_col, end_col));
         }
-        let mut active: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
-        let mut done: Vec<(u32, u32, u32, u32)> = Vec::new();
-        for (row, segments) in &rows {
-            let mut next_active = BTreeMap::new();
-            for &(start_col, end_col) in segments {
-                match active.remove(&(start_col, end_col)) {
-                    Some((start_row, last_row)) if last_row + 1 == *row => {
-                        next_active.insert((start_col, end_col), (start_row, *row));
-                    }
-                    Some((start_row, last_row)) => {
-                        done.push((start_row, last_row, start_col, end_col));
-                        next_active.insert((start_col, end_col), (*row, *row));
-                    }
-                    None => {
-                        next_active.insert((start_col, end_col), (*row, *row));
-                    }
+        let mut next_active = BTreeMap::new();
+        for (start_col, end_col) in segments {
+            match active.remove(&(start_col, end_col)) {
+                Some((start_row, last_row)) if last_row + 1 == row => {
+                    next_active.insert((start_col, end_col), (start_row, row));
+                }
+                Some((start_row, last_row)) => {
+                    done.push((start_row, last_row, start_col, end_col));
+                    next_active.insert((start_col, end_col), (row, row));
+                }
+                None => {
+                    next_active.insert((start_col, end_col), (row, row));
                 }
             }
-            for ((start_col, end_col), (start_row, last_row)) in active {
-                done.push((start_row, last_row, start_col, end_col));
-            }
-            active = next_active;
         }
         for ((start_col, end_col), (start_row, last_row)) in active {
             done.push((start_row, last_row, start_col, end_col));
         }
-        let ranges: Vec<ChangedRange> = if done.len() > MAX_CHANGED_RANGES_PER_SHEET {
-            let min_row = cells.iter().map(|c| c.row).min().unwrap_or(1);
-            let max_row = cells.iter().map(|c| c.row).max().unwrap_or(min_row);
-            let min_col = cells.iter().map(|c| c.column).min().unwrap_or(1);
-            let max_col = cells.iter().map(|c| c.column).max().unwrap_or(min_col);
-            vec![ChangedRange {
-                sheet: sheet.clone(),
-                range: CellRange {
-                    start: CellRef::new(min_row, min_col),
-                    end: CellRef::new(max_row, max_col),
-                },
-            }]
-        } else {
-            done.into_iter()
-                .map(|(r1, r2, c1, c2)| ChangedRange {
-                    sheet: sheet.clone(),
-                    range: CellRange {
-                        start: CellRef::new(r1, c1),
-                        end: CellRef::new(r2, c2),
-                    },
-                })
-                .collect()
-        };
-        out.extend(ranges);
+        active = next_active;
     }
-    out
+    for ((start_col, end_col), (start_row, last_row)) in active {
+        done.push((start_row, last_row, start_col, end_col));
+    }
+    let ranges: Vec<ChangedRange> = if done.len() > MAX_CHANGED_RANGES_PER_SHEET {
+        let mut min_row = u32::MAX;
+        let mut max_row = 0;
+        let mut min_col = u32::MAX;
+        let mut max_col = 0;
+        for item in cells {
+            min_row = min_row.min(item.cell.row);
+            max_row = max_row.max(item.cell.row);
+            min_col = min_col.min(item.cell.column);
+            max_col = max_col.max(item.cell.column);
+        }
+        vec![ChangedRange {
+            sheet: sheet.to_owned(),
+            range: CellRange {
+                start: CellRef::new(min_row, min_col),
+                end: CellRef::new(max_row, max_col),
+            },
+        }]
+    } else {
+        done.into_iter()
+            .map(|(r1, r2, c1, c2)| ChangedRange {
+                sheet: sheet.to_owned(),
+                range: CellRange {
+                    start: CellRef::new(r1, c1),
+                    end: CellRef::new(r2, c2),
+                },
+            })
+            .collect()
+    };
+    ranges
+}
+
+/// Used ranges of every Sheet that contains formulas (including kept formulas).
+pub(crate) fn formula_sheet_ranges(spreadsheet: &Spreadsheet) -> Vec<ChangedRange> {
+    spreadsheet
+        .sheets
+        .iter()
+        .filter(|sheet| {
+            !sheet.kept_values.is_empty()
+                || sheet
+                    .cells
+                    .values()
+                    .any(|value| matches!(value, CellValue::Formula(_)))
+        })
+        .filter_map(|sheet| {
+            let range = sheet.used_range().or_else(|| {
+                sheet
+                    .kept_values
+                    .keys()
+                    .next()
+                    .map(|cell| CellRange::single(*cell))
+            })?;
+            Some(ChangedRange {
+                sheet: sheet.name.clone(),
+                range,
+            })
+        })
+        .collect()
+}
+
+/// Ranges for a reply/event whose changed results are not known.
+pub(crate) fn unknown_changed_ranges(
+    coords: &[SheetCellRef],
+    formula_ranges: &[ChangedRange],
+) -> Vec<ChangedRange> {
+    let mut ranges = formula_ranges.to_vec();
+    for range in compact_changed_ranges(coords) {
+        let covered = ranges.iter().any(|existing| {
+            existing.sheet == range.sheet
+                && existing.range.contains(range.range.start)
+                && existing.range.contains(range.range.end)
+        });
+        if !covered {
+            ranges.push(range);
+        }
+    }
+    ranges
 }
 
 fn merge_ranges(first: Option<CellRange>, second: Option<CellRange>) -> Option<CellRange> {

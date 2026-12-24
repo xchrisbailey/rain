@@ -14,7 +14,7 @@ use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
     EditOp, EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PagePath, SpreadsheetPath,
-    SpreadsheetRevision, TodoFilter, serialize_page,
+    SpreadsheetRevision, TodoFilter, VaultError, serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -301,8 +301,14 @@ async fn handle_sheet_cmd(
     cmd: SheetCmd,
     json_out: bool,
 ) -> Result<(), String> {
+    if let Backend::Local(vault) = backend {
+        vault.set_read_only_revisions(true);
+    }
     match cmd {
         SheetCmd::Create { target, sheet } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
             let path =
                 SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
             let created = match backend {
@@ -332,6 +338,9 @@ async fn handle_sheet_cmd(
             clear,
             base_rev,
         } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
             let path =
                 SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
             let assignments = cells
@@ -343,7 +352,7 @@ async fn handle_sheet_cmd(
                     let cell = CellRef::parse_a1(cell_raw)?;
                     Ok(CellAssignment {
                         cell,
-                        value: value.to_owned(),
+                        value: value.to_owned().into(),
                         kept: None,
                     })
                 })
@@ -355,6 +364,7 @@ async fn handle_sheet_cmd(
             if assignments.is_empty() && clears.is_empty() {
                 return Err("set needs at least one CELL=VALUE or --clear CELL".to_owned());
             }
+            let base_given = base_rev.is_some();
             let base_rev = match base_rev {
                 Some(rev) => SpreadsheetRevision::new(rev),
                 None => {
@@ -384,9 +394,12 @@ async fn handle_sheet_cmd(
                 });
             }
             let batch = EditBatch { base_rev, ops };
-            emit_sheet_edit(backend, &path, &batch, json_out).await
+            emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
         }
         SheetCmd::Edit { target, base_rev } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
             let path =
                 SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
             let mut raw = String::new();
@@ -400,6 +413,10 @@ async fn handle_sheet_cmd(
             } else {
                 parsed
             };
+            let base_given = base_rev.is_some()
+                || value
+                    .as_object()
+                    .is_some_and(|object| object.contains_key("base_rev"));
             if let Some(rev) = base_rev
                 && let Some(object) = value.as_object_mut()
             {
@@ -424,7 +441,7 @@ async fn handle_sheet_cmd(
             }
             let batch: EditBatch =
                 serde_json::from_value(value).map_err(|e| format!("invalid edit batch: {e}"))?;
-            emit_sheet_edit(backend, &path, &batch, json_out).await
+            emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
         }
         SheetCmd::List => {
             let spreadsheets = match backend {
@@ -593,24 +610,24 @@ async fn emit_sheet_edit(
     path: &SpreadsheetPath,
     batch: &EditBatch,
     json_out: bool,
+    base_given: bool,
 ) -> Result<(), String> {
     let response: EditSpreadsheetResponse = match backend {
         Backend::Remote(client) => client
             .edit_spreadsheet(path, batch)
             .await
             .map_err(|e| e.to_string())?,
-        Backend::Local(vault) => {
-            // Local CLI commands are isolated processes with no shared revision
-            // record; treat the batch as targeting the revision just read.
-            let overview = vault
-                .read_spreadsheet_overview(path)
-                .map_err(|e| e.to_string())?;
-            let mut local_batch = batch.clone();
-            local_batch.base_rev = overview.rev;
-            vault
-                .edit_spreadsheet(path, &local_batch)
-                .map_err(|e| e.to_string())?
-        }
+        Backend::Local(vault) => match vault.edit_spreadsheet(path, batch) {
+            Ok(response) => response,
+            Err(VaultError::SpreadsheetConflict { current_rev, .. }) if base_given => {
+                return Err(format!(
+                    "base_rev {} is from before a restart: checking stale revisions needs a running Rain server; leaving base_rev out applies the batch to the file as it is now (current revision is {})",
+                    batch.base_rev.value(),
+                    current_rev.value()
+                ));
+            }
+            Err(error) => return Err(error.to_string()),
+        },
     };
     if json_out {
         emit_json_ok(&response);

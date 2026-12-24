@@ -2302,3 +2302,322 @@ fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
         other => panic!("expected conflict for too-old revision, got {other:?}"),
     }
 }
+
+#[test]
+fn listing_many_spreadsheets_keeps_revisions_after_content_cache_eviction() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    for index in 1..=21 {
+        let contents = format!("# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n{index}\n");
+        fs::write(tmp.path().join(format!("S{index}.sheet")), contents).unwrap();
+    }
+    let first = SpreadsheetPath::new("S1.sheet").unwrap();
+    let rev_before = vault.read_spreadsheet_overview(&first).unwrap().rev;
+    let listed = vault.list_spreadsheets().unwrap();
+    assert_eq!(listed.len(), 21);
+    let rev_after = vault.read_spreadsheet_overview(&first).unwrap().rev;
+    assert_eq!(rev_after, rev_before);
+    let response = vault
+        .edit_spreadsheet(
+            &first,
+            &EditBatch {
+                base_rev: rev_before,
+                ops: vec![set_cells_op("Sheet1", &[("A1", "99")])],
+            },
+        )
+        .unwrap();
+    assert!(response.calculated);
+}
+
+#[test]
+fn typed_cells_are_literal_including_backslashes_tabs_newlines_and_apostrophes() {
+    use rain_core::EditOp;
+    let mut sheet = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    let values = [
+        ("A1", "C:\\Users", CellValue::Text("C:\\Users".into())),
+        ("A2", "C:\\new", CellValue::Text("C:\\new".into())),
+        ("A3", "tab\there", CellValue::Text("tab\there".into())),
+        ("A4", "line1\nline2", CellValue::Text("line1\nline2".into())),
+        (
+            "A5",
+            "carriage\rreturn",
+            CellValue::Text("carriage\rreturn".into()),
+        ),
+        (
+            "A6",
+            "'leading works here",
+            CellValue::Text("leading works here".into()),
+        ),
+        (
+            "A7",
+            "''leading apostrophe",
+            CellValue::Text("'leading apostrophe".into()),
+        ),
+        ("A8", "#hash", CellValue::Text("#hash".into())),
+        ("A9", "@at", CellValue::Text("@at".into())),
+        ("A10", "'02139", CellValue::Text("02139".into())),
+        ("A11", "'", CellValue::Text(String::new())),
+        ("A13", "1450", CellValue::Number(1450.0)),
+        ("A14", "=1+1", CellValue::Formula("=1+1".into())),
+        ("A15", "TRUE", CellValue::Bool(true)),
+    ];
+    let before = sheet.to_text();
+    let op = EditOp::SetCells {
+        sheet: "Sheet1".into(),
+        cells: rain_core::CellAssignments(
+            values
+                .iter()
+                .map(|(a1, raw, _)| rain_core::CellAssignment {
+                    cell: CellRef::parse_a1(a1).unwrap(),
+                    value: (*raw).into(),
+                    kept: None,
+                })
+                .collect(),
+        ),
+    };
+    let applied = sheet.apply_edit(&[op]).unwrap();
+    let cell = sheet.sheet("Sheet1").unwrap();
+    for (a1, raw, expected) in values {
+        assert_eq!(
+            cell.cells.get(&CellRef::parse_a1(a1).unwrap()),
+            Some(&expected),
+            "{a1} raw {raw:?}"
+        );
+    }
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    sheet.apply_edit(&reverse.ops).unwrap();
+    assert_eq!(sheet.to_text(), before);
+}
+
+#[test]
+fn json_map_cells_keep_exact_numbers_booleans_null_and_empty_string() {
+    use rain_core::{CellInput, EditBatch, EditOp};
+    let mut sheet = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    sheet.sheets[0].cells.insert(
+        CellRef::parse_a1("F1").unwrap(),
+        CellValue::Text("old".into()),
+    );
+    let batch: EditBatch = serde_json::from_str(
+        r#"{
+            "base_rev": 1,
+            "ops": [{
+                "op": "set_cells",
+                "sheet": "Sheet1",
+                "cells": {
+                    "A1": 1e300,
+                    "A2": 1e-9,
+                    "A3": 0.1,
+                    "A4": 1e21,
+                    "B1": true,
+                    "B2": false,
+                    "C1": null,
+                    "F1": null,
+                    "D1": "'02139",
+                    "E1": "C:\\temp"
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+    let op = &batch.ops[0];
+    assert!(matches!(
+        op,
+        EditOp::SetCells { cells, .. }
+            if matches!(cells.0[0].value, CellInput::Number(_))
+    ));
+    let applied = sheet.apply_edit(&batch.ops).unwrap();
+    let cells = &sheet.sheet("Sheet1").unwrap().cells;
+    let number = |a1: &str| match cells.get(&CellRef::parse_a1(a1).unwrap()) {
+        Some(CellValue::Number(value)) => *value,
+        other => panic!("expected number at {a1}, got {other:?}"),
+    };
+    assert_eq!(number("A1").to_bits(), 1e300_f64.to_bits());
+    assert_eq!(number("A2").to_bits(), 1e-9_f64.to_bits());
+    assert_eq!(number("A3").to_bits(), 0.1_f64.to_bits());
+    assert_eq!(number("A4").to_bits(), 1e21_f64.to_bits());
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&CellValue::Bool(true))
+    );
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("B2").unwrap()),
+        Some(&CellValue::Bool(false))
+    );
+    assert!(!cells.contains_key(&CellRef::parse_a1("C1").unwrap()));
+    assert!(!cells.contains_key(&CellRef::parse_a1("F1").unwrap()));
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("D1").unwrap()),
+        Some(&CellValue::Text("02139".into()))
+    );
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("E1").unwrap()),
+        Some(&CellValue::Text("C:\\temp".into()))
+    );
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    sheet.apply_edit(&reverse.ops).unwrap();
+    assert_eq!(
+        sheet
+            .sheet("Sheet1")
+            .unwrap()
+            .cells
+            .get(&CellRef::parse_a1("F1").unwrap()),
+        Some(&CellValue::Text("old".into()))
+    );
+
+    // Setting a cell to the empty string clears it (the file's empty cell).
+    let mut empty = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    empty.sheets[0]
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(1.0));
+    let clear_empty = EditOp::SetCells {
+        sheet: "Sheet1".into(),
+        cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+            cell: CellRef::parse_a1("A1").unwrap(),
+            value: "".into(),
+            kept: None,
+        }]),
+    };
+    empty.apply_edit(&[clear_empty]).unwrap();
+    assert!(empty.sheet("Sheet1").unwrap().cells.is_empty());
+}
+
+#[test]
+fn revisions_stay_below_js_safe_limit_and_generation_files_are_safe() {
+    const JS_SAFE: u64 = 1 << 53;
+    let tmp = TempDir::new().unwrap();
+    let path = SpreadsheetPath::new("Rev.sheet").unwrap();
+    fs::write(
+        tmp.path().join("Rev.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+    )
+    .unwrap();
+    let gen_file = tmp.path().join(".rain/spreadsheet-generation");
+    let backup_file = tmp.path().join(".rain/spreadsheet-generation.bak");
+    {
+        let _vault = Vault::open(tmp.path()).unwrap();
+        assert!(!gen_file.exists(), "opening must not take a generation");
+    }
+    let rev1 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert!(
+            gen_file.exists(),
+            "handing out a revision takes a generation"
+        );
+        rev
+    };
+    let rev2 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert_ne!(rev, rev1);
+        rev
+    };
+    fs::write(&gen_file, "damaged").unwrap();
+    let rev3 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert_ne!(rev, rev2);
+        rev
+    };
+    fs::remove_file(&gen_file).unwrap();
+    fs::remove_file(&backup_file).unwrap();
+    let rev4 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert_ne!(rev, rev3);
+        rev
+    };
+    assert_ne!(rev4, rev1);
+}
+
+#[test]
+fn resync_reports_created_for_new_sheet_and_deleted_for_known_never_read_sheet() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Lost.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+    )
+    .unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let lost = SpreadsheetPath::new("Lost.sheet").unwrap();
+    fs::remove_file(tmp.path().join("Lost.sheet")).unwrap();
+    let deleted = vault
+        .resync_spreadsheets(std::slice::from_ref(&lost))
+        .unwrap();
+    assert!(
+        matches!(deleted.as_slice(), [rain_core::VaultEvent::SpreadsheetDeleted { path }] if *path == lost),
+        "{deleted:?}"
+    );
+    fs::write(
+        tmp.path().join("New.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n2\n",
+    )
+    .unwrap();
+    let new_path = SpreadsheetPath::new("New.sheet").unwrap();
+    let created = vault
+        .resync_spreadsheets(std::slice::from_ref(&new_path))
+        .unwrap();
+    assert!(
+        matches!(
+            created.as_slice(),
+            [rain_core::VaultEvent::SpreadsheetCreated { path, .. }] if *path == new_path
+        ),
+        "{created:?}"
+    );
+    let updated = vault
+        .resync_spreadsheets(std::slice::from_ref(&new_path))
+        .unwrap();
+    assert!(
+        updated.is_empty(),
+        "unchanged resync should emit nothing: {updated:?}"
+    );
+}
+
+#[test]
+fn edit_batches_reverse_by_joining_per_operation_reversals_in_opposite_order() {
+    use rain_core::EditOp;
+    let mut sheet = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    let ops = vec![
+        rain_core::EditOp::SetCells {
+            sheet: "Sheet1".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: "1".into(),
+                kept: None,
+            }]),
+        },
+        EditOp::SetCells {
+            sheet: "Sheet1".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: "2".into(),
+                kept: None,
+            }]),
+        },
+        EditOp::ClearCells {
+            sheet: "Sheet1".into(),
+            cells: rain_core::ClearTargets(vec![rain_core::ClearCell {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                kept: None,
+            }]),
+        },
+    ];
+    let applied = sheet.apply_edit(&ops).unwrap();
+    // Reverse of clear (sets A1=2), reverse of second set (sets A1=1),
+    // reverse of first set (clears A1).
+    assert!(matches!(
+        applied.reverse_ops.as_slice(),
+        [
+            EditOp::SetCells { .. },
+            EditOp::SetCells { .. },
+            EditOp::ClearCells { .. }
+        ]
+    ));
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    sheet.apply_edit(&reverse.ops).unwrap();
+    assert!(sheet.sheets[0].cells.is_empty());
+}

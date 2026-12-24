@@ -327,34 +327,38 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
     };
     let committed = {
         let mut vault = state.vault.lock().await;
-        match vault.commit_spreadsheet_edit(&path, &batch) {
+        let committed = match vault.commit_spreadsheet_edit(&path, &batch) {
             Ok(committed) => committed,
             Err(e) => return map_vault_error(e),
-        }
+        };
+        // Publish the edited cells immediately, under the lock, in commit order.
+        let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
+            path: committed.path().clone(),
+            rev: committed.rev(),
+            changed_ranges: committed.touched_ranges(),
+        });
+        committed
     };
-    let outcome = match tokio::task::spawn_blocking(move || committed.calculate()).await {
-        Ok(outcome) => outcome,
-        Err(_) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Spreadsheet calculation task failed",
-            );
-        }
-    };
-    let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
-        path: outcome.path.clone(),
-        rev: outcome.rev,
-        changed_ranges: outcome.changed_ranges.clone(),
+    let events_tx = state.events_tx.clone();
+    let task = tokio::spawn(async move {
+        let outcome = match tokio::task::spawn_blocking(move || committed.calculate()).await {
+            Ok(outcome) => outcome,
+            Err(_) => return None,
+        };
+        let _ = events_tx.send(VaultEvent::SpreadsheetUpdated {
+            path: outcome.path.clone(),
+            rev: outcome.rev,
+            changed_ranges: outcome.changed_ranges.clone(),
+        });
+        Some(outcome)
     });
-    Json(outcome).into_response()
-}
-
-pub(crate) async fn edit_spreadsheet(
-    State(state): State<Arc<AppState>>,
-    Path(raw_path): Path<String>,
-    body: Bytes,
-) -> Response {
-    apply_spreadsheet_edit(state, &raw_path, body).await
+    match task.await {
+        Ok(Some(outcome)) => Json(outcome).into_response(),
+        _ => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Spreadsheet calculation task failed",
+        ),
+    }
 }
 
 pub(crate) async fn post_spreadsheet_action(

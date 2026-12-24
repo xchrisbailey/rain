@@ -29,15 +29,15 @@ pub use paths::{
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::{
-    Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellPage, CellRange,
-    CellRef, CellValue, CellValueType, ChangedRange, ChangedResult, ClearCell, ClearTargets,
-    ColorChoice, CommittedSpreadsheetEdit, CreateSpreadsheetResponse, EditBatch, EditError, EditOp,
-    EditSpreadsheetResponse, FormatRange, FormatRule, FrozenPanes, MAX_CHANGED_RESULTS,
-    MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS, MAX_ROWS, NamedColor,
-    NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResolvedCellFormat,
-    Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet, SpreadsheetCells, SpreadsheetDate,
-    SpreadsheetOverview, SpreadsheetParseError, SpreadsheetSummary, encode_typed_cell,
-    parse_typed_cell,
+    Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,
+    CellRange, CellRef, CellValue, CellValueType, ChangedRange, ChangedResult, ClearCell,
+    ClearTargets, ColorChoice, CommittedSpreadsheetEdit, CreateSpreadsheetResponse, EditBatch,
+    EditError, EditOp, EditSpreadsheetResponse, FormatRange, FormatRule, FrozenPanes,
+    MAX_CHANGED_RESULTS, MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS,
+    MAX_ROWS, NamedColor, NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
+    ResolvedCellFormat, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
+    SpreadsheetCells, SpreadsheetDate, SpreadsheetOverview, SpreadsheetParseError,
+    SpreadsheetSummary, encode_typed_cell, parse_typed_cell,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

@@ -15,10 +15,11 @@ use crate::domain::SpreadsheetPath;
 
 use super::engine::ChangedCell;
 use super::{
-    CellPage, CellRange, CellRef, CellValue, ChangedResult, EditBatch, EditSpreadsheetResponse,
-    Engine, EngineError, MAX_CHANGED_RESULTS, NewCellError, Sheet, SheetCellRef, Spreadsheet,
-    SpreadsheetCells, build_sheet_cell, calculated_used_range, compact_changed_ranges,
-    read_cells_with_engine, uncalculated_cells,
+    CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, EditBatch,
+    EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS, NewCellError, Sheet,
+    SheetCellRef, Spreadsheet, SpreadsheetCells, build_sheet_cell, calculated_used_range,
+    compact_changed_ranges, formula_sheet_ranges, read_cells_with_engine, uncalculated_cells,
+    unknown_changed_ranges,
 };
 use crate::domain::SpreadsheetRevision;
 
@@ -68,6 +69,7 @@ struct CachedEntry {
     last_used: u64,
     state: CalcState,
     edit_changes: Vec<ChangedCell>,
+    edit_results_known: bool,
 }
 
 enum CalcState {
@@ -245,6 +247,7 @@ impl SpreadsheetCalculations {
                             last_used: tick,
                             state: CalcState::Running { job },
                             edit_changes: Vec::new(),
+                            edit_results_known: false,
                         },
                     );
                     #[cfg(test)]
@@ -328,6 +331,7 @@ impl SpreadsheetCalculations {
                                 last_used: tick,
                                 state: CalcState::Running { job },
                                 edit_changes: Vec::new(),
+                                edit_results_known: false,
                             },
                         );
                         #[cfg(test)]
@@ -497,6 +501,8 @@ pub struct CommittedSpreadsheetEdit {
     pub(crate) path: SpreadsheetPath,
     pub(crate) rev: SpreadsheetRevision,
     pub(crate) reverse: EditBatch,
+    touched: Vec<SheetCellRef>,
+    formula_ranges: Vec<ChangedRange>,
     calculations: Arc<SpreadsheetCalculations>,
     request: EditCalculationRequest,
 }
@@ -509,24 +515,51 @@ impl CommittedSpreadsheetEdit {
         calculations: Arc<SpreadsheetCalculations>,
         request: EditCalculationRequest,
     ) -> Self {
+        let touched = request.touched.clone();
+        let formula_ranges = formula_sheet_ranges(&request.new_spreadsheet);
         Self {
             path,
             rev,
             reverse,
+            touched,
+            formula_ranges,
             calculations,
             request,
         }
+    }
+
+    /// Path of the committed Spreadsheet.
+    #[must_use]
+    pub fn path(&self) -> &SpreadsheetPath {
+        &self.path
+    }
+
+    /// Revision assigned to the commit.
+    #[must_use]
+    pub fn rev(&self) -> SpreadsheetRevision {
+        self.rev
+    }
+
+    /// Compact ranges of the cells edited by the commit itself.
+    #[must_use]
+    pub fn touched_ranges(&self) -> Vec<ChangedRange> {
+        compact_changed_ranges(&self.touched)
     }
 
     /// Calculates results with the configured time limit and builds the reply.
     #[must_use]
     pub fn calculate(self) -> EditSpreadsheetResponse {
         let outcome = self.calculations.calculate_edit(self.request);
-        let changed_ranges = compact_changed_ranges(&outcome.changed_coords);
+        let changed_ranges = if outcome.changed_results_known {
+            compact_changed_ranges(&outcome.changed_coords)
+        } else {
+            unknown_changed_ranges(&outcome.changed_coords, &self.formula_ranges)
+        };
         EditSpreadsheetResponse {
             path: self.path,
             rev: self.rev,
             calculated: outcome.calculated,
+            changed_results_known: outcome.changed_results_known,
             calculation_problem: outcome.problem,
             changed: outcome.changed,
             changed_total: outcome.changed_total,
@@ -558,6 +591,7 @@ pub(crate) struct EditCalculationRequest {
 /// Calculated outcome of an edit (or why results are unavailable).
 pub(crate) struct EditCalculationOutcome {
     pub(crate) calculated: bool,
+    pub(crate) changed_results_known: bool,
     pub(crate) problem: Option<String>,
     pub(crate) changed: Vec<ChangedResult>,
     pub(crate) changed_total: usize,
@@ -568,6 +602,7 @@ pub(crate) struct EditCalculationOutcome {
 fn edit_failure(touched: Vec<SheetCellRef>, reason: String) -> EditCalculationOutcome {
     EditCalculationOutcome {
         calculated: false,
+        changed_results_known: false,
         problem: Some(reason),
         changed: Vec::new(),
         changed_total: 0,
@@ -581,32 +616,33 @@ fn collect_edit_outcome(
     engine: &Engine,
     touched: &[SheetCellRef],
     engine_changes: &[ChangedCell],
+    baseline_known: bool,
 ) -> EditCalculationOutcome {
-    let mut coords: std::collections::BTreeSet<(usize, CellRef)> =
-        std::collections::BTreeSet::new();
+    let sheet_indices: HashMap<&str, usize> = spreadsheet
+        .sheets
+        .iter()
+        .enumerate()
+        .map(|(index, sheet)| (sheet.name.as_str(), index))
+        .collect();
+    let mut coords: Vec<(usize, CellRef)> =
+        Vec::with_capacity(touched.len() + engine_changes.len());
     let mut errors: HashMap<(usize, CellRef), String> = HashMap::new();
     for item in touched {
-        if let Some(index) = spreadsheet
-            .sheets
-            .iter()
-            .position(|sheet| sheet.name == item.sheet)
-        {
-            coords.insert((index, item.cell));
+        if let Some(&index) = sheet_indices.get(item.sheet.as_str()) {
+            coords.push((index, item.cell));
         }
     }
     for change in engine_changes {
-        let Some(index) = spreadsheet
-            .sheets
-            .iter()
-            .position(|sheet| sheet.name == change.sheet)
-        else {
+        let Some(&index) = sheet_indices.get(change.sheet.as_str()) else {
             continue;
         };
-        coords.insert((index, change.cell));
+        coords.push((index, change.cell));
         if let Some(error) = &change.result.error {
             errors.insert((index, change.cell), error.clone());
         }
     }
+    coords.sort_unstable();
+    coords.dedup();
     let mut changed = Vec::new();
     let mut new_errors = Vec::new();
     let mut changed_coords = Vec::with_capacity(coords.len());
@@ -654,6 +690,7 @@ fn collect_edit_outcome(
     }
     EditCalculationOutcome {
         calculated: true,
+        changed_results_known: baseline_known,
         problem: None,
         changed_total: changed_coords.len(),
         changed,
@@ -725,6 +762,7 @@ impl SpreadsheetCalculations {
                     last_used: tick,
                     state: CalcState::Running { job },
                     edit_changes: Vec::new(),
+                    edit_results_known: false,
                 },
             );
             #[cfg(test)]
@@ -778,12 +816,14 @@ impl SpreadsheetCalculations {
                         .get_mut(&new_digest)
                         .expect("ready entry present");
                     let engine_changes = std::mem::take(&mut entry.edit_changes);
+                    let known = entry.edit_results_known;
                     let outcome = match &entry.state {
                         CalcState::Ready(engine) => collect_edit_outcome(
                             &new_spreadsheet,
                             engine,
                             &touched,
                             &engine_changes,
+                            known,
                         ),
                         _ => unreachable!(),
                     };
@@ -845,7 +885,7 @@ impl SpreadsheetCalculations {
                             }
                         }
                         let changed = engine.recalculate()?;
-                        return Ok((engine, changed));
+                        return Ok((engine, changed, true));
                     }
                     if let Some(budget) = baseline_budget {
                         // No engine was loaded for the previous revision; try to
@@ -872,17 +912,17 @@ impl SpreadsheetCalculations {
                                 }
                             }
                             let changed = engine.recalculate()?;
-                            return Ok((Box::new(engine), changed));
+                            return Ok((Box::new(engine), changed, true));
                         }
                     }
                     let engine = Engine::new(Arc::clone(&new_spreadsheet), &timezone)?;
-                    Ok((Box::new(engine), Vec::new()))
+                    Ok((Box::new(engine), Vec::new(), false))
                 }))
                 .unwrap_or_else(|payload| Err(EngineError::Panicked(panic_message(&*payload))));
                 let current = validator();
                 let (next, edit_changes) = match outcome {
-                    Ok((engine, changed)) if current.as_ref() == Some(&digest) => {
-                        (Some(CalcState::Ready(engine)), Some(changed))
+                    Ok((engine, changed, known)) if current.as_ref() == Some(&digest) => {
+                        (Some(CalcState::Ready(engine)), Some((changed, known)))
                     }
                     Ok(_) => (Some(CalcState::Stale), None),
                     Err(error) if current.as_ref() == Some(&digest) => {
@@ -911,7 +951,7 @@ fn complete_job(
     digest: Digest,
     job: u64,
     next_state: Option<CalcState>,
-    edit_changes: Option<Vec<ChangedCell>>,
+    edit_changes: Option<(Vec<ChangedCell>, bool)>,
 ) {
     let mut state = inner
         .state
@@ -924,7 +964,10 @@ fn complete_job(
     {
         entry.state = next_state.unwrap_or(CalcState::Stale);
         entry.last_used = tick;
-        entry.edit_changes = edit_changes.unwrap_or_default();
+        if let Some((changes, known)) = edit_changes {
+            entry.edit_changes = changes;
+            entry.edit_results_known = known;
+        }
     }
     state.running_workers = state.running_workers.saturating_sub(1);
     while state.entries.len() > MAX_CACHED_CALCULATIONS {

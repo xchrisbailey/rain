@@ -680,12 +680,25 @@ type EditSpecCell = (u32, u32, String);
 type EditSpecOp = (bool, usize, Vec<EditSpecCell>);
 
 fn edit_spec_gen() -> Gen<Vec<EditSpecOp>> {
-    let raw_tokens: Vec<String> = token_catalog().into_iter().map(|(raw, _)| raw).collect();
-    let cell = pbt_gen::tuple((
-        pbt_gen::constant_from([1u32, 2, 3, 5]),
-        pbt_gen::constant_from([1u32, 2, 3, 4]),
-        pbt_gen::constant_from(raw_tokens),
-    ));
+    let mut raw_tokens: Vec<String> = token_catalog().into_iter().map(|(raw, _)| raw).collect();
+    raw_tokens.extend(
+        [
+            "C:\\Users",
+            "C:\\new",
+            "tab\there",
+            "line1\nline2",
+            "carriage\rreturn",
+            "'apostrophe",
+            "''already",
+            "#hash",
+            "@first",
+            "",
+            "1e3",
+            "=SUM(A1:A2)",
+        ]
+        .map(str::to_owned),
+    );
+    let cell = pbt_gen::tuple((row_gen(), column_gen(), pbt_gen::constant_from(raw_tokens)));
     pbt_gen::vec(
         pbt_gen::tuple((
             pbt_gen::bool(),
@@ -761,7 +774,7 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                                 .iter()
                                 .map(|(row, column, value)| rain_core::CellAssignment {
                                     cell: CellRef::new(*row, *column),
-                                    value: value.clone(),
+                                    value: value.clone().into(),
                                     kept: None,
                                 })
                                 .collect(),

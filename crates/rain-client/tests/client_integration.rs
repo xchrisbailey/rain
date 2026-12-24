@@ -485,6 +485,26 @@ fn sheet_set(sheet: &str, pairs: &[(&str, &str)]) -> rain_core::EditOp {
     }
 }
 
+async fn recv_sheet_update(
+    sub: &mut rain_client::EventSubscription,
+    path: &rain_core::SpreadsheetPath,
+) -> (rain_core::SpreadsheetRevision, Vec<rain_core::ChangedRange>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, sub.recv()).await {
+            Ok(Some(rain_core::VaultEvent::SpreadsheetUpdated {
+                path: event_path,
+                rev,
+                changed_ranges,
+            })) if event_path == *path => return (rev, changed_ranges),
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("event stream ended"),
+            Err(_) => panic!("timed out waiting for SpreadsheetUpdated"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
     use rain_core::{CellRef, EditBatch, SheetCellRef, SpreadsheetPath, VaultEvent};
@@ -531,27 +551,21 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
         .find(|change| change.sheet == "Sheet1" && change.cell == CellRef::parse_a1("B1").unwrap())
         .expect("B1 reported");
     assert_eq!(b1.displayed, "2");
-    let updated_event = tokio::time::timeout(Duration::from_secs(3), sub.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    match updated_event {
-        VaultEvent::SpreadsheetUpdated {
-            path: event_path,
-            rev,
-            changed_ranges,
-        } => {
-            assert_eq!(event_path, path);
-            assert_eq!(rev, first.rev);
-            assert!(
-                changed_ranges
-                    .iter()
-                    .any(|range| range.range.contains(CellRef::parse_a1("B1").unwrap())),
-                "{changed_ranges:?}"
-            );
-        }
-        other => panic!("expected SpreadsheetUpdated, got {other:?}"),
-    }
+    assert!(first.changed_results_known);
+    let (event_rev, touched_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert_eq!(event_rev, first.rev);
+    assert!(
+        touched_ranges
+            .iter()
+            .any(|range| { range.range.contains(CellRef::parse_a1("B1").unwrap()) })
+    );
+    let (event_rev, result_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert_eq!(event_rev, first.rev);
+    assert!(
+        result_ranges
+            .iter()
+            .any(|range| { range.range.contains(CellRef::parse_a1("B1").unwrap()) })
+    );
 
     // Reversing batch restores the file exactly.
     let undone = client
@@ -563,10 +577,8 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
         std::fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
         before
     );
-    let _ = tokio::time::timeout(Duration::from_secs(3), sub.recv())
-        .await
-        .unwrap()
-        .unwrap(); // undo update event
+    let _ = recv_sheet_update(&mut sub, &path).await;
+    let _ = recv_sheet_update(&mut sub, &path).await;
 
     // Two writers at once: different cells from the same base both succeed.
     let base = undone.rev;
@@ -671,10 +683,8 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
         )
         .await
         .unwrap();
-    let _own_event = tokio::time::timeout(Duration::from_secs(3), sub.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let _ = recv_sheet_update(&mut sub, &path).await;
+    let _ = recv_sheet_update(&mut sub, &path).await;
     let echo = tokio::time::timeout(Duration::from_millis(500), sub.recv()).await;
     assert!(
         echo.is_err(),
@@ -876,6 +886,22 @@ async fn client_validates_batch_limits_and_bad_input() {
         before
     );
 
+    // Only the spec's POST action route exists for applying a batch.
+    let put = reqwest::Client::new()
+        .put(format!(
+            "{}/v1/spreadsheets/Limits.sheet",
+            handle.base_url()
+        ))
+        .bearer_auth(handle.local_token())
+        .json(&EditBatch {
+            base_rev: created.rev,
+            ops: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
     handle.shutdown().await;
 }
 
@@ -986,7 +1012,7 @@ async fn client_edits_slow_sheet_after_timeout_and_recalculates_repaired_formula
 
 #[tokio::test]
 async fn client_edit_on_seeded_sheet_reports_dependent_formula_result() {
-    use rain_core::{CellRef, EditBatch, SpreadsheetPath, VaultEvent};
+    use rain_core::{CellRef, EditBatch, SpreadsheetPath};
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("Seeded.sheet"),
@@ -1017,18 +1043,271 @@ async fn client_edit_on_seeded_sheet_reports_dependent_formula_result() {
         .expect("dependent B1 reported");
     assert_eq!(b1.displayed, "3");
     assert_eq!(response.changed_total, 2);
-    let event = tokio::time::timeout(Duration::from_secs(3), sub.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    match event {
-        VaultEvent::SpreadsheetUpdated { changed_ranges, .. } => assert!(
-            changed_ranges
-                .iter()
-                .any(|range| range.range.contains(CellRef::parse_a1("B1").unwrap())),
-            "{changed_ranges:?}"
-        ),
-        other => panic!("expected SpreadsheetUpdated, got {other:?}"),
+    assert!(response.changed_results_known);
+    let (_, touched_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert!(
+        touched_ranges
+            .iter()
+            .any(|range| { range.range.contains(CellRef::parse_a1("A1").unwrap()) })
+    );
+    assert!(
+        touched_ranges
+            .iter()
+            .all(|range| { !range.range.contains(CellRef::parse_a1("B1").unwrap()) })
+    );
+    let (_, result_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert!(
+        result_ranges
+            .iter()
+            .any(|range| { range.range.contains(CellRef::parse_a1("B1").unwrap()) })
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_edit_right_after_start_reports_unknown_results_and_covers_formula_sheet() {
+    use rain_core::{CellRef, EditBatch, Sheet, Spreadsheet, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    let rows = 60_000u32;
+    let mut sheet = Sheet::new("Bench");
+    sheet
+        .cells
+        .insert(CellRef::new(1, 1), rain_core::CellValue::Number(1.0));
+    for row in 2..=rows {
+        sheet.cells.insert(
+            CellRef::new(row, 1),
+            rain_core::CellValue::Formula(format!("=A{}+1", row - 1)),
+        );
     }
+    let spreadsheet = Spreadsheet::new(vec![sheet]);
+    std::fs::write(tmp.path().join("Chain.sheet"), spreadsheet.to_text()).unwrap();
+
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    let path = SpreadsheetPath::new("Chain.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let response = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![sheet_set("Bench", &[("A1", "2")])],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(response.calculated, "{:?}", response.calculation_problem);
+    assert!(
+        !response.changed_results_known,
+        "baseline should be unknown"
+    );
+    assert!(response.changed_total < rows as usize);
+    let (first_rev, first_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert_eq!(first_rev, response.rev);
+    assert!(
+        first_ranges
+            .iter()
+            .any(|range| { range.range.contains(CellRef::new(1, 1)) })
+    );
+    assert!(
+        first_ranges
+            .iter()
+            .all(|range| { !range.range.contains(CellRef::new(rows, 1)) })
+    );
+    let (second_rev, second_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert_eq!(second_rev, response.rev);
+    assert!(
+        second_ranges.iter().any(|range| {
+            range.sheet == "Bench"
+                && range.range.contains(CellRef::new(1, 1))
+                && range.range.contains(CellRef::new(rows, 1))
+        }),
+        "fallback event ranges should cover the used formula sheet: {second_ranges:?}"
+    );
+    assert!(
+        response
+            .changed_ranges
+            .iter()
+            .any(|range| range.range.contains(CellRef::new(rows, 1)))
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn events_are_sent_when_the_edit_caller_disconnects_before_calculation() {
+    use rain_core::{CellRef, EditBatch, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Slow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A300000,B100:B300000)\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(150);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    let path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let batch = EditBatch {
+        base_rev: overview.rev,
+        ops: vec![sheet_set("Sheet1", &[("C1", "x")])],
+    };
+    let url = format!("{}/v1/spreadsheets/Slow.sheet/edit", handle.base_url());
+    let token = handle.local_token().to_owned();
+    let request = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(url)
+            .bearer_auth(token)
+            .json(&batch)
+            .send()
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    request.abort();
+    let _ = request.await;
+    let started = std::time::Instant::now();
+    let (first_rev, first_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert!(
+        started.elapsed() < Duration::from_millis(120),
+        "edited-cells event should not wait for calculation: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        first_ranges
+            .iter()
+            .any(|range| range.range.contains(CellRef::new(1, 3)))
+    );
+    let (second_rev, second_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert_eq!(second_rev, first_rev);
+    assert!(
+        second_ranges.iter().any(|range| {
+            range.sheet == "Sheet1"
+                && range.range.contains(CellRef::new(1, 1))
+                && range.range.contains(CellRef::new(1, 3))
+        }),
+        "unknown fallback ranges should cover formula sheet: {second_ranges:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn outside_new_sheet_reports_created_and_never_read_delete_reports_deleted() {
+    use rain_core::{SpreadsheetPath, VaultEvent};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Old.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    std::fs::remove_file(tmp.path().join("Old.sheet")).unwrap();
+    let old = SpreadsheetPath::new("Old.sheet").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut saw_deleted = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), sub.recv()).await {
+            Ok(Some(VaultEvent::SpreadsheetDeleted { path })) if path == old => {
+                saw_deleted = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+    assert!(
+        saw_deleted,
+        "deleting a never-read sheet should report deleted"
+    );
+
+    std::fs::write(
+        tmp.path().join("Fresh.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n2\n",
+    )
+    .unwrap();
+    let fresh = SpreadsheetPath::new("Fresh.sheet").unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut created_event = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(300), sub.recv()).await {
+            Ok(Some(VaultEvent::SpreadsheetCreated {
+                path: event_path, ..
+            })) if event_path == fresh => {
+                created_event = true;
+                break;
+            }
+            Ok(Some(VaultEvent::SpreadsheetUpdated { path, .. })) if path == fresh => {
+                panic!("new outside sheet must report created, not updated");
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => break,
+            Err(_) => continue,
+        }
+    }
+    assert!(created_event, "new outside sheet should report created");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn timed_out_edit_saves_says_results_unknown_and_covers_formula_sheet() {
+    use rain_core::{CellRef, EditBatch, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Busy.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A600000,B100:B600000)\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    let path = SpreadsheetPath::new("Busy.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let response = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![sheet_set("Sheet1", &[("C1", "saved")])],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!response.calculated);
+    assert!(response.calculation_problem.is_some());
+    assert!(!response.changed_results_known);
+    assert!(response.changed.is_empty());
+    assert!(
+        response.changed_ranges.iter().any(|range| {
+            range.sheet == "Sheet1"
+                && range.range.contains(CellRef::new(1, 1))
+                && range.range.contains(CellRef::new(1, 3))
+        }),
+        "{:?}",
+        response.changed_ranges
+    );
+    assert!(
+        std::fs::read_to_string(tmp.path().join("Busy.sheet"))
+            .unwrap()
+            .contains("saved")
+    );
+    let (first_rev, _) = recv_sheet_update(&mut sub, &path).await;
+    let (second_rev, second_ranges) = recv_sheet_update(&mut sub, &path).await;
+    assert_eq!(first_rev, response.rev);
+    assert_eq!(second_rev, response.rev);
+    assert!(second_ranges.iter().any(|range| {
+        range.range.contains(CellRef::new(1, 1)) && range.range.contains(CellRef::new(1, 3))
+    }));
     handle.shutdown().await;
 }

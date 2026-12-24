@@ -3,16 +3,28 @@
 //! Every future operation lives in [`EditOp`] so the batch envelope never
 //! changes. Validation, application, reversing and conflict tracking for an
 //! operation belong next to its variant.
+//!
+//! Typed cell text in a batch is taken literally, including backslashes, tabs
+//! and line breaks; escapes belong to the `.sheet` file only. A leading `'`
+//! forces text, `=` starts a formula, `TRUE`/`FALSE` are booleans, and
+//! numbers/dates follow the file's own digit-preserving rules. An empty string
+//! `""` clears the cell (the cell is empty in the file); a single apostrophe
+//! `'` sets an explicit empty text cell.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use serde::de::{self, Deserializer};
+use serde::de::{self, Deserializer, Visitor};
+use serde::ser::{SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::domain::SpreadsheetRevision;
 
-use super::{CELL_TEXT_LIMIT, CellRef, CellValue, MAX_COLUMNS, MAX_ROWS, Sheet, Spreadsheet};
+use super::{
+    CELL_TEXT_LIMIT, CellRef, CellValue, MAX_COLUMNS, MAX_ROWS, Sheet, Spreadsheet,
+    SpreadsheetDate, format_number, parse_number,
+};
 
 /// Maximum number of cells one Edit Batch may set or clear.
 pub const MAX_EDIT_CELLS: usize = 10_000;
@@ -26,22 +38,205 @@ pub struct SheetCellRef {
     pub cell: CellRef,
 }
 
-/// One cell to set, with typed input interpreted using the file format's rules.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One typed cell value as written in JSON.
+///
+/// A string is taken literally using the typed-cell rules (no file escapes);
+/// `""` clears the cell. JSON numbers, booleans and `null` keep their exact
+/// number, boolean or clearing meaning.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CellInput {
+    /// Literal typed text (empty clears the cell, `'` forces text, `=` starts a formula).
+    Typed(String),
+    /// Exact JSON number.
+    Number(f64),
+    /// JSON boolean.
+    Bool(bool),
+    /// Clear the cell (JSON `null`).
+    Null,
+}
+
+impl From<&str> for CellInput {
+    fn from(value: &str) -> Self {
+        Self::Typed(value.to_owned())
+    }
+}
+
+impl From<String> for CellInput {
+    fn from(value: String) -> Self {
+        Self::Typed(value)
+    }
+}
+
+impl From<f64> for CellInput {
+    fn from(value: f64) -> Self {
+        Self::Number(value)
+    }
+}
+
+impl From<bool> for CellInput {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl CellInput {
+    /// Resolves this input to a cell value, or `None` when the cell is cleared.
+    #[must_use]
+    pub fn resolve(&self) -> Option<CellValue> {
+        match self {
+            Self::Typed(raw) => parse_typed_cell(raw),
+            Self::Number(number) => Some(CellValue::Number(*number)),
+            Self::Bool(value) => Some(CellValue::Bool(*value)),
+            Self::Null => None,
+        }
+    }
+
+    /// Builds a typed input that restores `value` exactly.
+    #[must_use]
+    pub fn from_cell_value(value: &CellValue) -> Self {
+        match value {
+            CellValue::Text(text) => Self::Typed(format!("'{text}")),
+            CellValue::Number(number) => Self::Number(*number),
+            CellValue::Bool(value) => Self::Bool(*value),
+            CellValue::Date(date) => Self::Typed(date.to_iso()),
+            CellValue::Formula(formula) => Self::Typed(formula.clone()),
+        }
+    }
+
+    fn validate(&self) -> Result<(), EditError> {
+        match self {
+            Self::Typed(raw) => validate_cell_text(raw),
+            Self::Number(number) => {
+                if number.is_finite() {
+                    Ok(())
+                } else {
+                    Err(EditError("cell number must be finite".to_owned()))
+                }
+            }
+            Self::Bool(_) | Self::Null => Ok(()),
+        }
+    }
+
+    fn is_empty_text(&self) -> bool {
+        matches!(self, Self::Typed(raw) if raw.is_empty())
+    }
+}
+
+impl Serialize for CellInput {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Typed(raw) => serializer.serialize_str(raw),
+            Self::Number(number) => serializer.serialize_f64(*number),
+            Self::Bool(value) => serializer.serialize_bool(*value),
+            Self::Null => serializer.serialize_none(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CellInput {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CellInputVisitor;
+
+        impl<'de> Visitor<'de> for CellInputVisitor {
+            type Value = CellInput;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a string, number, boolean or null cell value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(CellInput::Typed(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(CellInput::Typed(value))
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(CellInput::Bool(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(CellInput::Number(value as f64))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(CellInput::Number(value as f64))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                if value.is_finite() {
+                    Ok(CellInput::Number(value))
+                } else {
+                    Err(E::custom("cell number must be finite"))
+                }
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(CellInput::Null)
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(CellInput::Null)
+            }
+
+            fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                CellInput::deserialize(deserializer)
+            }
+        }
+
+        deserializer.deserialize_any(CellInputVisitor)
+    }
+}
+
+/// One cell to set, with typed input or an exact JSON number/boolean/null.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CellAssignment {
     /// Cell address.
     pub cell: CellRef,
-    /// Typed cell text as it would appear in the file format (for example `=SUM(A1:A2)`, `02139`, `'text`).
+    /// Cell input: literal typed string, number, boolean, or null to clear.
     #[serde(alias = "contents", alias = "text", alias = "input")]
-    pub value: String,
+    pub value: CellInput,
     /// Kept formula restored by a reversing batch, if the cell had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
 }
 
 /// List of cell assignments; JSON accepts either an array of objects or an object keyed by cell.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CellAssignments(pub Vec<CellAssignment>);
 
 impl CellAssignments {
@@ -52,11 +247,24 @@ impl CellAssignments {
     }
 }
 
+impl Serialize for CellAssignments {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for assignment in &self.0 {
+            seq.serialize_element(assignment)?;
+        }
+        seq.end()
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum CellAssignmentsRepr {
     List(Vec<CellAssignment>),
-    Map(BTreeMap<CellRef, serde_json::Value>),
+    Map(BTreeMap<CellRef, CellInput>),
 }
 
 impl<'de> Deserialize<'de> for CellAssignments {
@@ -69,27 +277,12 @@ impl<'de> Deserialize<'de> for CellAssignments {
             CellAssignmentsRepr::List(list) => list,
             CellAssignmentsRepr::Map(map) => map
                 .into_iter()
-                .map(|(cell, raw)| {
-                    let value = match raw {
-                        serde_json::Value::String(text) => text,
-                        serde_json::Value::Bool(flag) => {
-                            if flag {
-                                "TRUE".to_owned()
-                            } else {
-                                "FALSE".to_owned()
-                            }
-                        }
-                        serde_json::Value::Number(number) => number.to_string(),
-                        serde_json::Value::Null => String::new(),
-                        _ => return Err(de::Error::custom("cell value must be text")),
-                    };
-                    Ok(CellAssignment {
-                        cell,
-                        value,
-                        kept: None,
-                    })
+                .map(|(cell, value)| CellAssignment {
+                    cell,
+                    value,
+                    kept: None,
                 })
-                .collect::<Result<Vec<_>, D::Error>>()?,
+                .collect(),
         };
         Ok(Self(assignments))
     }
@@ -106,8 +299,7 @@ pub struct ClearCell {
 }
 
 /// List of cells to clear; JSON accepts strings or objects.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ClearTargets(pub Vec<ClearCell>);
 
 impl ClearTargets {
@@ -115,6 +307,19 @@ impl ClearTargets {
     #[must_use]
     pub fn as_slice(&self) -> &[ClearCell] {
         &self.0
+    }
+}
+
+impl Serialize for ClearTargets {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for target in &self.0 {
+            seq.serialize_element(target)?;
+        }
+        seq.end()
     }
 }
 
@@ -149,11 +354,11 @@ impl<'de> Deserialize<'de> for ClearTargets {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EditOp {
-    /// Set cells in one Sheet.
+    /// Set cells in one Sheet. Setting `""` or `null` clears a cell.
     SetCells {
         /// Sheet name.
         sheet: String,
-        /// Cells and typed values to set.
+        /// Cells and values to set.
         cells: CellAssignments,
     },
     /// Clear cells in one Sheet, removing their stored contents.
@@ -192,17 +397,10 @@ impl EditOp {
             Self::SetCells { cells, .. } => {
                 for assignment in &cells.0 {
                     validate_cell_ref(assignment.cell)?;
-                    validate_cell_text(&assignment.value)?;
+                    assignment.value.validate()?;
                     if let Some(kept) = &assignment.kept {
                         validate_kept(kept)?;
                     }
-                    parse_typed_cell(&assignment.value).map_err(|error| {
-                        EditError(format!(
-                            "invalid value for {}!{}: {error}",
-                            sheet_name,
-                            assignment.cell.to_a1()
-                        ))
-                    })?;
                 }
             }
             Self::ClearCells { cells, .. } => {
@@ -215,6 +413,48 @@ impl EditOp {
             }
         }
         Ok(())
+    }
+
+    /// Validates and applies this operation in order against the current state,
+    /// returning the operations that reverse just this operation.
+    pub fn apply(&self, spreadsheet: &mut Spreadsheet) -> Result<Vec<EditOp>, EditError> {
+        self.validate(spreadsheet)?;
+        let sheet_name = match self {
+            Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet.clone(),
+        };
+        let sheet_index = spreadsheet
+            .sheets
+            .iter()
+            .position(|sheet| sheet.name == sheet_name)
+            .expect("validated sheet");
+        let mut resolved: Vec<(CellRef, Option<CellValue>, Option<String>)> = Vec::new();
+        match self {
+            Self::SetCells { cells, .. } => {
+                for assignment in &cells.0 {
+                    let value = if assignment.value.is_empty_text() {
+                        None
+                    } else {
+                        assignment.value.resolve()
+                    };
+                    resolved.push((assignment.cell, value, assignment.kept.clone()));
+                }
+            }
+            Self::ClearCells { cells, .. } => {
+                for target in &cells.0 {
+                    resolved.push((target.cell, None, target.kept.clone()));
+                }
+            }
+        }
+        let sheet = &mut spreadsheet.sheets[sheet_index];
+        let mut before: BTreeMap<CellRef, Before> = BTreeMap::new();
+        for (cell, value, kept) in resolved {
+            before.entry(cell).or_insert_with(|| Before {
+                value: sheet.cells.get(&cell).cloned(),
+                kept: sheet.kept_values.get(&cell).cloned(),
+            });
+            apply_cell(sheet, cell, value, kept);
+        }
+        Ok(reverse_for_sheet(&sheet.name, before))
     }
 
     /// Cells this operation touches (deduplicated within the operation).
@@ -243,6 +483,38 @@ impl EditOp {
             })
             .collect()
     }
+}
+
+fn reverse_for_sheet(sheet_name: &str, before: BTreeMap<CellRef, Before>) -> Vec<EditOp> {
+    let mut assignments = Vec::new();
+    let mut clears = Vec::new();
+    for (cell, previous) in before {
+        match previous.value {
+            Some(value) => assignments.push(CellAssignment {
+                cell,
+                value: CellInput::from_cell_value(&value),
+                kept: previous.kept,
+            }),
+            None => clears.push(ClearCell {
+                cell,
+                kept: previous.kept,
+            }),
+        }
+    }
+    let mut ops = Vec::new();
+    if !assignments.is_empty() {
+        ops.push(EditOp::SetCells {
+            sheet: sheet_name.to_owned(),
+            cells: CellAssignments(assignments),
+        });
+    }
+    if !clears.is_empty() {
+        ops.push(EditOp::ClearCells {
+            sheet: sheet_name.to_owned(),
+            cells: ClearTargets(clears),
+        });
+    }
+    ops
 }
 
 /// A request to change one Spreadsheet; applies completely or not at all.
@@ -274,7 +546,7 @@ impl EditBatch {
 pub struct AppliedEdit {
     /// Operations that restore the previous cell contents when applied next.
     pub reverse_ops: Vec<EditOp>,
-    /// Cells the batch touched, sorted by Sheet order and cell address.
+    /// Cells the batch touched, sorted by Sheet name and cell address.
     pub touched: Vec<SheetCellRef>,
 }
 
@@ -300,108 +572,49 @@ struct Before {
     kept: Option<String>,
 }
 
-type ResolvedCell = (CellRef, Option<CellValue>, Option<String>);
-
 impl Spreadsheet {
-    /// Validates and applies an Edit Batch's operations in memory.
+    /// Validates and applies an Edit Batch's operations in memory, atomically.
     ///
-    /// All operations are validated before the first mutation, so either the
-    /// whole batch applies or nothing changes.
+    /// Operations are validated and applied in order against the state so far;
+    /// a failure leaves the Spreadsheet untouched.
     pub fn apply_edit(&mut self, ops: &[EditOp]) -> Result<AppliedEdit, EditError> {
-        if ops.is_empty() {
-            return Err(EditError("edit batch has no operations".to_owned()));
-        }
-        let total_cells: usize = ops.iter().map(EditOp::cell_count).sum();
-        if total_cells > MAX_EDIT_CELLS {
-            return Err(EditError(format!(
-                "edit batch has {total_cells} cells; maximum is {MAX_EDIT_CELLS}"
-            )));
-        }
-        for op in ops {
-            op.validate(self)?;
-        }
+        validate_batch(ops)?;
+        let mut working = self.clone();
+        let applied = working.apply_edit_in_place(ops)?;
+        *self = working;
+        Ok(applied)
+    }
 
-        let mut before: BTreeMap<usize, BTreeMap<CellRef, Before>> = BTreeMap::new();
+    /// Applies an Edit Batch in place; callers must discard the Spreadsheet on error.
+    pub(crate) fn apply_edit_in_place(&mut self, ops: &[EditOp]) -> Result<AppliedEdit, EditError> {
+        validate_batch(ops)?;
+        let mut touched = BTreeSet::new();
+        let mut reversals: Vec<Vec<EditOp>> = Vec::with_capacity(ops.len());
         for op in ops {
-            let (sheet_name, cells): (&str, Vec<ResolvedCell>) = match op {
-                EditOp::SetCells { sheet, cells } => (
-                    sheet,
-                    cells
-                        .0
-                        .iter()
-                        .map(|assignment| {
-                            let value =
-                                parse_typed_cell(&assignment.value).expect("validated typed cell");
-                            (assignment.cell, Some(value), assignment.kept.clone())
-                        })
-                        .collect(),
-                ),
-                EditOp::ClearCells { sheet, cells } => (
-                    sheet,
-                    cells
-                        .0
-                        .iter()
-                        .map(|target| (target.cell, None, target.kept.clone()))
-                        .collect(),
-                ),
-            };
-            let sheet_index = self
-                .sheets
-                .iter()
-                .position(|candidate| candidate.name == sheet_name)
-                .expect("validated sheet");
-            let sheet = &mut self.sheets[sheet_index];
-            let sheet_before = before.entry(sheet_index).or_default();
-            for (cell, new_value, kept) in cells {
-                sheet_before.entry(cell).or_insert_with(|| Before {
-                    value: sheet.cells.get(&cell).cloned(),
-                    kept: sheet.kept_values.get(&cell).cloned(),
-                });
-                apply_cell(sheet, cell, new_value, kept);
-            }
+            let touched_here = op.touched_cells();
+            let reverse = op.apply(self)?;
+            touched.extend(touched_here);
+            reversals.push(reverse);
         }
-
-        let mut reverse_ops = Vec::new();
-        let mut touched = Vec::new();
-        for (sheet_index, cells) in before {
-            let sheet = &self.sheets[sheet_index];
-            let mut assignments = Vec::new();
-            let mut clears = Vec::new();
-            for (cell, previous) in cells {
-                touched.push(SheetCellRef {
-                    sheet: sheet.name.clone(),
-                    cell,
-                });
-                match previous.value {
-                    Some(value) => assignments.push(CellAssignment {
-                        cell,
-                        value: encode_typed_cell(&value),
-                        kept: previous.kept,
-                    }),
-                    None => clears.push(ClearCell {
-                        cell,
-                        kept: previous.kept,
-                    }),
-                }
-            }
-            if !assignments.is_empty() {
-                reverse_ops.push(EditOp::SetCells {
-                    sheet: sheet.name.clone(),
-                    cells: CellAssignments(assignments),
-                });
-            }
-            if !clears.is_empty() {
-                reverse_ops.push(EditOp::ClearCells {
-                    sheet: sheet.name.clone(),
-                    cells: ClearTargets(clears),
-                });
-            }
-        }
+        let reverse_ops = reversals.into_iter().rev().flatten().collect();
         Ok(AppliedEdit {
             reverse_ops,
-            touched,
+            touched: touched.into_iter().collect(),
         })
     }
+}
+
+fn validate_batch(ops: &[EditOp]) -> Result<(), EditError> {
+    if ops.is_empty() {
+        return Err(EditError("edit batch has no operations".to_owned()));
+    }
+    let total_cells: usize = ops.iter().map(EditOp::cell_count).sum();
+    if total_cells > MAX_EDIT_CELLS {
+        return Err(EditError(format!(
+            "edit batch has {total_cells} cells; maximum is {MAX_EDIT_CELLS}"
+        )));
+    }
+    Ok(())
 }
 
 fn apply_cell(sheet: &mut Sheet, cell: CellRef, value: Option<CellValue>, kept: Option<String>) {
@@ -419,15 +632,44 @@ fn apply_cell(sheet: &mut Sheet, cell: CellRef, value: Option<CellValue>, kept: 
     }
 }
 
-/// Parses typed cell text using the file format's own cell rules.
-pub fn parse_typed_cell(raw: &str) -> Result<CellValue, String> {
-    super::codec::parse_typed_cell(raw)
+/// Parses literal typed cell text. `None` means the empty cell (`""`).
+#[must_use]
+pub fn parse_typed_cell(raw: &str) -> Option<CellValue> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('\'') {
+        return Some(CellValue::Text(rest.to_owned()));
+    }
+    if raw.starts_with('=') {
+        return Some(CellValue::Formula(raw.to_owned()));
+    }
+    if raw == "TRUE" {
+        return Some(CellValue::Bool(true));
+    }
+    if raw == "FALSE" {
+        return Some(CellValue::Bool(false));
+    }
+    if let Some(number) = parse_number(raw) {
+        return Some(CellValue::Number(number));
+    }
+    if let Some(date) = SpreadsheetDate::parse(raw) {
+        return Some(CellValue::Date(date));
+    }
+    Some(CellValue::Text(raw.to_owned()))
 }
 
-/// Encodes a cell value as typed text that reads back as the same type and digits.
+/// Encodes a value as literal typed text that reads back as the same value.
 #[must_use]
 pub fn encode_typed_cell(value: &CellValue) -> String {
-    super::codec::encode_typed_cell(value)
+    match value {
+        CellValue::Text(text) => format!("'{text}"),
+        CellValue::Number(number) => format_number(*number),
+        CellValue::Bool(true) => "TRUE".to_owned(),
+        CellValue::Bool(false) => "FALSE".to_owned(),
+        CellValue::Date(date) => date.to_iso(),
+        CellValue::Formula(formula) => formula.clone(),
+    }
 }
 
 fn validate_sheet_name(name: &str) -> Result<(), EditError> {
