@@ -19,9 +19,10 @@ use crate::types::{
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DeviceInfo,
     DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope,
     PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
-    RenameSpreadsheetBody, SearchEnvelope, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope,
-    TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateCalendarPreferencesBody,
-    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
+    RenameSpreadsheetBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
+    SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody,
+    UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody,
+    VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -609,8 +610,12 @@ impl RainClient {
         decode_response(resp).await
     }
 
-    /// `GET /v1/search`
-    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, ClientError> {
+    /// `GET /v1/search` returning hits and the indexing-in-progress flag.
+    pub async fn search_results(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<SearchResults, ClientError> {
         let mut url = self.endpoint(&["v1", "search"])?;
         {
             let mut q = url.query_pairs_mut();
@@ -619,7 +624,15 @@ impl RainClient {
         }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         let env: SearchEnvelope = decode_response(resp).await?;
-        Ok(env.hits)
+        Ok(SearchResults {
+            hits: env.hits,
+            indexing: env.indexing,
+        })
+    }
+
+    /// `GET /v1/search` returning only the hits returned now.
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, ClientError> {
+        Ok(self.search_results(query, limit).await?.hits)
     }
 
     /// `GET /v1/backlinks/{*path}`
@@ -851,9 +864,19 @@ async fn decode_error(status: StatusCode, resp: Response) -> ClientError {
         return ClientError::SpreadsheetConflict {
             current_rev: conflict.current_rev,
             cells: conflict.cells,
+            reason: conflict.reason,
         };
     }
 
+    if status == StatusCode::BAD_REQUEST
+        && let Ok(refused) = serde_json::from_str::<ResultChangeEnvelope>(&text)
+    {
+        return ClientError::ResultChangeRefused {
+            message: refused.error,
+            changes: refused.changes,
+            total: refused.total,
+        };
+    }
     let message = serde_json::from_str::<ErrorEnvelope>(&text)
         .map(|e| e.error)
         .unwrap_or(text);

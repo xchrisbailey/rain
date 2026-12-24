@@ -1360,3 +1360,227 @@ async fn cli_sheet_rename_delete_and_folder_counts_live_server() {
     .unwrap();
     handle.shutdown().await;
 }
+#[tokio::test]
+async fn cli_sheet_structural_edits_json_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let input = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n10\t20\t=SUM(A1:B1)\n";
+    fs::write(tmp.path().join("Sheet.sheet"), input).unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let token = handle.local_token().to_owned();
+    let vault_path = tmp.path().to_path_buf();
+
+    tokio::task::spawn_blocking(move || {
+        let base = ["--server", &url, "--token", &token, "--json"];
+
+        let mut insert_args = base.to_vec();
+        insert_args.extend(["sheet", "edit", "Sheet"]);
+        let insert = serde_json::json!({
+            "ops": [{"op": "insert_rows", "sheet": "Sheet1", "row": 1, "count": 1}]
+        });
+        let (ok, val) = run_json(&insert_args, Some(&insert.to_string()));
+        assert!(ok && val["ok"] == true, "insert failed: {val}");
+        assert_eq!(
+            val["data"]["structure"]["rows_or_columns_moved"][0],
+            "Sheet1"
+        );
+        assert_eq!(
+            fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap(),
+            "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 2\n10\t20\t=SUM(A2:B2)\n"
+        );
+        let reverse = val["data"]["reverse"].to_string();
+        let (ok, val) = run_json(&insert_args, Some(&reverse));
+        assert!(ok && val["ok"] == true, "reverse failed: {val}");
+        assert_eq!(
+            fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap(),
+            input
+        );
+
+        let rename = serde_json::json!({
+            "ops": [
+                {"op": "add_sheet", "name": "Second"},
+                {"op": "rename_sheet", "sheet": "Sheet1", "name": "Plan"},
+                {"op": "move_sheet", "sheet": "Second", "index": 0}
+            ]
+        });
+        let (ok, val) = run_json(&insert_args, Some(&rename.to_string()));
+        assert!(ok && val["ok"] == true, "sheet ops failed: {val}");
+        assert_eq!(val["data"]["structure"]["sheets_changed"], true);
+        let text = fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap();
+        assert!(text.contains("@sheet Second\n\n@sheet Plan"), "{text}");
+        let undo = val["data"]["reverse"].to_string();
+        let (ok, val) = run_json(&insert_args, Some(&undo));
+        assert!(ok && val["ok"] == true, "sheet undo failed: {val}");
+        assert_eq!(
+            fs::read_to_string(vault_path.join("Sheet.sheet")).unwrap(),
+            input
+        );
+
+        let delete = serde_json::json!({
+            "ops": [{"op": "delete_sheet", "sheet": "Sheet1"}]
+        });
+        let (ok, val) = run_json(&insert_args, Some(&delete.to_string()));
+        assert!(!ok && val["ok"] == false, "{val}");
+        assert!(
+            val["error"]
+                .as_str()
+                .unwrap()
+                .contains("last remaining Sheet"),
+            "{val}"
+        );
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}
+
+#[test]
+fn cli_sheet_edit_allow_changed_results_flag() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let text = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1 H\n=SUM(A3:INDEX(A:F,4,2))\n@rows 3\n5\t4\n@rows 4\n\t7\n";
+    fs::write(tmp.path().join("Data.sheet"), text).unwrap();
+    let batch = serde_json::json!({
+        "ops": [{"op": "insert_rows", "sheet": "Data", "row": 2, "count": 1}]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Data"],
+        Some(&batch.to_string()),
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    let error = val["error"].as_str().unwrap();
+    assert!(
+        error.contains(
+            "Data!H1 would show 9 instead of 16, because it finds cells by position (INDEX)"
+        ),
+        "{error}"
+    );
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "sheet",
+            "edit",
+            "Data",
+            "--allow-changed-results",
+        ],
+        Some(&batch.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(
+        fs::read_to_string(tmp.path().join("Data.sheet"))
+            .unwrap()
+            .contains("=SUM(A4:INDEX(A:F,4,2))")
+    );
+}
+
+#[tokio::test]
+async fn cli_search_and_backlinks_handle_spreadsheets_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let token = handle.local_token().to_owned();
+    let vault = tmp.path().to_str().unwrap().to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        let base_args = |json_out: bool| {
+            let mut args = vec![
+                "--vault",
+                vault.as_str(),
+                "--server",
+                url.as_str(),
+                "--token",
+                token.as_str(),
+            ];
+            if json_out {
+                args.push("--json");
+            }
+            args
+        };
+        let mut create_page = base_args(true);
+        create_page.extend([
+            "page",
+            "create",
+            "Referrer.md",
+            "--body",
+            "See [[Budget.sheet|this month]]",
+        ]);
+        let (ok, val) = run_json(&create_page, None);
+        assert!(ok && val["ok"] == true, "{val}");
+
+        let mut create = base_args(true);
+        create.extend(["sheet", "create", "Budget", "--sheet", "Spending"]);
+        let (ok, val) = run_json(&create, None);
+        assert!(ok && val["ok"] == true, "{val}");
+
+        let mut set = base_args(true);
+        set.extend([
+            "sheet",
+            "set",
+            "Budget.sheet",
+            "Spending",
+            "A1=Groceries",
+            "B1=1000",
+            "C1==B1*2",
+        ]);
+        let (ok, val) = run_json(&set, None);
+        assert!(ok && val["ok"] == true, "{val}");
+
+        let mut search = base_args(true);
+        search.extend(["search", "2000", "--limit", "10"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let sheet_hit = loop {
+            let (ok, val) = run_json(&search, None);
+            assert!(ok && val["ok"] == true, "{val}");
+            assert!(val["data"].get("indexing").is_some(), "{val}");
+            let indexing = val["data"]["indexing"].as_bool().unwrap();
+            let hits = val["data"]["hits"].as_array().unwrap();
+            if !indexing {
+                let hit = hits
+                    .iter()
+                    .find(|h| h["kind"] == "spreadsheet")
+                    .unwrap_or_else(|| panic!("spreadsheet hit in CLI JSON: {val}"));
+                break hit.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cli search did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_eq!(sheet_hit["path"], "Budget.sheet");
+        assert_eq!(sheet_hit["sheet"], "Spending");
+        assert_eq!(sheet_hit["cell"], "C1");
+        assert!(sheet_hit["row"].as_str().unwrap().contains("Groceries"));
+
+        let mut backlinks = base_args(true);
+        backlinks.extend(["backlinks", "Budget.sheet"]);
+        let (ok, val) = run_json(&backlinks, None);
+        assert!(ok && val["ok"] == true, "{val}");
+        assert_eq!(val["data"]["backlinks"].as_array().unwrap().len(), 1);
+
+        // Human-readable output also handles both hit kinds.
+        let mut human_search = base_args(false);
+        human_search.extend(["search", "Groceries"]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let out = rain_cmd().args(&human_search).output().unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            if stdout.contains("Budget.sheet") && stdout.contains("spreadsheet") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{stdout}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    })
+    .await
+    .unwrap();
+    handle.shutdown().await;
+}

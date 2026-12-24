@@ -13,7 +13,7 @@ use chrono::Timelike;
 use ironcalc_base::Model;
 use ironcalc_base::cell::CellValue as IronValue;
 use ironcalc_base::expressions::parser::{Node, Parser, new_parser_english};
-use ironcalc_base::expressions::token::{OpSum, OpUnary};
+use ironcalc_base::expressions::token::{self, OpSum, OpUnary};
 use ironcalc_base::expressions::types::{Area, CellReferenceRC};
 use ironcalc_base::formatter::dates::{date_to_serial, serial_to_ymd};
 use ironcalc_base::language::get_default_language;
@@ -22,7 +22,12 @@ use ironcalc_base::types::{
     Cell as IronCell, CellType as IronCellType, DateSystem, Style as IronStyle,
 };
 
-use super::{CellRange, CellRef, CellValue, CellValueType, Sheet, Spreadsheet, SpreadsheetDate};
+use super::formula::formula_result_may_change;
+use super::structure::RewriteRecord;
+use super::{
+    CellRange, CellRef, CellValue, CellValueType, MAX_COLUMNS, MAX_ROWS, ResultChange, Sheet,
+    Spreadsheet, SpreadsheetDate,
+};
 
 /// Maximum formula length Rain passes to the engine (Excel's limit).
 const MAX_FORMULA_LENGTH: usize = 8_192;
@@ -287,6 +292,19 @@ impl Engine {
         Ok(cells)
     }
 
+    /// All cells with stored values, formulas, or spilled results in one Sheet.
+    pub(super) fn all_occupied_cells(&self, sheet_index: u32) -> Result<Vec<CellRef>, String> {
+        let worksheet = self.model.workbook.worksheet(sheet_index)?;
+        let mut cells = Vec::new();
+        for (row, column, cell) in worksheet.sheet_data.cells() {
+            if matches!(&*cell, IronCell::EmptyCell { .. }) || row < 1 || column < 1 {
+                continue;
+            }
+            cells.push(CellRef::new(row as u32, column as u32));
+        }
+        Ok(cells)
+    }
+
     /// Bounding range of every cell the engine holds, including spilled results.
     pub(super) fn used_range(&self, sheet_index: u32) -> Result<Option<CellRange>, String> {
         let worksheet = self.model.workbook.worksheet(sheet_index)?;
@@ -329,6 +347,62 @@ impl Engine {
             cell.column as i32,
         )
     }
+}
+
+/// Lists results that differ between an old and a new calculation.
+pub(super) fn diff_engines(old: &Engine, new: &Engine) -> Result<Vec<ChangedCell>, String> {
+    let old_indices: HashMap<&str, u32> = old
+        .sheet_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u32))
+        .collect();
+    let new_indices: HashMap<&str, u32> = new
+        .sheet_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index as u32))
+        .collect();
+    let mut changed = Vec::new();
+    for (&(new_index, row, column), new_result) in &new.baseline {
+        let Some(name) = new.sheet_names.get(new_index as usize) else {
+            continue;
+        };
+        let old_result = old_indices
+            .get(name.as_str())
+            .and_then(|old_index| old.baseline.get(&(*old_index, row, column)));
+        if old_result != Some(new_result) && row >= 1 && column >= 1 {
+            changed.push(ChangedCell {
+                sheet: name.clone(),
+                cell: CellRef::new(row as u32, column as u32),
+                result: new_result.clone(),
+            });
+        }
+    }
+    for (&(old_index, row, column), old_result) in &old.baseline {
+        let Some(name) = old.sheet_names.get(old_index as usize) else {
+            continue;
+        };
+        let new_has_cell = new_indices
+            .get(name.as_str())
+            .is_some_and(|new_index| new.baseline.contains_key(&(*new_index, row, column)));
+        if !new_has_cell && old_result.value_type != CellValueType::Empty && row >= 1 && column >= 1
+        {
+            changed.push(ChangedCell {
+                sheet: name.clone(),
+                cell: CellRef::new(row as u32, column as u32),
+                result: EngineResult::empty(),
+            });
+        }
+    }
+    changed.sort_by(|a, b| {
+        (a.sheet.as_str(), a.cell.row, a.cell.column).cmp(&(
+            b.sheet.as_str(),
+            b.cell.row,
+            b.cell.column,
+        ))
+    });
+    Ok(changed)
 }
 
 /// Converts a Spreadsheet date to an Excel 1900 serial when the numbering can
@@ -1273,6 +1347,1499 @@ fn scan_identifiers(text: &str, mut visit: impl FnMut(&str, bool) -> bool) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Structural-edit reference and result checks.
+// ---------------------------------------------------------------------------
+
+/// Independent description of what a structural operation moves. The formulas
+/// module has its own rewrite logic; this enum and the checks below work out
+/// expected positions separately so a rewriter mistake cannot hide behind itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReferenceMove {
+    None,
+    InsertRows { sheet: String, at: u32, count: u32 },
+    DeleteRows { sheet: String, at: u32, count: u32 },
+    InsertColumns { sheet: String, at: u32, count: u32 },
+    DeleteColumns { sheet: String, at: u32, count: u32 },
+    RenameSheet { old_name: String, new_name: String },
+    DeleteSheet { name: String },
+}
+
+fn sheet_names_eq(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+impl ReferenceMove {
+    /// Maps an old cell to its new Sheet and cell, or None when it was deleted.
+    #[allow(clippy::collapsible_match)]
+    pub(crate) fn map_cell(&self, sheet: &str, cell: CellRef) -> Option<(String, CellRef)> {
+        match self {
+            Self::None => Some((sheet.to_owned(), cell)),
+            Self::InsertRows {
+                sheet: target,
+                at,
+                count,
+            }
+            | Self::InsertColumns {
+                sheet: target,
+                at,
+                count,
+            } => {
+                if !sheet_names_eq(sheet, target) {
+                    return Some((sheet.to_owned(), cell));
+                }
+                let mut new_cell = cell;
+                match self {
+                    Self::InsertRows { .. } => {
+                        if cell.row >= *at {
+                            new_cell.row = cell.row.checked_add(*count)?;
+                        }
+                    }
+                    Self::InsertColumns { .. } => {
+                        if cell.column >= *at {
+                            new_cell.column = cell.column.checked_add(*count)?;
+                        }
+                    }
+                    _ => {}
+                }
+                Some((sheet.to_owned(), new_cell))
+            }
+            Self::DeleteRows {
+                sheet: target,
+                at,
+                count,
+            }
+            | Self::DeleteColumns {
+                sheet: target,
+                at,
+                count,
+            } => {
+                if !sheet_names_eq(sheet, target) {
+                    return Some((sheet.to_owned(), cell));
+                }
+                let end = at + count - 1;
+                let mut new_cell = cell;
+                match self {
+                    Self::DeleteRows { .. } => {
+                        if cell.row >= *at && cell.row <= end {
+                            return None;
+                        }
+                        if cell.row > end {
+                            new_cell.row = cell.row - count;
+                        }
+                    }
+                    Self::DeleteColumns { .. } => {
+                        if cell.column >= *at && cell.column <= end {
+                            return None;
+                        }
+                        if cell.column > end {
+                            new_cell.column = cell.column - count;
+                        }
+                    }
+                    _ => {}
+                }
+                Some((sheet.to_owned(), new_cell))
+            }
+            Self::RenameSheet { old_name, new_name } => {
+                if sheet_names_eq(sheet, old_name) {
+                    Some((new_name.clone(), cell))
+                } else {
+                    Some((sheet.to_owned(), cell))
+                }
+            }
+            Self::DeleteSheet { name } => {
+                if sheet_names_eq(sheet, name) {
+                    None
+                } else {
+                    Some((sheet.to_owned(), cell))
+                }
+            }
+        }
+    }
+
+    fn expected_single(
+        &self,
+        old_sheet: &str,
+        row: u32,
+        column: u32,
+    ) -> Result<(String, u32, u32), ()> {
+        if let Self::DeleteSheet { name } = self
+            && sheet_names_eq(old_sheet, name)
+        {
+            return Err(());
+        }
+        let expected_sheet = match self {
+            Self::RenameSheet { old_name, new_name } if sheet_names_eq(old_sheet, old_name) => {
+                new_name.clone()
+            }
+            _ => old_sheet.to_owned(),
+        };
+        match self {
+            Self::InsertRows { sheet, at, count } if sheet_names_eq(old_sheet, sheet) => {
+                let new_row = if row >= *at {
+                    row.checked_add(*count)
+                        .filter(|r| *r <= MAX_ROWS)
+                        .ok_or(())?
+                } else {
+                    row
+                };
+                Ok((expected_sheet, new_row, column))
+            }
+            Self::DeleteRows { sheet, at, count } if sheet_names_eq(old_sheet, sheet) => {
+                let end = at + count - 1;
+                if row >= *at && row <= end {
+                    Err(())
+                } else if row > end {
+                    Ok((expected_sheet, row - count, column))
+                } else {
+                    Ok((expected_sheet, row, column))
+                }
+            }
+            Self::InsertColumns { sheet, at, count } if sheet_names_eq(old_sheet, sheet) => {
+                let new_column = if column >= *at {
+                    column
+                        .checked_add(*count)
+                        .filter(|c| *c <= MAX_COLUMNS)
+                        .ok_or(())?
+                } else {
+                    column
+                };
+                Ok((expected_sheet, row, new_column))
+            }
+            Self::DeleteColumns { sheet, at, count } if sheet_names_eq(old_sheet, sheet) => {
+                let end = at + count - 1;
+                if column >= *at && column <= end {
+                    Err(())
+                } else if column > end {
+                    Ok((expected_sheet, row, column - count))
+                } else {
+                    Ok((expected_sheet, row, column))
+                }
+            }
+            _ => Ok((expected_sheet, row, column)),
+        }
+    }
+}
+
+fn parse_formula_node(
+    parser: &mut Parser<'static>,
+    text: &str,
+    sheet: &str,
+    row: u32,
+    column: u32,
+) -> Node {
+    let body = text.strip_prefix('=').unwrap_or(text);
+    let context = CellReferenceRC {
+        sheet: sheet.to_owned(),
+        row: row as i32,
+        column: column as i32,
+    };
+    parser.parse(body, &context)
+}
+
+fn resolved_target_sheet(
+    sheet_name: &Option<String>,
+    sheet_index: u32,
+    context_sheet: &str,
+    sheet_names: &[String],
+) -> String {
+    if sheet_name.is_some() {
+        sheet_names
+            .get(sheet_index as usize)
+            .cloned()
+            .unwrap_or_else(|| sheet_name.clone().unwrap_or_default())
+    } else {
+        context_sheet.to_owned()
+    }
+}
+
+struct NodeCompare<'a> {
+    movement: &'a ReferenceMove,
+    old_context_sheet: String,
+    old_row: u32,
+    old_column: u32,
+    new_context_sheet: String,
+    new_row: u32,
+    new_column: u32,
+    old_sheet_names: &'a [String],
+    new_sheet_names: &'a [String],
+}
+
+impl NodeCompare<'_> {
+    fn old_abs(&self, absolute: bool, value: i32, origin: u32) -> i32 {
+        if absolute {
+            value
+        } else {
+            value + origin as i32
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_reference(
+        &self,
+        old_sheet_name: &Option<String>,
+        old_sheet_index: u32,
+        old_absolute_row: bool,
+        old_absolute_column: bool,
+        old_row: i32,
+        old_column: i32,
+        new: &Node,
+    ) -> Result<(), String> {
+        let old_sheet = resolved_target_sheet(
+            old_sheet_name,
+            old_sheet_index,
+            &self.old_context_sheet,
+            self.old_sheet_names,
+        );
+        let old_abs_row = self.old_abs(old_absolute_row, old_row, self.old_row);
+        let old_abs_col = self.old_abs(old_absolute_column, old_column, self.old_column);
+        if old_abs_row < 1 || old_abs_col < 1 {
+            return Err("old reference is outside the sheet".to_owned());
+        }
+        let expected =
+            self.movement
+                .expected_single(&old_sheet, old_abs_row as u32, old_abs_col as u32);
+        match expected {
+            Err(()) => match new {
+                Node::ErrorKind(token::Error::REF) => Ok(()),
+                _ => Err(format!(
+                    "reference to deleted cell {old_sheet}!{} is not #REF!",
+                    CellRef::new(old_abs_row as u32, old_abs_col as u32).to_a1()
+                )),
+            },
+            Ok((expected_sheet, expected_row, expected_column)) => match new {
+                Node::ReferenceKind {
+                    sheet_name,
+                    sheet_index,
+                    absolute_row,
+                    absolute_column,
+                    row,
+                    column,
+                } => {
+                    if old_sheet_name.is_some() != sheet_name.is_some() {
+                        return Err("reference Sheet qualification changed".to_owned());
+                    }
+                    if old_absolute_row != *absolute_row || old_absolute_column != *absolute_column
+                    {
+                        return Err("reference absolute markers changed".to_owned());
+                    }
+                    let new_sheet = resolved_target_sheet(
+                        sheet_name,
+                        *sheet_index,
+                        &self.new_context_sheet,
+                        self.new_sheet_names,
+                    );
+                    if !sheet_names_eq(&new_sheet, &expected_sheet) {
+                        return Err(format!(
+                            "reference Sheet changed to '{new_sheet}' instead of '{expected_sheet}'"
+                        ));
+                    }
+                    let new_abs_row = self.new_abs(*absolute_row, *row, self.new_row);
+                    let new_abs_col = self.new_abs(*absolute_column, *column, self.new_column);
+                    if new_abs_row != expected_row as i32 || new_abs_col != expected_column as i32 {
+                        return Err(format!(
+                            "reference points to {new_sheet}!{} instead of {expected_sheet}!{}",
+                            CellRef::new(new_abs_row.max(1) as u32, new_abs_col.max(1) as u32)
+                                .to_a1(),
+                            CellRef::new(expected_row, expected_column).to_a1()
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err("reference was replaced by a different expression".to_owned()),
+            },
+        }
+    }
+
+    fn new_abs(&self, absolute: bool, value: i32, origin: u32) -> i32 {
+        if absolute {
+            value
+        } else {
+            value + origin as i32
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::collapsible_match)]
+    fn compare_range(
+        &self,
+        old_sheet_name: &Option<String>,
+        old_sheet_index: u32,
+        old_abs_row1: bool,
+        old_abs_col1: bool,
+        old_row1: i32,
+        old_col1: i32,
+        old_abs_row2: bool,
+        old_abs_col2: bool,
+        old_row2: i32,
+        old_col2: i32,
+        new: &Node,
+    ) -> Result<(), String> {
+        let old_sheet = resolved_target_sheet(
+            old_sheet_name,
+            old_sheet_index,
+            &self.old_context_sheet,
+            self.old_sheet_names,
+        );
+        if matches!(self.movement, ReferenceMove::DeleteSheet { name } if sheet_names_eq(&old_sheet, name))
+        {
+            return match new {
+                Node::ErrorKind(token::Error::REF) => Ok(()),
+                _ => Err("reference range to deleted Sheet is not #REF!".to_owned()),
+            };
+        }
+        let expected_sheet = match self.movement {
+            ReferenceMove::RenameSheet { old_name, new_name }
+                if sheet_names_eq(&old_sheet, old_name) =>
+            {
+                new_name.clone()
+            }
+            _ => old_sheet.clone(),
+        };
+        let r1 = self.old_abs(old_abs_row1, old_row1, self.old_row);
+        let c1 = self.old_abs(old_abs_col1, old_col1, self.old_column);
+        let r2 = self.old_abs(old_abs_row2, old_row2, self.old_row);
+        let c2 = self.old_abs(old_abs_col2, old_col2, self.old_column);
+        if r1 < 1 || c1 < 1 || r2 < 1 || c2 < 1 {
+            return Err("old range is outside the sheet".to_owned());
+        }
+        let (r_low, r_high, r_abs_low, r_abs_high) = if r1 <= r2 {
+            (r1 as u32, r2 as u32, old_abs_row1, old_abs_row2)
+        } else {
+            (r2 as u32, r1 as u32, old_abs_row2, old_abs_row1)
+        };
+        let (c_low, c_high, c_abs_low, c_abs_high) = if c1 <= c2 {
+            (c1 as u32, c2 as u32, old_abs_col1, old_abs_col2)
+        } else {
+            (c2 as u32, c1 as u32, old_abs_col2, old_abs_col1)
+        };
+        let whole_columns = r_low == 1 && r_high == MAX_ROWS && r_abs_low && r_abs_high;
+        let whole_rows = c_low == 1 && c_high == MAX_COLUMNS && c_abs_low && c_abs_high;
+        let mut expected_r_low = r_low;
+        let mut expected_r_high = r_high;
+        let mut expected_c_low = c_low;
+        let mut expected_c_high = c_high;
+        let mut deleted = false;
+        match self.movement {
+            ReferenceMove::InsertRows { sheet, at, count } if sheet_names_eq(&old_sheet, sheet) => {
+                if !whole_columns {
+                    if r_low >= *at {
+                        expected_r_low =
+                            r_low.checked_add(*count).unwrap_or(MAX_ROWS).min(MAX_ROWS);
+                    }
+                    if r_high >= *at {
+                        expected_r_high =
+                            r_high.checked_add(*count).unwrap_or(MAX_ROWS).min(MAX_ROWS);
+                    }
+                }
+            }
+            ReferenceMove::DeleteRows { sheet, at, count } if sheet_names_eq(&old_sheet, sheet) => {
+                if !whole_columns {
+                    let end = at + count - 1;
+                    if r_low >= *at && r_high <= end {
+                        deleted = true;
+                    } else {
+                        expected_r_low = if r_low < *at {
+                            r_low
+                        } else if r_low <= end {
+                            *at
+                        } else {
+                            r_low - count
+                        };
+                        expected_r_high = if r_high < *at {
+                            r_high
+                        } else if r_high <= end {
+                            at - 1
+                        } else {
+                            r_high - count
+                        };
+                    }
+                }
+            }
+            ReferenceMove::InsertColumns { sheet, at, count }
+                if sheet_names_eq(&old_sheet, sheet) =>
+            {
+                if !whole_rows {
+                    if c_low >= *at {
+                        expected_c_low = c_low
+                            .checked_add(*count)
+                            .unwrap_or(MAX_COLUMNS)
+                            .min(MAX_COLUMNS);
+                    }
+                    if c_high >= *at {
+                        expected_c_high = c_high
+                            .checked_add(*count)
+                            .unwrap_or(MAX_COLUMNS)
+                            .min(MAX_COLUMNS);
+                    }
+                }
+            }
+            ReferenceMove::DeleteColumns { sheet, at, count }
+                if sheet_names_eq(&old_sheet, sheet) =>
+            {
+                if !whole_rows {
+                    let end = at + count - 1;
+                    if c_low >= *at && c_high <= end {
+                        deleted = true;
+                    } else {
+                        expected_c_low = if c_low < *at {
+                            c_low
+                        } else if c_low <= end {
+                            *at
+                        } else {
+                            c_low - count
+                        };
+                        expected_c_high = if c_high < *at {
+                            c_high
+                        } else if c_high <= end {
+                            at - 1
+                        } else {
+                            c_high - count
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+        if deleted {
+            return match new {
+                Node::ErrorKind(token::Error::REF) => Ok(()),
+                _ => Err("deleted range is not #REF!".to_owned()),
+            };
+        }
+        match new {
+            Node::RangeKind {
+                sheet_name,
+                sheet_index,
+                absolute_row1,
+                absolute_column1,
+                row1,
+                column1,
+                absolute_row2,
+                absolute_column2,
+                row2,
+                column2,
+            } => {
+                if old_sheet_name.is_some() != sheet_name.is_some() {
+                    return Err("range Sheet qualification changed".to_owned());
+                }
+                let new_sheet = resolved_target_sheet(
+                    sheet_name,
+                    *sheet_index,
+                    &self.new_context_sheet,
+                    self.new_sheet_names,
+                );
+                if !sheet_names_eq(&new_sheet, &expected_sheet) {
+                    return Err(format!(
+                        "range Sheet changed to '{new_sheet}' instead of '{expected_sheet}'"
+                    ));
+                }
+                let nr1 = self.new_abs(*absolute_row1, *row1, self.new_row) as u32;
+                let nc1 = self.new_abs(*absolute_column1, *column1, self.new_column) as u32;
+                let nr2 = self.new_abs(*absolute_row2, *row2, self.new_row) as u32;
+                let nc2 = self.new_abs(*absolute_column2, *column2, self.new_column) as u32;
+                let (new_r_low, new_r_high, new_r_abs_low, new_r_abs_high) = if nr1 <= nr2 {
+                    (nr1, nr2, *absolute_row1, *absolute_row2)
+                } else {
+                    (nr2, nr1, *absolute_row2, *absolute_row1)
+                };
+                let (new_c_low, new_c_high, new_c_abs_low, new_c_abs_high) = if nc1 <= nc2 {
+                    (nc1, nc2, *absolute_column1, *absolute_column2)
+                } else {
+                    (nc2, nc1, *absolute_column2, *absolute_column1)
+                };
+                if new_r_low != expected_r_low
+                    || new_r_high != expected_r_high
+                    || new_c_low != expected_c_low
+                    || new_c_high != expected_c_high
+                {
+                    return Err(format!(
+                        "range points to {new_sheet}!{}:{} instead of {expected_sheet}!{}:{}",
+                        CellRef::new(new_r_low, new_c_low).to_a1(),
+                        CellRef::new(new_r_high, new_c_high).to_a1(),
+                        CellRef::new(expected_r_low, expected_c_low).to_a1(),
+                        CellRef::new(expected_r_high, expected_c_high).to_a1()
+                    ));
+                }
+                if r_abs_low != new_r_abs_low
+                    || r_abs_high != new_r_abs_high
+                    || c_abs_low != new_c_abs_low
+                    || c_abs_high != new_c_abs_high
+                {
+                    return Err("range absolute markers changed".to_owned());
+                }
+                Ok(())
+            }
+            _ => Err("range was replaced by a different expression".to_owned()),
+        }
+    }
+
+    fn compare_wrong_reference(
+        &self,
+        old_sheet_name: &Option<String>,
+        old_abs_row: bool,
+        old_abs_col: bool,
+        old_row: i32,
+        old_col: i32,
+        new: &Node,
+    ) -> Result<(), String> {
+        let (sheet_name, absolute_row, absolute_column, row, column) = match new {
+            Node::WrongReferenceKind {
+                sheet_name,
+                absolute_row,
+                absolute_column,
+                row,
+                column,
+            } => (sheet_name, *absolute_row, *absolute_column, *row, *column),
+            Node::ReferenceKind {
+                sheet_name,
+                absolute_row,
+                absolute_column,
+                row,
+                column,
+                ..
+            } => (sheet_name, *absolute_row, *absolute_column, *row, *column),
+            _ => return Err("reference was replaced by a different expression".to_owned()),
+        };
+        if old_sheet_name.is_some() != sheet_name.is_some()
+            || !match (old_sheet_name, sheet_name) {
+                (Some(a), Some(b)) => sheet_names_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return Err("reference Sheet changed".to_owned());
+        }
+        if old_abs_row != absolute_row || old_abs_col != absolute_column {
+            return Err("reference absolute markers changed".to_owned());
+        }
+        let old_r = self.old_abs(old_abs_row, old_row, self.old_row);
+        let old_c = self.old_abs(old_abs_col, old_col, self.old_column);
+        let new_r = self.new_abs(absolute_row, row, self.new_row);
+        let new_c = self.new_abs(absolute_column, column, self.new_column);
+        if old_r != new_r || old_c != new_c {
+            return Err("unknown-sheet reference moved".to_owned());
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compare_wrong_range(
+        &self,
+        old_sheet_name: &Option<String>,
+        old_abs_r1: bool,
+        old_abs_c1: bool,
+        old_r1: i32,
+        old_c1: i32,
+        old_abs_r2: bool,
+        old_abs_c2: bool,
+        old_r2: i32,
+        old_c2: i32,
+        new: &Node,
+    ) -> Result<(), String> {
+        let (
+            sheet_name,
+            absolute_row1,
+            absolute_column1,
+            row1,
+            column1,
+            absolute_row2,
+            absolute_column2,
+            row2,
+            column2,
+        ) = match new {
+            Node::WrongRangeKind {
+                sheet_name,
+                absolute_row1,
+                absolute_column1,
+                row1,
+                column1,
+                absolute_row2,
+                absolute_column2,
+                row2,
+                column2,
+            }
+            | Node::RangeKind {
+                sheet_name,
+                absolute_row1,
+                absolute_column1,
+                row1,
+                column1,
+                absolute_row2,
+                absolute_column2,
+                row2,
+                column2,
+                ..
+            } => (
+                sheet_name,
+                *absolute_row1,
+                *absolute_column1,
+                *row1,
+                *column1,
+                *absolute_row2,
+                *absolute_column2,
+                *row2,
+                *column2,
+            ),
+            _ => return Err("range was replaced by a different expression".to_owned()),
+        };
+        if old_sheet_name.is_some() != sheet_name.is_some()
+            || !match (old_sheet_name, sheet_name) {
+                (Some(a), Some(b)) => sheet_names_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return Err("range Sheet changed".to_owned());
+        }
+        let old_r1a = self.old_abs(old_abs_r1, old_r1, self.old_row);
+        let old_c1a = self.old_abs(old_abs_c1, old_c1, self.old_column);
+        let old_r2a = self.old_abs(old_abs_r2, old_r2, self.old_row);
+        let old_c2a = self.old_abs(old_abs_c2, old_c2, self.old_column);
+        let new_r1a = self.new_abs(absolute_row1, row1, self.new_row);
+        let new_c1a = self.new_abs(absolute_column1, column1, self.new_column);
+        let new_r2a = self.new_abs(absolute_row2, row2, self.new_row);
+        let new_c2a = self.new_abs(absolute_column2, column2, self.new_column);
+        if old_r1a != new_r1a || old_c1a != new_c1a || old_r2a != new_r2a || old_c2a != new_c2a {
+            return Err("unknown-sheet range moved".to_owned());
+        }
+        Ok(())
+    }
+
+    fn compare_nodes(&self, old: &Node, new: &Node) -> Result<(), String> {
+        use Node::*;
+        match (old, new) {
+            (
+                ReferenceKind {
+                    sheet_name: osn,
+                    sheet_index: osi,
+                    absolute_row: oar,
+                    absolute_column: oac,
+                    row: orow,
+                    column: ocol,
+                },
+                _,
+            ) => self.compare_reference(osn, *osi, *oar, *oac, *orow, *ocol, new),
+            (
+                RangeKind {
+                    sheet_name: osn,
+                    sheet_index: osi,
+                    absolute_row1: oar1,
+                    absolute_column1: oac1,
+                    row1: orow1,
+                    column1: ocol1,
+                    absolute_row2: oar2,
+                    absolute_column2: oac2,
+                    row2: orow2,
+                    column2: ocol2,
+                },
+                _,
+            ) => self.compare_range(
+                osn, *osi, *oar1, *oac1, *orow1, *ocol1, *oar2, *oac2, *orow2, *ocol2, new,
+            ),
+            (
+                WrongReferenceKind {
+                    sheet_name,
+                    absolute_row,
+                    absolute_column,
+                    row,
+                    column,
+                },
+                _,
+            ) => self.compare_wrong_reference(
+                sheet_name,
+                *absolute_row,
+                *absolute_column,
+                *row,
+                *column,
+                new,
+            ),
+            (
+                WrongRangeKind {
+                    sheet_name,
+                    absolute_row1,
+                    absolute_column1,
+                    row1,
+                    column1,
+                    absolute_row2,
+                    absolute_column2,
+                    row2,
+                    column2,
+                },
+                _,
+            ) => self.compare_wrong_range(
+                sheet_name,
+                *absolute_row1,
+                *absolute_column1,
+                *row1,
+                *column1,
+                *absolute_row2,
+                *absolute_column2,
+                *row2,
+                *column2,
+                new,
+            ),
+            (BooleanKind(a), BooleanKind(b)) if a == b => Ok(()),
+            (NumberKind(a), NumberKind(b)) if a.to_bits() == b.to_bits() => Ok(()),
+            (StringKind(a), StringKind(b)) if a == b => Ok(()),
+            (OpRangeKind { left: a, right: b }, OpRangeKind { left: c, right: d }) => {
+                self.compare_nodes(a, c)?;
+                self.compare_nodes(b, d)
+            }
+            (OpIntersectKind { left: a, right: b }, OpIntersectKind { left: c, right: d }) => {
+                self.compare_nodes(a, c)?;
+                self.compare_nodes(b, d)
+            }
+            (OpUnionKind(a), OpUnionKind(b)) => {
+                if a.len() != b.len() {
+                    return Err("union areas changed".to_owned());
+                }
+                for (x, y) in a.iter().zip(b) {
+                    self.compare_nodes(x, y)?;
+                }
+                Ok(())
+            }
+            (OpConcatenateKind { left: a, right: b }, OpConcatenateKind { left: c, right: d }) => {
+                self.compare_nodes(a, c)?;
+                self.compare_nodes(b, d)
+            }
+            (
+                OpSumKind {
+                    kind: ka,
+                    left: a,
+                    right: b,
+                },
+                OpSumKind {
+                    kind: kb,
+                    left: c,
+                    right: d,
+                },
+            ) => {
+                if ka != kb {
+                    return Err("operator changed".to_owned());
+                }
+                self.compare_nodes(a, c)?;
+                self.compare_nodes(b, d)
+            }
+            (
+                OpProductKind {
+                    kind: ka,
+                    left: a,
+                    right: b,
+                },
+                OpProductKind {
+                    kind: kb,
+                    left: c,
+                    right: d,
+                },
+            ) => {
+                if ka != kb {
+                    return Err("operator changed".to_owned());
+                }
+                self.compare_nodes(a, c)?;
+                self.compare_nodes(b, d)
+            }
+            (OpPowerKind { left: a, right: b }, OpPowerKind { left: c, right: d }) => {
+                self.compare_nodes(a, c)?;
+                self.compare_nodes(b, d)
+            }
+            (FunctionKind { kind: ka, args: a }, FunctionKind { kind: kb, args: b }) => {
+                if ka != kb || a.len() != b.len() {
+                    return Err("function changed".to_owned());
+                }
+                for (x, y) in a.iter().zip(b) {
+                    self.compare_nodes(x, y)?;
+                }
+                Ok(())
+            }
+            (
+                LambdaDefKind {
+                    parameters: a,
+                    body: b,
+                },
+                LambdaDefKind {
+                    parameters: c,
+                    body: d,
+                },
+            ) => {
+                if a != c {
+                    return Err("lambda parameters changed".to_owned());
+                }
+                self.compare_nodes(b, d)
+            }
+            (LambdaCallKind { lambda: a, args: b }, LambdaCallKind { lambda: c, args: d }) => {
+                self.compare_nodes(a, c)?;
+                if b.len() != d.len() {
+                    return Err("lambda arguments changed".to_owned());
+                }
+                for (x, y) in b.iter().zip(d) {
+                    self.compare_nodes(x, y)?;
+                }
+                Ok(())
+            }
+            (
+                NamedFunctionKind {
+                    id: ia,
+                    name: na,
+                    args: a,
+                },
+                NamedFunctionKind {
+                    id: ib,
+                    name: nb,
+                    args: b,
+                },
+            ) => {
+                if ia != ib || na != nb || a.len() != b.len() {
+                    return Err("named function changed".to_owned());
+                }
+                for (x, y) in a.iter().zip(b) {
+                    self.compare_nodes(x, y)?;
+                }
+                Ok(())
+            }
+            (ArrayKind(a), ArrayKind(b)) if a == b => Ok(()),
+            (
+                DefinedNameKind {
+                    name: na,
+                    scope: sa,
+                    formula: fa,
+                    sheet: sha,
+                },
+                DefinedNameKind {
+                    name: nb,
+                    scope: sb,
+                    formula: fb,
+                    sheet: shb,
+                },
+            ) => {
+                if na != nb || fa != fb || sa != sb || sha != shb {
+                    Err("defined name changed".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+            (TableNameKind(a), TableNameKind(b)) if a == b => Ok(()),
+            (NamedVariableKind { name: na, id: ia }, NamedVariableKind { name: nb, id: ib })
+                if na == nb && ia == ib =>
+            {
+                Ok(())
+            }
+            (
+                ImplicitIntersection {
+                    automatic: aa,
+                    child: a,
+                },
+                ImplicitIntersection {
+                    automatic: ab,
+                    child: b,
+                },
+            ) => {
+                if aa != ab {
+                    return Err("implicit intersection changed".to_owned());
+                }
+                self.compare_nodes(a, b)
+            }
+            (SpillRangeOperator { child: a }, SpillRangeOperator { child: b }) => {
+                self.compare_nodes(a, b)
+            }
+            (
+                CompareKind {
+                    kind: ka,
+                    left: a,
+                    right: b,
+                },
+                CompareKind {
+                    kind: kb,
+                    left: c,
+                    right: d,
+                },
+            ) => {
+                if ka != kb {
+                    return Err("comparison changed".to_owned());
+                }
+                self.compare_nodes(a, c)?;
+                self.compare_nodes(b, d)
+            }
+            (UnaryKind { kind: ka, right: a }, UnaryKind { kind: kb, right: b }) => {
+                if ka != kb {
+                    return Err("unary operator changed".to_owned());
+                }
+                self.compare_nodes(a, b)
+            }
+            (ErrorKind(a), ErrorKind(b)) if a == b => Ok(()),
+            (EmptyArgKind, EmptyArgKind) => Ok(()),
+            _ => Err(format!("formula structure changed: {old:?} -> {new:?}")),
+        }
+    }
+}
+
+/// Checks every formula in the Spreadsheet against independently expected
+/// reference movement. Returns an error naming the first offending cell.
+pub(crate) fn verify_formula_references(
+    old: &Spreadsheet,
+    new: &Spreadsheet,
+    movement: &ReferenceMove,
+    restored_formulas: &BTreeSet<(String, CellRef, bool)>,
+) -> Result<(), String> {
+    let old_names: Vec<String> = old.sheets.iter().map(|s| s.name.clone()).collect();
+    let new_names: Vec<String> = new.sheets.iter().map(|s| s.name.clone()).collect();
+    let mut old_parser = new_parser_english(old_names.clone(), Vec::new(), HashMap::new());
+    let mut new_parser = new_parser_english(new_names.clone(), Vec::new(), HashMap::new());
+    for old_sheet in &old.sheets {
+        let mut formulas: Vec<(CellRef, String, bool)> = Vec::new();
+        for (cell, value) in &old_sheet.cells {
+            if let CellValue::Formula(text) = value {
+                formulas.push((*cell, text.clone(), false));
+            }
+        }
+        for (cell, text) in &old_sheet.kept_values {
+            formulas.push((*cell, text.clone(), true));
+        }
+        formulas.sort_by_key(|(cell, _, _)| *cell);
+        for (old_cell, old_text, kept) in formulas {
+            let Some((new_sheet_name, new_cell)) = movement.map_cell(&old_sheet.name, old_cell)
+            else {
+                continue;
+            };
+            if restored_formulas.contains(&(new_sheet_name.clone(), new_cell, kept)) {
+                continue;
+            }
+            let Some(new_sheet) = new.sheet(&new_sheet_name) else {
+                return Err(format!(
+                    "reference check failed for {}!{}: Sheet '{new_sheet_name}' is missing",
+                    old_sheet.name,
+                    old_cell.to_a1()
+                ));
+            };
+            let new_text = if kept {
+                new_sheet.kept_values.get(&new_cell).cloned()
+            } else {
+                match new_sheet.cells.get(&new_cell) {
+                    Some(CellValue::Formula(text)) => Some(text.clone()),
+                    _ => None,
+                }
+            };
+            let Some(new_text) = new_text else {
+                return Err(format!(
+                    "reference check failed for {new_sheet_name}!{}: formula disappeared",
+                    new_cell.to_a1()
+                ));
+            };
+            let old_node = parse_formula_node(
+                &mut old_parser,
+                &old_text,
+                &old_sheet.name,
+                old_cell.row,
+                old_cell.column,
+            );
+            let new_node = parse_formula_node(
+                &mut new_parser,
+                &new_text,
+                &new_sheet_name,
+                new_cell.row,
+                new_cell.column,
+            );
+            let label = format!("{new_sheet_name}!{}", new_cell.to_a1());
+            match (&old_node, &new_node) {
+                (Node::ParseErrorKind(_), _) | (_, Node::ParseErrorKind(_)) => {
+                    if old_text != new_text {
+                        return Err(format!(
+                            "reference check failed for {label}: formula cannot be parsed and its text changed"
+                        ));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let compare = NodeCompare {
+                movement,
+                old_context_sheet: old_sheet.name.clone(),
+                old_row: old_cell.row,
+                old_column: old_cell.column,
+                new_context_sheet: new_sheet_name.clone(),
+                new_row: new_cell.row,
+                new_column: new_cell.column,
+                old_sheet_names: &old_names,
+                new_sheet_names: &new_names,
+            };
+            if let Err(reason) = compare.compare_nodes(&old_node, &new_node) {
+                return Err(format!("reference check failed for {label}: {reason}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A reference from a parsed formula, in absolute coordinates on the old Sheet.
+enum FormulaRef {
+    Single {
+        sheet: String,
+        cell: CellRef,
+    },
+    Range {
+        sheet: String,
+        start: CellRef,
+        end: CellRef,
+    },
+}
+
+fn collect_formula_references(
+    parser: &mut Parser<'static>,
+    text: &str,
+    context_sheet: &str,
+    row: u32,
+    column: u32,
+    sheet_names: &[String],
+) -> Vec<FormulaRef> {
+    let node = parse_formula_node(parser, text, context_sheet, row, column);
+    let mut refs = Vec::new();
+    collect_node_refs(
+        &node,
+        context_sheet,
+        row as i32,
+        column as i32,
+        sheet_names,
+        &mut refs,
+    );
+    refs
+}
+
+fn collect_node_refs(
+    node: &Node,
+    context_sheet: &str,
+    ctx_row: i32,
+    ctx_column: i32,
+    sheet_names: &[String],
+    refs: &mut Vec<FormulaRef>,
+) {
+    let abs = |absolute: bool, value: i32, origin: i32| -> i32 {
+        if absolute { value } else { value + origin }
+    };
+    match node {
+        Node::ReferenceKind {
+            sheet_name,
+            sheet_index,
+            absolute_row,
+            absolute_column,
+            row,
+            column,
+        } => {
+            let sheet = resolved_target_sheet(sheet_name, *sheet_index, context_sheet, sheet_names);
+            let r = abs(*absolute_row, *row, ctx_row);
+            let c = abs(*absolute_column, *column, ctx_column);
+            if r >= 1 && c >= 1 {
+                refs.push(FormulaRef::Single {
+                    sheet,
+                    cell: CellRef::new(r as u32, c as u32),
+                });
+            }
+        }
+        Node::RangeKind {
+            sheet_name,
+            sheet_index,
+            absolute_row1,
+            absolute_column1,
+            row1,
+            column1,
+            absolute_row2,
+            absolute_column2,
+            row2,
+            column2,
+        } => {
+            let sheet = resolved_target_sheet(sheet_name, *sheet_index, context_sheet, sheet_names);
+            let r1 = abs(*absolute_row1, *row1, ctx_row);
+            let c1 = abs(*absolute_column1, *column1, ctx_column);
+            let r2 = abs(*absolute_row2, *row2, ctx_row);
+            let c2 = abs(*absolute_column2, *column2, ctx_column);
+            if r1 >= 1 && c1 >= 1 && r2 >= 1 && c2 >= 1 {
+                refs.push(FormulaRef::Range {
+                    sheet,
+                    start: CellRef::new(r1.min(r2) as u32, c1.min(c2) as u32),
+                    end: CellRef::new(r1.max(r2) as u32, c1.max(c2) as u32),
+                });
+            }
+        }
+        Node::OpRangeKind { left, right }
+        | Node::OpIntersectKind { left, right }
+        | Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right }
+        | Node::CompareKind { left, right, .. } => {
+            collect_node_refs(left, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+            collect_node_refs(right, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+        }
+        Node::OpUnionKind(areas) => {
+            for area in areas {
+                collect_node_refs(area, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+            }
+        }
+        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
+            for arg in args {
+                collect_node_refs(arg, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+            }
+        }
+        Node::LambdaDefKind { body, .. } => {
+            collect_node_refs(body, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+        }
+        Node::LambdaCallKind { lambda, args } => {
+            collect_node_refs(
+                lambda,
+                context_sheet,
+                ctx_row,
+                ctx_column,
+                sheet_names,
+                refs,
+            );
+            for arg in args {
+                collect_node_refs(arg, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+            }
+        }
+        Node::ImplicitIntersection { child, .. } | Node::SpillRangeOperator { child } => {
+            collect_node_refs(child, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+        }
+        Node::UnaryKind { right, .. } => {
+            collect_node_refs(right, context_sheet, ctx_row, ctx_column, sheet_names, refs);
+        }
+        _ => {}
+    }
+}
+
+/// A result-check refusal with up to five named cells and the total count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResultCheckFailure {
+    pub(crate) message: String,
+    pub(crate) changes: Vec<ResultChange>,
+    pub(crate) total: usize,
+}
+
+fn position_function_name(text: &str) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "INDEX",
+        "OFFSET",
+        "INDIRECT",
+        "ROW",
+        "COLUMN",
+        "ROWS",
+        "COLUMNS",
+        "SHEET",
+        "SHEETS",
+        "CELL",
+        "INFO",
+        "FORMULATEXT",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '"' {
+            index = skip_double_quoted_chars(&chars, index);
+            continue;
+        }
+        if ch == '\'' {
+            index = skip_single_quoted_chars(&chars, index);
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || chars[index] == '_'
+                    || chars[index] == '.')
+            {
+                index += 1;
+            }
+            let name: String = chars[start..index].iter().collect();
+            let mut look = index;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look < chars.len()
+                && chars[look] == '('
+                && let Some(found) = NAMES
+                    .iter()
+                    .find(|candidate| name.eq_ignore_ascii_case(candidate))
+            {
+                return Some(found);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
+fn skip_double_quoted_chars(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == '"' {
+            if index + 1 < chars.len() && chars[index + 1] == '"' {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn skip_single_quoted_chars(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == '\'' {
+            if index + 1 < chars.len() && chars[index + 1] == '\'' {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn result_change_reason(text: &str) -> String {
+    if let Some(name) = position_function_name(text) {
+        format!("it finds cells by position ({name})")
+    } else {
+        "its result changed without a legitimate cause".to_owned()
+    }
+}
+
+/// Check (b): compares old and new results for a structural operation and
+/// refuses only a changed cell that no legitimate cause explains.
+pub(crate) struct RestoredCheck<'a> {
+    pub(crate) formulas: &'a BTreeSet<(String, CellRef, bool)>,
+    pub(crate) cells: &'a BTreeSet<(String, CellRef)>,
+}
+
+pub(crate) fn check_structural_results(
+    old_engine: &Engine,
+    new_engine: &Engine,
+    old_spreadsheet: &Spreadsheet,
+    new_spreadsheet: &Spreadsheet,
+    movement: &ReferenceMove,
+    rewrites: &[RewriteRecord],
+    restored: RestoredCheck<'_>,
+) -> Result<(), ResultCheckFailure> {
+    if matches!(movement, ReferenceMove::None) {
+        return Ok(());
+    }
+    let new_sheet_indices: HashMap<&str, usize> = new_engine
+        .sheet_names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.as_str(), index))
+        .collect();
+    let mut changed: HashMap<String, BTreeSet<CellRef>> = HashMap::new();
+    for (sheet, cell) in restored.cells {
+        changed
+            .entry(sheet.to_lowercase())
+            .or_default()
+            .insert(*cell);
+    }
+    for (&(sheet_index, row, column), old_result) in &old_engine.baseline {
+        let Some(old_sheet) = old_engine.sheet_names.get(sheet_index as usize) else {
+            continue;
+        };
+        if row < 1 || column < 1 {
+            continue;
+        }
+        let cell = CellRef::new(row as u32, column as u32);
+        let considered_changed = match movement.map_cell(old_sheet, cell) {
+            None => true,
+            Some((new_sheet, new_cell)) => {
+                let new_result = new_sheet_indices
+                    .get(new_sheet.as_str())
+                    .and_then(|index| new_engine.result_at(*index as u32, new_cell).ok().flatten());
+                new_result.as_ref() != Some(old_result)
+            }
+        };
+        if considered_changed {
+            changed
+                .entry(old_sheet.to_lowercase())
+                .or_default()
+                .insert(cell);
+        }
+    }
+
+    let mut rewrite_flags: HashMap<(String, CellRef), (bool, bool)> = HashMap::new();
+    for record in rewrites {
+        rewrite_flags.insert(
+            (record.new_sheet.to_lowercase(), record.new_cell),
+            (record.introduced_ref_error, record.range_extent_changed),
+        );
+    }
+    let old_names: Vec<String> = old_spreadsheet
+        .sheets
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
+    let mut parser = new_parser_english(old_names.clone(), Vec::new(), HashMap::new());
+    let mut changes: Vec<ResultChange> = Vec::new();
+    let mut total = 0usize;
+    for old_sheet in &old_spreadsheet.sheets {
+        for (cell, value) in &old_sheet.cells {
+            let CellValue::Formula(old_text) = value else {
+                continue;
+            };
+            if old_sheet.kept_values.contains_key(cell) {
+                continue;
+            }
+            let Some((new_sheet_name, new_cell)) = movement.map_cell(&old_sheet.name, *cell) else {
+                continue;
+            };
+            let Some(new_index) = new_sheet_indices.get(new_sheet_name.as_str()) else {
+                continue;
+            };
+            let Some(old_index) = old_engine
+                .sheet_names
+                .iter()
+                .position(|name| name == &old_sheet.name)
+            else {
+                continue;
+            };
+            let old_result = old_engine
+                .result_at(old_index as u32, *cell)
+                .map_err(|error| ResultCheckFailure {
+                    message: format!(
+                        "result check failed for {}!{}: {error}",
+                        old_sheet.name,
+                        cell.to_a1()
+                    ),
+                    changes: Vec::new(),
+                    total: 0,
+                })?;
+            let new_result =
+                new_engine
+                    .result_at(*new_index as u32, new_cell)
+                    .map_err(|error| ResultCheckFailure {
+                        message: format!(
+                            "result check failed for {new_sheet_name}!{}: {error}",
+                            new_cell.to_a1()
+                        ),
+                        changes: Vec::new(),
+                        total: 0,
+                    })?;
+            if old_result == new_result {
+                continue;
+            }
+            if restored
+                .formulas
+                .contains(&(new_sheet_name.clone(), new_cell, false))
+            {
+                continue;
+            }
+            let new_text = new_spreadsheet
+                .sheet(&new_sheet_name)
+                .and_then(|sheet| match sheet.cells.get(&new_cell) {
+                    Some(CellValue::Formula(text)) => Some(text.as_str()),
+                    _ => sheet.kept_values.get(&new_cell).map(String::as_str),
+                })
+                .unwrap_or(old_text.as_str());
+            if formula_result_may_change(old_text) || formula_result_may_change(new_text) {
+                continue;
+            }
+            if let Some((introduced_ref_error, range_changed)) =
+                rewrite_flags.get(&(new_sheet_name.to_lowercase(), new_cell))
+                && (*introduced_ref_error || *range_changed)
+            {
+                continue;
+            }
+            let refs = collect_formula_references(
+                &mut parser,
+                old_text,
+                &old_sheet.name,
+                cell.row,
+                cell.column,
+                &old_names,
+            );
+            let mut explained = false;
+            for reference in refs {
+                match reference {
+                    FormulaRef::Single { sheet, cell } => {
+                        if changed
+                            .get(&sheet.to_lowercase())
+                            .is_some_and(|set| set.contains(&cell))
+                        {
+                            explained = true;
+                            break;
+                        }
+                    }
+                    FormulaRef::Range { sheet, start, end } => {
+                        if let Some(set) = changed.get(&sheet.to_lowercase()) {
+                            let hit =
+                                set.range(start..=CellRef::new(end.row, MAX_COLUMNS))
+                                    .any(|cell| {
+                                        cell.row >= start.row
+                                            && cell.row <= end.row
+                                            && cell.column >= start.column
+                                            && cell.column <= end.column
+                                    });
+                            if hit {
+                                explained = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !explained {
+                total += 1;
+                if changes.len() < 5 {
+                    let old_displayed = old_result
+                        .as_ref()
+                        .map(|result| result.displayed.clone())
+                        .unwrap_or_default();
+                    let new_displayed = new_result
+                        .as_ref()
+                        .map(|result| result.displayed.clone())
+                        .unwrap_or_default();
+                    changes.push(ResultChange {
+                        sheet: new_sheet_name.clone(),
+                        cell: new_cell,
+                        old: old_displayed,
+                        new: new_displayed,
+                        reason: result_change_reason(new_text),
+                    });
+                }
+            }
+        }
+    }
+    if total == 0 {
+        return Ok(());
+    }
+    let mut parts: Vec<String> = changes
+        .iter()
+        .map(|change| {
+            format!(
+                "{}!{} would show {} instead of {}, because {}",
+                change.sheet,
+                change.cell.to_a1(),
+                change.new,
+                change.old,
+                change.reason
+            )
+        })
+        .collect();
+    if total > changes.len() {
+        parts.push(format!("and {} more", total - changes.len()));
+    }
+    let message = format!(
+        "{} ({} cell{} would change)",
+        parts.join("; "),
+        total,
+        if total == 1 { "" } else { "s" }
+    );
+    Err(ResultCheckFailure {
+        message,
+        changes,
+        total,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

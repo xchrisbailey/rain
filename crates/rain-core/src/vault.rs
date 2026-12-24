@@ -15,14 +15,21 @@ use thiserror::Error;
 use crate::domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource, DomainError,
     FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent,
+    SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent, VaultItemPath,
 };
+use crate::index::{
+    IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
+    resolve_link_against,
+};
+use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
-    CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit,
-    EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange, PreparedSpreadsheetRead,
-    PreparedSpreadsheetReadOutcome, Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations,
-    SpreadsheetCells, SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary,
-    file_validator,
+    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult,
+    CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
+    EditOp, IndexCalcMode, IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PrecomputedStructural,
+    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef,
+    Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot,
+    SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
+    file_validator, structural_changed_ranges, verify_formula_references,
 };
 
 enum LoadedSpreadsheet {
@@ -53,6 +60,24 @@ struct SpreadsheetStore {
 enum Touched {
     All,
     Cells(Vec<SheetCellRef>),
+    Structure(String),
+}
+
+struct ConflictInfo {
+    cells: Vec<SheetCellRef>,
+    reason: String,
+}
+
+fn structure_reason(structure: &StructureChange) -> String {
+    match (
+        structure.rows_or_columns_moved.is_empty(),
+        structure.sheets_changed,
+    ) {
+        (false, true) => "rows or columns moved and Sheets changed".to_owned(),
+        (true, true) => "Sheets changed".to_owned(),
+        (false, false) => "rows or columns moved".to_owned(),
+        (true, false) => "Spreadsheet structure changed".to_owned(),
+    }
 }
 
 struct RevisionRecord {
@@ -73,15 +98,30 @@ impl RevisionRecord {
         &self,
         base_rev: SpreadsheetRevision,
         cells: &[SheetCellRef],
-    ) -> Result<(), Vec<SheetCellRef>> {
+    ) -> Result<(), ConflictInfo> {
         let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
-            return Err(cells.to_vec());
+            return Err(ConflictInfo {
+                cells: cells.to_vec(),
+                reason: "the base revision is older than the server's recorded history".to_owned(),
+            });
         };
         let wanted: BTreeSet<&SheetCellRef> = cells.iter().collect();
         let mut conflicts = BTreeSet::new();
         for (_, touched) in self.history.iter().skip(index + 1) {
             match touched {
-                Touched::All => return Err(cells.to_vec()),
+                Touched::All => {
+                    return Err(ConflictInfo {
+                        cells: cells.to_vec(),
+                        reason: "the Spreadsheet changed outside Rain since the base revision"
+                            .to_owned(),
+                    });
+                }
+                Touched::Structure(reason) => {
+                    return Err(ConflictInfo {
+                        cells: cells.to_vec(),
+                        reason: format!("{reason} since the base revision"),
+                    });
+                }
                 Touched::Cells(list) => {
                     for cell in list {
                         if wanted.contains(cell) {
@@ -94,7 +134,10 @@ impl RevisionRecord {
         if conflicts.is_empty() {
             Ok(())
         } else {
-            Err(conflicts.into_iter().collect())
+            Err(ConflictInfo {
+                cells: conflicts.into_iter().collect(),
+                reason: "cells changed since the base revision".to_owned(),
+            })
         }
     }
 }
@@ -401,8 +444,8 @@ pub enum VaultError {
     /// Attempted to create a Spreadsheet at a path that already exists.
     #[error("spreadsheet already exists: {0}")]
     SpreadsheetAlreadyExists(SpreadsheetPath),
-    /// Spreadsheet revision conflict on one or more cells.
-    #[error("revision conflict: current revision is {current_rev}")]
+    /// Spreadsheet revision conflict on one or more cells or a structural change.
+    #[error("revision conflict: current revision is {current_rev}: {reason}")]
     SpreadsheetConflict {
         /// Spreadsheet path.
         path: SpreadsheetPath,
@@ -410,6 +453,20 @@ pub enum VaultError {
         current_rev: SpreadsheetRevision,
         /// Cells the batch touched that changed since `base_rev`.
         cells: Vec<SheetCellRef>,
+        /// Why the batch was refused.
+        reason: String,
+    },
+    /// Result check (b) found cells whose results would change without a legitimate cause.
+    #[error("{message}")]
+    SpreadsheetResultChange {
+        /// Spreadsheet path.
+        path: SpreadsheetPath,
+        /// Human-readable explanation naming up to five cells.
+        message: String,
+        /// Up to five changed cells with their old/new values and reasons.
+        changes: Vec<ResultChange>,
+        /// Total number of cells whose results would change.
+        total: usize,
     },
     /// A malformed or newer-version Spreadsheet cannot be edited.
     #[error("spreadsheet is damaged: {message}")]
@@ -491,13 +548,24 @@ impl SelfWriteCache {
     fn record(&mut self, key: &str, bytes: &[u8]) {
         self.prune_expired();
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        self.entries
-            .insert(key.to_owned(), (Some(digest), Instant::now()));
+        let now = Instant::now();
+        self.entries.insert(key.to_owned(), (Some(digest), now));
+        self.update_case_variants(key, Some(digest), now);
     }
 
     fn record_deleted(&mut self, key: &str) {
         self.prune_expired();
-        self.entries.insert(key.to_owned(), (None, Instant::now()));
+        let now = Instant::now();
+        self.entries.insert(key.to_owned(), (None, now));
+        self.update_case_variants(key, None, now);
+    }
+
+    fn update_case_variants(&mut self, key: &str, digest: Option<[u8; 32]>, now: Instant) {
+        for (existing, entry) in &mut self.entries {
+            if existing != key && existing.eq_ignore_ascii_case(key) {
+                *entry = (digest, now);
+            }
+        }
     }
 
     /// Returns `true` when the current on-disk state of a Page path matches a recent self-write/delete.
@@ -535,6 +603,175 @@ impl SelfWriteCache {
     }
 }
 
+/// Snapshot taken under the vault lock for an edit checked outside it.
+pub struct PreparedEditSnapshot {
+    path: SpreadsheetPath,
+    old_rev: SpreadsheetRevision,
+    old_digest: CalcDigest,
+    old_spreadsheet: Arc<Spreadsheet>,
+    calculations: Arc<SpreadsheetCalculations>,
+}
+
+/// An edit whose reference and result checks have run and that is ready to commit.
+pub struct CheckedSpreadsheetEdit {
+    path: SpreadsheetPath,
+    old_rev: SpreadsheetRevision,
+    old_digest: CalcDigest,
+    old_spreadsheet: Arc<Spreadsheet>,
+    updated: Spreadsheet,
+    applied: AppliedEdit,
+    new_bytes: Vec<u8>,
+    new_digest: CalcDigest,
+    structure_ranges: Vec<ChangedRange>,
+    precomputed: Option<PrecomputedStructural>,
+    skip_calculation_reason: Option<String>,
+    results_compared: bool,
+    comparison_problem: Option<String>,
+    requires_full_reindex: bool,
+}
+
+impl PreparedEditSnapshot {
+    /// Applies the batch to a copy and runs both checks outside the vault lock.
+    pub fn prepare_and_check(
+        self,
+        batch: &EditBatch,
+    ) -> Result<CheckedSpreadsheetEdit, VaultError> {
+        let mut updated = (*self.old_spreadsheet).clone();
+        let mut applied = updated
+            .apply_edit_in_place(&batch.ops)
+            .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
+        #[derive(serde::Serialize)]
+        struct ReversePreview<'a> {
+            base_rev: SpreadsheetRevision,
+            ops: &'a [EditOp],
+        }
+        let reverse_size = serde_json::to_vec(&ReversePreview {
+            base_rev: SpreadsheetRevision::new(9_007_199_254_740_991),
+            ops: &applied.reverse_ops,
+        })?
+        .len();
+        if reverse_size > MAX_EDIT_BODY_BYTES {
+            return Err(VaultError::InvalidEdit(format!(
+                "this edit cannot be undone in one batch: its reversal is about {reverse_size} bytes, larger than the {} MB limit; it should be done in parts",
+                MAX_EDIT_BODY_BYTES / (1024 * 1024)
+            )));
+        }
+        // The server builds reversals; make sure applying one would restore the
+        // earlier Spreadsheet exactly before replying or saving.
+        if applied.reverse_ops.is_empty() {
+            if updated != *self.old_spreadsheet {
+                return Err(VaultError::InvalidEdit(
+                    "edit refused: its reversing batch would not restore the earlier contents exactly"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            let mut restored = updated.clone();
+            let reversed = restored.apply_edit_in_place(&applied.reverse_ops).is_ok()
+                && restored == *self.old_spreadsheet;
+            if !reversed {
+                return Err(VaultError::InvalidEdit(
+                    "edit refused: its reversing batch would not restore the earlier contents exactly"
+                        .to_owned(),
+                ));
+            }
+        }
+        for check in &applied.structural_checks {
+            verify_formula_references(
+                &check.before,
+                &check.after,
+                &check.movement,
+                &check.restored_formulas,
+            )
+            .map_err(VaultError::InvalidEdit)?;
+        }
+        let checks = std::mem::take(&mut applied.structural_checks);
+        let mut results_compared = true;
+        let mut comparison_problem = None;
+        let mut precomputed = None;
+        let mut skip_calculation_reason = None;
+        for check in checks {
+            let is_final = check.is_final;
+            let old_digest = if check.reuse_loaded_engine {
+                Some(self.old_digest)
+            } else {
+                None
+            };
+            let outcome = self.calculations.check_structural_edit(
+                old_digest,
+                Arc::new(check.before),
+                Arc::new(check.after),
+                check.movement,
+                check.rewrites,
+                check.restored_formulas,
+                check.restored_cells,
+            );
+            if let Some(refusal) = outcome.refusal {
+                if batch.allow_changed_results {
+                    // Reference check (a) has already passed; the caller accepts
+                    // result check (b) changes for this batch.
+                } else {
+                    return Err(VaultError::SpreadsheetResultChange {
+                        path: self.path.clone(),
+                        message: refusal.message,
+                        changes: refusal.changes,
+                        total: refusal.total,
+                    });
+                }
+            }
+            if !outcome.compared {
+                results_compared = false;
+                let reason = outcome
+                    .problem
+                    .unwrap_or_else(|| "calculation unavailable".to_owned());
+                if comparison_problem.is_none() {
+                    comparison_problem = Some(format!("results were not compared: {reason}"));
+                }
+                if is_final {
+                    skip_calculation_reason = Some(format!("Results were not compared: {reason}"));
+                }
+            } else if is_final
+                && let (Some(after_engine), Some(changed)) = (outcome.after_engine, outcome.changed)
+            {
+                precomputed = Some(PrecomputedStructural {
+                    after_engine,
+                    changed,
+                });
+            }
+        }
+        let structure_ranges = applied
+            .structure
+            .as_ref()
+            .map(|structure| {
+                structural_changed_ranges(
+                    &self.old_spreadsheet,
+                    &updated,
+                    structure,
+                    &applied.structure_cells,
+                )
+            })
+            .unwrap_or_default();
+        let new_bytes = updated.to_text().into_bytes();
+        let new_digest: CalcDigest = Sha256::digest(&new_bytes).into();
+        Ok(CheckedSpreadsheetEdit {
+            path: self.path,
+            old_rev: self.old_rev,
+            old_digest: self.old_digest,
+            old_spreadsheet: self.old_spreadsheet,
+            updated,
+            applied,
+            new_bytes,
+            new_digest,
+            structure_ranges,
+            precomputed,
+            skip_calculation_reason,
+            results_compared,
+            comparison_problem,
+            requires_full_reindex: batch.requires_full_reindex(),
+        })
+    }
+}
+
 struct VaultLockGuard {
     file: File,
 }
@@ -557,7 +794,23 @@ pub struct Vault {
 
 impl Vault {
     /// Opens an existing or empty vault directory, creating `.rain/` and syncing `.rain/index.db`.
+    ///
+    /// Spreadsheet stored contents and names are indexed before returning. Displayed
+    /// results are calculated with a short budget so hostile formulas cannot stall
+    /// offline commands; any unfinished display index is completed by the server.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, VaultError> {
+        let mut vault = Self::open_internal(root, true)?;
+        vault.sync_pending_spreadsheets(None, Some(Duration::from_millis(100)), true)?;
+        Ok(vault)
+    }
+
+    /// Opens a vault without parsing Spreadsheet cells, for server startup so large
+    /// Spreadsheets cannot block opening Pages. A background indexer fills them in.
+    pub fn open_deferred_spreadsheets(root: impl AsRef<Path>) -> Result<Self, VaultError> {
+        Self::open_internal(root, false)
+    }
+
+    fn open_internal(root: impl AsRef<Path>, _sync: bool) -> Result<Self, VaultError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(&root)?;
         let rain_dir = root.join(".rain");
@@ -578,6 +831,131 @@ impl Vault {
             calculations: Arc::new(SpreadsheetCalculations::default()),
             take_generation_on_read: AtomicBool::new(true),
         })
+    }
+
+    /// Indexes pending Spreadsheets synchronously, optionally only files at most `max_bytes`.
+    pub fn sync_pending_spreadsheets(
+        &mut self,
+        max_bytes: Option<u64>,
+        display_budget: Option<Duration>,
+        calculate_display: bool,
+    ) -> Result<usize, VaultError> {
+        let paths = self.index.pending_spreadsheet_paths()?;
+        let mut done = 0usize;
+        for path in paths {
+            let abs = self.root.join(path.to_relative_path());
+            let Ok(meta) = fs::metadata(&abs) else {
+                continue;
+            };
+            if let Some(limit) = max_bytes
+                && meta.len() > limit
+            {
+                continue;
+            }
+            self.index_spreadsheet_sync(&path, display_budget, calculate_display)?;
+            done += 1;
+        }
+        Ok(done)
+    }
+
+    fn index_spreadsheet_sync(
+        &mut self,
+        path: &SpreadsheetPath,
+        display_budget: Option<Duration>,
+        calculate_display: bool,
+    ) -> Result<(), VaultError> {
+        let abs = self.root.join(path.to_relative_path());
+        let meta = fs::metadata(&abs)?;
+        let (mtime_ns, size_bytes) = stat_tuple(&meta);
+        let bytes = fs::read(&abs)?;
+        let digest_bytes: CalcDigest = Sha256::digest(&bytes).into();
+        let digest_hex = hex::encode(digest_bytes);
+        let title = path.file_stem().to_owned();
+        let text = String::from_utf8(bytes).unwrap_or_default();
+        let parsed = if text.is_empty() {
+            None
+        } else {
+            Spreadsheet::parse(&text).ok()
+        };
+        let (sheet_names, rows) = match &parsed {
+            Some(spreadsheet) => {
+                let (names, rows) = index_sheets_from_spreadsheet(spreadsheet);
+                (names, rows)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        if !self.index.write_spreadsheet_stored_full(
+            path,
+            &title,
+            &SpreadsheetFileStamp {
+                digest: digest_hex.clone(),
+                mtime_ns,
+                size_bytes,
+            },
+            &sheet_names,
+            &rows,
+        )? {
+            return Ok(());
+        }
+        if !calculate_display {
+            return Ok(());
+        }
+        let Some(spreadsheet) = parsed else {
+            let _ = self
+                .index
+                .apply_spreadsheet_displayed_updates(path, &digest_hex, &[], true)?;
+            return Ok(());
+        };
+        let validator = file_validator(abs);
+        let snapshot = SpreadsheetDisplaySnapshot {
+            path: path.clone(),
+            digest: digest_bytes,
+            spreadsheet: Arc::new(spreadsheet),
+            validator,
+        };
+        let outcome = if let Some(budget) = display_budget {
+            // Keep offline discovery from seeding the vault's shared engine cache
+            // or changing the configured timeout observed by later reads/tests.
+            let local = SpreadsheetCalculations::default();
+            local.set_timeout(budget);
+            local.calculate_index_cells(&snapshot, &IndexCalcMode::All)
+        } else {
+            self.calculations
+                .calculate_index_cells(&snapshot, &IndexCalcMode::All)
+        };
+        match outcome {
+            IndexCalcOutcome::Cells(updates) => {
+                self.index.apply_spreadsheet_displayed_updates(
+                    path,
+                    &digest_hex,
+                    &updates,
+                    true,
+                )?;
+            }
+            IndexCalcOutcome::Failed => {
+                self.index
+                    .apply_spreadsheet_displayed_updates(path, &digest_hex, &[], true)?;
+            }
+            IndexCalcOutcome::FileChanged => {}
+        }
+        Ok(())
+    }
+
+    /// Starts the background Spreadsheet indexer for pending files and live updates.
+    pub fn start_spreadsheet_indexer(&self) -> Result<SpreadsheetIndexer, VaultError> {
+        let pending = self.index.pending_spreadsheet_paths()?;
+        let index_calculations = Arc::new(self.calculations.fork());
+        SpreadsheetIndexer::start(
+            self.root.clone(),
+            self.root.join(".rain").join("index.db"),
+            index_calculations,
+            pending,
+        )
+    }
+
+    /// Schedules a full background index of one Spreadsheet whose stored rows are missing.
+    pub fn spreadsheet_needs_full_index(&self, path: &SpreadsheetPath) -> Result<bool, VaultError> {
+        Ok(self.index.spreadsheet_stored_indexed(path)? == Some(false))
     }
 
     /// Makes revision reads use the stored generation without taking a new one.
@@ -644,6 +1022,14 @@ impl Vault {
         fs::create_dir_all(root)?;
         seed::seed_starter_vault(root)?;
         Self::open(root)
+    }
+
+    /// Seeds when empty, then opens with deferred Spreadsheet indexing for server startup.
+    pub fn open_or_seed_deferred_spreadsheets(root: impl AsRef<Path>) -> Result<Self, VaultError> {
+        let root = root.as_ref();
+        fs::create_dir_all(root)?;
+        seed::seed_starter_vault(root)?;
+        Self::open_deferred_spreadsheets(root)
     }
 
     /// Returns the vault root directory.
@@ -767,6 +1153,17 @@ impl Vault {
         }
         self.prepare_revisions(true, true)?;
         let bytes = fs::read(&from_abs)?;
+        let meta = fs::metadata(&from_abs)?;
+        let (mtime_ns, size_bytes) = stat_tuple(&meta);
+        self.index
+            .ensure_spreadsheet_shell(from, mtime_ns, size_bytes)?;
+        let before_candidates = self.index.load_link_candidates()?;
+        let incoming_sources: HashSet<PagePath> = self
+            .index
+            .backlinks_to(&VaultItemPath::Spreadsheet(from.clone()))?
+            .into_iter()
+            .map(|b| b.source_path)
+            .collect();
         let rev = {
             let mut store = self
                 .spreadsheets
@@ -780,6 +1177,7 @@ impl Vault {
                     path: from.clone(),
                     current_rev: outcome.rev,
                     cells: Vec::new(),
+                    reason: "the Spreadsheet changed since the base revision".to_owned(),
                 });
             }
             outcome.rev
@@ -806,6 +1204,19 @@ impl Vault {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             store.rename_path(from, to);
+        }
+
+        if from != to {
+            self.index
+                .rename_spreadsheet_index(from, to, to.file_stem())?;
+            let after_candidates = self.index.load_link_candidates()?;
+            let renames = vec![(
+                VaultItemPath::Spreadsheet(from.clone()),
+                VaultItemPath::Spreadsheet(to.clone()),
+            )];
+            for source in incoming_sources {
+                self.rewrite_source_page(&source, &renames, &before_candidates, &after_candidates)?;
+            }
         }
 
         let store = self
@@ -863,6 +1274,8 @@ impl Vault {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         store.remove_path(path);
+        drop(store);
+        self.index.remove_spreadsheet_index(path)?;
         Ok(())
     }
 
@@ -890,9 +1303,23 @@ impl Vault {
             ));
         }
         let spreadsheet = Spreadsheet::new(vec![Sheet::new(name)]);
+        let sheet_names = spreadsheet.sheet_names();
         let bytes = spreadsheet.to_text().into_bytes();
         let digest: CalcDigest = Sha256::digest(&bytes).into();
         self.write_spreadsheet_atomic(path, &bytes)?;
+        let meta = fs::metadata(&abs)?;
+        let (mtime_ns, size_bytes) = stat_tuple(&meta);
+        self.index.write_spreadsheet_created_shell(
+            path,
+            path.file_stem(),
+            &SpreadsheetFileStamp {
+                digest: hex::encode(digest),
+                mtime_ns,
+                size_bytes,
+            },
+            &sheet_names,
+            true,
+        )?;
         let rev = {
             let mut store = self
                 .spreadsheets
@@ -930,20 +1357,18 @@ impl Vault {
         })
     }
 
-    /// Checks, applies to a copy, writes atomically, then publishes the new state.
-    ///
-    /// The returned edit has not been calculated yet; call
-    /// [`CommittedSpreadsheetEdit::calculate`] outside the vault lock.
-    pub fn commit_spreadsheet_edit(
+    /// Takes a snapshot of the Spreadsheet and checks `base_rev` under the
+    /// lock. Checks and rewriting happen afterwards outside the lock.
+    pub fn begin_spreadsheet_edit(
         &mut self,
         path: &SpreadsheetPath,
         batch: &EditBatch,
-    ) -> Result<CommittedSpreadsheetEdit, VaultError> {
+    ) -> Result<PreparedEditSnapshot, VaultError> {
         let _lock = self.acquire_lock()?;
         self.prepare_revisions(true, true)?;
         let bytes = self.read_spreadsheet_bytes(path)?;
         let touched_raw = batch.touched_cells();
-        let (old_spreadsheet, old_digest) = {
+        let (old_spreadsheet, old_digest, old_rev) = {
             let mut store = self
                 .spreadsheets
                 .lock()
@@ -955,16 +1380,17 @@ impl Vault {
             let Some(record) = store.revisions.get(path) else {
                 return Err(VaultError::NotFound(path.to_string()));
             };
-            if let Err(cells) = record.check_conflict(batch.base_rev, &touched_raw) {
+            if let Err(conflict) = record.check_conflict(batch.base_rev, &touched_raw) {
                 return Err(VaultError::SpreadsheetConflict {
                     path: path.clone(),
                     current_rev: outcome.rev,
-                    cells,
+                    cells: conflict.cells,
+                    reason: conflict.reason,
                 });
             }
             match &content.state {
                 CachedSpreadsheetState::Valid { spreadsheet } => {
-                    (Arc::clone(spreadsheet), outcome.digest)
+                    (Arc::clone(spreadsheet), outcome.digest, outcome.rev)
                 }
                 CachedSpreadsheetState::Invalid { error, .. } => {
                     return Err(VaultError::SpreadsheetDamaged {
@@ -974,13 +1400,89 @@ impl Vault {
                 }
             }
         };
-        let mut updated = (*old_spreadsheet).clone();
-        let applied = updated
-            .apply_edit_in_place(&batch.ops)
-            .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
-        let new_bytes = updated.to_text().into_bytes();
-        let new_digest: CalcDigest = Sha256::digest(&new_bytes).into();
-        let changes: Vec<EditCellChange> = applied
+        Ok(PreparedEditSnapshot {
+            path: path.clone(),
+            old_rev,
+            old_digest,
+            old_spreadsheet,
+            calculations: Arc::clone(&self.calculations),
+        })
+    }
+
+    /// Commits a checked edit only if the revision and file digest are still
+    /// the ones the snapshot was taken from; returns None to retry otherwise.
+    pub fn commit_prepared_spreadsheet_edit(
+        &mut self,
+        checked: CheckedSpreadsheetEdit,
+    ) -> Result<Option<CommittedSpreadsheetEdit>, VaultError> {
+        let _lock = self.acquire_lock()?;
+        self.prepare_revisions(true, true)?;
+        let bytes = match fs::read(self.root.join(checked.path.to_relative_path())) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if digest != checked.old_digest {
+            return Ok(None);
+        }
+        {
+            let store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(record) = store.revisions.get(&checked.path) else {
+                return Ok(None);
+            };
+            if record.rev != checked.old_rev {
+                return Ok(None);
+            }
+        }
+        self.write_spreadsheet_atomic(&checked.path, &checked.new_bytes)?;
+        let updated = Arc::new(checked.updated);
+        let new_rev = {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rev = store.allocate_rev()?;
+            let tick = store.next_tick();
+            let history_entry = match &checked.applied.structure {
+                Some(structure) => Touched::Structure(structure_reason(structure)),
+                None => Touched::Cells(checked.applied.touched.clone()),
+            };
+            if let Some(record) = store.revisions.get_mut(&checked.path) {
+                record.digest = checked.new_digest;
+                record.rev = rev;
+                record.push_history(rev, history_entry);
+            } else {
+                let mut history = VecDeque::new();
+                history.push_back((rev, history_entry));
+                store.revisions.insert(
+                    checked.path.clone(),
+                    RevisionRecord {
+                        digest: checked.new_digest,
+                        rev,
+                        history,
+                    },
+                );
+            }
+            store.contents.insert(
+                checked.path.clone(),
+                CachedContent {
+                    digest: checked.new_digest,
+                    last_used: tick,
+                    state: CachedSpreadsheetState::Valid {
+                        spreadsheet: Arc::clone(&updated),
+                    },
+                },
+            );
+            store.known_paths.insert(checked.path.clone());
+            store.evict_contents();
+            rev
+        };
+        let changes: Vec<EditCellChange> = checked
+            .applied
             .touched
             .iter()
             .map(|item| EditCellChange {
@@ -994,63 +1496,71 @@ impl Vault {
                     .cloned(),
             })
             .collect();
-        self.write_spreadsheet_atomic(path, &new_bytes)?;
-        let updated = Arc::new(updated);
-        let new_rev = {
-            let mut store = self
-                .spreadsheets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let rev = store.allocate_rev()?;
-            let tick = store.next_tick();
-            if let Some(record) = store.revisions.get_mut(path) {
-                record.digest = new_digest;
-                record.rev = rev;
-                record.push_history(rev, Touched::Cells(applied.touched.clone()));
-            } else {
-                let mut history = VecDeque::new();
-                history.push_back((rev, Touched::Cells(applied.touched.clone())));
-                store.revisions.insert(
-                    path.clone(),
-                    RevisionRecord {
-                        digest: new_digest,
-                        rev,
-                        history,
-                    },
-                );
+        let reverse = checked.applied.reverse_batch(new_rev);
+        let validator = file_validator(self.root.join(checked.path.to_relative_path()));
+        let mut calculation_touched = checked.applied.touched.clone();
+        for item in &checked.applied.structure_cells {
+            let covered_by_structure_range = checked
+                .applied
+                .structure
+                .as_ref()
+                .is_some_and(|structure| structure.rows_or_columns_moved.contains(&item.sheet));
+            if !covered_by_structure_range {
+                calculation_touched.push(item.clone());
             }
-            store.contents.insert(
-                path.clone(),
-                CachedContent {
-                    digest: new_digest,
-                    last_used: tick,
-                    state: CachedSpreadsheetState::Valid {
-                        spreadsheet: Arc::clone(&updated),
-                    },
-                },
-            );
-            store.known_paths.insert(path.clone());
-            store.evict_contents();
-            rev
-        };
-        let reverse = applied.reverse_batch(new_rev);
-        let validator = file_validator(self.root.join(path.to_relative_path()));
+        }
+        calculation_touched.sort();
+        calculation_touched.dedup();
         let request = EditCalculationRequest {
-            old_digest,
-            new_digest,
-            old_spreadsheet,
+            old_digest: checked.old_digest,
+            new_digest: checked.new_digest,
+            old_spreadsheet: checked.old_spreadsheet,
             new_spreadsheet: updated,
-            touched: applied.touched.clone(),
+            touched: calculation_touched,
             changes,
             validator,
+            structural: checked.applied.structure.is_some(),
+            precomputed: checked.precomputed,
+            skip_calculation_reason: checked.skip_calculation_reason,
         };
-        Ok(CommittedSpreadsheetEdit::new(
-            path.clone(),
+        Ok(Some(CommittedSpreadsheetEdit::new(
+            checked.path,
             new_rev,
             reverse,
+            checked.applied.structure,
+            checked.structure_ranges,
+            checked.results_compared,
+            checked.comparison_problem,
+            checked.requires_full_reindex,
             Arc::clone(&self.calculations),
             request,
-        ))
+        )))
+    }
+
+    /// Checks, applies to a copy, writes atomically, then publishes the new state.
+    ///
+    /// The returned edit has not been calculated yet; call
+    /// [`CommittedSpreadsheetEdit::calculate`] outside the vault lock.
+    pub fn commit_spreadsheet_edit(
+        &mut self,
+        path: &SpreadsheetPath,
+        batch: &EditBatch,
+    ) -> Result<CommittedSpreadsheetEdit, VaultError> {
+        const MAX_ATTEMPTS: usize = 5;
+        let mut attempts = 0;
+        loop {
+            let snapshot = self.begin_spreadsheet_edit(path, batch)?;
+            let checked = snapshot.prepare_and_check(batch)?;
+            if let Some(committed) = self.commit_prepared_spreadsheet_edit(checked)? {
+                return Ok(committed);
+            }
+            attempts += 1;
+            if attempts >= MAX_ATTEMPTS {
+                return Err(VaultError::InvalidEdit(
+                    "Spreadsheet changed repeatedly while checking the edit; try again".to_owned(),
+                ));
+            }
+        }
     }
 
     /// Applies an Edit Batch to an existing Spreadsheet and calculates results.
@@ -1061,8 +1571,99 @@ impl Vault {
         path: &SpreadsheetPath,
         batch: &EditBatch,
     ) -> Result<crate::spreadsheet::EditSpreadsheetResponse, VaultError> {
+        let full_reindex = batch.requires_full_reindex();
         let committed = self.commit_spreadsheet_edit(path, batch)?;
-        Ok(committed.calculate())
+        let snapshot = committed.display_index_snapshot();
+        let touched = committed.touched_cells().to_vec();
+        let outcome = committed.calculate();
+        let meta = fs::metadata(self.root.join(path.to_relative_path()))?;
+        let (mtime_ns, size_bytes) = stat_tuple(&meta);
+        let digest = hex::encode(snapshot.digest);
+        if full_reindex {
+            self.index
+                .reset_spreadsheet_for_reindex(path, &digest, mtime_ns, size_bytes)?;
+            let title = path.file_stem().to_owned();
+            let (sheet_names, rows) = index_sheets_from_spreadsheet(&snapshot.spreadsheet);
+            let written = self.index.write_spreadsheet_stored_full(
+                path,
+                &title,
+                &SpreadsheetFileStamp {
+                    digest: digest.clone(),
+                    mtime_ns,
+                    size_bytes,
+                },
+                &sheet_names,
+                &rows,
+            )?;
+            if written && outcome.calculated {
+                let calc = self
+                    .calculations
+                    .calculate_index_cells(&snapshot, &IndexCalcMode::All);
+                if let IndexCalcOutcome::Cells(updates) = calc {
+                    self.index
+                        .apply_spreadsheet_displayed_updates(path, &digest, &updates, true)?;
+                }
+            }
+            return Ok(outcome);
+        }
+        let incremental = self.index.update_spreadsheet_stored_after_edit(
+            path,
+            &snapshot.spreadsheet,
+            &touched,
+            &digest,
+            mtime_ns,
+            size_bytes,
+        )?;
+        if incremental && outcome.calculated {
+            if outcome.changed_total <= crate::spreadsheet::MAX_CHANGED_RESULTS {
+                let updates: Vec<IndexedDisplayUpdate> = outcome
+                    .changed
+                    .iter()
+                    .map(|item| IndexedDisplayUpdate {
+                        sheet: item.sheet.clone(),
+                        cell: item.cell,
+                        displayed: item.displayed.clone(),
+                    })
+                    .collect();
+                self.index
+                    .apply_spreadsheet_displayed_updates(path, &digest, &updates, false)?;
+            } else {
+                let calc = self.calculations.calculate_index_cells(
+                    &snapshot,
+                    &IndexCalcMode::Ranges(outcome.changed_ranges.clone()),
+                );
+                if let IndexCalcOutcome::Cells(updates) = calc {
+                    self.index
+                        .apply_spreadsheet_displayed_updates(path, &digest, &updates, false)?;
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Applies already-calculated displayed results to the search index.
+    ///
+    /// Used by the server for small edits before replying; large edits update
+    /// through the background indexer so the reply is never delayed.
+    pub fn apply_spreadsheet_displayed_results(
+        &mut self,
+        path: &SpreadsheetPath,
+        changed: &[ChangedResult],
+    ) -> Result<(), VaultError> {
+        let Some(digest) = self.index.spreadsheet_digest(path)? else {
+            return Ok(());
+        };
+        let updates: Vec<IndexedDisplayUpdate> = changed
+            .iter()
+            .map(|item| IndexedDisplayUpdate {
+                sheet: item.sheet.clone(),
+                cell: item.cell,
+                displayed: item.displayed.clone(),
+            })
+            .collect();
+        self.index
+            .apply_spreadsheet_displayed_updates(path, &digest, &updates, false)?;
+        Ok(())
     }
 
     /// Reads a spreadsheet overview without modifying the file.
@@ -1361,20 +1962,45 @@ impl Vault {
                             .unwrap_or_default();
                         (outcome, new_ranges)
                     };
+                    let digest_hex = hex::encode(outcome.digest);
+                    let meta = fs::metadata(&abs)?;
+                    let (mtime_ns, size_bytes) = stat_tuple(&meta);
                     if !was_known {
+                        self.index.reset_spreadsheet_for_reindex(
+                            path,
+                            &digest_hex,
+                            mtime_ns,
+                            size_bytes,
+                        )?;
                         events.push(VaultEvent::SpreadsheetCreated {
                             path: path.clone(),
                             rev: outcome.rev,
                         });
                     } else if before_digest != Some(outcome.digest) {
+                        self.index.reset_spreadsheet_for_reindex(
+                            path,
+                            &digest_hex,
+                            mtime_ns,
+                            size_bytes,
+                        )?;
                         let mut changed_ranges = new_ranges;
                         if changed_ranges.is_empty() {
                             changed_ranges = before_ranges;
+                        }
+                        let mut moved = Vec::new();
+                        for range in &changed_ranges {
+                            if !moved.contains(&range.sheet) {
+                                moved.push(range.sheet.clone());
+                            }
                         }
                         events.push(VaultEvent::SpreadsheetUpdated {
                             path: path.clone(),
                             rev: outcome.rev,
                             changed_ranges,
+                            structure: Some(StructureChange {
+                                rows_or_columns_moved: moved,
+                                sheets_changed: true,
+                            }),
                         });
                     }
                 }
@@ -1391,6 +2017,7 @@ impl Vault {
                         known
                     };
                     if removed {
+                        self.index.remove_spreadsheet_index(path)?;
                         events.push(VaultEvent::SpreadsheetDeleted { path: path.clone() });
                     }
                 }
@@ -1432,6 +2059,12 @@ impl Vault {
                 store.contents.remove(&path);
                 store.revisions.remove(&path);
                 events.push(VaultEvent::SpreadsheetDeleted { path });
+            }
+            drop(store);
+            for event in &events {
+                if let VaultEvent::SpreadsheetDeleted { path } = event {
+                    self.index.remove_spreadsheet_index(path)?;
+                }
             }
         }
         events.extend(self.resync_spreadsheets_with_lock(&paths, false)?);
@@ -1698,6 +2331,7 @@ impl Vault {
             return Err(VaultError::AlreadyExists(to.clone()));
         }
         let next_rev = self.check_base_rev_existing(from, base_rev)?;
+        let before_candidates = self.index.load_link_candidates()?;
 
         let incoming_sources: HashSet<PagePath> = if update_links {
             self.index
@@ -1738,21 +2372,21 @@ impl Vault {
         let renamed_page = self.index.reindex_file(&self.root, to, Some(next_rev))?;
 
         if update_links {
-            let new_target = preferred_wikilink_target(to);
+            let after_candidates = self.index.load_link_candidates()?;
+            let renames = vec![(
+                VaultItemPath::Page(from.clone()),
+                VaultItemPath::Page(to.clone()),
+            )];
             for mut src_path in incoming_sources {
                 if src_path == *from {
                     src_path = to.clone();
                 }
-                let src_abs = self.abs_path(&src_path);
-                if !src_abs.exists() {
-                    continue;
-                }
-                let content = fs::read_to_string(&src_abs)?;
-                let rewritten = rewrite_wikilinks_in_markdown(&content, from, &new_target);
-                if rewritten != content {
-                    self.write_atomic(&src_path, rewritten.as_bytes())?;
-                    self.index.reindex_file(&self.root, &src_path, None)?;
-                }
+                self.rewrite_source_page(
+                    &src_path,
+                    &renames,
+                    &before_candidates,
+                    &after_candidates,
+                )?;
             }
         }
 
@@ -1904,21 +2538,27 @@ impl Vault {
             return Err(VaultError::FolderAlreadyExists(to.clone()));
         }
 
+        let before_candidates = self.index.load_link_candidates()?;
         let contents = inspect_folder_contents(&self.root, &from_abs)?;
-        let mut moves: Vec<(PagePath, PagePath, HashSet<PagePath>)> = Vec::new();
+        let mut moves: Vec<(PagePath, PagePath)> = Vec::new();
+        let mut incoming_sources: HashSet<PagePath> = HashSet::new();
+        let mut renames: Vec<(VaultItemPath, VaultItemPath)> = Vec::new();
         for old_page in &contents.pages {
             if let Some(rel) = old_page.as_str().strip_prefix(&from_prefix) {
                 let new_page = PagePath::new(format!("{}/{rel}", to.as_str()))?;
-                let sources: HashSet<PagePath> = if update_links {
-                    self.index
-                        .backlinks(old_page)?
-                        .into_iter()
-                        .map(|b| b.source_path)
-                        .collect()
-                } else {
-                    HashSet::new()
-                };
-                moves.push((old_page.clone(), new_page, sources));
+                if update_links {
+                    incoming_sources.extend(
+                        self.index
+                            .backlinks(old_page)?
+                            .into_iter()
+                            .map(|b| b.source_path),
+                    );
+                }
+                renames.push((
+                    VaultItemPath::Page(old_page.clone()),
+                    VaultItemPath::Page(new_page.clone()),
+                ));
+                moves.push((old_page.clone(), new_page));
             }
         }
         let sheet_moves: Vec<(SpreadsheetPath, SpreadsheetPath)> = contents
@@ -1935,6 +2575,20 @@ impl Vault {
                     })
             })
             .collect();
+        for (old_sheet, new_sheet) in &sheet_moves {
+            if update_links {
+                incoming_sources.extend(
+                    self.index
+                        .backlinks_to(&VaultItemPath::Spreadsheet(old_sheet.clone()))?
+                        .into_iter()
+                        .map(|b| b.source_path),
+                );
+            }
+            renames.push((
+                VaultItemPath::Spreadsheet(old_sheet.clone()),
+                VaultItemPath::Spreadsheet(new_sheet.clone()),
+            ));
+        }
 
         if let Some(parent) = to_abs.parent() {
             fs::create_dir_all(parent)?;
@@ -1944,7 +2598,7 @@ impl Vault {
         // Record every moved managed file in the self-write cache so the watcher
         // does not report Rain's folder rename as external deletes and creates.
         if let Ok(mut cache) = self.self_writes.lock() {
-            for (old_page, new_page, _) in &moves {
+            for (old_page, new_page) in &moves {
                 let old_abs = self.root.join(old_page.to_relative_path());
                 let new_abs = self.root.join(new_page.to_relative_path());
                 if let Ok(bytes) = fs::read(&new_abs) {
@@ -1985,33 +2639,31 @@ impl Vault {
             }
         }
 
-        // Update index entries for moved pages.
-        for (old_page, new_page, _) in &moves {
+        // Update index entries for moved pages and Sheets.
+        for (old_page, new_page) in &moves {
             self.index.remove_page(old_page)?;
             let _ = self.index.reindex_file(&self.root, new_page, None)?;
         }
+        for (old_sheet, new_sheet) in &sheet_moves {
+            self.index
+                .rename_spreadsheet_index(old_sheet, new_sheet, new_sheet.file_stem())?;
+        }
 
-        // Rewrite incoming wikilinks referencing any moved page.
+        // Rewrite only links that resolved to a moved Page or Spreadsheet before.
         if update_links {
-            for (old_page, new_page, sources) in &moves {
-                let new_target = preferred_wikilink_target(new_page);
-                for src in sources {
-                    let actual_src = if let Some(rel) = src.as_str().strip_prefix(&from_prefix) {
-                        PagePath::new(format!("{}/{rel}", to.as_str()))?
-                    } else {
-                        src.clone()
-                    };
-                    let src_abs = self.abs_path(&actual_src);
-                    if !src_abs.exists() {
-                        continue;
-                    }
-                    let content = fs::read_to_string(&src_abs)?;
-                    let rewritten = rewrite_wikilinks_in_markdown(&content, old_page, &new_target);
-                    if rewritten != content {
-                        self.write_atomic(&actual_src, rewritten.as_bytes())?;
-                        let _ = self.index.reindex_file(&self.root, &actual_src, None)?;
-                    }
-                }
+            let after_candidates = self.index.load_link_candidates()?;
+            for src in incoming_sources {
+                let actual_src = if let Some(rel) = src.as_str().strip_prefix(&from_prefix) {
+                    PagePath::new(format!("{}/{rel}", to.as_str()))?
+                } else {
+                    src
+                };
+                self.rewrite_source_page(
+                    &actual_src,
+                    &renames,
+                    &before_candidates,
+                    &after_candidates,
+                )?;
             }
         }
 
@@ -2085,6 +2737,7 @@ impl Vault {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 store.remove_under_folder(path);
             }
+            self.index.remove_spreadsheet_index_under(path.as_str())?;
             fs::remove_dir_all(&abs)?;
         } else {
             let trash_dir = self.root.join(".rain").join("trash");
@@ -2119,6 +2772,7 @@ impl Vault {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 store.remove_under_folder(path);
             }
+            self.index.remove_spreadsheet_index_under(path.as_str())?;
             remove_folder_tree_safely(&self.root, &abs)?;
             if abs.exists() {
                 return Err(VaultError::InvalidFolderOp(format!(
@@ -2390,12 +3044,19 @@ impl Vault {
         Ok(page)
     }
 
-    /// Resolves a wikilink target string to a [`PagePath`].
-    pub fn resolve_wikilink(&self, target: &str) -> Result<Option<PagePath>, VaultError> {
-        self.index.resolve_target(target)
+    /// Resolves a wikilink target using the shared Page-first, then Spreadsheet rule.
+    pub fn resolve_link(&self, target: &str) -> Result<Option<VaultItemPath>, VaultError> {
+        self.index.resolve_link(target)
     }
 
-    /// Searches indexed pages using SQLite FTS5.
+    /// Resolves a wikilink target to a [`PagePath`] only (kept for Page callers).
+    pub fn resolve_wikilink(&self, target: &str) -> Result<Option<PagePath>, VaultError> {
+        Ok(self
+            .resolve_link(target)?
+            .and_then(|resolved| resolved.as_page().cloned()))
+    }
+
+    /// Searches indexed Pages and Spreadsheets using SQLite FTS5.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, VaultError> {
         self.index.search(query, limit)
     }
@@ -2412,6 +3073,32 @@ impl Vault {
     /// Lists incoming backlinks pointing to `target`.
     pub fn backlinks(&self, target: &PagePath) -> Result<Vec<Backlink>, VaultError> {
         self.index.backlinks(target)
+    }
+
+    /// Lists incoming backlinks pointing to a Page or Spreadsheet target.
+    pub fn backlinks_to(&self, target: &VaultItemPath) -> Result<Vec<Backlink>, VaultError> {
+        self.index.backlinks_to(target)
+    }
+
+    fn rewrite_source_page(
+        &mut self,
+        source: &PagePath,
+        renames: &[(VaultItemPath, VaultItemPath)],
+        before: &LinkCandidates,
+        after: &LinkCandidates,
+    ) -> Result<bool, VaultError> {
+        let abs = self.abs_path(source);
+        if !abs.exists() {
+            return Ok(false);
+        }
+        let content = fs::read_to_string(&abs)?;
+        let rewritten = rewrite_wikilinks_for_renames(&content, renames, before, after);
+        if rewritten == content {
+            return Ok(false);
+        }
+        self.write_atomic(source, rewritten.as_bytes())?;
+        self.index.reindex_file(&self.root, source, None)?;
+        Ok(true)
     }
 
     /// Lists outgoing wikilinks from `source`.
@@ -2740,24 +3427,28 @@ fn remove_folder_tree_safely(root: &Path, dir: &Path) -> Result<(), VaultError> 
     Ok(())
 }
 
+fn stat_tuple(meta: &fs::Metadata) -> (i64, i64) {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+    let size_bytes = meta.len().min(i64::MAX as u64) as i64;
+    (mtime_ns, size_bytes)
+}
+
 fn generate_id() -> Result<String, VaultError> {
     let mut buf = [0u8; 8];
     getrandom::fill(&mut buf).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(hex::encode(buf))
 }
 
-fn preferred_wikilink_target(path: &PagePath) -> String {
-    if path.folder().is_some() {
-        path.as_str()
-            .strip_suffix(".md")
-            .unwrap_or(path.as_str())
-            .to_owned()
-    } else {
-        path.file_stem().to_owned()
-    }
-}
-
-fn rewrite_wikilinks_in_markdown(input: &str, old_path: &PagePath, new_target: &str) -> String {
+fn rewrite_wikilinks_for_renames(
+    input: &str,
+    renames: &[(VaultItemPath, VaultItemPath)],
+    before: &LinkCandidates,
+    after: &LinkCandidates,
+) -> String {
     let mut out = String::with_capacity(input.len());
     let mut fence: Option<(u8, usize)> = None;
 
@@ -2792,7 +3483,7 @@ fn rewrite_wikilinks_in_markdown(input: &str, old_path: &PagePath, new_target: &
             continue;
         }
 
-        rewrite_line_wikilinks(line, old_path, new_target, &mut out);
+        rewrite_line_wikilinks(line, renames, before, after, &mut out);
         out.push_str(ending);
     }
 
@@ -2816,7 +3507,13 @@ fn detect_fence_open(trimmed: &str) -> Option<(u8, usize)> {
     }
 }
 
-fn rewrite_line_wikilinks(line: &str, old_path: &PagePath, new_target: &str, out: &mut String) {
+fn rewrite_line_wikilinks(
+    line: &str,
+    renames: &[(VaultItemPath, VaultItemPath)],
+    before: &LinkCandidates,
+    after: &LinkCandidates,
+    out: &mut String,
+) {
     let bytes = line.as_bytes();
     let mut i = 0usize;
     let mut last = 0usize;
@@ -2867,10 +3564,18 @@ fn rewrite_line_wikilinks(line: &str, old_path: &PagePath, new_target: &str, out
                     Some((t, a)) => (t.trim(), Some(a)),
                     None => (inner.trim(), None),
                 };
-                if target_matches_page_path(raw_target, old_path) {
+                let resolved = resolve_link_against(before, raw_target);
+                let matching = resolved.as_ref().and_then(|target| {
+                    renames
+                        .iter()
+                        .find(|(old, _)| old == target)
+                        .map(|(old, new)| (old, new))
+                });
+                if let Some((old, new)) = matching {
+                    let replacement = replacement_wikilink_target(old, new, raw_target, after);
                     out.push_str(&line[last..i]);
                     out.push_str("[[");
-                    out.push_str(new_target);
+                    out.push_str(&replacement);
                     if let Some(alias) = alias_opt {
                         out.push('|');
                         out.push_str(alias);
@@ -2891,12 +3596,63 @@ fn rewrite_line_wikilinks(line: &str, old_path: &PagePath, new_target: &str, out
     out.push_str(&line[last..]);
 }
 
-fn target_matches_page_path(target: &str, path: &PagePath) -> bool {
-    let norm = target.replace('\\', "/");
-    let without_md = path.as_str().strip_suffix(".md").unwrap_or(path.as_str());
-    norm.eq_ignore_ascii_case(path.as_str())
-        || norm.eq_ignore_ascii_case(without_md)
-        || norm.eq_ignore_ascii_case(path.file_stem())
+fn replacement_wikilink_target(
+    old: &VaultItemPath,
+    new: &VaultItemPath,
+    raw: &str,
+    after: &LinkCandidates,
+) -> String {
+    let trimmed = raw.trim();
+    let had_slash = trimmed.contains('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let mut candidates: Vec<String> = Vec::new();
+    match (old, new) {
+        (_, VaultItemPath::Page(path)) => {
+            let with_ext = path.as_str();
+            let no_ext = path.as_str().strip_suffix(".md").unwrap_or(with_ext);
+            if lower.ends_with(".md") {
+                if had_slash {
+                    candidates.push(with_ext.to_owned());
+                } else {
+                    candidates.push(path.file_name().to_owned());
+                }
+            } else if had_slash {
+                candidates.push(no_ext.to_owned());
+            } else {
+                candidates.push(path.file_stem().to_owned());
+            }
+            if !lower.ends_with(".md") {
+                candidates.push(no_ext.to_owned());
+            }
+            candidates.push(with_ext.to_owned());
+        }
+        (_, VaultItemPath::Spreadsheet(path)) => {
+            let with_ext = path.as_str();
+            let no_ext = path.as_str().strip_suffix(".sheet").unwrap_or(with_ext);
+            if lower.ends_with(".sheet") {
+                if had_slash {
+                    candidates.push(with_ext.to_owned());
+                } else {
+                    candidates.push(path.file_name().to_owned());
+                }
+            } else if had_slash {
+                candidates.push(no_ext.to_owned());
+            } else {
+                candidates.push(path.file_stem().to_owned());
+            }
+            if !had_slash && !lower.ends_with(".sheet") {
+                candidates.push(path.file_name().to_owned());
+                candidates.push(no_ext.to_owned());
+            }
+            candidates.push(with_ext.to_owned());
+        }
+    }
+    for candidate in &candidates {
+        if !candidate.is_empty() && resolve_link_against(after, candidate).as_ref() == Some(new) {
+            return candidate.clone();
+        }
+    }
+    new.as_str().to_owned()
 }
 
 fn collect_spreadsheet_paths(

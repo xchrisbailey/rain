@@ -1064,6 +1064,7 @@ fn filter_conflicted_ops(ops: &[EditOp], conflicted: &HashSet<SheetCellRef>) -> 
                     });
                 }
             }
+            other => out.push(other.clone()),
         }
     }
     out
@@ -1091,7 +1092,11 @@ fn build_user_batch(base_rev: SpreadsheetRevision, cells: &[PendingCell]) -> Opt
             cells: CellAssignments(cells),
         })
         .collect();
-    Some(EditBatch { base_rev, ops })
+    Some(EditBatch {
+        base_rev,
+        ops,
+        allow_changed_results: false,
+    })
 }
 
 impl RainApp {
@@ -1888,6 +1893,18 @@ impl RainApp {
                         }
                     }
                 }
+                let touched: std::collections::HashSet<SheetCellRef> =
+                    sent_batch.touched_cells().into_iter().collect();
+                if let Some(history) = self.spreadsheet.edit.histories.get_mut(&path) {
+                    for entry in history.undo.iter_mut().chain(history.redo.iter_mut()) {
+                        let entry_cells = entry.touched_cells();
+                        if !entry_cells.is_empty()
+                            && entry_cells.iter().all(|cell| touched.contains(cell))
+                        {
+                            entry.base_rev = response.rev;
+                        }
+                    }
+                }
                 if self.spreadsheet.path.as_ref() == Some(&path) {
                     self.spreadsheet.apply_sheet_edit_response(&response);
                     if matches!(entry.purpose, EditPurpose::Undo | EditPurpose::Redo) {
@@ -1900,7 +1917,9 @@ impl RainApp {
                 self.spreadsheet.edit.failure = None;
                 self.spreadsheet.edit.failed_path = None;
             }
-            Err(ClientError::SpreadsheetConflict { current_rev, cells }) => {
+            Err(ClientError::SpreadsheetConflict {
+                current_rev, cells, ..
+            }) => {
                 self.spreadsheet
                     .edit
                     .base_revs
@@ -1977,22 +1996,13 @@ impl RainApp {
                             Some(format!("{label} changed by someone else; left alone."));
                         let filtered = filter_conflicted_ops(&sent_batch.ops, &conflicted);
                         if filtered.is_empty() {
-                            let history = self
-                                .spreadsheet
-                                .edit
-                                .histories
-                                .entry(path.clone())
-                                .or_default();
-                            if entry.purpose == EditPurpose::Undo {
-                                history.undo.push(sent_batch);
-                            } else {
-                                history.redo.push(sent_batch);
-                            }
+                            // Nothing could be undone; leave the changed cell alone and move on.
                         } else {
                             let mut retry = entry;
                             retry.batch = Some(EditBatch {
                                 base_rev: current_rev,
                                 ops: filtered,
+                                allow_changed_results: sent_batch.allow_changed_results,
                             });
                             self.spreadsheet
                                 .edit

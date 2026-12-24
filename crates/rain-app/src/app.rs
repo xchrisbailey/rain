@@ -1900,8 +1900,9 @@ impl RainApp {
                             path,
                             rev,
                             changed_ranges,
+                            structure,
                         } => {
-                            self.handle_spreadsheet_updated(path, rev, changed_ranges);
+                            self.handle_spreadsheet_updated(path, rev, changed_ranges, structure);
                         }
                         VaultEvent::SpreadsheetDeleted { path } => {
                             self.refresh_spreadsheets();

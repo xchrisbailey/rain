@@ -278,6 +278,9 @@ pub enum SheetCmd {
         /// Base revision override for the batch read from standard input.
         #[arg(long)]
         base_rev: Option<u64>,
+        /// Accept result-check (b) changes; reference check (a) still runs.
+        #[arg(long)]
+        allow_changed_results: bool,
     },
     /// Rename or move a Spreadsheet.
     Rename {

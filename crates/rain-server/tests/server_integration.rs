@@ -150,7 +150,10 @@ async fn rest_lifecycle_and_optimistic_conflict() {
         .await
         .unwrap();
     assert_eq!(search.hits.len(), 1);
-    assert_eq!(search.hits[0].path.as_str(), "projects/rain.md");
+    assert!(matches!(
+        &search.hits[0],
+        rain_core::SearchHit::Page(hit) if hit.path.as_str() == "projects/rain.md"
+    ));
 
     // Backlinks for inbox.md include projects/rain.md.
     let bl: BacklinksResponse = client

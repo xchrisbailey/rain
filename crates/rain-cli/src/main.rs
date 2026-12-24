@@ -239,20 +239,41 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         }
         Command::Search { query, limit } => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
-            let hits = match backend {
-                Backend::Remote(client) => client
-                    .search(&query, limit)
-                    .await
-                    .map_err(|e| e.to_string())?,
-                Backend::Local(vault) => vault.search(&query, limit).map_err(|e| e.to_string())?,
+            let (hits, indexing) = match backend {
+                Backend::Remote(client) => {
+                    let results = client
+                        .search_results(&query, limit)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    (results.hits, results.indexing)
+                }
+                Backend::Local(vault) => (
+                    vault.search(&query, limit).map_err(|e| e.to_string())?,
+                    false,
+                ),
             };
             if json_out {
-                emit_json_ok(&json!({ "hits": hits }));
+                emit_json_ok(&json!({ "hits": hits, "indexing": indexing }));
             } else if hits.is_empty() {
                 println!("No matches.");
             } else {
                 for h in hits {
-                    println!("{}  ({}) — {}", h.path, h.title, h.snippet);
+                    match h {
+                        rain_core::SearchHit::Page(h) => {
+                            println!("{}  ({}) — {}", h.path, h.title, h.snippet);
+                        }
+                        rain_core::SearchHit::Spreadsheet(h) => {
+                            let loc = if h.sheet.is_empty() {
+                                h.cell.clone()
+                            } else {
+                                format!("{}!{}", h.sheet, h.cell)
+                            };
+                            println!(
+                                "{}  ({}) [spreadsheet {}] — {}",
+                                h.path, h.title, loc, h.row
+                            );
+                        }
+                    }
                 }
             }
             Ok(())
@@ -265,12 +286,17 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                     (b.backlinks, b.outgoing)
                 }
                 Backend::Local(vault) => {
-                    let path = vault
-                        .resolve_wikilink(&target)
+                    let resolved = vault
+                        .resolve_link(&target)
                         .map_err(|e| e.to_string())?
                         .ok_or_else(|| format!("page not found: {target}"))?;
-                    let bl = vault.backlinks(&path).map_err(|e| e.to_string())?;
-                    let out = vault.outgoing_links(&path).map_err(|e| e.to_string())?;
+                    let bl = vault.backlinks_to(&resolved).map_err(|e| e.to_string())?;
+                    let out = match &resolved {
+                        rain_core::VaultItemPath::Page(path) => {
+                            vault.outgoing_links(path).map_err(|e| e.to_string())?
+                        }
+                        rain_core::VaultItemPath::Spreadsheet(_) => Vec::new(),
+                    };
                     (bl, out)
                 }
             };
@@ -283,10 +309,13 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 }
                 println!("Outgoing ({}):", outgoing.len());
                 for o in outgoing {
-                    let dst = o
-                        .resolved_path
-                        .as_ref()
-                        .map_or("unresolved", PagePath::as_str);
+                    let dst = if let Some(path) = o.resolved_path.as_ref() {
+                        path.as_str()
+                    } else if let Some(path) = o.resolved_spreadsheet_path.as_ref() {
+                        path.as_str()
+                    } else {
+                        "unresolved"
+                    };
                     println!("  -> [[{}]] ({dst})", o.target_raw);
                 }
             }
@@ -400,10 +429,18 @@ async fn handle_sheet_cmd(
                     cells: ClearTargets(clears),
                 });
             }
-            let batch = EditBatch { base_rev, ops };
+            let batch = EditBatch {
+                base_rev,
+                ops,
+                allow_changed_results: false,
+            };
             emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
         }
-        SheetCmd::Edit { target, base_rev } => {
+        SheetCmd::Edit {
+            target,
+            base_rev,
+            allow_changed_results,
+        } => {
             if let Backend::Local(vault) = backend {
                 vault.set_read_only_revisions(false);
             }
@@ -424,6 +461,9 @@ async fn handle_sheet_cmd(
                 || value
                     .as_object()
                     .is_some_and(|object| object.contains_key("base_rev"));
+            if allow_changed_results && let Some(object) = value.as_object_mut() {
+                object.insert("allow_changed_results".to_owned(), json!(true));
+            }
             if let Some(rev) = base_rev
                 && let Some(object) = value.as_object_mut()
             {
@@ -713,6 +753,9 @@ async fn emit_sheet_edit(
         }
         if let Some(reason) = &response.calculation_problem {
             println!("Results not calculated: {reason}");
+        }
+        if let Some(reason) = &response.comparison_problem {
+            println!("{reason}");
         }
     }
     Ok(())
