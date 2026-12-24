@@ -706,6 +706,45 @@ impl CommittedSpreadsheetEdit {
     }
 }
 
+fn affected_number_format_cells(
+    old: &Spreadsheet,
+    new: &Spreadsheet,
+    ranges: &[ChangedRange],
+) -> Vec<(String, CellRef)> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for sheet in &new.sheets {
+        let sheet_ranges: Vec<CellRange> = ranges
+            .iter()
+            .filter(|change| change.sheet.eq_ignore_ascii_case(&sheet.name))
+            .map(|change| change.range)
+            .collect();
+        if sheet_ranges.is_empty() {
+            continue;
+        }
+        let old_sheet = old
+            .sheets
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(&sheet.name));
+        let mut coords: BTreeSet<CellRef> = BTreeSet::new();
+        for cell in sheet.cells.keys().chain(sheet.kept_values.keys()) {
+            if sheet_ranges.iter().any(|range| range.contains(*cell)) {
+                coords.insert(*cell);
+            }
+        }
+        for cell in coords {
+            let new_format = sheet.cell_format(cell).number_format;
+            let old_format = old_sheet.and_then(|s| s.cell_format(cell).number_format);
+            if old_format != new_format {
+                out.push((sheet.name.clone(), cell));
+            }
+        }
+    }
+    out
+}
+
 /// One resolved cell change applied to the calculation engine.
 pub(crate) struct EditCellChange {
     pub(crate) sheet: String,
@@ -731,6 +770,8 @@ pub(crate) struct EditCalculationRequest {
     pub(crate) structural: bool,
     pub(crate) precomputed: Option<PrecomputedStructural>,
     pub(crate) skip_calculation_reason: Option<String>,
+    pub(crate) style_only: bool,
+    pub(crate) number_format_ranges: Vec<ChangedRange>,
 }
 
 /// Outcome of the structural result comparison check.
@@ -1026,6 +1067,8 @@ impl SpreadsheetCalculations {
             structural,
             precomputed,
             skip_calculation_reason,
+            style_only,
+            number_format_ranges,
         } = request;
         if validator().as_ref() != Some(&new_digest) {
             return edit_failure(
@@ -1035,6 +1078,15 @@ impl SpreadsheetCalculations {
         }
         if let Some(reason) = skip_calculation_reason {
             return edit_failure(touched, reason);
+        }
+        if style_only {
+            return self.calculate_style_only(
+                old_digest,
+                new_digest,
+                &old_spreadsheet,
+                &new_spreadsheet,
+                &number_format_ranges,
+            );
         }
         if let Some(precomputed) = precomputed {
             let PrecomputedStructural {
@@ -1129,6 +1181,7 @@ impl SpreadsheetCalculations {
             baseline_budget,
             Arc::clone(&validator),
             structural,
+            number_format_ranges,
         );
         loop {
             if validator().as_ref() != Some(&new_digest) {
@@ -1201,6 +1254,118 @@ impl SpreadsheetCalculations {
                 }
             }
         }
+    }
+
+    /// Handles formatting, column width and frozen-pane batches without evaluating formulas.
+    /// Only cells whose resolved number format actually changed are read back.
+    fn calculate_style_only(
+        &self,
+        old_digest: Digest,
+        new_digest: Digest,
+        old_spreadsheet: &Arc<Spreadsheet>,
+        new_spreadsheet: &Arc<Spreadsheet>,
+        ranges: &[ChangedRange],
+    ) -> EditCalculationOutcome {
+        let affected = affected_number_format_cells(old_spreadsheet, new_spreadsheet, ranges);
+        if affected.is_empty() {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if old_digest != new_digest {
+                let old = state.entries.remove(&old_digest);
+                state.entries.remove(&new_digest);
+                if let Some(CachedEntry {
+                    state: CalcState::Ready(engine),
+                    ..
+                }) = old
+                {
+                    let tick = state.tick.wrapping_add(1);
+                    state.tick = tick;
+                    state.entries.insert(
+                        new_digest,
+                        CachedEntry {
+                            last_used: tick,
+                            state: CalcState::Ready(engine),
+                            edit_changes: Vec::new(),
+                            edit_results_known: true,
+                        },
+                    );
+                }
+            }
+            return EditCalculationOutcome {
+                calculated: true,
+                changed_results_known: true,
+                problem: None,
+                changed: Vec::new(),
+                changed_total: 0,
+                new_errors: Vec::new(),
+                changed_coords: Vec::new(),
+            };
+        }
+        let touched: Vec<SheetCellRef> = affected
+            .iter()
+            .map(|(sheet, cell)| SheetCellRef {
+                sheet: sheet.clone(),
+                cell: *cell,
+            })
+            .collect();
+        let old_engine = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old = state.entries.remove(&old_digest);
+            if old_digest != new_digest {
+                state.entries.remove(&new_digest);
+            }
+            match old {
+                Some(CachedEntry {
+                    state: CalcState::Ready(engine),
+                    ..
+                }) => Some(engine),
+                _ => None,
+            }
+        };
+        let Some(mut engine) = old_engine else {
+            return EditCalculationOutcome {
+                calculated: true,
+                changed_results_known: false,
+                problem: None,
+                changed: Vec::new(),
+                changed_total: touched.len(),
+                new_errors: Vec::new(),
+                changed_coords: touched,
+            };
+        };
+        if let Err(error) = engine.apply_format_styles(new_spreadsheet, ranges) {
+            return edit_failure(touched, error.message());
+        }
+        for (sheet, cell) in &affected {
+            if let Err(error) = engine.refresh_baseline_at(sheet, *cell) {
+                return edit_failure(touched, error.message());
+            }
+        }
+        let outcome = collect_edit_outcome(new_spreadsheet, &engine, &touched, &[], true);
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tick = state.tick.wrapping_add(1);
+        state.tick = tick;
+        state.entries.insert(
+            new_digest,
+            CachedEntry {
+                last_used: tick,
+                state: CalcState::Ready(engine),
+                edit_changes: Vec::new(),
+                edit_results_known: true,
+            },
+        );
+        outcome
     }
 
     /// Calculates displayed values for the background search index without
@@ -1333,6 +1498,7 @@ impl SpreadsheetCalculations {
         baseline_budget: Option<Duration>,
         validator: Validator,
         structural: bool,
+        number_format_ranges: Vec<ChangedRange>,
     ) {
         let worker_inner = Arc::clone(&inner);
         let spawned = std::thread::Builder::new()
@@ -1352,6 +1518,9 @@ impl SpreadsheetCalculations {
                         return Ok((new_engine, changed, true));
                     }
                     if let Some(mut engine) = old_engine {
+                        if !number_format_ranges.is_empty() {
+                            engine.apply_format_styles(&new_spreadsheet, &number_format_ranges)?;
+                        }
                         for change in &changes {
                             match &change.value {
                                 Some(value) => {
@@ -1359,6 +1528,14 @@ impl SpreadsheetCalculations {
                                 }
                                 None => engine.clear_cell(&change.sheet, change.cell)?,
                             }
+                            let style = ChangedRange {
+                                sheet: change.sheet.clone(),
+                                range: CellRange {
+                                    start: change.cell,
+                                    end: change.cell,
+                                },
+                            };
+                            engine.apply_format_styles(&new_spreadsheet, &[style])?;
                         }
                         let changed = engine.recalculate()?;
                         return Ok((engine, changed, true));
@@ -1379,6 +1556,10 @@ impl SpreadsheetCalculations {
                             .is_ok()
                             && let Ok(Ok(mut engine)) = rx.recv_timeout(budget)
                         {
+                            if !number_format_ranges.is_empty() {
+                                engine
+                                    .apply_format_styles(&new_spreadsheet, &number_format_ranges)?;
+                            }
                             for change in &changes {
                                 match &change.value {
                                     Some(value) => {
@@ -1386,6 +1567,14 @@ impl SpreadsheetCalculations {
                                     }
                                     None => engine.clear_cell(&change.sheet, change.cell)?,
                                 }
+                                let style = ChangedRange {
+                                    sheet: change.sheet.clone(),
+                                    range: CellRange {
+                                        start: change.cell,
+                                        end: change.cell,
+                                    },
+                                };
+                                engine.apply_format_styles(&new_spreadsheet, &[style])?;
                             }
                             let changed = engine.recalculate()?;
                             return Ok((Box::new(engine), changed, true));

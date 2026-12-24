@@ -190,6 +190,12 @@ pub enum AppMsg {
         result: Result<rain_core::EditSpreadsheetResponse, ClientError>,
     },
     SpreadsheetConflictChecked(crate::spreadsheet_edit::SheetConflictCheck),
+    SpreadsheetFitColumns {
+        path: SpreadsheetPath,
+        epoch: u64,
+        sheet: String,
+        widths: Result<Vec<(u32, u32)>, ClientError>,
+    },
     FoldersLoaded {
         request_id: u64,
         folders: Vec<FolderSummary>,
@@ -559,6 +565,14 @@ impl RainApp {
         if let Ok(mut sub) = client.subscribe_events() {
             let task = self.rt.spawn(async move {
                 let mut last_connected = false;
+                // Report the initial connection even before the first event arrives.
+                if sub.wait_connected(Duration::from_secs(5)).await {
+                    last_connected = true;
+                    let _ = tx.send(AppMsg::WsStatus(true));
+                    if let Some(ref w) = waker {
+                        w();
+                    }
+                }
                 while let Some(ev) = sub.recv().await {
                     let now_connected = sub.is_connected();
                     if now_connected != last_connected {
@@ -1833,6 +1847,14 @@ impl RainApp {
                 }
                 AppMsg::SpreadsheetConflictChecked(check) => {
                     self.apply_sheet_conflict_checked(check);
+                }
+                AppMsg::SpreadsheetFitColumns {
+                    path,
+                    epoch,
+                    sheet,
+                    widths,
+                } => {
+                    self.apply_spreadsheet_fit(path, epoch, sheet, widths);
                 }
                 AppMsg::FoldersLoaded {
                     request_id,

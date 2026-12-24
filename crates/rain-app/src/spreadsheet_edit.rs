@@ -14,7 +14,9 @@ use rain_core::{
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{ActiveView, AppMsg, RainApp};
-use crate::spreadsheet::{HEADING_HEIGHT, HEADING_WIDTH, ROW_HEIGHT, SpreadsheetState};
+use crate::spreadsheet::{
+    HEADING_HEIGHT, HEADING_WIDTH, ROW_HEIGHT, SHEET_GRID_KEY, SpreadsheetState,
+};
 use crate::ui::grid::GridSelection;
 
 /// Element key for the shared cell editor overlay.
@@ -191,6 +193,74 @@ pub fn display_cell_text(value: &CellValue, region: &SheetRegion) -> String {
         }
         CellValue::Bool(_) | CellValue::Date(_) | CellValue::Formula(_) => typed_cell_text(value),
     }
+}
+
+/// Formats a stored cell value for editing, including percent cells shown as Excel does.
+///
+/// A percent-formatted number moves its decimal point two places right in text and
+/// gains a percent sign, so 0.05 opens as 5% and 0.011 as 1.1%.
+#[must_use]
+pub fn display_cell_text_for_format(
+    value: &CellValue,
+    region: &SheetRegion,
+    number_format: Option<&str>,
+) -> String {
+    if let CellValue::Number(_) = value
+        && number_format.is_some_and(|format| format.contains('%'))
+    {
+        let base = display_cell_text(value, region);
+        let mark = match region.decimal {
+            DecimalMark::Dot => '.',
+            DecimalMark::Comma => ',',
+        };
+        if let Some(moved) = rain_core::move_decimal_point(&base, 2, mark) {
+            return format!("{moved}%");
+        }
+    }
+    display_cell_text(value, region)
+}
+
+fn parse_edit_cell_text(
+    raw: &str,
+    region: &SheetRegion,
+    percent_cell: bool,
+) -> (String, Option<CellValue>, bool) {
+    if raw.is_empty() {
+        return (String::new(), None, false);
+    }
+    if raw.starts_with('=') || raw.starts_with('\'') {
+        let normalized = normalize_cell_text(raw, region);
+        let value = parse_typed_cell(&normalized);
+        return (normalized, value, false);
+    }
+    if let Some(body) = raw.strip_suffix('%')
+        && !body.is_empty()
+    {
+        let normalized_body = normalize_cell_text(body, region);
+        if matches!(
+            parse_typed_cell(&normalized_body),
+            Some(CellValue::Number(_))
+        ) {
+            let percent_text = format!("{normalized_body}%");
+            if let Some(CellValue::Number(number)) = parse_typed_cell(&percent_text) {
+                let value = CellValue::Number(number);
+                return (typed_cell_text(&value), Some(value), true);
+            }
+        }
+        let normalized = normalize_cell_text(raw, region);
+        let value = parse_typed_cell(&normalized);
+        return (normalized, value, false);
+    }
+    let normalized = normalize_cell_text(raw, region);
+    if percent_cell && matches!(parse_typed_cell(&normalized), Some(CellValue::Number(_))) {
+        let percent_text = format!("{normalized}%");
+        if let Some(CellValue::Number(number)) = parse_typed_cell(&percent_text) {
+            let value = CellValue::Number(number);
+            return (typed_cell_text(&value), Some(value), false);
+        }
+    }
+    let value = parse_typed_cell(&normalized);
+    (normalized, value, false)
 }
 
 fn parse_regional_date(raw: &str, region: &SheetRegion) -> Option<String> {
@@ -606,6 +676,8 @@ pub struct PendingEdit {
     pub path: SpreadsheetPath,
     pub purpose: EditPurpose,
     pub cells: Vec<PendingCell>,
+    /// Non-cell operations (formatting, widths, freeze) queued in the same order as cell edits.
+    pub ops: Vec<EditOp>,
     pub batch: Option<EditBatch>,
     /// Revision the person was viewing when this draft began, or the banner's newer revision.
     pub base_rev: Option<SpreadsheetRevision>,
@@ -1040,8 +1112,13 @@ impl SpreadsheetState {
             let value = parse_typed_cell(&overlay.typed);
             (overlay.raw.clone(), value)
         } else if let Some(cell_data) = self.cells.get(&cell) {
+            let number_format = self.prepared_formats.resolve(cell).number_format.clone();
             (
-                display_cell_text(&cell_data.contents, &self.sheet_region),
+                display_cell_text_for_format(
+                    &cell_data.contents,
+                    &self.sheet_region,
+                    number_format.as_deref(),
+                ),
                 Some(cell_data.contents.clone()),
             )
         } else {
@@ -1090,7 +1167,11 @@ impl SpreadsheetState {
         };
         let chars = self.edit.buffer.text.chars().count() as f32;
         let cell_width = self.column_width(col);
-        let wanted = (chars * 8.0 + 30.0).max(cell_width + 2.0).max(110.0);
+        let wanted = if self.edit.mode == EditMode::Select {
+            cell_width
+        } else {
+            (chars * 8.0 + 24.0).max(cell_width)
+        };
         let (vp_w, _) = self.grid.viewport_size();
         let max_width = (vp_w - x - 4.0).max(cell_width);
         Some(EditorRect {
@@ -1900,6 +1981,11 @@ impl RainApp {
         self.spreadsheet.edit.notice = Some(text.into());
     }
 
+    /// Focuses the cell editor overlay (which also accepts IME and typing in Select mode).
+    pub(crate) fn focus_sheet_editor(&self, tx: &mut Tx) {
+        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+    }
+
     fn start_replace_with_text(&mut self, text: String) {
         self.sync_sheet_region();
         if !self.sheet_can_edit() {
@@ -2084,7 +2170,7 @@ impl RainApp {
                             "{} is a spilled result; edit the formula that spills it.",
                             cell.to_a1()
                         ));
-                        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                        self.focus_sheet_editor(tx);
                         return;
                     }
                     if self.spreadsheet.is_kept(cell)
@@ -2106,7 +2192,7 @@ impl RainApp {
                             base_rev,
                         });
                         self.restore_select_buffer();
-                        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                        self.focus_sheet_editor(tx);
                         return;
                     }
                     self.capture_sheet_edit_base(&path);
@@ -2129,7 +2215,7 @@ impl RainApp {
             {
                 self.commit_sheet_edit_no_sync();
                 self.spreadsheet.sync_edit_to_selection();
-                tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                self.focus_sheet_editor(tx);
             }
             _ => {}
         }
@@ -2202,7 +2288,7 @@ impl RainApp {
             self.spreadsheet.set_selection(selection);
             self.spreadsheet.sync_edit_to_selection();
         }
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
     }
 
     pub fn handle_sheet_cell_double_press(&mut self) {
@@ -2238,12 +2324,18 @@ impl RainApp {
             return false;
         }
         let raw = self.spreadsheet.edit.buffer.text.clone();
-        let normalized = normalize_cell_text(&raw, &self.sheet_region);
-        let new_value = if normalized.is_empty() {
-            None
-        } else {
-            parse_typed_cell(&normalized)
-        };
+        let edit_cell = self
+            .spreadsheet
+            .edit
+            .edit_cell
+            .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+        let resolved = self.spreadsheet.prepared_formats.resolve(edit_cell);
+        let percent_cell = resolved
+            .number_format
+            .as_deref()
+            .is_some_and(|format| format.contains('%'));
+        let (normalized, new_value, explicit_percent) =
+            parse_edit_cell_text(&raw, &self.sheet_region, percent_cell);
         if new_value == self.spreadsheet.edit.original_value {
             self.spreadsheet.edit.mode = EditMode::Select;
             self.spreadsheet.edit.edit_base_rev = None;
@@ -2294,6 +2386,23 @@ impl RainApp {
             .retain(|c| !(c.path == path && c.sheet == sheet && c.cell == cell));
         self.spreadsheet.edit.mode = EditMode::Select;
         self.spreadsheet.edit.notice = None;
+        let mut extra_ops = Vec::new();
+        let has_number_format = resolved
+            .number_format
+            .as_deref()
+            .is_some_and(|format| !format.is_empty() && !format.eq_ignore_ascii_case("general"));
+        if explicit_percent && !has_number_format {
+            extra_ops.push(EditOp::Format {
+                sheet: sheet.clone(),
+                range: rain_core::FormatRange::Cells(CellRange::single(cell)),
+                format: rain_core::CellFormat {
+                    number_format: Some("0.0%".to_owned()),
+                    ..rain_core::CellFormat::default()
+                },
+                restore: None,
+            });
+            self.spreadsheet.apply_optimistic_ops(&extra_ops);
+        }
         if let Some(history) = self.spreadsheet.edit.histories.get_mut(&path) {
             history.redo.clear();
         }
@@ -2305,6 +2414,7 @@ impl RainApp {
                 path: path.clone(),
                 purpose: EditPurpose::User,
                 cells: vec![cell_draft],
+                ops: extra_ops,
                 batch: None,
                 base_rev,
             }));
@@ -2318,7 +2428,7 @@ impl RainApp {
         }
         self.commit_sheet_edit_no_sync();
         self.spreadsheet.sync_edit_to_selection();
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
     }
 
     pub fn commit_sheet_edit_and_move(&mut self, dr: isize, dc: isize, tx: &mut Tx) {
@@ -2333,7 +2443,7 @@ impl RainApp {
         self.spreadsheet.set_selection(next);
         self.spreadsheet.sync_edit_to_selection();
         self.reveal_sheet_selection(tx);
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
     }
 
     pub fn cancel_sheet_edit(&mut self, tx: &mut Tx) {
@@ -2343,7 +2453,7 @@ impl RainApp {
         }
         self.spreadsheet.edit.mode = EditMode::Select;
         self.spreadsheet.sync_edit_to_selection();
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
     }
 
     pub fn clear_sheet_selection(&mut self) {
@@ -2461,11 +2571,224 @@ impl RainApp {
                 path,
                 purpose: EditPurpose::User,
                 cells,
+                ops: Vec::new(),
                 batch: None,
                 base_rev,
             }));
         self.spreadsheet.sync_edit_to_selection();
         self.pump_sheet_edits();
+    }
+
+    /// Queues formatting, width or freeze operations through the same ordered save queue.
+    pub fn enqueue_sheet_ops(&mut self, path: SpreadsheetPath, ops: Vec<EditOp>) {
+        if ops.is_empty() || !self.sheet_can_edit() {
+            return;
+        }
+        let Some(base_rev) = self.sheet_base_rev(&path) else {
+            return;
+        };
+        if self.spreadsheet.path.as_ref() == Some(&path) {
+            self.spreadsheet.apply_optimistic_ops(&ops);
+        }
+        if let Some(history) = self.spreadsheet.edit.histories.get_mut(&path) {
+            history.redo.clear();
+        }
+        let id = self.spreadsheet.edit.next_id();
+        self.spreadsheet
+            .edit
+            .queue
+            .push_back(QueueItem::Edit(PendingEdit {
+                id,
+                path,
+                purpose: EditPurpose::User,
+                cells: Vec::new(),
+                ops,
+                batch: None,
+                base_rev: Some(base_rev),
+            }));
+        self.pump_sheet_edits();
+    }
+
+    /// Drags a column edge, showing the new width immediately and saving once on release.
+    pub fn handle_column_resize(
+        &mut self,
+        column: usize,
+        phase: crate::ui::grid::ColumnResizePhase,
+        dx: f32,
+        _tx: &mut Tx,
+    ) {
+        use crate::ui::grid::ColumnResizePhase;
+        match phase {
+            ColumnResizePhase::Start => {
+                if self.sheet_can_edit() {
+                    self.spreadsheet.begin_column_resize(column);
+                }
+            }
+            ColumnResizePhase::Move => {
+                self.spreadsheet.preview_column_resize(dx);
+            }
+            ColumnResizePhase::Cancel => {
+                self.spreadsheet.cancel_column_resize();
+            }
+            ColumnResizePhase::End => {
+                if let Some(column_state) = &self.spreadsheet.column_resize {
+                    let _ = column_state;
+                }
+                self.spreadsheet.preview_column_resize(dx);
+                let changes = self.spreadsheet.finish_column_resize();
+                if changes.is_empty() {
+                    return;
+                }
+                let Some(path) = self.spreadsheet.path.clone() else {
+                    return;
+                };
+                let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+                    return;
+                };
+                let widths = changes
+                    .into_iter()
+                    .map(|(column, width)| rain_core::ColumnWidth {
+                        column,
+                        width: Some(width),
+                    })
+                    .collect();
+                self.enqueue_sheet_ops(
+                    path,
+                    vec![EditOp::SetColumnWidths {
+                        sheet,
+                        widths,
+                        restore: None,
+                    }],
+                );
+            }
+        }
+    }
+
+    /// Double-click on a column edge: reads all filled cells in that column and fits its width.
+    pub fn fit_columns(&mut self, clicked_column0: usize) {
+        if !self.sheet_can_edit() {
+            return;
+        }
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        let columns: Vec<u32> =
+            if self.spreadsheet.selection.kind == crate::ui::grid::GridSelectionKind::Columns {
+                let (_, _, left, right) = self.spreadsheet.selection.bounds(
+                    rain_core::MAX_ROWS as usize,
+                    rain_core::MAX_COLUMNS as usize,
+                );
+                (left..=right).map(|c| c as u32 + 1).collect()
+            } else {
+                vec![clicked_column0 as u32 + 1]
+            };
+        let end_row = self
+            .spreadsheet
+            .active_sheet_overview()
+            .and_then(|sheet| sheet.used_range)
+            .map(|range| range.end.row)
+            .unwrap_or(1)
+            .max(1);
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let epoch = self.spreadsheet.epoch;
+        self.rt.spawn(async move {
+            let mut widths = Vec::new();
+            let mut error = None;
+            for column in columns {
+                let range = rain_core::CellRange {
+                    start: rain_core::CellRef::new(1, column),
+                    end: rain_core::CellRef::new(end_row, column),
+                };
+                let mut from = None;
+                let mut widest = 0u32;
+                let mut pages = 0usize;
+                loop {
+                    pages += 1;
+                    if pages > 100 {
+                        break;
+                    }
+                    match client
+                        .read_spreadsheet_cells(&path, Some(&sheet), Some(range), from, Some(2000))
+                        .await
+                    {
+                        Ok(page) => {
+                            for cell in &page.cells {
+                                widest = widest.max(measure_cell_width(&cell.displayed));
+                            }
+                            match page.next {
+                                Some(next) => from = Some(next),
+                                None => break,
+                            }
+                        }
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if error.is_some() {
+                    break;
+                }
+                let width = if widest == 0 {
+                    crate::spreadsheet::DEFAULT_COL_WIDTH as u32
+                } else {
+                    widest.clamp(rain_core::MIN_COLUMN_WIDTH, 320)
+                };
+                widths.push((column, width));
+            }
+            let _ = tx.send(AppMsg::SpreadsheetFitColumns {
+                path,
+                epoch,
+                sheet,
+                widths: error.map_or(Ok(widths), Err),
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub(crate) fn apply_spreadsheet_fit(
+        &mut self,
+        path: SpreadsheetPath,
+        epoch: u64,
+        sheet: String,
+        widths: Result<Vec<(u32, u32)>, ClientError>,
+    ) {
+        if self.spreadsheet.path.as_ref() != Some(&path)
+            || self.spreadsheet.epoch != epoch
+            || self.spreadsheet.active_sheet_name() != Some(sheet.as_str())
+        {
+            return;
+        }
+        match widths {
+            Ok(widths) if !widths.is_empty() => {
+                let changes = widths
+                    .into_iter()
+                    .map(|(column, width)| rain_core::ColumnWidth {
+                        column,
+                        width: Some(width),
+                    })
+                    .collect();
+                self.enqueue_sheet_ops(
+                    path,
+                    vec![EditOp::SetColumnWidths {
+                        sheet,
+                        widths: changes,
+                        restore: None,
+                    }],
+                );
+            }
+            Err(error) => {
+                self.set_edit_notice(format!("Could not fit column: {error}"));
+            }
+            _ => {}
+        }
     }
 
     pub fn confirm_sheet_kept_warning(&mut self, tx: &mut Tx) {
@@ -2480,7 +2803,7 @@ impl RainApp {
                 let len = self.spreadsheet.edit.buffer.text.len();
                 self.spreadsheet.edit.buffer.set_caret(len);
                 self.spreadsheet.edit.formula_buffer.set_caret(len);
-                tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                self.focus_sheet_editor(tx);
             }
             KeptAction::Replace { text } => {
                 self.spreadsheet.edit.edit_base_rev = warning.base_rev;
@@ -2490,12 +2813,12 @@ impl RainApp {
                 self.spreadsheet.edit.formula_buffer.set_caret(len);
                 self.spreadsheet.edit.mode = EditMode::Replace;
                 self.spreadsheet.edit.origin = EditOrigin::Cell;
-                tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                self.focus_sheet_editor(tx);
             }
             KeptAction::Clear { cells } => {
                 self.spreadsheet.edit.mode = EditMode::Select;
                 self.enqueue_clear_cells(warning.path, cells, warning.base_rev);
-                tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                self.focus_sheet_editor(tx);
             }
         }
     }
@@ -2503,13 +2826,35 @@ impl RainApp {
     pub fn cancel_sheet_kept_warning(&mut self, tx: &mut Tx) {
         if self.spreadsheet.edit.kept_warning.take().is_some() {
             self.restore_select_buffer();
-            tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+            self.focus_sheet_editor(tx);
         }
     }
 
     pub fn handle_sheet_key_preview(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.active_view != ActiveView::Spreadsheet {
             return false;
+        }
+        if crate::ui::spreadsheet_toolbar::handle_menu_key(self, &ev.key, tx) {
+            return true;
+        }
+        if ev.key == Key::Function(6) {
+            tx.focus_when_shown("sheet-tool-bold", false);
+            return true;
+        }
+        if self.spreadsheet.toolbar.focused {
+            if ev.key == Key::Escape && self.spreadsheet.toolbar.menu.is_none() {
+                self.spreadsheet.toolbar.focused = false;
+                tx.focus_when_shown(SHEET_GRID_KEY, false);
+                return true;
+            }
+            return false;
+        }
+        if ev.key == Key::Escape
+            && self.spreadsheet.edit.mode == EditMode::Select
+            && self.spreadsheet.edit.kept_warning.is_none()
+        {
+            tx.focus_when_shown(SHEET_GRID_KEY, false);
+            return true;
         }
         if self.spreadsheet.edit.kept_warning.is_some() {
             if ev.key == Key::Escape {
@@ -2522,7 +2867,7 @@ impl RainApp {
             match &ev.key {
                 Key::Enter | Key::Function(2) => {
                     if self.begin_sheet_edit_current() {
-                        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                        self.focus_sheet_editor(tx);
                     }
                     return true;
                 }
@@ -2534,11 +2879,17 @@ impl RainApp {
                     let text = text.clone();
                     self.start_replace_with_text(text);
                     if self.spreadsheet.edit.mode != EditMode::Select {
-                        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                        self.focus_sheet_editor(tx);
                     }
                     return true;
                 }
                 _ => {}
+            }
+            if let Some(c) = command_letter(ev)
+                && matches!(c, 'b' | 'i' | 'u')
+            {
+                crate::ui::spreadsheet_toolbar::handle_format_shortcut(self, c, tx);
+                return true;
             }
             if let Some(c) = command_letter(ev)
                 && c == 'z'
@@ -2547,6 +2898,12 @@ impl RainApp {
                 return true;
             }
             return false;
+        }
+        if let Some(c) = command_letter(ev)
+            && matches!(c, 'b' | 'i' | 'u')
+        {
+            crate::ui::spreadsheet_toolbar::handle_format_shortcut(self, c, tx);
+            return true;
         }
         match &ev.key {
             Key::Enter => {
@@ -2701,6 +3058,9 @@ impl RainApp {
                     let Some(batch) = batch else {
                         continue;
                     };
+                    if self.spreadsheet.path.as_ref() == Some(&path) {
+                        self.spreadsheet.apply_optimistic_ops(&batch.ops);
+                    }
                     let id = self.spreadsheet.edit.next_id();
                     PendingEdit {
                         id,
@@ -2711,6 +3071,7 @@ impl RainApp {
                             EditPurpose::Undo
                         },
                         cells: Vec::new(),
+                        ops: Vec::new(),
                         batch: Some(batch),
                         base_rev: None,
                     }
@@ -2729,10 +3090,23 @@ impl RainApp {
                             .push_front(QueueItem::Edit(entry));
                         return;
                     };
-                    let Some(batch) = build_user_batch(base_rev, &entry.cells) else {
+                    let mut ops = Vec::new();
+                    if !entry.cells.is_empty() {
+                        let Some(cell_batch) = build_user_batch(base_rev, &entry.cells) else {
+                            continue;
+                        };
+                        ops.extend(cell_batch.ops);
+                    }
+                    ops.extend(entry.ops.clone());
+                    if ops.is_empty() {
                         continue;
-                    };
-                    batch
+                    }
+                    EditBatch {
+                        base_rev,
+                        ops,
+                        allow_changed_results: false,
+                        own_revs: Vec::new(),
+                    }
                 }
             };
             batch.own_revs = self
@@ -2765,6 +3139,15 @@ impl RainApp {
         let mut ranges = Vec::new();
         match entry.purpose {
             EditPurpose::User => {
+                if entry.cells.is_empty() && !entry.ops.is_empty() {
+                    self.spreadsheet.edit.notice = Some(
+                        "That change was not applied because the Spreadsheet structure changed since you saw it."
+                            .to_owned(),
+                    );
+                    if self.spreadsheet.path.as_ref() == Some(&path) {
+                        self.spreadsheet.refresh_overview_now();
+                    }
+                }
                 let mut conflicted_cells = Vec::new();
                 let mut remaining = Vec::new();
                 let cells_to_split = std::mem::take(&mut entry.cells);
@@ -2823,14 +3206,20 @@ impl RainApp {
                     .map(|c| format!("{}!{}", c.sheet, c.cell.to_a1()))
                     .collect();
                 let label = if names.is_empty() {
-                    "A cell".to_owned()
+                    "That change".to_owned()
                 } else {
                     names.join(", ")
                 };
                 self.spreadsheet.edit.notice =
                     Some(format!("{label} changed by someone else; left alone."));
+                if cells.is_empty()
+                    && !sent_batch.ops.is_empty()
+                    && self.spreadsheet.path.as_ref() == Some(&path)
+                {
+                    self.spreadsheet.refresh_overview_now();
+                }
                 let filtered = filter_conflicted_ops(&sent_batch.ops, &conflicted);
-                if filtered.is_empty() || sent_batch.requires_full_reindex() {
+                if filtered.is_empty() || sent_batch.requires_full_reindex() || cells.is_empty() {
                     // Nothing safe could be undone; leave the changed cells alone.
                 } else {
                     let mut retry = entry;
@@ -3199,7 +3588,7 @@ impl RainApp {
     }
 
     pub fn retry_failed_sheet_save(&mut self, tx: &mut Tx) {
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
         let Some(path) = self.spreadsheet.path.clone() else {
             return;
         };
@@ -3217,13 +3606,17 @@ impl RainApp {
     }
 
     pub fn discard_failed_sheet_save(&mut self, tx: &mut Tx) {
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
         let Some(path) = self.spreadsheet.path.clone() else {
             return;
         };
         let entries = self.spreadsheet.edit.take_failed_edits_for(&path);
+        let mut discarded_ops = false;
         for entry in entries {
             if entry.purpose == EditPurpose::User {
+                if !entry.ops.is_empty() {
+                    discarded_ops = true;
+                }
                 for cell in &entry.cells {
                     self.spreadsheet.edit.remove_overlay_owned(
                         &path,
@@ -3233,6 +3626,9 @@ impl RainApp {
                     );
                 }
             }
+        }
+        if discarded_ops && self.spreadsheet.path.as_ref() == Some(&path) {
+            self.spreadsheet.refresh_overview_now();
         }
         self.spreadsheet.sync_edit_to_selection();
     }
@@ -3255,7 +3651,7 @@ impl RainApp {
     }
 
     pub fn resolve_sheet_conflict_keep(&mut self, id: u64, tx: &mut Tx) {
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
         let Some(pos) = self
             .spreadsheet
             .edit
@@ -3296,6 +3692,7 @@ impl RainApp {
                     raw: conflict.raw,
                     typed: conflict.typed,
                 }],
+                ops: Vec::new(),
                 batch: None,
                 base_rev: Some(conflict.base_rev),
             }));
@@ -3304,7 +3701,7 @@ impl RainApp {
     }
 
     pub fn resolve_sheet_conflict_theirs(&mut self, id: u64, tx: &mut Tx) {
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        self.focus_sheet_editor(tx);
         let Some(pos) = self
             .spreadsheet
             .edit
@@ -3323,6 +3720,21 @@ impl RainApp {
         );
         self.spreadsheet.sync_edit_to_selection();
     }
+}
+
+fn measure_cell_width(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut width = 0.0f32;
+    for ch in text.chars() {
+        width += match ch {
+            '.' | ',' | '\'' | ':' | ' ' => 4.0,
+            'm' | 'w' | 'M' | 'W' => 10.5,
+            _ => 8.0,
+        };
+    }
+    (width + 14.0).ceil().max(0.0) as u32
 }
 
 #[cfg(test)]

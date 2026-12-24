@@ -106,10 +106,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .window_drag()
         .child(left)
         .child(
-            text(status_label)
-                .key("sheet-status")
-                .font(palette.ui_font(12.0, 450.0))
-                .color(palette.fg_subtle),
+            row()
+                .key("sheet-topbar-right")
+                .gap(10.0)
+                .center_y()
+                .shrink()
+                .child(crate::ui::spreadsheet_toolbar::toolbar(state, palette))
+                .child(
+                    text(status_label)
+                        .key("sheet-status")
+                        .font(palette.ui_font(12.0, 450.0))
+                        .color(palette.fg_subtle)
+                        .shrink(),
+                ),
         );
 
     let mut shell = col()
@@ -120,6 +129,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .fill(palette.bg)
         .on_key_preview(|app: &mut RainApp, ev: &rune::KeyEvent, tx: &mut Tx| {
             app.handle_sheet_key_preview(ev, tx)
+        })
+        .on_layout_tx(|app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
+            let changed = app.spreadsheet.toolbar.shell_rect.is_none_or(|old| {
+                old.iter()
+                    .zip(rect.iter())
+                    .any(|(a, b)| (a - b).abs() > 0.25)
+            });
+            if changed {
+                app.spreadsheet.toolbar.shell_rect = Some(rect);
+                tx.live_only();
+            }
         })
         .child(topbar);
 
@@ -619,7 +639,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 )
                 .on_press(move |app: &mut RainApp, tx: &mut Tx| {
                     app.switch_sheet(index);
-                    tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                    app.focus_sheet_editor(tx);
                 })
                 .child(
                     text(name)
@@ -690,6 +710,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(tabs)
         .child(stats_row);
     shell = shell.child(footer);
+    if let Some(panel) = crate::ui::spreadsheet_toolbar::menu_panel(state, palette) {
+        shell = shell
+            .child(
+                el().key("sheet-toolbar-backdrop")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.spreadsheet.toolbar.menu = None;
+                    }),
+            )
+            .child(panel);
+    }
 
     shell
 }
@@ -745,6 +778,22 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
             OverlayKind::Conflict => "changed by someone else",
         })
         .unwrap_or("");
+    let editing = state.spreadsheet.edit.mode != EditMode::Select;
+    let input_color = if editing {
+        text_color
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let input_caret = if editing {
+        palette.accent
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let input_selection = if editing {
+        palette.accent_soft
+    } else {
+        rune::Color::TRANSPARENT
+    };
     let input = text_input(&state.spreadsheet.edit.buffer, style)
         .key(SHEET_CELL_EDITOR_KEY)
         .label(label)
@@ -754,8 +803,8 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         .min_w(0.0)
         .px(6.0)
         .align(alignment)
-        .color(text_color)
-        .caret(palette.accent, palette.accent_soft)
+        .color(input_color)
+        .caret(input_caret, input_selection)
         .on_edit(|app: &mut RainApp| &mut app.spreadsheet.edit.buffer)
         .on_input_change(|app: &mut RainApp, _tx| app.handle_sheet_editor_changed())
         .on_focus_change(|app: &mut RainApp, focused: bool, tx: &mut Tx| {
@@ -774,14 +823,28 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
     } else {
         None
     };
-    let mut wrapper = row()
+    let mut wrapper = el()
         .key("sheet-cell-editor-wrap")
         .absolute(rect.x, rect.y)
         .w(rect.width)
         .h(rect.height)
+        .clip_soft(0.0);
+    if !editing {
+        // In Select mode the grid cell already draws the formatted value and selection border.
+        // A transparent input stays mounted for IME and direct typing without moving anything.
+        wrapper = wrapper.child(
+            row()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center_y()
+                .child(input),
+        );
+        return Some(wrapper);
+    }
+    wrapper = wrapper
         .fill(fill)
         .border(2.0, palette.accent)
-        .clip_soft(0.0)
         .center_y()
         .child(input);
     if let Some((glyph, color)) = mark {

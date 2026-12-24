@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    Color, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Phase, ScrollSpec, Shadow,
+    Color, Cursor, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Phase, ScrollSpec, Shadow,
     TextDecoration, TextStyle, Tx, col, el, row, text,
 };
 use rune_headless::TableRole;
@@ -30,6 +30,18 @@ type DataEdgeFn<S> = Rc<dyn Fn(&mut S, GridCellPos, GridDirection, bool) -> Grid
 type OverlayFn<S> = Rc<dyn Fn(&S) -> Option<El>>;
 type DoublePressFn<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 type GateFn<S> = Rc<dyn Fn(&S) -> bool>;
+
+/// Resize gesture phase reported by a column header's edge handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnResizePhase {
+    Start,
+    Move,
+    End,
+    Cancel,
+}
+
+type OnColumnResizeFn<S> = Rc<dyn Fn(&mut S, usize, ColumnResizePhase, f32, &mut Tx)>;
+type OnColumnFitFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
 
 const INITIAL_VIEW_W: f32 = 1280.0;
 const INITIAL_VIEW_H: f32 = 600.0;
@@ -395,6 +407,10 @@ pub fn column_header_key(prefix: &str, col: usize) -> String {
 
 pub fn row_header_key(prefix: &str, row: usize) -> String {
     format!("{prefix}-rowhead-{row}")
+}
+
+pub fn column_resize_key(prefix: &str, col: usize) -> String {
+    format!("{prefix}-resize-{col}")
 }
 
 pub fn cell_key(prefix: &str, row: usize, col: usize) -> String {
@@ -1001,7 +1017,7 @@ fn column_label(mut col: usize) -> String {
     String::from_utf8(chars).unwrap_or_default()
 }
 
-struct HeaderSpec<'a> {
+struct HeaderSpec<'a, S: 'static> {
     key: &'a str,
     palette: ThemePalette,
     plan: &'a Rc<ColumnPlan>,
@@ -1011,9 +1027,11 @@ struct HeaderSpec<'a> {
     heading_height: f32,
     frozen_cols: usize,
     header_font: TextStyle,
+    on_resize: Option<OnColumnResizeFn<S>>,
+    on_fit: Option<OnColumnFitFn<S>>,
 }
 
-fn header_row(spec: HeaderSpec<'_>) -> El {
+fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
     let HeaderSpec {
         key,
         palette,
@@ -1024,6 +1042,8 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
         heading_height,
         frozen_cols,
         header_font,
+        on_resize,
+        on_fit,
     } = spec;
     let (_, _, left, right) = bounds;
     let mut h = aria_row(
@@ -1099,6 +1119,42 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
                             cell = cell.stuck_shadow(divider);
                         }
                     }
+                    let mut handle = el()
+                        .key(column_resize_key(key, col))
+                        .role("separator")
+                        .label(format!("Resize column {label}"))
+                        .help(format!(
+                            "Drag to resize column {label}; double-click to fit"
+                        ))
+                        .absolute(width - 8.0, 0.0)
+                        .w(8.0)
+                        .h_full()
+                        .cursor(Cursor::ResizeColumn);
+                    let resize_cb = on_resize.clone();
+                    handle = handle.on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                        let Some(cb) = resize_cb.as_ref() else {
+                            return;
+                        };
+                        if d.clicks >= 2 {
+                            return;
+                        }
+                        match d.phase {
+                            Phase::Down => cb(s, col, ColumnResizePhase::Start, 0.0, tx),
+                            Phase::Move => cb(s, col, ColumnResizePhase::Move, d.dx, tx),
+                            Phase::Up => {
+                                if d.cancelled() {
+                                    cb(s, col, ColumnResizePhase::Cancel, 0.0, tx);
+                                } else {
+                                    cb(s, col, ColumnResizePhase::End, d.dx, tx);
+                                }
+                            }
+                        }
+                    });
+                    if let Some(fit) = on_fit.clone() {
+                        handle = handle.on_double_press(move |s: &mut S, tx: &mut Tx| {
+                            fit(s, col, tx);
+                        });
+                    }
                     h = h.child(
                         cell.child(
                             text(label)
@@ -1111,7 +1167,8 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
                                 .truncate()
                                 .shrink()
                                 .min_w(0.0),
-                        ),
+                        )
+                        .child(handle),
                     );
                 }
             }
@@ -1141,6 +1198,8 @@ pub struct Grid<S: 'static> {
     overlay: Option<OverlayFn<S>>,
     double_press: Option<DoublePressFn<S>>,
     keyboard_when: Option<GateFn<S>>,
+    column_resize: Option<OnColumnResizeFn<S>>,
+    column_fit: Option<OnColumnFitFn<S>>,
 }
 
 impl<S: 'static> Grid<S> {
@@ -1164,6 +1223,8 @@ impl<S: 'static> Grid<S> {
             overlay: None,
             double_press: None,
             keyboard_when: None,
+            column_resize: None,
+            column_fit: None,
         }
     }
 
@@ -1259,6 +1320,23 @@ impl<S: 'static> Grid<S> {
         self
     }
 
+    /// Called while dragging a column header edge; the app applies widths and saves once on End.
+    #[must_use]
+    pub fn on_column_resize(
+        mut self,
+        f: impl Fn(&mut S, usize, ColumnResizePhase, f32, &mut Tx) + 'static,
+    ) -> Self {
+        self.column_resize = Some(Rc::new(f));
+        self
+    }
+
+    /// Called when a column header edge is double-clicked to fit its contents.
+    #[must_use]
+    pub fn on_column_fit(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
+        self.column_fit = Some(Rc::new(f));
+        self
+    }
+
     pub fn build(self, grid_state: &GridState, s: &S) -> El {
         let Grid {
             key,
@@ -1279,6 +1357,8 @@ impl<S: 'static> Grid<S> {
             overlay,
             double_press,
             keyboard_when,
+            column_resize,
+            column_fit,
         } = self;
         let heading_width = finite_positive(heading_width, 48.0).max(heading_width_for_rows(rows));
         let heading_height = finite_positive(heading_height, 26.0);
@@ -1343,6 +1423,8 @@ impl<S: 'static> Grid<S> {
             heading_height,
             frozen_cols,
             header_font,
+            on_resize: column_resize,
+            on_fit: column_fit,
         });
 
         let body_rows = rows.saturating_sub(frozen_rows);

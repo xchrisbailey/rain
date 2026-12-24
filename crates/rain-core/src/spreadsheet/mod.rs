@@ -56,6 +56,7 @@ mod calc;
 mod codec;
 mod edit;
 mod engine;
+mod format;
 mod formula;
 pub mod import;
 mod structure;
@@ -70,11 +71,12 @@ pub(crate) use calc::{
     SpreadsheetCalculations, file_validator,
 };
 pub use edit::{
-    AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, EditBatch,
-    EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
-    typed_cell_text,
+    AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
+    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, MAX_EDIT_CELLS,
+    SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
+pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
 pub use structure::{
     ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
     StructureChange, StructureMove,
@@ -87,6 +89,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveTime, Timelike};
+use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -106,6 +109,10 @@ pub const FILE_VERSION: u32 = 1;
 pub const CELL_TEXT_LIMIT: usize = 32_767;
 /// Maximum changed results and new errors returned by one edit reply.
 pub const MAX_CHANGED_RESULTS: usize = 200;
+/// Narrowest column width that can be saved, so a column can always be found again.
+pub const MIN_COLUMN_WIDTH: u32 = 24;
+/// Widest column width that can be saved.
+pub const MAX_COLUMN_WIDTH: u32 = 2048;
 
 /// A compact range of cells whose contents or results changed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,7 +408,7 @@ impl FrozenPanes {
 }
 
 /// Horizontal alignment for formatted cells.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Alignment {
     /// Automatic/default alignment (not explicitly left, center or right).
@@ -436,6 +443,29 @@ impl Alignment {
             "right" => Some(Self::Right),
             _ => None,
         }
+    }
+}
+
+impl<'de> Deserialize<'de> for Alignment {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct AlignmentVisitor;
+        impl Visitor<'_> for AlignmentVisitor {
+            type Value = Alignment;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("alignment: one of auto, left, center, right")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Alignment::parse(value).ok_or_else(|| {
+                    E::custom(format!(
+                        "align must be one of auto, left, center, right; got '{value}'"
+                    ))
+                })
+            }
+        }
+        deserializer.deserialize_str(AlignmentVisitor)
     }
 }
 
@@ -487,7 +517,7 @@ impl NamedColor {
 
 /// A rule's choice for text or fill color: leave earlier rules alone, clear
 /// the color, or set a named color.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorChoice {
     /// Clear to no color (spelled `auto` for text and `none` for fill).
@@ -565,9 +595,54 @@ pub struct ResolvedCellFormat {
     pub number_format: Option<String>,
 }
 
+impl<'de> Deserialize<'de> for ColorChoice {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ColorChoiceVisitor;
+        const ALLOWED: &str =
+            "rose, amber, green, blue, violet, grey, none, auto (or {\"named\": \"blue\"})";
+        impl<'de> Visitor<'de> for ColorChoiceVisitor {
+            type Value = ColorChoice;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a colour: one of {ALLOWED}")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "auto" | "none" => Ok(ColorChoice::Auto),
+                    other => NamedColor::parse(other)
+                        .map(ColorChoice::Named)
+                        .ok_or_else(|| {
+                            E::custom(format!("colour must be one of {ALLOWED}; got '{other}'"))
+                        }),
+                }
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom(format!(
+                        "colour must be one of {ALLOWED}"
+                    )));
+                };
+                if key != "named" {
+                    return Err(de::Error::custom(format!(
+                        "colour object key must be 'named' (one of {ALLOWED}); got '{key}'"
+                    )));
+                }
+                let raw = map.next_value::<String>()?;
+                let color = NamedColor::parse(&raw).ok_or_else(|| {
+                    de::Error::custom(format!("colour must be one of {ALLOWED}; got '{raw}'"))
+                })?;
+                Ok(ColorChoice::Named(color))
+            }
+        }
+        deserializer.deserialize_any(ColorChoiceVisitor)
+    }
+}
+
 /// Target of a format rule: a cell/range, whole columns, or whole rows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(into = "FormatRangeRepr", from = "FormatRangeRepr")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(into = "FormatRangeRepr")]
 pub enum FormatRange {
     /// Cell or rectangular range.
     Cells(CellRange),
@@ -612,6 +687,77 @@ impl From<FormatRangeRepr> for FormatRange {
             FormatRangeRepr::Cells { range } => Self::Cells(range),
             FormatRangeRepr::Columns { from, to } => Self::Columns { from, to },
             FormatRangeRepr::Rows { from, to } => Self::Rows { from, to },
+        }
+    }
+}
+
+impl FormatRange {
+    /// Parses a compact JSON/CLI target string: A1, B2:C5, A:C, 2:4 or * for the whole Sheet.
+    pub fn parse_input(raw: &str) -> Result<Self, String> {
+        let text = raw.trim();
+        if text == "*" || text.eq_ignore_ascii_case("all") {
+            return Ok(whole_sheet_target());
+        }
+        let allowed = "allowed: A1, B2:C5, A:C, 2:4, * (whole Sheet), or {\"kind\": \"cells\", \"range\": \"B2:C5\"}";
+        if text.is_empty() {
+            return Err(format!("format range is empty; {allowed}"));
+        }
+        if let Some((a, b)) = text.split_once(':') {
+            if a.is_empty() || b.is_empty() {
+                return Err(format!("invalid format range '{raw}'; {allowed}"));
+            }
+            if a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()) {
+                let from: u32 = a
+                    .parse()
+                    .map_err(|_| format!("invalid row '{a}' in format range; {allowed}"))?;
+                let to: u32 = b
+                    .parse()
+                    .map_err(|_| format!("invalid row '{b}' in format range; {allowed}"))?;
+                if from == 0 || to == 0 || from > to || to > MAX_ROWS {
+                    return Err(format!(
+                        "invalid row range '{raw}': rows must be between 1 and {MAX_ROWS} with start <= end; {allowed}"
+                    ));
+                }
+                return Ok(FormatRange::Rows { from, to });
+            }
+            if a.chars().all(|c| c.is_ascii_alphabetic())
+                && b.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                let from = parse_column_letters(a)
+                    .ok_or_else(|| format!("invalid column '{a}' in format range; {allowed}"))?;
+                let to = parse_column_letters(b)
+                    .ok_or_else(|| format!("invalid column '{b}' in format range; {allowed}"))?;
+                if from == 0 || to == 0 || from > to || to > MAX_COLUMNS {
+                    return Err(format!(
+                        "invalid column range '{raw}': columns must be between A and XFD with start <= end; {allowed}"
+                    ));
+                }
+                return Ok(FormatRange::Columns { from, to });
+            }
+            let range = CellRange::parse_a1(text)
+                .map_err(|reason| format!("invalid format range '{raw}': {reason}; {allowed}"))?;
+            return Ok(FormatRange::Cells(range));
+        }
+        let cell = CellRef::parse_a1(text)
+            .map_err(|reason| format!("invalid format range '{raw}': {reason}; {allowed}"))?;
+        Ok(FormatRange::Cells(CellRange::single(cell)))
+    }
+}
+
+impl<'de> Deserialize<'de> for FormatRange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Input {
+            Text(String),
+            Object(FormatRangeRepr),
+        }
+        match Input::deserialize(deserializer)? {
+            Input::Text(text) => FormatRange::parse_input(&text).map_err(de::Error::custom),
+            Input::Object(object) => Ok(object.into()),
         }
     }
 }
@@ -1964,6 +2110,84 @@ pub(super) fn parse_number(raw: &str) -> Option<f64> {
         return None;
     }
     Some(value)
+}
+
+/// Moves a decimal point in a decimal literal string, keeping exact digits.
+///
+/// places is positive to move right (0.05 -> 5) and negative to move left
+/// (1.1 -> 0.011). The decimal mark is written as given and both dot and comma
+/// are accepted in the input.
+#[must_use]
+pub fn move_decimal_point(text: &str, places: i32, decimal_mark: char) -> Option<String> {
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut digits = String::new();
+    let mut frac_len = 0usize;
+    let mut seen_dot = false;
+    for ch in rest.chars() {
+        if ch == '.' || ch == ',' {
+            if seen_dot {
+                return None;
+            }
+            seen_dot = true;
+        } else if ch.is_ascii_digit() {
+            digits.push(ch);
+            if seen_dot {
+                frac_len += 1;
+            }
+        } else {
+            return None;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let int_len = digits.len() - frac_len;
+    let pos = int_len as i32 + places;
+    let mut out = if pos <= 0 {
+        format!("0.{}{}", "0".repeat((-pos) as usize), digits)
+    } else if pos as usize >= digits.len() {
+        format!("{}{}", digits, "0".repeat(pos as usize - digits.len()))
+    } else {
+        let split = pos as usize;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    };
+    if let Some((int_part, frac_part)) = out.split_once('.') {
+        let int_trim = int_part.trim_start_matches('0');
+        let int_trim = if int_trim.is_empty() { "0" } else { int_trim };
+        let frac_trim = frac_part.trim_end_matches('0');
+        out = if frac_trim.is_empty() {
+            int_trim.to_owned()
+        } else {
+            format!("{int_trim}.{frac_trim}")
+        };
+    } else {
+        let trimmed = out.trim_start_matches('0');
+        out = if trimmed.is_empty() {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+    if decimal_mark != '.' {
+        out = out.replace('.', &decimal_mark.to_string());
+    }
+    if negative && out.chars().any(|c| c != '0' && c != decimal_mark) {
+        out.insert(0, '-');
+    }
+    Some(out)
+}
+
+pub(super) fn parse_percent_number(raw: &str) -> Option<f64> {
+    let body = raw.strip_suffix('%')?;
+    parse_number(body)?;
+    let shifted = move_decimal_point(body, -2, '.')?;
+    parse_number(&shifted)
 }
 
 pub(super) fn format_number(n: f64) -> String {
