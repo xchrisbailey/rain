@@ -661,3 +661,86 @@ fn xlsx_keeps_whole_sheet_row_column_and_percent_formats() {
         }
     );
 }
+
+#[test]
+fn xlsx_spilled_cells_write_destination_or_anchor_number_format_styles() {
+    let mut sheet = Sheet::new("S");
+    sheet
+        .cells
+        .insert(cell("A1"), CellValue::Formula("=SEQUENCE(2,2)*1000".into()));
+    let mut formats = Vec::new();
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Cells(CellRange::single(cell("A1"))),
+        &CellFormat {
+            number_format: Some("$#,##0.00".into()),
+            ..CellFormat::default()
+        },
+    );
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Cells(CellRange::single(cell("A2"))),
+        &CellFormat {
+            number_format: Some("0.0%".into()),
+            ..CellFormat::default()
+        },
+    );
+    sheet.formats = formats;
+    let spreadsheet = Spreadsheet::new(vec![sheet]);
+    let results = ExportResults::calculate(&spreadsheet).unwrap();
+    let exported = export_xlsx(&spreadsheet, &results).unwrap();
+    let plan = plan_import_bytes("spill.xlsx", &exported.bytes).unwrap();
+    let imported = &plan.spreadsheet.sheets[0];
+    assert_eq!(
+        imported.cell_format(cell("A1")).number_format.as_deref(),
+        Some("$#,##0.00")
+    );
+    assert_eq!(
+        imported.cell_format(cell("B1")).number_format.as_deref(),
+        Some("$#,##0.00")
+    );
+    assert_eq!(
+        imported.cell_format(cell("A2")).number_format.as_deref(),
+        Some("0.0%")
+    );
+    assert_eq!(
+        imported.cell_format(cell("B2")).number_format.as_deref(),
+        Some("$#,##0.00")
+    );
+}
+
+#[test]
+fn xlsx_writes_an_explicit_style_on_every_written_cell() {
+    let mut sheet = Sheet::new("S");
+    sheet.cells.insert(cell("A1"), CellValue::Number(1.0));
+    sheet.cells.insert(cell("B1"), CellValue::Text("b".into()));
+    sheet.cells.insert(cell("A2"), CellValue::Number(2.0));
+    let mut formats = Vec::new();
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Columns { from: 1, to: 1 },
+        &CellFormat {
+            bold: Some(true),
+            ..CellFormat::default()
+        },
+    );
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Rows { from: 1, to: 1 },
+        &CellFormat {
+            italic: Some(true),
+            ..CellFormat::default()
+        },
+    );
+    sheet.formats = formats;
+    let spreadsheet = Spreadsheet::new(vec![sheet]);
+    let results = ExportResults::calculate(&spreadsheet).unwrap();
+    let exported = export_xlsx(&spreadsheet, &results).unwrap();
+    let xml = zip_text(&exported.bytes, "xl/worksheets/sheet1.xml");
+    let cells: Vec<&str> = xml.split("<c ").skip(1).collect();
+    assert_eq!(cells.len(), 3, "{xml}");
+    for cell in cells {
+        let tag = cell.split('>').next().unwrap();
+        assert!(tag.contains(" s=\""), "missing explicit style: {tag}");
+    }
+}

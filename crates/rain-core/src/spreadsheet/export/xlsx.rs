@@ -772,6 +772,8 @@ fn canonical_layout_possible(rules: &[FormatRule]) -> bool {
     let mut row_total = 0u64;
     let mut cell_total = 0u64;
     let mut cell_rects: Vec<CellRange> = Vec::new();
+    let mut has_rows = false;
+    let mut has_columns = false;
     for rule in rules {
         if !positive_format(&rule.format) {
             return false;
@@ -782,12 +784,14 @@ fn canonical_layout_possible(rules: &[FormatRule]) -> bool {
                 {
                     return false;
                 }
+                has_columns = true;
                 last_col = *to;
             }
             FormatRange::Rows { from, to } => {
                 if phase > 1 || *from == 0 || *to < *from || *to > MAX_ROWS || *from <= last_row {
                     return false;
                 }
+                has_rows = true;
                 phase = 1;
                 last_row = *to;
                 row_total = row_total.saturating_add(u64::from(*to - *from + 1));
@@ -823,10 +827,30 @@ fn canonical_layout_possible(rules: &[FormatRule]) -> bool {
             }
         }
     }
-    true
+    !(has_rows && has_columns)
 }
 
-fn build_layout(sheet: &Sheet, styles: &mut StyleBook, report: &mut ExportReport) -> SheetLayout {
+fn resolved_cell_format(
+    sheet: &Sheet,
+    cell: CellRef,
+    spill_anchors: &BTreeMap<CellRef, CellRef>,
+) -> ResolvedCellFormat {
+    let mut resolved = sheet.cell_format(cell);
+    if resolved.number_format.is_none()
+        && let Some(anchor) = spill_anchors.get(&cell)
+    {
+        resolved.number_format = sheet.cell_format(*anchor).number_format;
+    }
+    resolved
+}
+
+fn build_layout(
+    sheet: &Sheet,
+    present_cells: &BTreeSet<CellRef>,
+    spill_anchors: &BTreeMap<CellRef, CellRef>,
+    styles: &mut StyleBook,
+    report: &mut ExportReport,
+) -> SheetLayout {
     let mut layout = SheetLayout {
         cell_styles: BTreeMap::new(),
         row_styles: BTreeMap::new(),
@@ -884,6 +908,28 @@ fn build_layout(sheet: &Sheet, styles: &mut StyleBook, report: &mut ExportReport
         }
     } else {
         build_fallback_layout(sheet, styles, report, &mut layout);
+    }
+    if !sheet.formats.is_empty() || !layout.cell_styles.is_empty() {
+        let styled: Vec<CellRef> = layout.cell_styles.keys().copied().collect();
+        for cell in styled {
+            let resolved = resolved_cell_format(sheet, cell, spill_anchors);
+            let spec = StyleSpec::from_resolved(&resolved);
+            let location = format!("{}!{}", sheet.name, cell.to_a1());
+            let id = intern_spec(styles, report, &location, spec);
+            layout.cell_styles.insert(cell, id);
+        }
+        for &cell in present_cells {
+            if layout.cell_styles.contains_key(&cell) {
+                continue;
+            }
+            let resolved = resolved_cell_format(sheet, cell, spill_anchors);
+            let spec = StyleSpec::from_resolved(&resolved);
+            let location = format!("{}!{}", sheet.name, cell.to_a1());
+            let id = intern_spec(styles, report, &location, spec);
+            if id != 0 {
+                layout.cell_styles.insert(cell, id);
+            }
+        }
     }
     force_date_cells(sheet, styles, report, &mut layout);
     layout
@@ -977,6 +1023,31 @@ fn rule_rect(target: &FormatRange) -> (u32, u32, u32, u32) {
     }
 }
 
+fn choose_value(values: &[(AttrValue, u64)], attr: Attr) -> AttrValue {
+    let default = AttrValue::default_for(attr);
+    let mut groups: Vec<(AttrValue, u64)> = Vec::new();
+    for (value, weight) in values {
+        if let Some((_, count)) = groups.iter_mut().find(|(candidate, _)| candidate == value) {
+            *count = count.saturating_add(*weight);
+        } else {
+            groups.push((value.clone(), *weight));
+        }
+    }
+    let default_weight = groups
+        .iter()
+        .find(|(value, _)| *value == default)
+        .map_or(0, |(_, count)| *count);
+    let mut best = default.clone();
+    let mut best_weight = default_weight;
+    for (value, weight) in groups {
+        if weight > best_weight || (weight == best_weight && value == default) {
+            best = value;
+            best_weight = weight;
+        }
+    }
+    best
+}
+
 fn build_fallback_layout(
     sheet: &Sheet,
     styles: &mut StyleBook,
@@ -1010,51 +1081,36 @@ fn build_fallback_layout(
         grid.push(cells);
     }
 
-    // Per column segment, put attributes that are non-default for every row
-    // in the column base. This absorbs whole-Sheet rules and huge complement
-    // rectangles into one column style without writing a cell per row.
+    // Pick the most common value per column segment and attribute for the
+    // column style. Default is a candidate too, so clearing a column style is
+    // represented without writing every cell.
     let mut col_base: Vec<ResolvedCellFormat> = vec![ResolvedCellFormat::default(); col_count];
     for (c, base) in col_base.iter_mut().enumerate() {
         for attr in ATTRS {
-            let mut all_non_default = true;
-            let mut candidates: Vec<(AttrValue, u64)> = Vec::new();
+            let mut values: Vec<(AttrValue, u64)> = Vec::with_capacity(row_count);
             for (r, row_segments) in grid.iter().enumerate() {
-                let value = get_attr(&row_segments[c], attr);
-                if value.is_default(attr) {
-                    all_non_default = false;
-                    break;
-                }
                 let weight = u64::from(row_edges[r + 1] - row_edges[r]);
-                if let Some((_, count)) = candidates
-                    .iter_mut()
-                    .find(|(candidate, _)| *candidate == value)
-                {
-                    *count = count.saturating_add(weight);
-                } else {
-                    candidates.push((value, weight));
-                }
+                values.push((get_attr(&row_segments[c], attr), weight));
             }
-            if all_non_default
-                && let Some((value, _)) = candidates.into_iter().max_by_key(|(_, count)| *count)
-            {
+            let value = choose_value(&values, attr);
+            if !value.is_default(attr) {
                 set_attr(base, attr, value);
             }
         }
     }
 
-    // Per row segment, put attributes that are the same non-default value in
-    // every column into a row override.
+    // Pick the most common value per row segment and attribute for the row
+    // style. A row style overrides a column style in Excel for absent cells.
     let mut row_override: Vec<ResolvedCellFormat> = vec![ResolvedCellFormat::default(); row_count];
     for (r, row_segments) in grid.iter().enumerate() {
         for attr in ATTRS {
-            let value = get_attr(&row_segments[0], attr);
-            if value.is_default(attr) {
-                continue;
+            let mut values: Vec<(AttrValue, u64)> = Vec::with_capacity(col_count);
+            for (c, cell) in row_segments.iter().enumerate() {
+                let weight = u64::from(col_edges[c + 1] - col_edges[c]);
+                values.push((get_attr(cell, attr), weight));
             }
-            if row_segments
-                .iter()
-                .all(|cell| get_attr(cell, attr) == value)
-            {
+            let value = choose_value(&values, attr);
+            if !value.is_default(attr) {
                 set_attr(&mut row_override[r], attr, value);
             }
         }
@@ -1104,39 +1160,25 @@ fn build_fallback_layout(
         }
     }
 
-    // Cell overrides where the column and row layers do not give the final format.
+    // Cell overrides where Excel's row style (if any) or column style for
+    // absent cells does not give Rain's resolved format. This includes
+    // crossings of row and column styles and explicit default resets.
+    let row_visible: Vec<bool> = row_override
+        .iter()
+        .map(|format| StyleSpec::from_resolved(format).is_visible())
+        .collect();
     for r in 0..row_count {
         for c in 0..col_count {
-            let mut current = ResolvedCellFormat::default();
-            for attr in ATTRS {
-                let row_value = get_attr(&row_override[r], attr);
-                let value = if row_value.is_default(attr) {
-                    get_attr(&col_base[c], attr)
-                } else {
-                    row_value
-                };
-                set_attr(&mut current, attr, value);
-            }
+            let current = if row_visible[r] {
+                &row_override[r]
+            } else {
+                &col_base[c]
+            };
             let effective = &grid[r][c];
-            let mut overrides = ResolvedCellFormat::default();
-            let mut differs = false;
-            for attr in ATTRS {
-                let value = get_attr(effective, attr);
-                if value != get_attr(&current, attr) {
-                    if value.is_default(attr) {
-                        continue;
-                    }
-                    set_attr(&mut overrides, attr, value);
-                    differs = true;
-                }
-            }
-            if !differs {
+            if effective == current {
                 continue;
             }
-            let spec = StyleSpec::from_resolved(&overrides);
-            if !spec.is_visible() {
-                continue;
-            }
+            let spec = StyleSpec::from_resolved(effective);
             let from_row = row_edges[r];
             let to_row = row_edges[r + 1] - 1;
             let from_col = col_edges[c];
@@ -1144,23 +1186,6 @@ fn build_fallback_layout(
             let rows = u64::from(to_row - from_row + 1);
             let cols = u64::from(to_col - from_col + 1);
             let area = rows.saturating_mul(cols);
-            if area > MAX_CELL_STYLE_CELLS {
-                report.notice(
-                    ExportNoticeKind::StyleRangeTooLarge,
-                    format!(
-                        "{}!{}{}:{}{}",
-                        sheet.name,
-                        column_letter(from_col),
-                        from_row,
-                        column_letter(to_col),
-                        to_row
-                    ),
-                    format!(
-                        "cell formatting covers {area} cells, too many to write; it was not written"
-                    ),
-                );
-                continue;
-            }
             let location = format!(
                 "{}!{}{}:{}{}",
                 sheet.name,
@@ -1169,6 +1194,16 @@ fn build_fallback_layout(
                 column_letter(to_col),
                 to_row
             );
+            if area > MAX_CELL_STYLE_CELLS {
+                report.notice(
+                    ExportNoticeKind::StyleRangeTooLarge,
+                    location,
+                    format!(
+                        "cell formatting covers {area} cells, too many to write; it was not written"
+                    ),
+                );
+                continue;
+            }
             let id = intern_spec(styles, report, &location, spec);
             for row in from_row..=to_row {
                 for column in from_col..=to_col {
@@ -1242,34 +1277,29 @@ fn build_sheet(
     report: &mut ExportReport,
     has_dynamic_arrays: &mut bool,
 ) -> Result<String, ExportError> {
-    let layout = build_layout(sheet, styles, report);
     let mut spill_cells: BTreeSet<CellRef> = BTreeSet::new();
+    let mut spill_anchors: BTreeMap<CellRef, CellRef> = BTreeMap::new();
+    let mut present_cells: BTreeSet<CellRef> = BTreeSet::new();
+    present_cells.extend(sheet.cells.keys().copied());
+    present_cells.extend(sheet.kept_values.keys().copied());
     if let Some(results) = sheet_results {
-        for extent in results.spill_extents.values() {
+        for (&anchor, extent) in &results.spill_extents {
+            present_cells.insert(anchor);
             for row in extent.start.row..=extent.end.row {
                 for column in extent.start.column..=extent.end.column {
                     let cell = CellRef::new(row, column);
-                    if cell != extent.start {
+                    present_cells.insert(cell);
+                    if cell != anchor {
                         spill_cells.insert(cell);
+                        spill_anchors.insert(cell, anchor);
                     }
                 }
             }
         }
     }
-    let mut coords: BTreeSet<CellRef> = BTreeSet::new();
-    coords.extend(sheet.cells.keys().copied());
-    coords.extend(sheet.kept_values.keys().copied());
+    let layout = build_layout(sheet, &present_cells, &spill_anchors, styles, report);
+    let mut coords = present_cells;
     coords.extend(layout.cell_styles.keys().copied());
-    if let Some(results) = sheet_results {
-        for (&anchor, extent) in &results.spill_extents {
-            coords.insert(anchor);
-            for row in extent.start.row..=extent.end.row {
-                for column in extent.start.column..=extent.end.column {
-                    coords.insert(CellRef::new(row, column));
-                }
-            }
-        }
-    }
 
     let mut cells_by_row: BTreeMap<u32, Vec<(u32, String)>> = BTreeMap::new();
     for cell in coords {
@@ -1300,7 +1330,7 @@ fn build_sheet(
             )
         } else if spill_cells.contains(&cell) {
             build_spilled_cell(sheet, cell, style_id, sheet_results, report)
-        } else if style_id != 0 {
+        } else if layout.cell_styles.contains_key(&cell) {
             format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
         } else {
             continue;
@@ -1572,9 +1602,8 @@ fn build_kept_cell(
         };
     }
     let mut cell_xml = format!("<c r=\"{}\"", cell.to_a1());
-    if style_id != 0 {
-        cell_xml.push_str(&format!(" s=\"{style_id}\""));
-    }
+    cell_xml.push_str(&format!(" s=\"{style_id}\""));
+
     let cached = match stored {
         Some(CellValue::Text(text)) => {
             cell_xml.push_str(" t=\"str\"");
@@ -1665,10 +1694,7 @@ fn build_stored_cell(
             .trim()
             .to_owned();
         if is_xlsx_error(&code) {
-            let mut out = format!("<c r=\"{}\"", cell.to_a1());
-            if style_id != 0 {
-                out.push_str(&format!(" s=\"{style_id}\""));
-            }
+            let mut out = format!("<c r=\"{}\" s=\"{style_id}\"", cell.to_a1());
             out.push_str(&format!(" t=\"e\"><v>{code}</v></c>"));
             return out;
         }
@@ -1719,10 +1745,7 @@ fn build_stored_cell(
     if dynamic {
         *has_dynamic_arrays = true;
     }
-    let mut out = format!("<c r=\"{}\"", cell.to_a1());
-    if style_id != 0 {
-        out.push_str(&format!(" s=\"{style_id}\""));
-    }
+    let mut out = format!("<c r=\"{}\" s=\"{style_id}\"", cell.to_a1());
     let mut cached: Option<(Option<&'static str>, String)> = None;
     if let Some(result) = result {
         match cached_result(result, &location, report) {
@@ -1882,10 +1905,7 @@ fn build_result_literal_cell(
                 .trim()
                 .to_owned();
             if is_xlsx_error(&code) {
-                let mut out = format!("<c r=\"{}\"", cell.to_a1());
-                if style_id != 0 {
-                    out.push_str(&format!(" s=\"{style_id}\""));
-                }
+                let mut out = format!("<c r=\"{}\" s=\"{style_id}\"", cell.to_a1());
                 out.push_str(&format!(" t=\"e\"><v>{code}</v></c>"));
                 out
             } else {
@@ -1912,17 +1932,10 @@ fn build_spilled_cell(
             "a spilled result was not available; Excel will recalculate it",
         );
         report.require_recalculation("a spilled cell result was not available");
-        return if style_id != 0 {
-            format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
-        } else {
-            String::new()
-        };
+        return format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1());
     };
     let location = format!("{}!{}", sheet.name, cell.to_a1());
-    let mut out = format!("<c r=\"{}\"", cell.to_a1());
-    if style_id != 0 {
-        out.push_str(&format!(" s=\"{style_id}\""));
-    }
+    let mut out = format!("<c r=\"{}\" s=\"{style_id}\"", cell.to_a1());
     match cached_result(result, &location, report) {
         CachedOutcome::Value(t, value) => {
             if let Some(t) = t {
@@ -1931,22 +1944,12 @@ fn build_spilled_cell(
             out.push_str(&format!("><v>{value}</v></c>"));
             out
         }
-        CachedOutcome::NoValue => {
-            if style_id != 0 {
-                format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
-            } else {
-                String::new()
-            }
-        }
+        CachedOutcome::NoValue => format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1()),
         CachedOutcome::Unsupported => {
             report.require_recalculation(
                 "a spilled cell result was an error code Excel does not support",
             );
-            if style_id != 0 {
-                format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
-            } else {
-                String::new()
-            }
+            format!("<c r=\"{}\" s=\"{style_id}\"/>", cell.to_a1())
         }
     }
 }
@@ -1958,10 +1961,7 @@ fn build_literal_cell(
     shared: &mut SharedStrings,
     report: &mut ExportReport,
 ) -> String {
-    let mut out = format!("<c r=\"{}\"", cell.to_a1());
-    if style_id != 0 {
-        out.push_str(&format!(" s=\"{style_id}\""));
-    }
+    let mut out = format!("<c r=\"{}\" s=\"{style_id}\"", cell.to_a1());
     match value {
         CellValue::Text(text) => {
             let text = truncate_text(text, &format!("cell {}", cell.to_a1()), report);

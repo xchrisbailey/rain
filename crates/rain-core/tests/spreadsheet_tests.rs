@@ -4438,3 +4438,121 @@ fn edit_batch_json_errors_say_what_is_allowed() {
         "width value error: {error}"
     );
 }
+
+#[test]
+fn spilled_cells_use_destination_number_format_then_anchor_format_and_style_only_updates() {
+    use rain_core::EditBatch;
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let path = SpreadsheetPath::new("SpillFormats.sheet").unwrap();
+    vault.create_spreadsheet(&path, None).unwrap();
+    let mut sheet = Sheet::new("Sheet1");
+    sheet.cells.insert(
+        CellRef::parse_a1("A1").unwrap(),
+        CellValue::Formula("=SEQUENCE(2,3)*1000".into()),
+    );
+    let fixture = Spreadsheet::new(vec![sheet]).to_text();
+    fs::write(tmp.path().join("SpillFormats.sheet"), fixture).unwrap();
+    let overview = vault.read_spreadsheet_overview(&path).unwrap();
+    let format_op = |range: FormatRange, number_format: &str| rain_core::EditOp::Format {
+        sheet: "Sheet1".into(),
+        range,
+        format: CellFormat {
+            number_format: Some(number_format.into()),
+            ..CellFormat::default()
+        },
+        restore: None,
+    };
+    let formatted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![
+                    format_op(
+                        FormatRange::Cells(CellRange::single(CellRef::parse_a1("A1").unwrap())),
+                        "$#,##0.00",
+                    ),
+                    format_op(
+                        FormatRange::Cells(CellRange::single(CellRef::parse_a1("B1").unwrap())),
+                        "0.0%",
+                    ),
+                ],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(formatted.calculated, "{:?}", formatted.calculation_problem);
+    let read = |vault: &Vault| {
+        vault
+            .read_spreadsheet_cells(
+                &path,
+                Some("Sheet1"),
+                Some(CellRange::parse_a1("A1:C2").unwrap()),
+                None,
+                100,
+            )
+            .unwrap()
+    };
+    let page = read(&vault);
+    let displayed = |a1: &str| {
+        page.cells
+            .iter()
+            .find(|cell| cell.cell == CellRef::parse_a1(a1).unwrap())
+            .unwrap_or_else(|| panic!("missing {a1}: {:?}", page.cells))
+            .displayed
+            .clone()
+    };
+    assert_eq!(displayed("A1"), "$1,000.00");
+    assert_eq!(displayed("B1"), "200000.0%");
+    assert_eq!(displayed("C1"), "$3,000.00");
+    assert_eq!(displayed("A2"), "$4,000.00");
+    assert_eq!(displayed("B2"), "$5,000.00");
+    assert_eq!(displayed("C2"), "$6,000.00");
+
+    let reformatted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: formatted.rev,
+                ops: vec![format_op(
+                    FormatRange::Cells(CellRange::single(CellRef::parse_a1("A1").unwrap())),
+                    "#,##0",
+                )],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(
+        reformatted.calculated,
+        "{:?}",
+        reformatted.calculation_problem
+    );
+    assert!(reformatted.changed_results_known);
+    let page = read(&vault);
+    let displayed = |a1: &str| {
+        page.cells
+            .iter()
+            .find(|cell| cell.cell == CellRef::parse_a1(a1).unwrap())
+            .unwrap_or_else(|| panic!("missing {a1}: {:?}", page.cells))
+            .displayed
+            .clone()
+    };
+    assert_eq!(displayed("A1"), "1,000");
+    assert_eq!(displayed("B1"), "200000.0%");
+    assert_eq!(displayed("C1"), "3,000");
+    assert_eq!(displayed("A2"), "4,000");
+    assert_eq!(displayed("B2"), "5,000");
+    assert_eq!(displayed("C2"), "6,000");
+    assert!(
+        reformatted
+            .changed
+            .iter()
+            .any(|change| change.cell == CellRef::parse_a1("C1").unwrap()
+                && change.displayed == "3,000"),
+        "changed results: {:?}",
+        reformatted.changed
+    );
+}

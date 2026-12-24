@@ -1152,6 +1152,7 @@ fn apply_worksheet_metadata(
         }
     }
 
+    let mut col_masks: Vec<u8> = vec![0; MAX_COLUMNS as usize + 1];
     if let Some(cols) = tree.child("cols") {
         let mut col_work = 0usize;
         let mut col_rules: Vec<(u32, u32, usize)> = Vec::new();
@@ -1230,6 +1231,12 @@ fn apply_worksheet_metadata(
             merged.push((min, max, format_idx));
         }
         for (min, max, format_idx) in merged {
+            let mask = format_attr_mask(&format_list[format_idx]);
+            for column in min..=max {
+                if let Some(entry) = col_masks.get_mut(column as usize) {
+                    *entry |= mask;
+                }
+            }
             push_format_rule(
                 sheet,
                 FormatRange::Columns { from: min, to: max },
@@ -1243,6 +1250,7 @@ fn apply_worksheet_metadata(
     let mut hidden_rows: BTreeSet<u32> = BTreeSet::new();
     let mut custom_height_seen = false;
     let mut row_rules: Vec<(u32, usize)> = Vec::new();
+    let mut row_masks: Vec<(u32, u32, u8)> = Vec::new();
     for row in &parsed.rows {
         if row.hidden {
             hidden_rows.insert(row.row);
@@ -1278,6 +1286,10 @@ fn apply_worksheet_metadata(
         merged_rows.push((row, row, format_idx));
     }
     for (from, to, format_idx) in merged_rows {
+        let mask = format_attr_mask(&format_list[format_idx]);
+        if mask != 0 {
+            row_masks.push((from, to, mask));
+        }
         push_format_rule(
             sheet,
             FormatRange::Rows { from, to },
@@ -1327,25 +1339,42 @@ fn apply_worksheet_metadata(
     }
 
     let mut style_map: BTreeMap<u32, BTreeMap<u32, usize>> = BTreeMap::new();
+    let mut combined_formats: HashMap<(i32, u8), usize> = HashMap::new();
     for raw in &parsed.cells {
-        if raw.style != 0 {
-            let format_idx = resolve_format_index(
-                raw.style,
-                styles,
-                &mut format_list,
-                &mut format_cache,
-                report,
-                seen,
-                sheet_name,
-            );
-            if format_list[format_idx].is_empty() {
+        let base_idx = resolve_format_index(
+            raw.style,
+            styles,
+            &mut format_list,
+            &mut format_cache,
+            report,
+            seen,
+            sheet_name,
+        );
+        let col_mask = col_masks
+            .get(raw.cell.column as usize)
+            .copied()
+            .unwrap_or(0);
+        let row_mask = row_mask_at(&row_masks, raw.cell.row);
+        let covering_mask = col_mask | row_mask;
+        let format_idx = if covering_mask == 0 {
+            if format_list[base_idx].is_empty() {
                 continue;
             }
-            style_map
-                .entry(raw.cell.row)
-                .or_default()
-                .insert(raw.cell.column, format_idx);
-        }
+            base_idx
+        } else if let Some(&index) = combined_formats.get(&(raw.style, covering_mask)) {
+            index
+        } else {
+            let mut combined = format_list[base_idx].clone();
+            apply_clears(&mut combined, covering_mask);
+            let index = format_list.len();
+            format_list.push(combined);
+            combined_formats.insert((raw.style, covering_mask), index);
+            index
+        };
+        style_map
+            .entry(raw.cell.row)
+            .or_default()
+            .insert(raw.cell.column, format_idx);
     }
     let mut rectangles: BTreeMap<(u32, u32, usize), Vec<(u32, u32)>> = BTreeMap::new();
     for (row, columns) in style_map {
@@ -1389,6 +1418,72 @@ fn apply_worksheet_metadata(
         }
     }
     Ok(had_hidden_rows)
+}
+
+fn format_attr_mask(format: &CellFormat) -> u8 {
+    let mut mask = 0u8;
+    if format.bold.is_some() {
+        mask |= 1;
+    }
+    if format.italic.is_some() {
+        mask |= 2;
+    }
+    if format.underline.is_some() {
+        mask |= 4;
+    }
+    if format.strike.is_some() {
+        mask |= 8;
+    }
+    if format.align.is_some() {
+        mask |= 16;
+    }
+    if format.text.is_some() {
+        mask |= 32;
+    }
+    if format.fill.is_some() {
+        mask |= 64;
+    }
+    if format.number_format.is_some() {
+        mask |= 128;
+    }
+    mask
+}
+
+fn apply_clears(format: &mut CellFormat, mask: u8) {
+    if mask & 1 != 0 && format.bold.is_none() {
+        format.bold = Some(false);
+    }
+    if mask & 2 != 0 && format.italic.is_none() {
+        format.italic = Some(false);
+    }
+    if mask & 4 != 0 && format.underline.is_none() {
+        format.underline = Some(false);
+    }
+    if mask & 8 != 0 && format.strike.is_none() {
+        format.strike = Some(false);
+    }
+    if mask & 16 != 0 && format.align.is_none() {
+        format.align = Some(super::super::super::Alignment::Auto);
+    }
+    if mask & 32 != 0 && format.text.is_none() {
+        format.text = Some(super::super::super::ColorChoice::Auto);
+    }
+    if mask & 64 != 0 && format.fill.is_none() {
+        format.fill = Some(super::super::super::ColorChoice::Auto);
+    }
+    if mask & 128 != 0 && format.number_format.is_none() {
+        format.number_format = Some(String::new());
+    }
+}
+
+fn row_mask_at(ranges: &[(u32, u32, u8)], row: u32) -> u8 {
+    let mut mask = 0u8;
+    for (from, to, range_mask) in ranges {
+        if row >= *from && row <= *to {
+            mask |= *range_mask;
+        }
+    }
+    mask
 }
 
 #[allow(clippy::too_many_arguments)]

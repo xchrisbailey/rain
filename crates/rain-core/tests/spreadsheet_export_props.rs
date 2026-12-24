@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::io::Read as _;
 
 use rain_core::spreadsheet::export::{ExportResults, export_xlsx};
 use rain_core::spreadsheet::import::plan_import_bytes;
 use rain_core::{
     Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FrozenPanes,
-    MAX_COLUMNS, MAX_ROWS, NamedColor, Sheet, Spreadsheet, SpreadsheetDate, apply_format_rule,
-    simplify_format_rules, whole_sheet_target,
+    MAX_COLUMNS, MAX_ROWS, NamedColor, ResolvedCellFormat, Sheet, Spreadsheet, SpreadsheetDate,
+    apply_format_rule, simplify_format_rules, whole_sheet_target,
 };
 use tear_pbt::r#gen as pbt_gen;
 use tear_pbt::prelude::*;
@@ -258,6 +259,340 @@ fn spreadsheet_gen() -> Gen<Spreadsheet> {
     })
 }
 
+#[derive(Debug)]
+struct StrictNode {
+    name: String,
+    attrs: Vec<(String, String)>,
+    children: Vec<StrictNode>,
+}
+
+impl StrictNode {
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn child(&self, name: &str) -> Option<&StrictNode> {
+        self.children.iter().find(|node| node.name == name)
+    }
+
+    fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a StrictNode> + 'a {
+        self.children.iter().filter(move |node| node.name == name)
+    }
+}
+
+fn strict_node(element: &quick_xml::events::BytesStart<'_>) -> StrictNode {
+    let mut attrs = Vec::new();
+    for attribute in element.attributes().flatten() {
+        let key = attribute.key.local_name().as_ref().to_string();
+        let value = attribute
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .unwrap()
+            .into_owned();
+        attrs.push((key, value));
+    }
+    StrictNode {
+        name: element.local_name().as_ref().to_string(),
+        attrs,
+        children: Vec::new(),
+    }
+}
+
+fn parse_strict_xml(bytes: &[u8]) -> StrictNode {
+    let mut reader = quick_xml::Reader::from_reader(bytes);
+    let mut buffer = Vec::new();
+    let mut stack: Vec<StrictNode> = Vec::new();
+    let mut root = None;
+    loop {
+        match reader.read_event_into(&mut buffer).unwrap() {
+            quick_xml::events::Event::Start(element) => {
+                stack.push(strict_node(&element));
+            }
+            quick_xml::events::Event::Empty(element) => {
+                let node = strict_node(&element);
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(node);
+                } else {
+                    root = Some(node);
+                }
+            }
+            quick_xml::events::Event::End(_) => {
+                let node = stack.pop().expect("balanced XML");
+                if let Some(parent) = stack.last_mut() {
+                    parent.children.push(node);
+                } else {
+                    root = Some(node);
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+        buffer.clear();
+    }
+    root.expect("XML root")
+}
+
+fn strict_color(rgb: &str, palette: &[(&str, NamedColor)]) -> Option<NamedColor> {
+    let rgb = rgb.strip_prefix("FF").unwrap_or(rgb);
+    palette
+        .iter()
+        .find(|(hex, _)| hex.eq_ignore_ascii_case(rgb))
+        .map(|(_, color)| *color)
+}
+
+const TEXT_PALETTE: [(&str, NamedColor); 6] = [
+    ("B03A48", NamedColor::Rose),
+    ("8A6100", NamedColor::Amber),
+    ("256B3F", NamedColor::Green),
+    ("2B5DA8", NamedColor::Blue),
+    ("7044AA", NamedColor::Violet),
+    ("52555C", NamedColor::Grey),
+];
+
+const FILL_PALETTE: [(&str, NamedColor); 6] = [
+    ("FAE3E7", NamedColor::Rose),
+    ("FCF0D0", NamedColor::Amber),
+    ("DEF3E4", NamedColor::Green),
+    ("DDE8FA", NamedColor::Blue),
+    ("E9E2FA", NamedColor::Violet),
+    ("E6E6E8", NamedColor::Grey),
+];
+
+fn strict_styles(bytes: &[u8]) -> Vec<ResolvedCellFormat> {
+    let root = parse_strict_xml(bytes);
+    let mut number_formats = BTreeMap::new();
+    if let Some(num_fmts) = root.child("numFmts") {
+        for num_fmt in num_fmts.children_named("numFmt") {
+            let id = num_fmt.attr("numFmtId").unwrap().parse::<u32>().unwrap();
+            number_formats.insert(id, num_fmt.attr("formatCode").unwrap().to_owned());
+        }
+    }
+    let fonts: Vec<_> = root
+        .child("fonts")
+        .unwrap()
+        .children_named("font")
+        .map(|font| {
+            let text = font
+                .child("color")
+                .and_then(|color| color.attr("rgb"))
+                .and_then(|rgb| strict_color(rgb, &TEXT_PALETTE));
+            (
+                font.child("b").is_some(),
+                font.child("i").is_some(),
+                font.child("u").is_some(),
+                font.child("strike").is_some(),
+                text,
+            )
+        })
+        .collect();
+    let fills: Vec<_> = root
+        .child("fills")
+        .unwrap()
+        .children_named("fill")
+        .map(|fill| {
+            let pattern = fill.child("patternFill")?;
+            if pattern.attr("patternType") != Some("solid") {
+                return None;
+            }
+            let rgb = pattern.child("fgColor")?.attr("rgb")?;
+            strict_color(rgb, &FILL_PALETTE)
+        })
+        .collect();
+    root.child("cellXfs")
+        .unwrap()
+        .children_named("xf")
+        .map(|xf| {
+            let num_fmt_id = xf
+                .attr("numFmtId")
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            let font_id = xf
+                .attr("fontId")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let fill_id = xf
+                .attr("fillId")
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            let align = match xf
+                .child("alignment")
+                .and_then(|alignment| alignment.attr("horizontal"))
+            {
+                Some("left") => Alignment::Left,
+                Some("center") => Alignment::Center,
+                Some("right") => Alignment::Right,
+                _ => Alignment::Auto,
+            };
+            let (bold, italic, underline, strike, text) = fonts[font_id];
+            ResolvedCellFormat {
+                bold,
+                italic,
+                underline,
+                strike,
+                align,
+                text,
+                fill: fills[fill_id],
+                number_format: if num_fmt_id == 0 {
+                    None
+                } else {
+                    number_formats.get(&num_fmt_id).cloned()
+                },
+            }
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct StrictSheet {
+    cells: BTreeMap<CellRef, u32>,
+    row_styles: BTreeMap<u32, u32>,
+    col_styles: Vec<(u32, u32, u32)>,
+}
+
+impl StrictSheet {
+    fn parse(bytes: &[u8]) -> Self {
+        let root = parse_strict_xml(bytes);
+        let mut sheet = Self::default();
+        if let Some(cols) = root.child("cols") {
+            for col in cols.children_named("col") {
+                let min = col.attr("min").unwrap().parse::<u32>().unwrap();
+                let max = col.attr("max").unwrap().parse::<u32>().unwrap();
+                let style = col
+                    .attr("style")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
+                sheet.col_styles.push((min, max, style));
+            }
+        }
+        if let Some(data) = root.child("sheetData") {
+            for row in data.children_named("row") {
+                let row_number = row.attr("r").unwrap().parse::<u32>().unwrap();
+                if let Some(style) = row.attr("s").and_then(|value| value.parse::<u32>().ok()) {
+                    sheet.row_styles.insert(row_number, style);
+                }
+                for cell in row.children_named("c") {
+                    let reference = CellRef::parse_a1(cell.attr("r").unwrap()).unwrap();
+                    let style = cell
+                        .attr("s")
+                        .and_then(|value| value.parse::<u32>().ok())
+                        .unwrap_or(0);
+                    sheet.cells.insert(reference, style);
+                }
+            }
+        }
+        sheet
+    }
+
+    // A present <c> without s has style 0 and does not inherit row/column
+    // formatting; only absent cells take row and then column styles.
+    fn style_at(&self, cell: CellRef) -> u32 {
+        if let Some(&style) = self.cells.get(&cell) {
+            return style;
+        }
+        if let Some(&style) = self.row_styles.get(&cell.row) {
+            return style;
+        }
+        self.col_styles
+            .iter()
+            .find(|(min, max, _)| cell.column >= *min && cell.column <= *max)
+            .map_or(0, |(_, _, style)| *style)
+    }
+}
+
+fn zip_part(bytes: &[u8], name: &str) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+    let mut file = archive.by_name(name).unwrap();
+    let mut out = Vec::new();
+    file.read_to_end(&mut out).unwrap();
+    out
+}
+
+fn check_strict_formats(spreadsheet: &Spreadsheet, exported: &[u8], results: &ExportResults) {
+    let styles = strict_styles(&zip_part(exported, "xl/styles.xml"));
+    for (index, sheet) in spreadsheet.sheets.iter().enumerate() {
+        let sheet_xml = zip_part(exported, &format!("xl/worksheets/sheet{}.xml", index + 1));
+        let strict = StrictSheet::parse(&sheet_xml);
+        let resolved = |cell: CellRef| {
+            let style = strict.style_at(cell);
+            styles
+                .get(style as usize)
+                .unwrap_or_else(|| panic!("unknown style {style} at {}", cell.to_a1()))
+                .clone()
+        };
+        let mut spill_anchors: BTreeMap<CellRef, CellRef> = BTreeMap::new();
+        let sheet_results = results
+            .sheets
+            .iter()
+            .find(|result| result.name == sheet.name);
+        if let Some(sheet_results) = sheet_results {
+            for (&anchor, extent) in &sheet_results.spill_extents {
+                for row in extent.start.row..=extent.end.row {
+                    for column in extent.start.column..=extent.end.column {
+                        let cell = CellRef::new(row, column);
+                        if cell != anchor {
+                            spill_anchors.insert(cell, anchor);
+                        }
+                    }
+                }
+            }
+        }
+        let expected = |cell: CellRef| {
+            let mut format = sheet.cell_format(cell);
+            if format.number_format.is_none()
+                && let Some(anchor) = spill_anchors.get(&cell)
+            {
+                format.number_format = sheet.cell_format(*anchor).number_format;
+            }
+            format
+        };
+        for (&cell, _) in &strict.cells {
+            assert_eq!(
+                resolved(cell),
+                expected(cell),
+                "{}!{} present cell style",
+                sheet.name,
+                cell.to_a1()
+            );
+        }
+        let mut filled: Vec<CellRef> = sheet.cells.keys().copied().collect();
+        filled.extend(sheet.kept_values.keys().copied());
+        if let Some(sheet_results) = sheet_results {
+            filled.extend(sheet_results.cells.keys().copied());
+        }
+        filled.sort_unstable();
+        filled.dedup();
+        for cell in filled {
+            assert!(
+                strict.cells.contains_key(&cell),
+                "{}!{} filled cell missing from worksheet XML",
+                sheet.name,
+                cell.to_a1()
+            );
+            assert_eq!(
+                resolved(cell),
+                expected(cell),
+                "{}!{} filled cell style",
+                sheet.name,
+                cell.to_a1()
+            );
+        }
+        for row in 1..=10 {
+            for column in 1..=10 {
+                let cell = CellRef::new(row, column);
+                assert_eq!(
+                    resolved(cell),
+                    expected(cell),
+                    "{}!{} effective style",
+                    sheet.name,
+                    cell.to_a1()
+                );
+            }
+        }
+    }
+}
+
 #[tear_pbt::test(runs = 120)]
 fn xlsx_export_import_round_trips_random_spreadsheets() {
     property(spreadsheet_gen(), |cx, spreadsheet| {
@@ -270,6 +605,7 @@ fn xlsx_export_import_round_trips_random_spreadsheets() {
         );
         let results = ExportResults::calculate_with_timezone(&spreadsheet, "UTC").expect("results");
         let exported = export_xlsx(&spreadsheet, &results).expect("export");
+        check_strict_formats(&spreadsheet, &exported.bytes, &results);
         let plan = match plan_import_bytes("exported.xlsx", &exported.bytes) {
             Ok(plan) => plan,
             Err(error) => {
