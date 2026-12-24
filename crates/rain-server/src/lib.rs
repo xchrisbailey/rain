@@ -38,6 +38,10 @@ pub struct FaultInjection {
     pub reuse_pairing_code: bool,
     /// When `true`, disables incoming wikilink rewriting during `POST /v1/folders/{*path}/rename`.
     pub skip_folder_link_rewrite: bool,
+    /// When true, ignores Spreadsheet base_rev conflicts.
+    pub skip_spreadsheet_conflict: bool,
+    /// When true, ignores external .sheet watcher resyncs.
+    pub skip_spreadsheet_outside_resync: bool,
 }
 
 /// Configuration for launching a [`RainServer`].
@@ -242,12 +246,13 @@ pub struct RainServer;
 impl RainServer {
     /// Starts the server on `config.bind_addr` and returns a [`ServerHandle`].
     pub async fn start(config: ServerConfig) -> Result<ServerHandle, ServerError> {
-        let vault = if config.seed_if_empty {
+        let mut vault = if config.seed_if_empty {
             Vault::open_or_seed_deferred_spreadsheets(&config.vault_path)?
         } else {
             Vault::open_deferred_spreadsheets(&config.vault_path)?
         };
         vault.set_spreadsheet_calculation_timeout(config.spreadsheet_calculation_timeout);
+        vault.set_fault_skip_spreadsheet_conflict(config.fault_injection.skip_spreadsheet_conflict);
         if let Some(timezone) = &config.spreadsheet_timezone {
             vault.set_spreadsheet_timezone(timezone);
         }
@@ -338,12 +343,20 @@ impl RainServer {
                                 vault.resync_paths(&paths).unwrap_or_default()
                             }
                             VaultWatchEvent::SpreadsheetsChanged(paths) => {
-                                vault.resync_spreadsheets(&paths).unwrap_or_default()
+                                if st.fault_injection.skip_spreadsheet_outside_resync {
+                                    Vec::new()
+                                } else {
+                                    vault.resync_spreadsheets(&paths).unwrap_or_default()
+                                }
                             }
                             VaultWatchEvent::FullRescan => {
                                 let _ = vault.resync_all();
                                 let mut events =
-                                    vault.resync_all_spreadsheets().unwrap_or_default();
+                                    if st.fault_injection.skip_spreadsheet_outside_resync {
+                                        Vec::new()
+                                    } else {
+                                        vault.resync_all_spreadsheets().unwrap_or_default()
+                                    };
                                 events.push(VaultEvent::VaultRescanned);
                                 events
                             }
