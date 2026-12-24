@@ -15,8 +15,20 @@ use thiserror::Error;
 use crate::domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource, DomainError,
     FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    SearchHit, TodoItem, VaultEvent,
+    SearchHit, SpreadsheetPath, TodoItem, VaultEvent,
 };
+use crate::spreadsheet::{
+    CellPage, CellRange, CellRef, Spreadsheet, SpreadsheetCells, SpreadsheetOverview,
+    SpreadsheetSummary,
+};
+
+enum LoadedSpreadsheet {
+    Valid(Spreadsheet),
+    Invalid {
+        error: crate::spreadsheet::SpreadsheetParseError,
+        text: String,
+    },
+}
 use crate::index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 use crate::markdown::{parse_frontmatter, parse_markdown, serialize_markdown};
 use crate::seed;
@@ -179,6 +191,129 @@ impl Vault {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Lists all `.sheet` files in the vault (including malformed/newer ones) sorted by path.
+    pub fn list_spreadsheets(&self) -> Result<Vec<SpreadsheetSummary>, VaultError> {
+        let mut paths = Vec::new();
+        collect_spreadsheet_paths(&self.root, &self.root, &mut paths)?;
+        paths.sort();
+        paths.dedup();
+        let mut summaries = Vec::with_capacity(paths.len());
+        for path in paths {
+            let loaded = self.load_spreadsheet(&path)?;
+            match loaded {
+                LoadedSpreadsheet::Valid(spreadsheet) => summaries.push(SpreadsheetSummary {
+                    path,
+                    sheets: spreadsheet.sheet_names(),
+                    problem: None,
+                }),
+                LoadedSpreadsheet::Invalid { error, .. } => summaries.push(SpreadsheetSummary {
+                    path,
+                    sheets: Vec::new(),
+                    problem: Some(error),
+                }),
+            }
+        }
+        Ok(summaries)
+    }
+
+    /// Reads a spreadsheet overview without modifying the file.
+    ///
+    /// Malformed or newer-version files return their first problem line and raw text.
+    pub fn read_spreadsheet_overview(
+        &self,
+        path: &SpreadsheetPath,
+    ) -> Result<SpreadsheetOverview, VaultError> {
+        match self.load_spreadsheet(path)? {
+            LoadedSpreadsheet::Valid(spreadsheet) => Ok(spreadsheet.overview(path.clone())),
+            LoadedSpreadsheet::Invalid { error, text } => Ok(SpreadsheetOverview {
+                path: path.clone(),
+                sheets: Vec::new(),
+                problem: Some(error),
+                text: Some(text),
+            }),
+        }
+    }
+
+    /// Reads at most 2,000 non-empty cells from a sheet range, reporting a continuation cursor.
+    ///
+    /// Defaults to the first sheet and its used range when omitted.
+    pub fn read_spreadsheet_cells(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: Option<CellRange>,
+        from: Option<CellRef>,
+        limit: usize,
+    ) -> Result<SpreadsheetCells, VaultError> {
+        match self.load_spreadsheet(path)? {
+            LoadedSpreadsheet::Invalid { error, text } => Ok(SpreadsheetCells {
+                path: path.clone(),
+                sheet: sheet_name.unwrap_or_default().to_owned(),
+                range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
+                cells: Vec::new(),
+                next: None,
+                problem: Some(error),
+                text: Some(text),
+            }),
+            LoadedSpreadsheet::Valid(spreadsheet) => {
+                let name = match sheet_name {
+                    Some(n) => n.to_owned(),
+                    None => spreadsheet
+                        .sheets
+                        .first()
+                        .map(|s| s.name.clone())
+                        .ok_or_else(|| VaultError::NotFound(format!("no sheets in {path}")))?,
+                };
+                let sheet = spreadsheet.sheet(&name).ok_or_else(|| {
+                    VaultError::NotFound(format!("sheet '{name}' not found in {path}"))
+                })?;
+                let range = range.unwrap_or_else(|| {
+                    sheet
+                        .used_range()
+                        .unwrap_or(CellRange::single(CellRef::new(1, 1)))
+                });
+                let CellPage { cells, next } = sheet.read_cells(range, from, limit);
+                Ok(SpreadsheetCells {
+                    path: path.clone(),
+                    sheet: name,
+                    range,
+                    cells,
+                    next,
+                    problem: None,
+                    text: None,
+                })
+            }
+        }
+    }
+
+    fn load_spreadsheet(&self, path: &SpreadsheetPath) -> Result<LoadedSpreadsheet, VaultError> {
+        let abs = self.root.join(path.to_relative_path());
+        let bytes = match fs::read(&abs) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VaultError::NotFound(path.to_string()));
+            }
+            Err(e) => return Err(VaultError::Io(e)),
+        };
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => {
+                let lossy = String::from_utf8_lossy(err.as_bytes()).into_owned();
+                return Ok(LoadedSpreadsheet::Invalid {
+                    error: crate::spreadsheet::SpreadsheetParseError {
+                        line: 1,
+                        message: "file is not valid UTF-8".to_owned(),
+                    },
+                    text: lossy,
+                });
+            }
+        };
+        match Spreadsheet::parse(&text) {
+            Ok(spreadsheet) => Ok(LoadedSpreadsheet::Valid(spreadsheet)),
+            Err(error) => Ok(LoadedSpreadsheet::Invalid { error, text }),
+        }
     }
 
     /// Returns the shared self-write cache handle for wiring into [`crate::VaultWatcher`].
@@ -1395,6 +1530,39 @@ fn target_matches_page_path(target: &str, path: &PagePath) -> bool {
     norm.eq_ignore_ascii_case(path.as_str())
         || norm.eq_ignore_ascii_case(without_md)
         || norm.eq_ignore_ascii_case(path.file_stem())
+}
+
+fn collect_spreadsheet_paths(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<SpreadsheetPath>,
+) -> Result<(), VaultError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if file_type.is_dir() {
+            if name_str.eq_ignore_ascii_case(".rain") || name_str == ".git" {
+                continue;
+            }
+            collect_spreadsheet_paths(root, &entry.path(), out)?;
+        } else if file_type.is_file() {
+            if name_str.starts_with(".rain-tmp-") || !name_str.ends_with(".sheet") {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Ok(path) = SpreadsheetPath::new(rel_str) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sanitize_meeting_title(raw: &str) -> String {

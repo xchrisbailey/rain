@@ -11,7 +11,10 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use rain_core::{FolderPath, PagePath, TodoFilter, serialize_page};
+use rain_core::{
+    CellRange, CellRef, FolderPath, MAX_READ_CELLS, PagePath, SpreadsheetPath, TodoFilter,
+    serialize_page,
+};
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
 use rain_server::{RainServer, ServerConfig};
@@ -20,7 +23,9 @@ use serde_json::{Value, json};
 use crate::backend::{
     Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
 };
-use crate::cli::{CalCmd, Cli, Command, DevicesCmd, FolderCmd, PageCmd, TodoCmd, VaultCmd};
+use crate::cli::{
+    CalCmd, Cli, Command, DevicesCmd, FolderCmd, PageCmd, SheetCmd, TodoCmd, VaultCmd,
+};
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
 fn main() -> ExitCode {
@@ -215,6 +220,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_folder_cmd(&mut backend, cmd, json_out).await
         }
+        Command::Sheet { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_sheet_cmd(&mut backend, cmd, json_out).await
+        }
         Command::Todo { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_todo_cmd(&mut backend, cmd, json_out).await
@@ -281,6 +290,131 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Mcp => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             mcp_stdio::run_stdio_mcp(backend).await
+        }
+    }
+}
+
+async fn handle_sheet_cmd(
+    backend: &mut Backend,
+    cmd: SheetCmd,
+    json_out: bool,
+) -> Result<(), String> {
+    match cmd {
+        SheetCmd::List => {
+            let spreadsheets = match backend {
+                Backend::Remote(client) => client
+                    .list_spreadsheets()
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault.list_spreadsheets().map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "spreadsheets": spreadsheets }));
+            } else if spreadsheets.is_empty() {
+                println!("No spreadsheets.");
+            } else {
+                for sheet in spreadsheets {
+                    if let Some(problem) = &sheet.problem {
+                        println!(
+                            "{}  invalid (line {}: {})",
+                            sheet.path, problem.line, problem.message
+                        );
+                    } else {
+                        println!("{}  ({})", sheet.path, sheet.sheets.join(", "));
+                    }
+                }
+            }
+            Ok(())
+        }
+        SheetCmd::Info { target } => {
+            let path =
+                SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
+            let overview = match backend {
+                Backend::Remote(client) => client
+                    .read_spreadsheet(&path)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .read_spreadsheet_overview(&path)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&overview);
+            } else if let Some(problem) = &overview.problem {
+                println!(
+                    "{}: line {}: {}",
+                    overview.path, problem.line, problem.message
+                );
+                if let Some(text) = &overview.text {
+                    print!("{text}");
+                }
+            } else {
+                println!("Spreadsheet: {}", overview.path);
+                for sheet in &overview.sheets {
+                    let used = sheet
+                        .used_range
+                        .map_or_else(|| "-".to_owned(), |r| r.to_string());
+                    println!(
+                        "  {}: {} cells, used {}, frozen rows={} columns={}, formats={}, kept={}, widths={}",
+                        sheet.name,
+                        sheet.cells,
+                        used,
+                        sheet.frozen.rows,
+                        sheet.frozen.columns,
+                        sheet.formats,
+                        sheet.kept_values,
+                        sheet.column_widths.len()
+                    );
+                }
+            }
+            Ok(())
+        }
+        SheetCmd::Read {
+            target,
+            sheet,
+            range,
+            from,
+            limit,
+        } => {
+            let path =
+                SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
+            let range = match range {
+                Some(raw) => Some(CellRange::parse_a1(&raw)?),
+                None => None,
+            };
+            let from = match from {
+                Some(raw) => Some(CellRef::parse_a1(&raw)?),
+                None => None,
+            };
+            let limit = limit.min(MAX_READ_CELLS);
+            let cells = match backend {
+                Backend::Remote(client) => client
+                    .read_spreadsheet_cells(&path, sheet.as_deref(), range, from, Some(limit))
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .read_spreadsheet_cells(&path, sheet.as_deref(), range, from, limit)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&cells);
+            } else if let Some(problem) = &cells.problem {
+                println!("{}: line {}: {}", cells.path, problem.line, problem.message);
+                if let Some(text) = &cells.text {
+                    print!("{text}");
+                }
+            } else {
+                if cells.cells.is_empty() {
+                    println!("No cells in {} ({}).", cells.sheet, cells.range);
+                }
+                for cell in &cells.cells {
+                    println!("{}\t{}", cell.cell, cell.value);
+                }
+                if let Some(next) = cells.next {
+                    println!("Continue from: {next}");
+                }
+            }
+            Ok(())
         }
     }
 }

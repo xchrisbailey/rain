@@ -339,6 +339,8 @@ impl RainServer {
                     .delete(routes::delete_page)
                     .post(routes::post_page_action),
             )
+            .route("/v1/spreadsheets", get(routes::list_spreadsheets))
+            .route("/v1/spreadsheets/{*path}", get(routes::get_spreadsheet))
             .route(
                 "/v1/folders",
                 get(routes::list_folders).post(routes::create_folder),

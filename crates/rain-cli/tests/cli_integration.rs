@@ -391,3 +391,157 @@ async fn cli_mcp_stdio_against_live_server() {
 
     handle.shutdown().await;
 }
+
+const SHEET_CLI_SAMPLE: &str = "\
+# rain-spreadsheet 1
+
+@sheet Budget
+@columns A=130 B=96
+@frozen rows=1 columns=1
+@format A1:C1 bold
+@rows 1
+Category\tPlanned\tActual
+Rent\t1450\t1450
+Total\t=SUM(B2:B3)\t=SUM(C2:C3)
+";
+
+fn seed_sheets(tmp: &TempDir) {
+    fs::create_dir_all(tmp.path().join("Work")).unwrap();
+    fs::write(tmp.path().join("Work/Budget.sheet"), SHEET_CLI_SAMPLE).unwrap();
+    fs::write(
+        tmp.path().join("Bad.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Bad\n@rows 1\nbad\\q\n",
+    )
+    .unwrap();
+}
+
+fn assert_sheet_cli_json(vault: Option<&str>, server: Option<(&str, &str)>) {
+    let mut args: Vec<&str> = Vec::new();
+    if let Some(v) = vault {
+        args.push("--vault");
+        args.push(v);
+    }
+    if let Some((url, token)) = server {
+        args.push("--server");
+        args.push(url);
+        args.push("--token");
+        args.push(token);
+    }
+    args.push("--json");
+
+    let mut list_args = args.clone();
+    list_args.extend(["sheet", "list"]);
+    let (ok, val) = run_json(&list_args, None);
+    assert!(ok && val["ok"] == true, "list failed: {val}");
+    let listed = val["data"]["spreadsheets"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["path"], "Bad.sheet");
+    assert_eq!(listed[1]["path"], "Work/Budget.sheet");
+    assert_eq!(listed[1]["sheets"][0], "Budget");
+
+    let mut info_args = args.clone();
+    info_args.extend(["sheet", "info", "Work/Budget.sheet"]);
+    let (ok, val) = run_json(&info_args, None);
+    assert!(ok && val["ok"] == true, "info failed: {val}");
+    assert_eq!(val["data"]["path"], "Work/Budget.sheet");
+    assert_eq!(val["data"]["sheets"][0]["name"], "Budget");
+    assert_eq!(val["data"]["sheets"][0]["formats"], 1);
+    assert_eq!(val["data"]["sheets"][0]["frozen"]["rows"], 1);
+
+    let mut read_args = args.clone();
+    read_args.extend([
+        "sheet",
+        "read",
+        "Work/Budget",
+        "--sheet",
+        "Budget",
+        "--range",
+        "B2:C3",
+        "--limit",
+        "2",
+    ]);
+    let (ok, val) = run_json(&read_args, None);
+    assert!(ok && val["ok"] == true, "read failed: {val}");
+    assert_eq!(val["data"]["sheet"], "Budget");
+    assert_eq!(val["data"]["cells"].as_array().unwrap().len(), 2);
+    assert_eq!(val["data"]["next"], "B3");
+    let next = val["data"]["next"].as_str().unwrap().to_owned();
+
+    let mut next_args = args.clone();
+    next_args.extend([
+        "sheet",
+        "read",
+        "Work/Budget.sheet",
+        "--sheet",
+        "Budget",
+        "--range",
+        "B2:C3",
+        "--from",
+        &next,
+    ]);
+    let (ok, val) = run_json(&next_args, None);
+    assert!(ok && val["ok"] == true);
+    assert_eq!(val["data"]["cells"].as_array().unwrap().len(), 2);
+    assert!(val["data"]["next"].is_null());
+
+    let mut bad_args = args.clone();
+    bad_args.extend(["sheet", "info", "Bad"]);
+    let (ok, val) = run_json(&bad_args, None);
+    assert!(ok && val["ok"] == true);
+    assert_eq!(val["data"]["problem"]["line"], 5);
+    assert!(val["data"]["text"].as_str().unwrap().contains("bad\\q"));
+
+    let mut bad_read_args = args;
+    bad_read_args.extend(["sheet", "read", "Bad.sheet"]);
+    let (ok, val) = run_json(&bad_read_args, None);
+    assert!(ok && val["ok"] == true);
+    assert_eq!(val["data"]["problem"]["line"], 5);
+    assert!(val["data"]["text"].as_str().unwrap().contains("bad\\q"));
+    assert!(val["data"]["cells"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn cli_sheet_list_info_read_offline_json() {
+    let tmp = TempDir::new().unwrap();
+    seed_sheets(&tmp);
+    assert_sheet_cli_json(Some(tmp.path().to_str().unwrap()), None);
+
+    // Human output for malformed plain text also names the problem line.
+    let out = rain_cmd()
+        .args([
+            "--vault",
+            tmp.path().to_str().unwrap(),
+            "sheet",
+            "read",
+            "Bad",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("line 5"), "{text}");
+    assert!(text.contains("bad\\q"), "{text}");
+    assert_eq!(
+        fs::read(tmp.path().join("Work/Budget.sheet")).unwrap(),
+        SHEET_CLI_SAMPLE.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn cli_sheet_list_info_read_live_server_json() {
+    let tmp = TempDir::new().unwrap();
+    seed_sheets(&tmp);
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let token = handle.local_token().to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        assert_sheet_cli_json(None, Some((&url, &token)));
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}

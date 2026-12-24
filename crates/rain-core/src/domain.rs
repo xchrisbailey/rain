@@ -26,6 +26,14 @@ pub enum DomainError {
         /// Human-readable reason the path was rejected.
         reason: &'static str,
     },
+    /// A vault-relative spreadsheet path failed validation.
+    #[error("invalid spreadsheet path '{path}': {reason}")]
+    InvalidSpreadsheetPath {
+        /// Raw path string supplied by the caller.
+        path: String,
+        /// Human-readable reason the path was rejected.
+        reason: &'static str,
+    },
 }
 
 /// Validated vault-relative forward-slash directory path (for example `Work/Projects`).
@@ -307,6 +315,131 @@ impl TryFrom<String> for PagePath {
 
 impl From<PagePath> for String {
     fn from(value: PagePath) -> Self {
+        value.0
+    }
+}
+
+/// Validated vault-relative forward-slash `.sheet` path (for example `Household/Budget.sheet`).
+///
+/// Runs the same safety checks as [`PagePath`] and requires a non-empty file stem ending in `.sheet`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SpreadsheetPath(String);
+
+impl SpreadsheetPath {
+    /// Validates and constructs a [`SpreadsheetPath`] from a vault-relative string.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, DomainError> {
+        let s = raw.as_ref();
+        let invalid = |reason: &'static str| DomainError::InvalidSpreadsheetPath {
+            path: s.to_owned(),
+            reason,
+        };
+
+        if s.is_empty() {
+            return Err(invalid("path cannot be empty"));
+        }
+        if s.contains('\0') {
+            return Err(invalid("path cannot contain null bytes"));
+        }
+        if s.contains('\\') {
+            return Err(invalid("path must use forward slashes"));
+        }
+        if s.starts_with('/') || Path::new(s).is_absolute() || has_windows_drive_prefix(s) {
+            return Err(invalid("path must be relative to the vault"));
+        }
+        if s.ends_with('/') {
+            return Err(invalid("path cannot end with a slash"));
+        }
+
+        for seg in s.split('/') {
+            if seg.is_empty() {
+                return Err(invalid("path cannot contain empty segments"));
+            }
+            if seg == "." || seg == ".." {
+                return Err(invalid("path cannot contain '.' or '..' segments"));
+            }
+            if seg.eq_ignore_ascii_case(".rain") {
+                return Err(invalid("path cannot reference '.rain'"));
+            }
+        }
+
+        if !s.ends_with(".sheet") {
+            return Err(invalid("path must end with '.sheet'"));
+        }
+
+        let file_name = s.rsplit('/').next().unwrap_or(s);
+        let stem = &file_name[..file_name.len() - 6];
+        if stem.is_empty() {
+            return Err(invalid("spreadsheet filename must have a non-empty stem"));
+        }
+
+        Ok(Self(s.to_owned()))
+    }
+
+    /// Appends `.sheet` when missing and validates the resulting [`SpreadsheetPath`].
+    pub fn normalize_with_extension(raw: &str) -> Result<Self, DomainError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with(".sheet") {
+            Self::new(trimmed)
+        } else {
+            Self::new(format!("{trimmed}.sheet"))
+        }
+    }
+
+    /// Returns the validated forward-slash vault-relative path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the file name including `.sheet`.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+
+    /// Returns the file stem without the trailing `.sheet`.
+    #[must_use]
+    pub fn file_stem(&self) -> &str {
+        let name = self.file_name();
+        &name[..name.len() - 6]
+    }
+
+    /// Returns the parent folder relative to the vault root, if any.
+    #[must_use]
+    pub fn folder(&self) -> Option<&str> {
+        self.0.rsplit_once('/').map(|(folder, _)| folder)
+    }
+
+    /// Returns this path as a relative [`Path`].
+    #[must_use]
+    pub fn to_relative_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl fmt::Display for SpreadsheetPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for SpreadsheetPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SpreadsheetPath {
+    type Error = DomainError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<SpreadsheetPath> for String {
+    fn from(value: SpreadsheetPath) -> Self {
         value.0
     }
 }
