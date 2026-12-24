@@ -52,6 +52,10 @@ tempfile = "3"
 
 [profile.dev]
 debug = "line-tables-only"
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
 
 [profile.dev.package."*"]
 debug = false

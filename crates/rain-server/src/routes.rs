@@ -10,7 +10,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
     CellRange, CellRef, FolderPath, Frontmatter, MAX_READ_CELLS, PagePath, PageRevision,
-    SpreadsheetPath, TodoFilter, VaultError, VaultEvent, parse_markdown,
+    PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter, VaultError, VaultEvent,
+    parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -218,12 +219,40 @@ pub(crate) async fn get_spreadsheet(
             None => None,
         };
         let limit = query.limit.unwrap_or(MAX_READ_CELLS).min(MAX_READ_CELLS);
-        let vault = state.vault.lock().await;
-        return match vault.read_spreadsheet_cells(&path, query.sheet.as_deref(), range, from, limit)
-        {
-            Ok(cells) => Json(cells).into_response(),
-            Err(e) => map_vault_error(e),
-        };
+        for _ in 0..4 {
+            let prepared = {
+                let vault = state.vault.lock().await;
+                match vault.prepare_spreadsheet_read(
+                    &path,
+                    query.sheet.as_deref(),
+                    range,
+                    from,
+                    limit,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(e) => return map_vault_error(e),
+                }
+            };
+            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Spreadsheet calculation task failed",
+                    );
+                }
+            };
+            match outcome {
+                PreparedSpreadsheetReadOutcome::Cells(cells) => {
+                    return Json(cells).into_response();
+                }
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        return json_error(
+            StatusCode::CONFLICT,
+            "Spreadsheet kept changing while calculating",
+        );
     }
 
     let path = match SpreadsheetPath::new(&raw_path) {

@@ -656,3 +656,48 @@ fn cli_sheet_read_shows_results_formulas_both_and_formats() {
         input
     );
 }
+
+#[test]
+fn cli_sheet_read_reports_calculation_failure_with_contents() {
+    let tmp = TempDir::new().unwrap();
+    let input = "\
+# rain-spreadsheet 1
+
+@sheet Panic
+@rows 1
+plain\t42\t=TEXT(LAMBDA(x,x),\"0\")
+";
+    fs::write(tmp.path().join("Panic.sheet"), input).unwrap();
+    let vault = tmp.path().to_str().unwrap();
+    let out = rain_cmd()
+        .args(["--vault", vault, "sheet", "read", "Panic"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("formula engine failed"), "{text}");
+    assert!(text.contains("A1\tplain\t(not calculated)"), "{text}");
+    assert!(text.contains("B1\t42\t(not calculated)"), "{text}");
+    assert!(text.contains("C1\t\t(not calculated)"), "{text}");
+
+    let (ok, val) = run_json(
+        &["--vault", vault, "--json", "sheet", "read", "Panic"],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(val["data"]["problem"].is_null());
+    let reason = val["data"]["calculation_problem"]
+        .as_str()
+        .expect("calculation_problem string");
+    assert!(reason.contains("formula engine failed"), "{reason}");
+    let cells = val["data"]["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 3);
+    assert_eq!(cells[0]["displayed"], "plain");
+    assert_eq!(cells[0]["calculated"], false);
+    assert_eq!(cells[1]["displayed"], "42");
+    assert_eq!(cells[2]["contents"]["value"], "=TEXT(LAMBDA(x,x),\"0\")");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Panic.sheet")).unwrap(),
+        input
+    );
+}

@@ -52,14 +52,18 @@
 //! - Parsing never writes to disk. Malformed, newer-version or non-UTF-8 files
 //!   are returned as damaged plain text naming the problem.
 
+mod calc;
 mod codec;
 mod engine;
 
+pub(crate) use calc::SpreadsheetCalculations;
+pub use calc::{PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome};
 pub(crate) use engine::{Engine, EngineError, EngineResult};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use chrono::{NaiveDate, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
@@ -745,8 +749,10 @@ pub struct SheetCell {
     /// Error code shown by the cell, when it is an error.
     #[serde(default)]
     pub error: Option<String>,
-    /// True for a live result; false for a Kept Value showing its last value.
+    /// True for a live result; false for a Kept Value or failed calculation.
     pub live: bool,
+    /// True when this cell's result was calculated (or is a normal literal).
+    pub calculated: bool,
     /// True for a spilled result that has no stored contents of its own.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spilled: bool,
@@ -850,7 +856,7 @@ impl Spreadsheet {
         from: Option<CellRef>,
         limit: usize,
     ) -> Result<Option<CellPage>, SpreadsheetParseError> {
-        let Some((index, sheet)) = self
+        let Some((index, _)) = self
             .sheets
             .iter()
             .enumerate()
@@ -858,10 +864,8 @@ impl Spreadsheet {
         else {
             return Ok(None);
         };
-        let engine = Engine::new(self)
-            .map_err(|error| SpreadsheetParseError::calculation(error.message()))?;
-        let page = read_cells_with_engine(sheet, &engine, index as u32, range, from, limit)
-            .map_err(|error| SpreadsheetParseError::calculation(error.message()))?;
+        let page =
+            calc::calculate_cells_once(Arc::new(self.clone()), index as u32, range, from, limit)?;
         Ok(Some(page))
     }
 
@@ -970,6 +974,9 @@ pub struct SpreadsheetCells {
     /// Raw file text when the file is malformed or newer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Reason calculation failed (timeout, panic, or capacity); contents are still returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calculation_problem: Option<String>,
 }
 
 /// Bounding range used by a default range read, including spilled results.
@@ -1093,6 +1100,7 @@ fn build_sheet_cell(
             value_type,
             error,
             live: false,
+            calculated: false,
             spilled,
         });
     }
@@ -1108,10 +1116,23 @@ fn build_sheet_cell(
                 value_type,
                 error: None,
                 live: true,
+                calculated: true,
                 spilled: false,
             });
         }
-        let result = engine_result.unwrap_or_else(|| fallback_result(stored));
+        let mut result = engine_result.unwrap_or_else(|| fallback_result(stored));
+        if !has_number_format
+            && !result.spilled
+            && result.error.is_none()
+            && matches!(stored, CellValue::Formula(_))
+            && result.value_type == CellValueType::Number
+            && engine.formula_returns_date(sheet_index, cell)
+            && let CellValue::Number(serial) = result.value
+            && let Some(iso) = engine::serial_to_iso_date(serial)
+        {
+            result.displayed = iso;
+            result.value_type = CellValueType::Date;
+        }
         return Ok(SheetCell {
             cell,
             contents: stored.clone(),
@@ -1119,6 +1140,7 @@ fn build_sheet_cell(
             value_type: result.value_type,
             error: result.error,
             live: true,
+            calculated: true,
             spilled: result.spilled,
         });
     }
@@ -1131,6 +1153,7 @@ fn build_sheet_cell(
         value_type: result.value_type,
         error: result.error,
         live: true,
+        calculated: true,
         spilled: result.spilled,
     })
 }
@@ -1190,6 +1213,84 @@ fn empty_result() -> EngineResult {
         error: None,
         value: CellValue::Text(String::new()),
         spilled: false,
+    }
+}
+
+/// Builds a failure reply that keeps every stored cell's contents visible.
+pub(crate) fn uncalculated_cells(
+    path: SpreadsheetPath,
+    sheet: &Sheet,
+    range: Option<CellRange>,
+    from: Option<CellRef>,
+    limit: usize,
+    reason: String,
+) -> SpreadsheetCells {
+    let range = range.unwrap_or_else(|| {
+        sheet
+            .used_range()
+            .unwrap_or(CellRange::single(CellRef::new(1, 1)))
+    });
+    let coords: BTreeSet<CellRef> = sheet
+        .cells
+        .keys()
+        .chain(sheet.kept_values.keys())
+        .copied()
+        .filter(|cell| range.contains(*cell))
+        .collect();
+    let cap = limit.min(MAX_READ_CELLS);
+    let mut cells = Vec::new();
+    let mut next = None;
+    let mut iter = coords
+        .into_iter()
+        .filter(|cell| from.is_none_or(|cursor| *cell >= cursor));
+    while cells.len() < cap {
+        let Some(cell) = iter.next() else {
+            break;
+        };
+        let number_format = sheet.cell_format(cell).number_format;
+        let (contents, displayed, value_type) = if let Some(formula) = sheet.kept_values.get(&cell)
+        {
+            let (displayed, value_type) = match sheet.cells.get(&cell) {
+                Some(stored) if !matches!(stored, CellValue::Formula(_)) => {
+                    engine::fallback_display(stored, number_format.as_deref())
+                }
+                _ => (String::new(), CellValueType::Empty),
+            };
+            (CellValue::Formula(formula.clone()), displayed, value_type)
+        } else if let Some(stored) = sheet.cells.get(&cell) {
+            let (displayed, value_type) =
+                engine::fallback_display(stored, number_format.as_deref());
+            (stored.clone(), displayed, value_type)
+        } else {
+            (
+                CellValue::Text(String::new()),
+                String::new(),
+                CellValueType::Empty,
+            )
+        };
+        cells.push(SheetCell {
+            cell,
+            contents,
+            displayed,
+            value_type,
+            error: None,
+            live: false,
+            calculated: false,
+            spilled: false,
+        });
+    }
+    if let Some(cell) = iter.next() {
+        next = Some(cell);
+    }
+    SpreadsheetCells {
+        path,
+        sheet: sheet.name.clone(),
+        range,
+        cells,
+        next,
+        problem: None,
+        text: None,
+        calculation_problem: Some(reason),
     }
 }
 

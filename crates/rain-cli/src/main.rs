@@ -423,11 +423,16 @@ async fn handle_sheet_cmd(
                     print!("{text}");
                 }
             } else {
+                if let Some(reason) = &cells.calculation_problem {
+                    println!("{}: {reason}", cells.path);
+                }
                 if cells.cells.is_empty() {
                     println!("No cells in {} ({}).", cells.sheet, cells.range);
                 }
                 for cell in &cells.cells {
-                    let marker = if !cell.live {
+                    let marker = if cells.calculation_problem.is_some() {
+                        "\t(not calculated)"
+                    } else if !cell.live {
                         "\t(not live)"
                     } else if cell.spilled {
                         "\t(spilled)"

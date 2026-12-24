@@ -18,8 +18,8 @@ use crate::domain::{
     SearchHit, SpreadsheetPath, TodoItem, VaultEvent,
 };
 use crate::spreadsheet::{
-    CellPage, CellRange, CellRef, Engine, EngineError, Spreadsheet, SpreadsheetCells,
-    SpreadsheetOverview, SpreadsheetSummary, calculated_used_range, read_cells_with_engine,
+    CellRange, CellRef, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, Spreadsheet,
+    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary,
 };
 
 enum LoadedSpreadsheet {
@@ -46,19 +46,12 @@ struct CachedSpreadsheet {
 
 enum CachedSpreadsheetState {
     Valid {
-        spreadsheet: Spreadsheet,
-        engine: CachedEngine,
+        spreadsheet: Arc<Spreadsheet>,
     },
     Invalid {
         error: crate::spreadsheet::SpreadsheetParseError,
         text: String,
     },
-}
-
-enum CachedEngine {
-    Unbuilt,
-    Ready(Box<Engine>),
-    Failed(crate::spreadsheet::SpreadsheetParseError),
 }
 
 impl SpreadsheetCache {
@@ -79,13 +72,6 @@ impl SpreadsheetCache {
             };
             self.entries.remove(&oldest);
         }
-    }
-}
-
-fn calculation_problem(error: EngineError) -> crate::spreadsheet::SpreadsheetParseError {
-    crate::spreadsheet::SpreadsheetParseError {
-        line: 0,
-        message: error.message(),
     }
 }
 
@@ -238,6 +224,7 @@ pub struct Vault {
     index: VaultIndex,
     self_writes: Arc<Mutex<SelfWriteCache>>,
     spreadsheets: Mutex<SpreadsheetCache>,
+    calculations: Arc<SpreadsheetCalculations>,
 }
 
 impl Vault {
@@ -257,6 +244,7 @@ impl Vault {
             index,
             self_writes: Arc::new(Mutex::new(SelfWriteCache::new())),
             spreadsheets: Mutex::new(SpreadsheetCache::default()),
+            calculations: Arc::new(SpreadsheetCalculations::default()),
         })
     }
 
@@ -317,6 +305,123 @@ impl Vault {
         }
     }
 
+    /// Sets the time limit used for Spreadsheet calculations (default 10 s).
+    pub fn set_spreadsheet_calculation_timeout(&self, timeout: Duration) {
+        self.calculations.set_timeout(timeout);
+    }
+
+    /// Sets the IANA time zone used by `NOW` and `TODAY` for this vault.
+    pub fn set_spreadsheet_timezone(&self, timezone: &str) {
+        self.calculations.set_timezone(timezone);
+    }
+
+    /// Prepares a Spreadsheet read with its parsed snapshot, so the caller can
+    /// calculate outside the vault lock.
+    pub fn prepare_spreadsheet_read(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: Option<CellRange>,
+        from: Option<CellRef>,
+        limit: usize,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        let abs = self.root.join(path.to_relative_path());
+        let bytes = match fs::read(&abs) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VaultError::NotFound(path.to_string()));
+            }
+            Err(e) => return Err(VaultError::Io(e)),
+        };
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let spreadsheet = {
+            let mut cache = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let tick = cache.next_tick();
+            let needs_load = cache
+                .entries
+                .get(path)
+                .is_none_or(|entry| entry.digest != digest);
+            if needs_load {
+                let state = match decode_spreadsheet(bytes) {
+                    LoadedSpreadsheet::Valid(spreadsheet) => CachedSpreadsheetState::Valid {
+                        spreadsheet: Arc::new(spreadsheet),
+                    },
+                    LoadedSpreadsheet::Invalid { error, text } => {
+                        CachedSpreadsheetState::Invalid { error, text }
+                    }
+                };
+                cache.entries.insert(
+                    path.clone(),
+                    CachedSpreadsheet {
+                        digest,
+                        last_used: tick,
+                        state,
+                    },
+                );
+                cache.evict();
+            }
+            let Some(entry) = cache.entries.get_mut(path) else {
+                return Err(VaultError::NotFound(path.to_string()));
+            };
+            entry.last_used = tick;
+            match &entry.state {
+                CachedSpreadsheetState::Invalid { error, text } => {
+                    let cells = SpreadsheetCells {
+                        path: path.clone(),
+                        sheet: sheet_name.unwrap_or_default().to_owned(),
+                        range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
+                        cells: Vec::new(),
+                        next: None,
+                        problem: Some(error.clone()),
+                        text: Some(text.clone()),
+                        calculation_problem: None,
+                    };
+                    return Ok(PreparedSpreadsheetRead::immediate(cells));
+                }
+                CachedSpreadsheetState::Valid { spreadsheet } => Arc::clone(spreadsheet),
+            }
+        };
+
+        let name = match sheet_name {
+            Some(name) => name.to_owned(),
+            None => spreadsheet
+                .sheets
+                .first()
+                .map(|sheet| sheet.name.clone())
+                .ok_or_else(|| VaultError::NotFound(format!("no sheets in {path}")))?,
+        };
+        let Some((sheet_index, _)) = spreadsheet
+            .sheets
+            .iter()
+            .enumerate()
+            .find(|(_, sheet)| sheet.name == name)
+        else {
+            return Err(VaultError::NotFound(format!(
+                "sheet '{name}' not found in {path}"
+            )));
+        };
+        let validator_path = abs;
+        let validator = Arc::new(move || {
+            fs::read(&validator_path)
+                .ok()
+                .map(|bytes| Sha256::digest(&bytes).into())
+        });
+        Ok(PreparedSpreadsheetRead::calculation(
+            Arc::clone(&self.calculations),
+            path.clone(),
+            digest,
+            spreadsheet,
+            sheet_index as u32,
+            range,
+            from,
+            limit,
+            validator,
+        ))
+    }
+
     /// Reads at most 2,000 non-empty cells from a sheet range, reporting a continuation cursor.
     ///
     /// Defaults to the first sheet and its used range when omitted.
@@ -328,155 +433,16 @@ impl Vault {
         from: Option<CellRef>,
         limit: usize,
     ) -> Result<SpreadsheetCells, VaultError> {
-        let abs = self.root.join(path.to_relative_path());
-        let bytes = match fs::read(&abs) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(VaultError::NotFound(path.to_string()));
-            }
-            Err(e) => return Err(VaultError::Io(e)),
-        };
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
-        let mut cache = self
-            .spreadsheets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tick = cache.next_tick();
-        let needs_load = cache
-            .entries
-            .get(path)
-            .is_none_or(|entry| entry.digest != digest);
-        if needs_load {
-            let state = match decode_spreadsheet(bytes) {
-                LoadedSpreadsheet::Valid(spreadsheet) => CachedSpreadsheetState::Valid {
-                    spreadsheet,
-                    engine: CachedEngine::Unbuilt,
-                },
-                LoadedSpreadsheet::Invalid { error, text } => {
-                    CachedSpreadsheetState::Invalid { error, text }
-                }
-            };
-            cache.entries.insert(
-                path.clone(),
-                CachedSpreadsheet {
-                    digest,
-                    last_used: tick,
-                    state,
-                },
-            );
-            cache.evict();
-        }
-        let Some(entry) = cache.entries.get_mut(path) else {
-            return Err(VaultError::NotFound(path.to_string()));
-        };
-        entry.last_used = tick;
-        let invalid_sheet = sheet_name.unwrap_or_default().to_owned();
-        match &mut entry.state {
-            CachedSpreadsheetState::Invalid { error, text } => Ok(SpreadsheetCells {
-                path: path.clone(),
-                sheet: invalid_sheet,
-                range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
-                cells: Vec::new(),
-                next: None,
-                problem: Some(error.clone()),
-                text: Some(text.clone()),
-            }),
-            CachedSpreadsheetState::Valid {
-                spreadsheet,
-                engine,
-            } => {
-                let name = match sheet_name {
-                    Some(name) => name.to_owned(),
-                    None => spreadsheet
-                        .sheets
-                        .first()
-                        .map(|sheet| sheet.name.clone())
-                        .ok_or_else(|| VaultError::NotFound(format!("no sheets in {path}")))?,
-                };
-                let Some((sheet_index, sheet)) = spreadsheet
-                    .sheets
-                    .iter()
-                    .enumerate()
-                    .find(|(_, sheet)| sheet.name == name)
-                else {
-                    return Err(VaultError::NotFound(format!(
-                        "sheet '{name}' not found in {path}"
-                    )));
-                };
-                if matches!(engine, CachedEngine::Unbuilt) {
-                    *engine = match Engine::new(spreadsheet) {
-                        Ok(engine) => CachedEngine::Ready(Box::new(engine)),
-                        Err(error) => CachedEngine::Failed(calculation_problem(error)),
-                    };
-                }
-                let fallback_range = range.unwrap_or_else(|| {
-                    sheet
-                        .used_range()
-                        .unwrap_or(CellRange::single(CellRef::new(1, 1)))
-                });
-                if let CachedEngine::Failed(problem) = engine {
-                    return Ok(SpreadsheetCells {
-                        path: path.clone(),
-                        sheet: name,
-                        range: fallback_range,
-                        cells: Vec::new(),
-                        next: None,
-                        problem: Some(problem.clone()),
-                        text: None,
-                    });
-                }
-                let outcome = {
-                    let CachedEngine::Ready(ready) = &mut *engine else {
-                        return Err(VaultError::NotFound(format!(
-                            "calculation unavailable for {path}"
-                        )));
-                    };
-                    (|| -> Result<(CellRange, CellPage), EngineError> {
-                        if ready.has_volatile() {
-                            ready.recalculate()?;
-                        }
-                        let chosen_range = match range {
-                            Some(range) => range,
-                            None => calculated_used_range(sheet, ready, sheet_index as u32)?
-                                .unwrap_or_else(|| CellRange::single(CellRef::new(1, 1))),
-                        };
-                        let page = read_cells_with_engine(
-                            sheet,
-                            ready,
-                            sheet_index as u32,
-                            chosen_range,
-                            from,
-                            limit,
-                        )?;
-                        Ok((chosen_range, page))
-                    })()
-                };
-                match outcome {
-                    Ok((chosen_range, page)) => Ok(SpreadsheetCells {
-                        path: path.clone(),
-                        sheet: name,
-                        range: chosen_range,
-                        cells: page.cells,
-                        next: page.next,
-                        problem: None,
-                        text: None,
-                    }),
-                    Err(error) => {
-                        let problem = calculation_problem(error);
-                        *engine = CachedEngine::Failed(problem.clone());
-                        Ok(SpreadsheetCells {
-                            path: path.clone(),
-                            sheet: name,
-                            range: fallback_range,
-                            cells: Vec::new(),
-                            next: None,
-                            problem: Some(problem),
-                            text: None,
-                        })
-                    }
-                }
+        for _ in 0..8 {
+            let prepared = self.prepare_spreadsheet_read(path, sheet_name, range, from, limit)?;
+            match prepared.read() {
+                PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
     }
 
     fn load_spreadsheet(&self, path: &SpreadsheetPath) -> Result<LoadedSpreadsheet, VaultError> {
@@ -1795,27 +1761,13 @@ mod tests {
             assert!(cells.problem.is_none());
             cells.cells[0].displayed.clone()
         };
-        let engine_address = |vault: &Vault| -> usize {
-            let mut cache = vault
-                .spreadsheets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let entry = cache.entries.get_mut(&path).expect("cached entry");
-            match &mut entry.state {
-                CachedSpreadsheetState::Valid {
-                    engine: CachedEngine::Ready(engine),
-                    ..
-                } => &**engine as *const Engine as usize,
-                _ => panic!("engine not ready"),
-            }
-        };
 
         assert_eq!(read_value(&vault), "2");
-        let first_engine = engine_address(&vault);
+        assert_eq!(vault.calculations.spawned_workers(), 1);
         assert_eq!(read_value(&vault), "2");
         assert_eq!(
-            engine_address(&vault),
-            first_engine,
+            vault.calculations.spawned_workers(),
+            1,
             "unchanged file must not rebuild the engine"
         );
 
@@ -1825,5 +1777,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_value(&vault), "23");
+        assert_eq!(vault.calculations.spawned_workers(), 2);
     }
 }
