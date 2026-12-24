@@ -46,6 +46,9 @@ enum Shot {
     RenameInPlace,
     InsertAnyway,
     ManyTabsNarrow,
+    ThreeRefs,
+    PickOtherSheet,
+    ErrorExplanation,
 }
 
 /// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
@@ -82,6 +85,21 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
                 Shot::ManyTabsNarrow,
                 Some("ManyTabs.sheet"),
                 "many-tabs-narrow",
+            ),
+            (
+                Shot::ThreeRefs,
+                Some("References.sheet"),
+                "three-references",
+            ),
+            (
+                Shot::PickOtherSheet,
+                Some("References.sheet"),
+                "pick-other-sheet",
+            ),
+            (
+                Shot::ErrorExplanation,
+                Some("Errors.sheet"),
+                "error-explanation",
             ),
         ] {
             capture(out, mode, label, file, name, shot)
@@ -158,6 +176,12 @@ fn capture(
         Shot::SidebarFolders | Shot::Home | Shot::Palette | Shot::Backlinks
     ) {
         write_organise_fixtures(tmp.path(), matches!(shot, Shot::Palette | Shot::Backlinks))?;
+    }
+    if matches!(
+        shot,
+        Shot::ThreeRefs | Shot::PickOtherSheet | Shot::ErrorExplanation
+    ) {
+        write_pick_fixtures(tmp.path())?;
     }
     let tokio_rt = Arc::new(
         Builder::new_multi_thread()
@@ -441,6 +465,60 @@ fn capture(
                 stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
             }
         }
+        Shot::ThreeRefs | Shot::PickOtherSheet | Shot::ErrorExplanation => {
+            wait_for(&mut stepper, "picking sheet loaded", |app| {
+                app.spreadsheet.active_sheet_name() == Some("Data")
+                    && app
+                        .spreadsheet
+                        .cells
+                        .contains_key(&CellRef::parse_a1("A1").unwrap())
+                    && app.spreadsheet.chrome.grid_rect.is_some()
+            })?;
+            for _ in 0..2 {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+            match shot {
+                Shot::ThreeRefs => {
+                    stepper.update(|app, _tx| {
+                        app.spreadsheet.set_selection(GridSelection::single(5, 0));
+                        app.spreadsheet.sync_edit_to_selection();
+                        let text = "=B2+B3+C4".to_owned();
+                        app.spreadsheet.edit.buffer.replace_text(text.clone());
+                        app.spreadsheet.edit.formula_buffer.replace_text(text);
+                        let len = app.spreadsheet.edit.buffer.text.len();
+                        app.spreadsheet.edit.buffer.set_caret(len);
+                        app.spreadsheet.edit.formula_buffer.set_caret(len);
+                        app.handle_sheet_editor_changed_from(EditOrigin::Cell);
+                    });
+                }
+                Shot::PickOtherSheet => {
+                    stepper.update(|app, _tx| {
+                        app.spreadsheet.set_selection(GridSelection::single(5, 0));
+                        app.spreadsheet.sync_edit_to_selection();
+                        let text = "=SUM(B2:B3)+'My Sheet'!B2:C2".to_owned();
+                        app.spreadsheet.edit.buffer.replace_text(text.clone());
+                        app.spreadsheet.edit.formula_buffer.replace_text(text);
+                        let len = app.spreadsheet.edit.buffer.text.len();
+                        app.spreadsheet.edit.buffer.set_caret(len);
+                        app.spreadsheet.edit.formula_buffer.set_caret(len);
+                        app.handle_sheet_editor_changed_from(EditOrigin::Cell);
+                        app.switch_sheet(1);
+                    });
+                }
+                _ => {
+                    stepper.update(|app, _tx| {
+                        app.spreadsheet.set_selection(GridSelection::single(1, 2));
+                        app.spreadsheet.sync_edit_to_selection();
+                    });
+                    wait_for(&mut stepper, "error cell shown", |app| {
+                        app.spreadsheet
+                            .cells
+                            .get(&CellRef::parse_a1("C2").unwrap())
+                            .is_some_and(|cell| cell.error.is_some())
+                    })?;
+                }
+            }
+        }
         Shot::ManyTabsNarrow => {
             wait_for(&mut stepper, "many tabs loaded", |app| {
                 app.spreadsheet
@@ -654,6 +732,20 @@ fn write_organise_fixtures(vault: &Path, with_budget_notes: bool) -> Result<(), 
         )
         .map_err(|e| format!("screenshot fixture Budget Notes.md: {e}"))?;
     }
+    Ok(())
+}
+
+fn write_pick_fixtures(vault: &Path) -> Result<(), String> {
+    fs::write(
+        vault.join("References.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=140 B=110 C=110\n@format A1:C1 bold\n@rows 1\nCategory\tPlanned\tActual\nRent\t1450\t1450\nGroceries\t600\t512.4\nTransport\t120\t86\n\n@sheet My Sheet\n@columns A=120 B=120 C=120\n@rows 1\nItem\tQ1\tQ2\nUtilities\t180\t203.15\n",
+    )
+    .map_err(|e| format!("screenshot fixture References.sheet: {e}"))?;
+    fs::write(
+        vault.join("Errors.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=110 C=150\n@format A1:C1 bold\n@rows 1\nItem\tCheck\tTotal\nRent\t=1/0\t=B2\n",
+    )
+    .map_err(|e| format!("screenshot fixture Errors.sheet: {e}"))?;
     Ok(())
 }
 

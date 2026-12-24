@@ -145,8 +145,7 @@ pub fn last_picked_reference(text: &str, caret: usize) -> Option<FormulaReferenc
     let caret = clamp_boundary(text, caret);
     formula_references(text)
         .into_iter()
-        .filter(|reference| reference.end == caret)
-        .last()
+        .rfind(|reference| reference.end == caret)
 }
 
 /// Inserts a reference at the caret without replacing anything.
@@ -522,12 +521,13 @@ pub fn outline_formula_references(
         }
         let ordinal = index.len();
         index.insert(key, ordinal);
+        let occurrences = std::iter::once(reference.start..reference.end).collect();
         let outline = FormulaOutline {
             ordinal,
             color_index: ordinal % REFERENCE_COLOURS.len(),
             sheet: target_sheet,
             range: reference.cell_range(),
-            occurrences: vec![reference.start..reference.end],
+            occurrences,
         };
         outlines.push(outline);
     }

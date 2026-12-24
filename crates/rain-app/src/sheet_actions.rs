@@ -9,7 +9,7 @@ use rain_core::{
 use rune::{Key, TextEdit, Tx};
 
 use crate::app::RainApp;
-use crate::spreadsheet::{HEADING_HEIGHT, HEADING_WIDTH, SHEET_GRID_KEY};
+use crate::spreadsheet::{HEADING_HEIGHT, HEADING_WIDTH};
 use crate::spreadsheet_edit::{EditMode, PendingEdit, QueueItem};
 use crate::ui::grid::{GridCellPos, GridSelection, GridSelectionKind};
 
@@ -327,11 +327,7 @@ impl RainApp {
     }
 
     pub fn focus_sheet_surface(&self, tx: &mut Tx) {
-        let key = if self.spreadsheet.edit.mode == EditMode::Select {
-            SHEET_GRID_KEY
-        } else {
-            crate::spreadsheet_edit::SHEET_CELL_EDITOR_KEY
-        };
+        let key = self.editor_focus_key();
         tx.focus_when_shown(key, false);
     }
 

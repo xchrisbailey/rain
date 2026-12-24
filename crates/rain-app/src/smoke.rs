@@ -132,6 +132,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 12: Row insert above a formula, Sheet rename in place, and undo both.
     scenario_11_sheet_menus(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
+    // Scenario 13: Build a formula by clicking, dragging a range and picking on another Sheet.
+    scenario_12_sheet_formula_picking(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -656,10 +659,14 @@ pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), 
         .map_err(|e| format!("scenario 9: write Edit.sheet: {e}"))?;
     fs::write(vault.join("Menus.sheet"), MENUS_SHEET)
         .map_err(|e| format!("scenario 11: write Menus.sheet: {e}"))?;
+    fs::write(vault.join("Picking.sheet"), PICK_SHEET)
+        .map_err(|e| format!("scenario 13: write Picking.sheet: {e}"))?;
     Ok(())
 }
 
 const MENUS_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=120 B=90 C=90\n@frozen rows=1\n@rows 1\nLabel\tTotal\tCheck\nItem 1\t10\t=B2*2\nItem 2\t20\t=B3*2\nSum\t=SUM(B2:B3)\t=B4*2\n\n@sheet Notes\n@rows 1\nHello\n";
+
+const PICK_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t2\t3\n4\t5\t6\n7\t8\t9\n\n@sheet My Sheet\n@rows 1\n10\t20\n30\t40\n";
 
 fn send_key(rt: &mut Runtime<RainApp>, key: Key, mods: Mods) {
     rt.key(KeyEvent { key, mods });
@@ -3046,6 +3053,141 @@ fn scenario_11_sheet_menus(
     })?;
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 11 (undone)")?;
+    let _ = (tokio_rt, client);
+    Ok(())
+}
+
+fn scenario_12_sheet_formula_picking(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    let path = SpreadsheetPath::new("Picking.sheet").map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(rt, "scenario 13: Picking sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .is_some_and(|cell| cell.displayed == "1")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 13 (open Picking.sheet)")?;
+
+    let cell_rect = |rt: &Runtime<RainApp>, key: &str| -> Result<[f32; 4], String> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+            .ok_or_else(|| format!("scenario 13: missing element {key}"))
+    };
+    let click_cell = |rt: &mut Runtime<RainApp>, row: usize, col: usize| -> Result<(), String> {
+        let rect = cell_rect(rt, &format!("sheet-grid-cell-{row}-{col}"))?;
+        let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        Ok(())
+    };
+
+    // Start a blank cell by typing =, then pick cells by clicking and dragging.
+    rt.update(|app, tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::single(4, 3));
+        app.spreadsheet.sync_edit_to_selection();
+        tx.focus(crate::spreadsheet::SHEET_GRID_KEY, false);
+    });
+    rt.frame(1.0 / 60.0);
+    send_key(rt, Key::Text("=".into()), Mods::default());
+    if rt.state.spreadsheet.formula_contents() != "=" {
+        return Err(format!(
+            "scenario 13: typing = gave {:?}",
+            rt.state.spreadsheet.formula_contents()
+        ));
+    }
+    click_cell(rt, 0, 0)?; // A1
+    if rt.state.spreadsheet.formula_contents() != "=A1" {
+        return Err(format!(
+            "scenario 13: clicking A1 gave {:?}",
+            rt.state.spreadsheet.formula_contents()
+        ));
+    }
+    send_key(rt, Key::Text("+".into()), Mods::default());
+    for ch in "SUM(".chars() {
+        send_key(rt, Key::Text(ch.to_string()), Mods::default());
+    }
+    let b1 = cell_rect(rt, "sheet-grid-cell-0-1")?;
+    let c2 = cell_rect(rt, "sheet-grid-cell-1-2")?;
+    let (bx, by) = (b1[0] + b1[2] * 0.5, b1[1] + b1[3] * 0.5);
+    let (cx, cy) = (c2[0] + c2[2] * 0.5, c2[1] + c2[3] * 0.5);
+    rt.pointer_move(bx, by);
+    rt.pointer_down(bx, by);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move((bx + cx) * 0.5, (by + cy) * 0.5);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.formula_contents() != "=A1+SUM(B1:C2" {
+        return Err(format!(
+            "scenario 13: dragging a range gave {:?}",
+            rt.state.spreadsheet.formula_contents()
+        ));
+    }
+    for ch in ")+".chars() {
+        send_key(rt, Key::Text(ch.to_string()), Mods::default());
+    }
+    rt.click("sheet-tab-1");
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.active_sheet_name() != Some("My Sheet")
+        || rt.state.spreadsheet.formula_contents() != "=A1+SUM(B1:C2)+"
+    {
+        return Err(format!(
+            "scenario 13: tab switch while picking active={:?} formula={:?}",
+            rt.state.spreadsheet.active_sheet_name(),
+            rt.state.spreadsheet.formula_contents()
+        ));
+    }
+    click_cell(rt, 1, 1)?; // B2 on My Sheet
+    let shown = rt.state.spreadsheet.formula_contents();
+    if shown != "=A1+SUM(B1:C2)+'My Sheet'!B2" {
+        return Err(format!("scenario 13: other-Sheet pick gave {shown:?}"));
+    }
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    if rt
+        .elements()
+        .into_iter()
+        .all(|e| e.key.as_deref() != Some("sheet-ref-outline-2-0"))
+    {
+        return Err("scenario 13: other-Sheet reference outline missing".into());
+    }
+    assert_no_overflows(rt, "scenario 13 (picking on another Sheet)")?;
+
+    // Return saves to the original cell and comes back to its Sheet.
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 13: picked formula saved", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data")
+            && app.spreadsheet.selection.anchor == crate::ui::grid::GridCellPos::new(4, 3)
+            && std::fs::read_to_string(vault.join("Picking.sheet"))
+                .is_ok_and(|text| text.contains(shown.as_str()))
+    })?;
+    pump_until(rt, "scenario 13: picked formula result", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("D5").unwrap())
+            .is_some_and(|cell| cell.displayed == "57")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 13 (picked formula saved)")?;
     let _ = (tokio_rt, client);
     Ok(())
 }

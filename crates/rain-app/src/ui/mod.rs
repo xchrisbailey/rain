@@ -6,6 +6,7 @@ pub mod calendar_view;
 pub mod delete_modal;
 pub mod editor_view;
 pub mod folder_modal;
+pub mod formula_outline;
 pub mod grid;
 pub mod home_view;
 pub mod icons;

@@ -178,6 +178,56 @@ pub fn run_edit_bench() -> Result<(), String> {
         "[rain-sheet-bench] 100,000 filled cells (99,000 formulas), open {:.1} ms; edit key-press to results shown: median {:.1} ms, p95 {:.1} ms, worst {:.1} ms ({SAMPLES} edits after {WARMUPS} warmups)",
         loaded_ms, median, p95, worst
     );
+    // Formula outlines for whole columns and a 100,000-cell range must not slow drawing.
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::single(0, 0));
+        app.spreadsheet.sync_edit_to_selection();
+        let text = "=SUM(A:A)+SUM(A1:CV1011)".to_owned();
+        app.spreadsheet.edit.buffer.replace_text(text.clone());
+        app.spreadsheet.edit.formula_buffer.replace_text(text);
+        let len = app.spreadsheet.edit.buffer.text.len();
+        app.spreadsheet.edit.buffer.set_caret(len);
+        app.spreadsheet.edit.formula_buffer.set_caret(len);
+        app.handle_sheet_editor_changed_from(EditOrigin::Cell);
+    });
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let outline_nodes = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key.as_deref().is_some_and(|key| {
+                key.starts_with("sheet-ref-outline-") || key.starts_with("sheet-ref-badge-")
+            })
+        })
+        .count();
+    if rt
+        .elements()
+        .into_iter()
+        .all(|e| e.key.as_deref() != Some("sheet-ref-layer"))
+    {
+        return Err("outline benchmark layer missing".into());
+    }
+    let mut frame_samples = Vec::new();
+    for _ in 0..60 {
+        rt.wheel_xy(640.0, 420.0, 0.0, -12.0);
+        let start = Instant::now();
+        let _ = rt.frame(1.0 / 60.0);
+        frame_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut sorted_frames = frame_samples;
+    sorted_frames.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "[rain-sheet-bench] formula outlines (whole column A:A and 100,000-cell range A1:CV1011): median {:.2} ms, p95 {:.2} ms, worst {:.2} ms per scroll frame, {} overlay nodes",
+        percentile(&sorted_frames, 0.5),
+        percentile(&sorted_frames, 0.95),
+        sorted_frames.last().copied().unwrap_or(0.0),
+        outline_nodes,
+    );
     // Formatting must not recalculate formulas: time bold on a whole column and a 100,000-cell range.
     let overview = tokio_rt
         .block_on(client.read_spreadsheet(&path))

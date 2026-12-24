@@ -113,7 +113,7 @@ impl EngineError {
 }
 
 /// One cell's calculated result, free of engine types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct EngineResult {
     /// Value as displayed under the cell's number format.
     pub(crate) displayed: String,
@@ -129,6 +129,16 @@ pub(crate) struct EngineResult {
     pub(crate) value: CellValue,
     /// True when the engine placed a spilled result at this cell.
     pub(crate) spilled: bool,
+}
+
+impl PartialEq for EngineResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.displayed == other.displayed
+            && self.value_type == other.value_type
+            && self.error == other.error
+            && self.value == other.value
+            && self.spilled == other.spilled
+    }
 }
 
 impl EngineResult {

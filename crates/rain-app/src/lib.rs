@@ -12,6 +12,7 @@ pub mod reference_pick;
 pub mod screenshots;
 pub mod sheet_actions;
 pub mod sheet_bench;
+pub mod sheet_picking;
 pub mod smoke;
 pub mod spreadsheet;
 pub mod spreadsheet_edit;

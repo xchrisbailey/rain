@@ -196,8 +196,10 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let mono = TextStyle::new(12.5, 450.0).family(Family::Mono);
     let mono_small = TextStyle::new(11.5, 500.0).family(Family::Mono);
     let address_width = (address.chars().count() as f32 * 7.0 + 24.0).max(70.0);
+    let formula_highlights = crate::ui::formula_outline::formula_text_highlights(state, palette);
     let formula_input = text_input(&state.spreadsheet.edit.formula_buffer, mono)
         .key(SHEET_FORMULA_INPUT_KEY)
+        .text_highlights(formula_highlights)
         .label(state.spreadsheet.formula_a11y_label())
         .single_line()
         .w_full()
@@ -792,8 +794,10 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
     } else {
         rune::Color::TRANSPARENT
     };
+    let cell_highlights = crate::ui::formula_outline::formula_text_highlights(state, palette);
     let input = text_input(&state.spreadsheet.edit.buffer, style)
         .key(SHEET_CELL_EDITOR_KEY)
+        .text_highlights(cell_highlights)
         .label(label)
         .description(description)
         .single_line()

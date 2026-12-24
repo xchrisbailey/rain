@@ -11,8 +11,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    Color, Cursor, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Phase, PointerPress, ScrollSpec,
-    Shadow, TextDecoration, TextStyle, Tx, col, el, row, text,
+    Color, Cursor, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Mods, Phase, PointerPress,
+    ScrollSpec, Shadow, TextDecoration, TextStyle, Tx, col, el, row, text,
 };
 use rune_headless::TableRole;
 use rune_headless::table::{
@@ -28,6 +28,22 @@ type OnSelectionFn<S> = Rc<dyn Fn(&mut S, GridSelection, &mut Tx)>;
 type UsedBoundsFn<S> = Rc<dyn Fn(&S) -> Option<(usize, usize)>>;
 type DataEdgeFn<S> = Rc<dyn Fn(&mut S, GridCellPos, GridDirection, bool) -> GridEdge>;
 type OverlayFn<S> = Rc<dyn Fn(&S) -> Option<El>>;
+type PointerPickFn<S> = Rc<dyn Fn(&mut S, GridPointerPick, &mut Tx) -> bool>;
+
+/// Which pointer gesture is offering a selection to the caller's pick handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridPointerPhase {
+    Down,
+    Move,
+}
+
+/// Selection produced by a grid pointer press or drag, before the grid stores it.
+#[derive(Clone, Copy, Debug)]
+pub struct GridPointerPick {
+    pub phase: GridPointerPhase,
+    pub selection: GridSelection,
+    pub mods: Mods,
+}
 type DoublePressFn<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
 type GateFn<S> = Rc<dyn Fn(&S) -> bool>;
 
@@ -1212,6 +1228,8 @@ pub struct Grid<S: 'static> {
     used_bounds: UsedBoundsFn<S>,
     data_edge: Option<DataEdgeFn<S>>,
     overlay: Option<OverlayFn<S>>,
+    reference_layer: Option<OverlayFn<S>>,
+    pointer_pick: Option<PointerPickFn<S>>,
     double_press: Option<DoublePressFn<S>>,
     keyboard_when: Option<GateFn<S>>,
     column_resize: Option<OnColumnResizeFn<S>>,
@@ -1239,6 +1257,8 @@ impl<S: 'static> Grid<S> {
             used_bounds: Rc::new(|_: &S| None),
             data_edge: None,
             overlay: None,
+            reference_layer: None,
+            pointer_pick: None,
             double_press: None,
             keyboard_when: None,
             column_resize: None,
@@ -1306,6 +1326,26 @@ impl<S: 'static> Grid<S> {
     #[must_use]
     pub fn overlay(mut self, f: impl Fn(&S) -> Option<El> + 'static) -> Self {
         self.overlay = Some(Rc::new(f));
+        self
+    }
+
+    /// Adds a non-interactive layer above the grid (for example formula reference outlines).
+    #[must_use]
+    pub fn reference_layer(mut self, f: impl Fn(&S) -> Option<El> + 'static) -> Self {
+        self.reference_layer = Some(Rc::new(f));
+        self
+    }
+
+    /// Intercepts a pointer press or drag selection before the grid stores it.
+    ///
+    /// Returning true keeps the caller's selection handling and skips the normal selection
+    /// callback for that pointer event.
+    #[must_use]
+    pub fn on_pointer_pick(
+        mut self,
+        f: impl Fn(&mut S, GridPointerPick, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.pointer_pick = Some(Rc::new(f));
         self
     }
 
@@ -1395,6 +1435,8 @@ impl<S: 'static> Grid<S> {
             used_bounds,
             data_edge,
             overlay,
+            reference_layer,
+            pointer_pick,
             double_press,
             keyboard_when,
             column_resize,
@@ -1550,6 +1592,7 @@ impl<S: 'static> Grid<S> {
         let st_bounds = grid_state.clone();
         let st_scroll = grid_state.clone();
         let double_press_viewport = double_press.clone();
+        let pointer_pick_drag = pointer_pick.clone();
         let geom_drag = Rc::clone(&geom);
         let state_drag = grid_state.clone();
         let root_key_drag = key.clone();
@@ -1609,25 +1652,16 @@ impl<S: 'static> Grid<S> {
                 let current = (selection_fn_drag)(s);
                 match d.phase {
                     Phase::Down => {
-                        tx.focus(root_focus, false);
                         let hit = geom_drag.hit(&state_drag, d.x, d.y);
                         let mods = d.press_mods();
-                        match hit {
+                        let next = match hit {
                             GridHit::Cell(row, col) => {
                                 let pos = GridCellPos::new(row, col);
-                                let next = if mods.shift {
+                                if mods.shift {
                                     GridSelection::cells(current.anchor, pos)
                                 } else {
                                     GridSelection::single(row, col)
-                                };
-                                commit_selection(
-                                    s,
-                                    next,
-                                    on_selection,
-                                    &geom_drag,
-                                    &state_drag,
-                                    tx,
-                                );
+                                }
                             }
                             GridHit::RowHeader(row) => {
                                 let anchor =
@@ -1636,19 +1670,11 @@ impl<S: 'static> Grid<S> {
                                     } else {
                                         GridCellPos::new(row, 0)
                                     };
-                                let next = GridSelection {
+                                GridSelection {
                                     anchor,
                                     focus: GridCellPos::new(row, 0),
                                     kind: GridSelectionKind::Rows,
-                                };
-                                commit_selection(
-                                    s,
-                                    next,
-                                    on_selection,
-                                    &geom_drag,
-                                    &state_drag,
-                                    tx,
-                                );
+                                }
                             }
                             GridHit::ColumnHeader(col) => {
                                 let anchor =
@@ -1657,38 +1683,35 @@ impl<S: 'static> Grid<S> {
                                     } else {
                                         GridCellPos::new(0, col)
                                     };
-                                let next = GridSelection {
+                                GridSelection {
                                     anchor,
                                     focus: GridCellPos::new(0, col),
                                     kind: GridSelectionKind::Columns,
-                                };
-                                commit_selection(
-                                    s,
-                                    next,
-                                    on_selection,
-                                    &geom_drag,
-                                    &state_drag,
-                                    tx,
-                                );
+                                }
                             }
-                            GridHit::Corner => {
-                                let next = GridSelection::cells(
-                                    GridCellPos::new(0, 0),
-                                    GridCellPos::new(
-                                        geom_drag.row_count.saturating_sub(1),
-                                        geom_drag.col_count.saturating_sub(1),
-                                    ),
-                                );
-                                commit_selection(
-                                    s,
-                                    next,
-                                    on_selection,
-                                    &geom_drag,
-                                    &state_drag,
-                                    tx,
-                                );
-                            }
+                            GridHit::Corner => GridSelection::cells(
+                                GridCellPos::new(0, 0),
+                                GridCellPos::new(
+                                    geom_drag.row_count.saturating_sub(1),
+                                    geom_drag.col_count.saturating_sub(1),
+                                ),
+                            ),
+                        };
+                        if let Some(pick) = &pointer_pick_drag
+                            && pick(
+                                s,
+                                GridPointerPick {
+                                    phase: GridPointerPhase::Down,
+                                    selection: next,
+                                    mods,
+                                },
+                                tx,
+                            )
+                        {
+                            return;
                         }
+                        tx.focus(root_focus, false);
+                        commit_selection(s, next, on_selection, &geom_drag, &state_drag, tx);
                     }
                     Phase::Move => {
                         if d.cancelled() {
@@ -1712,6 +1735,20 @@ impl<S: 'static> Grid<S> {
                             },
                         };
                         if next != current {
+                            let mods = d.press_mods();
+                            if let Some(pick) = &pointer_pick_drag
+                                && pick(
+                                    s,
+                                    GridPointerPick {
+                                        phase: GridPointerPhase::Move,
+                                        selection: next,
+                                        mods,
+                                    },
+                                    tx,
+                                )
+                            {
+                                return;
+                            }
                             commit_selection(s, next, on_selection, &geom_drag, &state_drag, tx);
                         }
                     }
@@ -1728,6 +1765,7 @@ impl<S: 'static> Grid<S> {
             };
         let geom_key = Rc::clone(&geom);
         let state_key = grid_state.clone();
+        let root_focusable = keyboard_when.as_ref().is_none_or(|gate| gate(s));
         let nav = Rc::new(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| -> bool {
             if let Some(gate) = &keyboard_when
                 && !gate(s)
@@ -1871,10 +1909,15 @@ impl<S: 'static> Grid<S> {
             Some(rows.saturating_add(1)),
             Some(cols.saturating_add(1)),
         )
-        .focusable(true)
+        .focusable(root_focusable)
         .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| nav_key_preview(s, ev, tx))
         .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| nav(s, ev, tx))
         .child(viewport);
+        if let Some(layer) = reference_layer
+            && let Some(extra) = layer(s)
+        {
+            root = root.child(extra);
+        }
         if let Some(overlay) = overlay
             && let Some(extra) = overlay(s)
         {

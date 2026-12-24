@@ -14,6 +14,7 @@ use rain_core::{
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
 use crate::app::{ActiveView, AppMsg, RainApp};
+use crate::reference_pick::{BracketCompletion, complete_formula_brackets};
 use crate::spreadsheet::{
     HEADING_HEIGHT, HEADING_WIDTH, ROW_HEIGHT, SHEET_GRID_KEY, SpreadsheetState,
 };
@@ -722,6 +723,8 @@ pub struct SheetEditState {
     pub formula_buffer: TextEdit,
     pub mode: EditMode,
     pub origin: EditOrigin,
+    /// True while arrow keys pick references rather than move the caret.
+    pub arrow_pick_mode: bool,
     pub edit_cell: Option<CellRef>,
     pub edit_sheet: Option<String>,
     pub original_raw: String,
@@ -764,6 +767,7 @@ impl Default for SheetEditState {
             formula_buffer: TextEdit::new(""),
             mode: EditMode::Select,
             origin: EditOrigin::Cell,
+            arrow_pick_mode: false,
             edit_cell: None,
             edit_sheet: None,
             original_raw: String::new(),
@@ -797,6 +801,7 @@ impl SheetEditState {
     pub fn reset_editor(&mut self) {
         self.mode = EditMode::Select;
         self.origin = EditOrigin::Cell;
+        self.arrow_pick_mode = false;
         self.buffer = TextEdit::new("");
         self.formula_buffer = TextEdit::new("");
         self.edit_cell = None;
@@ -809,6 +814,7 @@ impl SheetEditState {
     }
 
     pub fn set_both_buffers(&mut self, text: &str, select_all: bool) {
+        self.arrow_pick_mode = false;
         self.buffer.replace_text(text.to_owned());
         self.formula_buffer.replace_text(text.to_owned());
         if select_all {
@@ -1000,6 +1006,7 @@ impl SheetEditState {
     fn restore_select_buffer(&mut self) {
         let raw = self.original_raw.clone();
         self.set_both_buffers(&raw, true);
+        self.arrow_pick_mode = false;
     }
 
     fn sync_failure_compat(&mut self) {
@@ -1148,8 +1155,21 @@ impl SpreadsheetState {
         if self.edit.mode == EditMode::Select && self.path.is_none() {
             return None;
         }
-        let row = self.selection.anchor.row;
-        let col = self.selection.anchor.col;
+        if self.edit.mode != EditMode::Select {
+            let editing_here = self.edit.edit_sheet.as_deref() == self.active_sheet_name();
+            if !editing_here {
+                return None;
+            }
+        }
+        let cell = if self.edit.mode != EditMode::Select {
+            self.edit
+                .edit_cell
+                .unwrap_or_else(|| self.selected_cell_ref())
+        } else {
+            self.selected_cell_ref()
+        };
+        let row = cell.row.saturating_sub(1) as usize;
+        let col = cell.column.saturating_sub(1) as usize;
         let frozen = self.frozen();
         let frozen_rows = frozen.rows as usize;
         let frozen_cols = frozen.columns as usize;
@@ -2082,6 +2102,7 @@ impl RainApp {
         self.spreadsheet.edit.formula_buffer.set_caret(len);
         self.spreadsheet.edit.mode = EditMode::Replace;
         self.spreadsheet.edit.origin = EditOrigin::Cell;
+        self.spreadsheet.edit.arrow_pick_mode = text.starts_with('=');
         self.spreadsheet.edit.notice = None;
     }
 
@@ -2115,6 +2136,7 @@ impl RainApp {
             return;
         }
         if self.spreadsheet.edit.mode != EditMode::Select {
+            self.update_arrow_picking_after_typing(origin);
             return;
         }
         let Some(path) = self.spreadsheet.path.clone() else {
@@ -2167,6 +2189,7 @@ impl RainApp {
         self.capture_sheet_edit_base(&path);
         self.spreadsheet.edit.mode = EditMode::Replace;
         self.spreadsheet.edit.origin = EditOrigin::Cell;
+        self.spreadsheet.edit.arrow_pick_mode = new_raw.starts_with('=');
         let len = self.spreadsheet.edit.buffer.text.len();
         self.spreadsheet.edit.buffer.set_caret(len);
         self.spreadsheet.edit.formula_buffer.set_caret(len);
@@ -2229,6 +2252,7 @@ impl RainApp {
                     }
                     self.capture_sheet_edit_base(&path);
                     self.spreadsheet.edit.mode = EditMode::Edit;
+                    self.spreadsheet.edit.arrow_pick_mode = false;
                     let len = self.spreadsheet.edit.formula_buffer.text.len();
                     self.spreadsheet.edit.formula_buffer.set_caret(len);
                     self.spreadsheet.edit.buffer.set_caret(len);
@@ -2245,9 +2269,12 @@ impl RainApp {
                 if self.spreadsheet.edit.mode != EditMode::Select
                     && self.spreadsheet.edit.origin == EditOrigin::FormulaBar =>
             {
-                self.commit_sheet_edit_no_sync();
-                self.spreadsheet.sync_edit_to_selection();
-                self.focus_sheet_editor(tx);
+                // A press on the grid, Sheet tab or toolbar while a reference can be picked
+                // must not save the draft before the pick callback sees it.
+                if !self.formula_pick_fits() {
+                    self.commit_sheet_edit_no_sync();
+                    self.restore_edit_origin_selection(tx, true);
+                }
             }
             _ => {}
         }
@@ -2304,6 +2331,7 @@ impl RainApp {
         self.capture_sheet_edit_base(&path);
         self.spreadsheet.edit.mode = EditMode::Edit;
         self.spreadsheet.edit.origin = EditOrigin::Cell;
+        self.spreadsheet.edit.arrow_pick_mode = false;
         let len = self.spreadsheet.edit.buffer.text.len();
         self.spreadsheet.edit.buffer.set_caret(len);
         self.spreadsheet.edit.formula_buffer.set_caret(len);
@@ -2355,7 +2383,12 @@ impl RainApp {
             ));
             return false;
         }
-        let raw = self.spreadsheet.edit.buffer.text.clone();
+        let mut raw = self.spreadsheet.edit.buffer.text.clone();
+        if raw.starts_with('=')
+            && let BracketCompletion::Repaired { text, .. } = complete_formula_brackets(&raw)
+        {
+            raw = text;
+        }
         let edit_cell = self
             .spreadsheet
             .edit
@@ -2370,6 +2403,7 @@ impl RainApp {
             parse_edit_cell_text(&raw, &self.sheet_region, percent_cell);
         if new_value == self.spreadsheet.edit.original_value {
             self.spreadsheet.edit.mode = EditMode::Select;
+            self.spreadsheet.edit.arrow_pick_mode = false;
             self.spreadsheet.edit.edit_base_rev = None;
             self.spreadsheet.edit.draft_path = None;
             return false;
@@ -2382,6 +2416,7 @@ impl RainApp {
             .or_else(|| self.spreadsheet.active_sheet_name().map(str::to_owned))
         else {
             self.spreadsheet.edit.mode = EditMode::Select;
+            self.spreadsheet.edit.arrow_pick_mode = false;
             self.spreadsheet.edit.edit_base_rev = None;
             self.spreadsheet.edit.draft_path = None;
             return false;
@@ -2417,6 +2452,7 @@ impl RainApp {
             .conflicts
             .retain(|c| !(c.path == path && c.sheet == sheet && c.cell == cell));
         self.spreadsheet.edit.mode = EditMode::Select;
+        self.spreadsheet.edit.arrow_pick_mode = false;
         self.spreadsheet.edit.notice = None;
         let mut extra_ops = Vec::new();
         let has_number_format = resolved
@@ -2458,8 +2494,22 @@ impl RainApp {
         if self.spreadsheet.edit.mode == EditMode::Select {
             return;
         }
+        let original_sheet = self.spreadsheet.edit.edit_sheet.clone();
+        let original_cell = self.spreadsheet.edit.edit_cell;
         self.commit_sheet_edit_no_sync();
-        self.spreadsheet.sync_edit_to_selection();
+        let moved = original_sheet.as_deref() != self.spreadsheet.active_sheet_name()
+            || original_cell.is_some_and(|cell| {
+                self.spreadsheet.selection.anchor
+                    != crate::ui::grid::GridCellPos::new(
+                        cell.row.saturating_sub(1) as usize,
+                        cell.column.saturating_sub(1) as usize,
+                    )
+            });
+        if moved {
+            self.restore_edit_origin_selection(tx, false);
+        } else {
+            self.spreadsheet.sync_edit_to_selection();
+        }
         self.focus_sheet_editor(tx);
     }
 
@@ -2467,8 +2517,23 @@ impl RainApp {
         if self.spreadsheet.edit.mode == EditMode::Select {
             return;
         }
-        let anchor = self.spreadsheet.selection.anchor;
+        let original_sheet = self.spreadsheet.edit.edit_sheet.clone();
+        let original_cell = self.spreadsheet.edit.edit_cell;
+        let on_origin_sheet = original_sheet.as_deref().is_none()
+            || original_sheet.as_deref() == self.spreadsheet.active_sheet_name();
         self.commit_sheet_edit_no_sync();
+        if !on_origin_sheet {
+            self.restore_edit_origin_selection(tx, true);
+            return;
+        }
+        let anchor = original_cell
+            .map(|cell| {
+                crate::ui::grid::GridCellPos::new(
+                    cell.row.saturating_sub(1) as usize,
+                    cell.column.saturating_sub(1) as usize,
+                )
+            })
+            .unwrap_or(self.spreadsheet.selection.anchor);
         let row = (anchor.row as isize + dr).clamp(0, MAX_ROWS as isize - 1) as usize;
         let col = (anchor.col as isize + dc).clamp(0, MAX_COLUMNS as isize - 1) as usize;
         let next = GridSelection::single(row, col);
@@ -2483,8 +2548,15 @@ impl RainApp {
         if self.spreadsheet.edit.mode == EditMode::Select {
             return;
         }
+        let original_sheet = self.spreadsheet.edit.edit_sheet.clone();
+        let original_cell = self.spreadsheet.edit.edit_cell;
         self.spreadsheet.edit.mode = EditMode::Select;
-        self.spreadsheet.sync_edit_to_selection();
+        self.spreadsheet.edit.arrow_pick_mode = false;
+        if original_sheet.is_some() && original_cell.is_some() {
+            self.restore_edit_origin_selection(tx, false);
+        } else {
+            self.spreadsheet.sync_edit_to_selection();
+        }
         self.focus_sheet_editor(tx);
     }
 
@@ -2953,6 +3025,9 @@ impl RainApp {
         {
             crate::ui::spreadsheet_toolbar::handle_format_shortcut(self, c, tx);
             return true;
+        }
+        if let Some(handled) = self.handle_pick_key_preview(ev, tx) {
+            return handled;
         }
         match &ev.key {
             Key::Enter => {
@@ -3449,6 +3524,18 @@ impl RainApp {
                                 if ref_errors == 1 { "" } else { "s" }
                             ));
                         }
+                    }
+                    if matches!(entry.purpose, EditPurpose::User)
+                        && let Some(circular) = response
+                            .new_errors
+                            .iter()
+                            .find(|error| error.error == "#CIRC!")
+                    {
+                        self.spreadsheet.sheet_notice = Some(format!(
+                            "Circular reference: {}!{} refers to itself. Change the reference to another cell or undo.",
+                            circular.sheet,
+                            circular.cell.to_a1()
+                        ));
                     }
                 }
                 self.spreadsheet.edit.failure = None;

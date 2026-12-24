@@ -747,8 +747,13 @@ impl SpreadsheetState {
             fill: resolved.fill.map(|c| named_fill(palette, c)),
             mark: None,
         };
-        if self.edit.mode != EditMode::Select && self.selection.anchor == GridCellPos::new(row, col)
-        {
+        let editing_cell = self.edit.mode != EditMode::Select
+            && self.edit.edit_sheet.as_deref() == self.active_sheet_name()
+            && self
+                .edit
+                .edit_cell
+                .is_some_and(|cell| cell.row == row as u32 + 1 && cell.column == col as u32 + 1);
+        if editing_cell {
             if style.align == GridAlign::Left && matches!(resolved.align, Alignment::Auto) {
                 let normalized = crate::spreadsheet_edit::normalize_cell_text(
                     &self.edit.buffer.text,
@@ -1528,8 +1533,7 @@ impl SpreadsheetState {
                 let editing_sheet = (self.edit.mode != EditMode::Select)
                     .then(|| self.edit.edit_sheet.clone())
                     .flatten();
-                let previous_sheet =
-                    editing_sheet.or_else(|| self.active_sheet_name().map(str::to_owned));
+                let previous_sheet = self.active_sheet_name().map(str::to_owned);
                 let previous_rules = self.format_rules().to_vec();
                 let new_rev = overview.rev;
                 let sheet_missing = previous_sheet
@@ -1540,7 +1544,14 @@ impl SpreadsheetState {
                     .as_deref()
                     .and_then(|name| overview.sheets.iter().position(|sheet| sheet.name == name))
                     .unwrap_or_else(|| {
-                        old_active_index.min(overview.sheets.len().saturating_sub(1))
+                        editing_sheet
+                            .as_deref()
+                            .and_then(|name| {
+                                overview.sheets.iter().position(|sheet| sheet.name == name)
+                            })
+                            .unwrap_or_else(|| {
+                                old_active_index.min(overview.sheets.len().saturating_sub(1))
+                            })
                     });
                 let mut reset_active = previous_sheet.is_none() || sheet_missing;
                 if let Some(pending) = self.chrome.pending_open_sheet.clone() {
@@ -1722,7 +1733,7 @@ pub fn error_explanation(error: &str) -> String {
 pub fn formula_error_explanation(error: &str, origin: Option<&str>) -> String {
     let mut text = error_explanation(error);
     if let Some(origin) = origin.map(str::trim).filter(|origin| !origin.is_empty()) {
-        text.push_str(&format!(" Error starts at {origin}."));
+        text.push_str(&format!(". Error starts at {origin}."));
     }
     text
 }
@@ -1756,8 +1767,13 @@ impl RainApp {
         }
     }
 
-    /// Switches to another Sheet after committing any edit in progress.
+    /// Switches to another Sheet, keeping a formula edit open when a reference fits.
     pub fn switch_sheet(&mut self, index: usize) {
+        if self.spreadsheet.edit.mode != EditMode::Select && self.formula_pick_fits() {
+            self.spreadsheet.set_active_sheet(index);
+            self.spreadsheet.focus_pending = false;
+            return;
+        }
         if self.spreadsheet.edit.mode != EditMode::Select {
             self.commit_sheet_edit_no_sync();
         }
@@ -2063,11 +2079,7 @@ impl RainApp {
             changed = true;
         }
         if self.spreadsheet.focus_pending && self.spreadsheet.active_sheet_overview().is_some() {
-            let key = if self.spreadsheet.edit.mode == EditMode::Select {
-                SHEET_GRID_KEY
-            } else {
-                crate::spreadsheet_edit::SHEET_CELL_EDITOR_KEY
-            };
+            let key = self.editor_focus_key();
             tx.focus_when_shown(key, false);
             self.spreadsheet.focus_pending = false;
             changed = true;
@@ -2170,6 +2182,10 @@ impl RainApp {
             })
             .keyboard_when(|app: &RainApp| {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
+            })
+            .on_pointer_pick(|app: &mut RainApp, pick, tx| app.handle_grid_pointer_pick(pick, tx))
+            .reference_layer(move |app: &RainApp| {
+                crate::ui::formula_outline::reference_layer(app, &palette_copy)
             })
             .overlay(move |app: &RainApp| {
                 crate::ui::spreadsheet_view::build_cell_editor(app, &palette_copy)
