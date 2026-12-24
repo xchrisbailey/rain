@@ -60,10 +60,13 @@ mod formula;
 mod structure;
 
 pub(crate) use calc::{CalcQuery, PrecomputedStructural};
-pub use calc::{CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome};
+pub use calc::{
+    CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
+    SpreadsheetDisplaySnapshot,
+};
 pub(crate) use calc::{
-    Digest as CalcDigest, EditCalculationRequest, EditCellChange, SpreadsheetCalculations,
-    file_validator,
+    Digest as CalcDigest, EditCalculationRequest, EditCellChange, IndexCalcMode, IndexCalcOutcome,
+    SpreadsheetCalculations, file_validator,
 };
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, EditBatch,

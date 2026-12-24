@@ -762,6 +762,21 @@ fn insert_extras(text: &str, extras: &[String]) -> String {
     modified
 }
 
+fn apply_batch_allowing_result_changes(
+    spreadsheet: &mut Spreadsheet,
+    batch: &rain_core::EditBatch,
+) -> Result<rain_core::AppliedEdit, rain_core::EditError> {
+    match spreadsheet.apply_batch(batch) {
+        Ok(applied) => Ok(applied),
+        Err(error) if error.to_string().contains("would show") => {
+            let mut accepted = batch.clone();
+            accepted.allow_changed_results = true;
+            spreadsheet.apply_batch(&accepted)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[tear_pbt::test(runs = 2000)]
 fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
     property(
@@ -923,7 +938,12 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
             if ops.is_empty() {
                 return;
             }
-            let applied = match before.apply_edit(&ops) {
+            let initial_batch = rain_core::EditBatch {
+                base_rev: rain_core::SpreadsheetRevision::new(0),
+                ops,
+                allow_changed_results: false,
+            };
+            let applied = match apply_batch_allowing_result_changes(&mut before, &initial_batch) {
                 Ok(applied) => applied,
                 Err(err) => {
                     let text = err.to_string();
@@ -942,7 +962,11 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
             let serialized = serde_json::to_string(&undo).expect("reverse serializes");
             let parsed: rain_core::EditBatch =
                 serde_json::from_str(&serialized).expect("reverse deserializes");
-            let undo_applied = before.apply_edit(&parsed.ops);
+            prop_assert!(
+                parsed.allow_changed_results,
+                "server reversal must accept changed results"
+            );
+            let undo_applied = apply_batch_allowing_result_changes(&mut before, &parsed);
             prop_assert!(
                 undo_applied.is_ok(),
                 "undo rejected: {:?}",
@@ -955,7 +979,11 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
             let serialized = serde_json::to_string(&redo).expect("redo serializes");
             let redo_batch: rain_core::EditBatch =
                 serde_json::from_str(&serialized).expect("redo deserializes");
-            let redo_applied = before.apply_edit(&redo_batch.ops);
+            prop_assert!(
+                redo_batch.allow_changed_results,
+                "reversal of a reversal must accept changed results"
+            );
+            let redo_applied = apply_batch_allowing_result_changes(&mut before, &redo_batch);
             prop_assert!(
                 redo_applied.is_ok(),
                 "redo rejected: {:?}",
@@ -968,7 +996,11 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
             let undo2_batch: rain_core::EditBatch =
                 serde_json::from_str(&serde_json::to_string(&undo2).expect("undo2 serializes"))
                     .expect("undo2 deserializes");
-            let undo2_applied = before.apply_edit(&undo2_batch.ops);
+            prop_assert!(
+                undo2_batch.allow_changed_results,
+                "second undo must accept changed results"
+            );
+            let undo2_applied = apply_batch_allowing_result_changes(&mut before, &undo2_batch);
             prop_assert!(
                 undo2_applied.is_ok(),
                 "undo2 rejected: {:?}",
@@ -981,7 +1013,11 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
             let redo2_batch: rain_core::EditBatch =
                 serde_json::from_str(&serde_json::to_string(&redo2).expect("redo2 serializes"))
                     .expect("redo2 deserializes");
-            let redo2_applied = before.apply_edit(&redo2_batch.ops);
+            prop_assert!(
+                redo2_batch.allow_changed_results,
+                "second redo must accept changed results"
+            );
+            let redo2_applied = apply_batch_allowing_result_changes(&mut before, &redo2_batch);
             prop_assert!(
                 redo2_applied.is_ok(),
                 "redo2 rejected: {:?}",
@@ -1182,8 +1218,61 @@ fn collect_refs_node(
                 });
             }
         }
-        Node::OpRangeKind { left, right }
-        | Node::OpIntersectKind { left, right }
+        Node::OpRangeKind { left, right } => {
+            // Repeated Sheet prefixes (Data!A1:Data!A4) parse as a range
+            // operator over two references rather than a RangeKind.
+            let mut left_refs = Vec::new();
+            let mut right_refs = Vec::new();
+            collect_refs_node(
+                left,
+                context_sheet,
+                ctx_row,
+                ctx_col,
+                sheet_names,
+                &mut left_refs,
+            );
+            collect_refs_node(
+                right,
+                context_sheet,
+                ctx_row,
+                ctx_col,
+                sheet_names,
+                &mut right_refs,
+            );
+            match (left_refs.as_slice(), right_refs.as_slice()) {
+                (
+                    [
+                        ParsedRef::Single {
+                            sheet: left_sheet,
+                            cell: left_cell,
+                        },
+                    ],
+                    [
+                        ParsedRef::Single {
+                            sheet: right_sheet,
+                            cell: right_cell,
+                        },
+                    ],
+                ) if left_sheet.eq_ignore_ascii_case(right_sheet) => {
+                    out.push(ParsedRef::Range {
+                        sheet: left_sheet.clone(),
+                        start: CellRef::new(
+                            left_cell.row.min(right_cell.row),
+                            left_cell.column.min(right_cell.column),
+                        ),
+                        end: CellRef::new(
+                            left_cell.row.max(right_cell.row),
+                            left_cell.column.max(right_cell.column),
+                        ),
+                    });
+                }
+                _ => {
+                    out.extend(left_refs);
+                    out.extend(right_refs);
+                }
+            }
+        }
+        Node::OpIntersectKind { left, right }
         | Node::OpConcatenateKind { left, right }
         | Node::OpSumKind { left, right, .. }
         | Node::OpProductKind { left, right, .. }

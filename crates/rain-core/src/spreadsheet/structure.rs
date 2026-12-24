@@ -1539,7 +1539,9 @@ fn transform_formats_and_preserved(sheet: &mut Sheet, movement: AxisMove) {
                 let mut moved = *cell;
                 let coord = movement.axis.coord(*cell);
                 if let Some(new_value) = movement.move_value(coord) {
-                    movement.axis.set_coord(&mut moved, new_value);
+                    movement
+                        .axis
+                        .set_coord(&mut moved, new_value.min(movement.axis.limit()));
                 }
                 ExtraAnchor::AfterKept(moved)
             }
@@ -2003,7 +2005,10 @@ fn apply_delete_sheet(
 }
 
 /// Runs both checks synchronously for in-memory callers such as tests.
-pub(crate) fn verify_structural_checks_sync(checks: &[StructuralCheck]) -> Result<(), EditError> {
+pub(crate) fn verify_structural_checks_sync(
+    checks: &[StructuralCheck],
+    allow_changed_results: bool,
+) -> Result<(), EditError> {
     for check in checks {
         verify_formula_references(
             &check.before,
@@ -2016,7 +2021,7 @@ pub(crate) fn verify_structural_checks_sync(checks: &[StructuralCheck]) -> Resul
             .map_err(|error| EditError(format!("could not check results: {}", error.message())))?;
         let new_engine = Engine::new(Arc::new(check.after.clone()), "UTC")
             .map_err(|error| EditError(format!("could not check results: {}", error.message())))?;
-        check_structural_results(
+        if let Err(failure) = check_structural_results(
             &old_engine,
             &new_engine,
             &check.before,
@@ -2027,8 +2032,10 @@ pub(crate) fn verify_structural_checks_sync(checks: &[StructuralCheck]) -> Resul
                 formulas: &check.restored_formulas,
                 cells: &check.restored_cells,
             },
-        )
-        .map_err(|failure| EditError(failure.message))?;
+        ) && !allow_changed_results
+        {
+            return Err(EditError(failure.message));
+        }
     }
     Ok(())
 }

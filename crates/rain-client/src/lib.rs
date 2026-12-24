@@ -11,6 +11,6 @@ pub use error::ClientError;
 pub use pairing::{ParsedPairingUri, parse_pairing_uri};
 pub use types::{
     AddTodoResult, BacklinksBundle, CalendarEventsBundle, CalendarStatusBundle, DeviceInfo,
-    HealthInfo, PairClaimInfo, PairStartInfo, VaultInfo,
+    HealthInfo, PairClaimInfo, PairStartInfo, SearchResults, VaultInfo,
 };
 pub use ws::EventSubscription;

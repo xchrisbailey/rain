@@ -529,7 +529,7 @@ impl EditOp {
                 reuse_loaded_engine: false,
                 is_final: true,
             };
-            verify_structural_checks_sync(&[check])?;
+            verify_structural_checks_sync(&[check], false)?;
             *spreadsheet = working;
             return Ok(outcome.reverse);
         }
@@ -661,6 +661,15 @@ fn is_false(value: &bool) -> bool {
 }
 
 impl EditBatch {
+    /// True when the batch contains any operation this indexer does not know how
+    /// to apply incrementally; such edits trigger a full background re-index.
+    #[must_use]
+    pub fn requires_full_reindex(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| !matches!(op, EditOp::SetCells { .. } | EditOp::ClearCells { .. }))
+    }
+
     /// Unique cells this batch touches, sorted by Sheet name and cell address.
     #[must_use]
     pub fn touched_cells(&self) -> Vec<SheetCellRef> {
@@ -696,7 +705,7 @@ impl AppliedEdit {
         EditBatch {
             base_rev: new_rev,
             ops: self.reverse_ops.clone(),
-            allow_changed_results: false,
+            allow_changed_results: true,
         }
     }
 }
@@ -718,10 +727,23 @@ impl Spreadsheet {
     /// Operations are validated and applied in order against the state so far;
     /// a failure leaves the Spreadsheet untouched.
     pub fn apply_edit(&mut self, ops: &[EditOp]) -> Result<AppliedEdit, EditError> {
+        self.apply_edit_with_policy(ops, false)
+    }
+
+    /// Applies a whole Edit Batch in memory, honoring its result-check opt-in.
+    pub fn apply_batch(&mut self, batch: &EditBatch) -> Result<AppliedEdit, EditError> {
+        self.apply_edit_with_policy(&batch.ops, batch.allow_changed_results)
+    }
+
+    fn apply_edit_with_policy(
+        &mut self,
+        ops: &[EditOp],
+        allow_changed_results: bool,
+    ) -> Result<AppliedEdit, EditError> {
         validate_batch(ops)?;
         let mut working = self.clone();
         let applied = working.apply_edit_in_place(ops)?;
-        verify_structural_checks_sync(&applied.structural_checks)?;
+        verify_structural_checks_sync(&applied.structural_checks, allow_changed_results)?;
         *self = working;
         Ok(applied)
     }

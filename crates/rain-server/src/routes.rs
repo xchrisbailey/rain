@@ -11,9 +11,9 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, EdgeDirection, EditBatch, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES,
-    MAX_READ_CELLS, PagePath, PageRevision, PreparedSpreadsheetReadOutcome, SpreadsheetPath,
-    TodoFilter, VaultError, VaultEvent, parse_markdown,
+    CellRange, CellRef, EdgeDirection, EditBatch, FolderPath, Frontmatter, MAX_CHANGED_RESULTS,
+    MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision, PreparedSpreadsheetReadOutcome,
+    SpreadsheetPath, TodoFilter, VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -32,6 +32,7 @@ use crate::protocol::{
     SpreadsheetListResponse, TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest,
     UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
 };
+use rain_core::sheet_index::EditDisplayUpdate;
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(ErrorResponse { error: msg.into() })).into_response()
@@ -493,7 +494,7 @@ async fn apply_spreadsheet_edit(
     };
     const MAX_ATTEMPTS: usize = 5;
     let mut attempts = 0;
-    let committed = loop {
+    let (committed, snapshot, touched, full_reindex) = loop {
         let snapshot = {
             let mut vault = state.vault.lock().await;
             match vault.begin_spreadsheet_edit(&path, &batch) {
@@ -518,6 +519,9 @@ async fn apply_spreadsheet_edit(
         let mut vault = state.vault.lock().await;
         match vault.commit_prepared_spreadsheet_edit(checked) {
             Ok(Some(committed)) => {
+                let snapshot = committed.display_index_snapshot();
+                let touched = committed.touched_cells().to_vec();
+                let full_reindex = committed.requires_full_reindex();
                 // Publish the edited cells immediately, under the lock, in commit order.
                 let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
                     path: committed.path().clone(),
@@ -525,7 +529,7 @@ async fn apply_spreadsheet_edit(
                     changed_ranges: committed.touched_ranges(),
                     structure: committed.structure().cloned(),
                 });
-                break committed;
+                break (committed, snapshot, touched, full_reindex);
             }
             Ok(None) => {
                 attempts += 1;
@@ -547,7 +551,8 @@ async fn apply_spreadsheet_edit(
             Err(_) => return None,
         };
         let vault = state_for_task.vault.lock().await;
-        if vault.spreadsheet_rev_is_current(&outcome.path, outcome.rev) {
+        let is_current = vault.spreadsheet_rev_is_current(&outcome.path, outcome.rev);
+        if is_current {
             let _ = state_for_task
                 .events_tx
                 .send(VaultEvent::SpreadsheetUpdated {
@@ -558,10 +563,33 @@ async fn apply_spreadsheet_edit(
                 });
         }
         drop(vault);
-        Some(outcome)
+        Some((outcome, is_current))
     });
     match task.await {
-        Ok(Some(outcome)) => Json(outcome).into_response(),
+        Ok(Some((outcome, is_current))) => {
+            if is_current {
+                let display = if outcome.calculated
+                    && outcome.changed_results_known
+                    && outcome.changed_total <= MAX_CHANGED_RESULTS
+                {
+                    EditDisplayUpdate::Direct {
+                        updates: outcome.changed.clone(),
+                        ranges: outcome.changed_ranges.clone(),
+                    }
+                } else if outcome.changed_ranges.is_empty() {
+                    EditDisplayUpdate::None
+                } else {
+                    EditDisplayUpdate::Ranges(outcome.changed_ranges.clone())
+                };
+                state.spreadsheet_indexer.schedule_edit_update(
+                    snapshot,
+                    touched,
+                    display,
+                    full_reindex,
+                );
+            }
+            Json(outcome).into_response()
+        }
         _ => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Spreadsheet calculation task failed",
@@ -1002,11 +1030,14 @@ pub(crate) async fn search(
     Query(query): Query<SearchQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(20).clamp(1, 200);
+    let indexing = state.spreadsheet_indexer.is_indexing();
     let vault = state.vault.lock().await;
-    match vault.search(&query.q, limit) {
-        Ok(hits) => Json(SearchResponse { hits }).into_response(),
-        Err(e) => map_vault_error(e),
-    }
+    let hits = match vault.search(&query.q, limit) {
+        Ok(hits) => hits,
+        Err(e) => return map_vault_error(e),
+    };
+    drop(vault);
+    Json(SearchResponse { hits, indexing }).into_response()
 }
 
 pub(crate) async fn backlinks(
@@ -1014,20 +1045,23 @@ pub(crate) async fn backlinks(
     Path(raw_path): Path<String>,
 ) -> Response {
     let vault = state.vault.lock().await;
-    let resolved = match vault.resolve_wikilink(&raw_path) {
-        Ok(Some(p)) => p,
+    let resolved = match vault.resolve_link(&raw_path) {
+        Ok(Some(target)) => target,
         Ok(None) => {
             return json_error(StatusCode::NOT_FOUND, format!("page not found: {raw_path}"));
         }
         Err(e) => return map_vault_error(e),
     };
-    let backlinks = match vault.backlinks(&resolved) {
+    let backlinks = match vault.backlinks_to(&resolved) {
         Ok(b) => b,
         Err(e) => return map_vault_error(e),
     };
-    let outgoing = match vault.outgoing_links(&resolved) {
-        Ok(o) => o,
-        Err(e) => return map_vault_error(e),
+    let outgoing = match &resolved {
+        VaultItemPath::Page(page) => match vault.outgoing_links(page) {
+            Ok(o) => o,
+            Err(e) => return map_vault_error(e),
+        },
+        VaultItemPath::Spreadsheet(_) => Vec::new(),
     };
     Json(BacklinksResponse {
         backlinks,
