@@ -1904,40 +1904,115 @@ impl RainApp {
         items
     }
 
-    fn show_quit_confirm(&mut self, action: crate::ui::quit_modal::QuitConfirmAction) {
+    pub(crate) fn show_quit_confirm(
+        &mut self,
+        action: crate::ui::quit_modal::QuitConfirmAction,
+        reason: Option<String>,
+    ) {
         if self.quit_confirm.is_some() {
             return;
         }
+        let mut items = self.unsaved_sheet_items();
+        if let Some(doc) = self.doc.as_ref()
+            && (doc.dirty || doc.save_in_flight || doc.conflict.is_some())
+        {
+            items.push(format!("{} (Page changes)", doc.path.as_str()));
+        }
         self.quit_confirm = Some(crate::ui::quit_modal::QuitConfirmState {
             action,
-            items: self.unsaved_sheet_items(),
+            items,
+            reason,
         });
     }
 
-    fn handle_sheet_close_or_quit(
-        &mut self,
-        action: crate::ui::quit_modal::QuitConfirmAction,
-    ) -> bool {
+    /// Begins saving Spreadsheet edits and Page changes in the background before leaving.
+    pub(crate) fn begin_leave(&mut self, intent: crate::app::LeaveIntent) {
+        if self.pending_leave.is_some() || self.quit_confirm.is_some() {
+            return;
+        }
+        if self.spreadsheet.edit.kept_warning.is_some()
+            || !self.spreadsheet.edit.conflicts.is_empty()
+            || !self.spreadsheet.edit.failed_edits.is_empty()
+        {
+            let reason = if self.spreadsheet.edit.kept_warning.is_some() {
+                "Resolve the Kept Value warning first."
+            } else if !self.spreadsheet.edit.conflicts.is_empty() {
+                "Resolve the Spreadsheet conflict first."
+            } else {
+                "Some Spreadsheet edits could not be saved."
+            };
+            let action = match &intent {
+                crate::app::LeaveIntent::Switch {
+                    url,
+                    token,
+                    device_id,
+                } => crate::ui::quit_modal::QuitConfirmAction::Switch {
+                    url: url.clone(),
+                    token: token.clone(),
+                    device_id: device_id.clone(),
+                },
+                crate::app::LeaveIntent::Close => {
+                    crate::ui::quit_modal::QuitConfirmAction::Close
+                }
+                crate::app::LeaveIntent::Quit => crate::ui::quit_modal::QuitConfirmAction::Quit,
+            };
+            self.show_quit_confirm(action, Some(reason.to_owned()));
+            return;
+        }
+        self.pending_leave = Some(crate::app::PendingLeave {
+            intent,
+            started: std::time::Instant::now(),
+            started_flush: false,
+        });
+        if self.spreadsheet.edit.mode != EditMode::Select {
+            self.commit_sheet_edit_no_sync();
+            self.spreadsheet.sync_edit_to_selection();
+        }
+        if self.doc.as_ref().is_some_and(|doc| doc.dirty) {
+            self.flush_save(false);
+        }
+        self.pump_sheet_edits();
+    }
+
+    fn handle_sheet_close_or_quit(&mut self, action: crate::ui::quit_modal::QuitConfirmAction) -> bool {
         if self.quit_discarding_sheets {
             return true;
         }
-        if !self.has_unsaved_sheet_edits() {
-            return true;
-        }
-        if self.quit_confirm.is_some() {
+        if self.pending_leave.is_some() || self.quit_confirm.is_some() {
             return false;
         }
         if self.spreadsheet.edit.kept_warning.is_some()
             || !self.spreadsheet.edit.conflicts.is_empty()
             || !self.spreadsheet.edit.failed_edits.is_empty()
         {
-            self.show_quit_confirm(action);
+            let reason = if self.spreadsheet.edit.kept_warning.is_some() {
+                "Resolve the Kept Value warning first."
+            } else if !self.spreadsheet.edit.conflicts.is_empty() {
+                "Resolve the Spreadsheet conflict first."
+            } else {
+                "Some Spreadsheet edits could not be saved."
+            };
+            self.show_quit_confirm(action, Some(reason.to_owned()));
             return false;
         }
-        if self.flush_all_sheet_edits_blocking().is_ok() && !self.has_unsaved_sheet_edits() {
+        let page_busy = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| doc.dirty || doc.save_in_flight);
+        if !self.has_unsaved_sheet_edits()
+            && !page_busy
+            && self.persistence.is_idle()
+        {
             return true;
         }
-        self.show_quit_confirm(action);
+        let intent = match action {
+            crate::ui::quit_modal::QuitConfirmAction::Close => crate::app::LeaveIntent::Close,
+            crate::ui::quit_modal::QuitConfirmAction::Quit => crate::app::LeaveIntent::Quit,
+            crate::ui::quit_modal::QuitConfirmAction::Switch { .. } => {
+                crate::app::LeaveIntent::Close
+            }
+        };
+        self.begin_leave(intent);
         false
     }
 
@@ -1956,68 +2031,177 @@ impl RainApp {
         tx.cancel_quit();
     }
 
-    pub fn confirm_quit_without_saving(&mut self, tx: &mut Tx) {
+    /// Cancels a deferred close, quit or server switch and keeps unsaved text.
+    pub fn cancel_pending_leave(&mut self, tx: &mut Tx) {
+        self.pending_leave = None;
+        self.persistence_flush = None;
+        tx.cancel_quit();
+    }
+
+    pub fn confirm_quit_without_saving(&mut self, _tx: &mut Tx) {
         let Some(modal) = self.quit_confirm.take() else {
             return;
         };
-        self.quit_discarding_sheets = true;
         match modal.action {
-            crate::ui::quit_modal::QuitConfirmAction::Close => tx.close_window(),
-            crate::ui::quit_modal::QuitConfirmAction::Quit => tx.quit(),
+            crate::ui::quit_modal::QuitConfirmAction::Switch {
+                url,
+                token,
+                device_id,
+            } => {
+                self.apply_remote_switch(url, token, device_id);
+            }
+            action => {
+                self.quit_discarding_sheets = true;
+                let intent = match action {
+                    crate::ui::quit_modal::QuitConfirmAction::Close => {
+                        crate::app::LeaveIntent::Close
+                    }
+                    crate::ui::quit_modal::QuitConfirmAction::Quit => {
+                        crate::app::LeaveIntent::Quit
+                    }
+                    crate::ui::quit_modal::QuitConfirmAction::Switch { .. } => unreachable!(),
+                };
+                self.pending_leave = Some(crate::app::PendingLeave {
+                    intent,
+                    started: std::time::Instant::now(),
+                    started_flush: true,
+                });
+                self.persistence_flush = Some(self.persistence.flush_receiver());
+            }
         }
     }
 
-    /// Saves every queued Spreadsheet edit synchronously for close/quit hooks.
-    pub fn flush_all_sheet_edits_blocking(&mut self) -> Result<(), String> {
-        if self.spreadsheet.edit.kept_warning.is_some() {
-            return Err("Resolve the Kept Value warning first.".to_owned());
+    /// Advances a deferred close, quit or server switch without blocking the UI thread.
+    pub(crate) fn tick_pending_leave(&mut self, tx: &mut Tx) -> bool {
+        let Some(pending) = self.pending_leave.clone() else {
+            return false;
+        };
+        if !self.quit_discarding_sheets {
+            let elapsed = pending.started.elapsed();
+            let page_failure = self.doc.as_ref().and_then(|doc| {
+                if doc.conflict.is_some() {
+                    Some("The Page changed elsewhere.".to_owned())
+                } else if doc.dirty && !doc.save_in_flight {
+                    Some(
+                        self.status_notice
+                            .clone()
+                            .filter(|notice| notice.starts_with("save failed:"))
+                            .unwrap_or_else(|| "Could not save the Page.".to_owned()),
+                    )
+                } else {
+                    None
+                }
+            });
+            let sheet_failure = if self.spreadsheet.edit.kept_warning.is_some() {
+                Some("Resolve the Kept Value warning first.".to_owned())
+            } else if !self.spreadsheet.edit.conflicts.is_empty() {
+                Some("Resolve the Spreadsheet conflict first.".to_owned())
+            } else if !self.spreadsheet.edit.failed_edits.is_empty() {
+                Some(
+                    self.spreadsheet
+                        .edit
+                        .failure_messages
+                        .values()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| "Could not save Spreadsheet edits.".to_owned()),
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = page_failure.or(sheet_failure) {
+                self.pending_leave = None;
+                self.persistence_flush = None;
+                let action = match &pending.intent {
+                    crate::app::LeaveIntent::Switch {
+                        url,
+                        token,
+                        device_id,
+                    } => crate::ui::quit_modal::QuitConfirmAction::Switch {
+                        url: url.clone(),
+                        token: token.clone(),
+                        device_id: device_id.clone(),
+                    },
+                    crate::app::LeaveIntent::Close => {
+                        crate::ui::quit_modal::QuitConfirmAction::Close
+                    }
+                    crate::app::LeaveIntent::Quit => {
+                        crate::ui::quit_modal::QuitConfirmAction::Quit
+                    }
+                };
+                self.show_quit_confirm(action, Some(reason));
+                return true;
+            }
+            if elapsed >= std::time::Duration::from_secs(3) {
+                self.pending_leave = None;
+                self.persistence_flush = None;
+                let action = match &pending.intent {
+                    crate::app::LeaveIntent::Switch {
+                        url,
+                        token,
+                        device_id,
+                    } => crate::ui::quit_modal::QuitConfirmAction::Switch {
+                        url: url.clone(),
+                        token: token.clone(),
+                        device_id: device_id.clone(),
+                    },
+                    crate::app::LeaveIntent::Close => {
+                        crate::ui::quit_modal::QuitConfirmAction::Close
+                    }
+                    crate::app::LeaveIntent::Quit => {
+                        crate::ui::quit_modal::QuitConfirmAction::Quit
+                    }
+                };
+                self.show_quit_confirm(action, Some("Saving took too long.".to_owned()));
+                return true;
+            }
+            let page_idle = self
+                .doc
+                .as_ref()
+                .is_none_or(|doc| !doc.dirty && !doc.save_in_flight);
+            if self.has_unsaved_sheet_edits() || !page_idle {
+                self.pump_sheet_edits();
+                return false;
+            }
         }
+        if !pending.started_flush {
+            self.persistence_flush = Some(self.persistence.flush_receiver());
+            if let Some(current) = self.pending_leave.as_mut() {
+                current.started_flush = true;
+            }
+            return true;
+        }
+        let flush_done = match self.persistence_flush.as_mut().map(|rx| rx.try_recv()) {
+            Some(Ok(())) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => true,
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => false,
+            None => true,
+        };
+        if !flush_done {
+            return false;
+        }
+        self.persistence_flush = None;
+        let Some(pending) = self.pending_leave.take() else {
+            return true;
+        };
+        match pending.intent {
+            crate::app::LeaveIntent::Switch {
+                url,
+                token,
+                device_id,
+            } => self.apply_remote_switch(url, token, device_id),
+            crate::app::LeaveIntent::Close => tx.close_window(),
+            crate::app::LeaveIntent::Quit => tx.quit(),
+        }
+        true
+    }
+
+    /// Starts saving any open draft and queued edits without blocking.
+    pub fn flush_sheet_edits_async(&mut self) {
         if self.spreadsheet.edit.mode != EditMode::Select {
             self.commit_sheet_edit_no_sync();
             self.spreadsheet.sync_edit_to_selection();
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut retried_failed = false;
-        loop {
-            if !retried_failed && !self.spreadsheet.edit.failed_edits.is_empty() {
-                retried_failed = true;
-                let all = self.spreadsheet.edit.take_all_failed_edits();
-                for (_, entries) in all {
-                    for entry in entries.into_iter().rev() {
-                        self.spreadsheet
-                            .edit
-                            .queue
-                            .push_front(QueueItem::Edit(entry));
-                    }
-                }
-            }
-            self.pump_sheet_edits();
-            if !self.spreadsheet.edit.conflicts.is_empty() {
-                return Err("Resolve the Spreadsheet conflict first.".to_owned());
-            }
-            if self.spreadsheet.edit.in_flight.is_none()
-                && self.spreadsheet.edit.pending_conflict_check.is_none()
-                && self.spreadsheet.edit.queue.is_empty()
-                && self.spreadsheet.edit.failed_edits.is_empty()
-                && self.spreadsheet.edit.failed_edit.is_none()
-                && self.spreadsheet.edit.overlays.is_empty()
-            {
-                return Ok(());
-            }
-            if !self.spreadsheet.edit.failed_edits.is_empty() {
-                return Err(self
-                    .spreadsheet
-                    .edit
-                    .failure
-                    .clone()
-                    .unwrap_or_else(|| "Could not save Spreadsheet edits.".to_owned()));
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err("Saving Spreadsheet edits timed out.".to_owned());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            self.drain_messages();
-        }
+        self.pump_sheet_edits();
     }
 }
 

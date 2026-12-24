@@ -2288,14 +2288,10 @@ fn scenario_9_sheet_editing(
     {
         return Err("scenario 9: Kept Value cancel did not restore".into());
     }
-    // Closing/quit flush saves typed text synchronously.
+    // Starting a flush saves typed text without reading or awaiting the network on the UI thread.
     select(rt, 10, 0);
     type_text(rt, "flush");
-    let mut flush_result = Ok(());
-    rt.update(|app, _tx| {
-        flush_result = app.flush_all_sheet_edits_blocking();
-    });
-    flush_result.map_err(|e| format!("scenario 9: flush failed: {e}"))?;
+    rt.update(|app, _tx| app.flush_sheet_edits_async());
     pump_until(rt, "scenario 9: flushed edit on disk", |_| {
         fs::read_to_string(vault.join("Edit.sheet"))
             .unwrap_or_default()

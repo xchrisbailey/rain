@@ -17,6 +17,7 @@ Rain pins `anomalyco/rune` and `rune-markdown` to revision `5139366a59856140d570
 ## Threading and Live Updates
 
 - Never perform file I/O or blocking network calls on the UI thread during frames, input, or animations.
+- Return `CloseResponse::Defer` / `QuitResponse::Defer` while Spreadsheet edits save and persistence flushes in the background; call `Tx::close_window` / `Tx::quit` from `poll` when done, and ask the person after a bounded wait instead of blocking a frame.
 - Subscribe to `/v1/events` WebSocket on a background task via `rain-client` and push updates onto the Rune UI thread with `AppHandle::update`.
 
 ## Headless Smoke Testing

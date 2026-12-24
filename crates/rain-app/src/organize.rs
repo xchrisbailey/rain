@@ -858,57 +858,45 @@ impl RainApp {
 }
 
 impl RainApp {
-    /// Saves any dirty Page to the old server, then applies a pending server switch.
+    /// Starts saving pending Page and Spreadsheet changes, then switches servers.
     pub(crate) fn start_remote_switch(
         &mut self,
         url: String,
         token: String,
         device_id: Option<String>,
     ) {
-        if self.has_unsaved_sheet_edits() {
-            if let Err(reason) = self.flush_all_sheet_edits_blocking() {
-                self.spreadsheet.edit.notice = Some(format!(
-                    "Save or resolve Spreadsheet edits before changing server: {reason}"
-                ));
-                return;
-            }
-            if self.has_unsaved_sheet_edits() {
-                self.spreadsheet.edit.notice =
-                    Some("Save or resolve Spreadsheet edits before changing server.".to_owned());
-                return;
-            }
+        if self.pending_leave.is_some() || self.quit_confirm.is_some() {
+            return;
         }
-        let save_payload = if let Some(doc) = self.doc.as_mut()
-            && (doc.dirty || doc.save_in_flight)
+        if self.spreadsheet.edit.kept_warning.is_some()
+            || !self.spreadsheet.edit.conflicts.is_empty()
+            || !self.spreadsheet.edit.failed_edits.is_empty()
         {
-            let path = doc.path.clone();
-            let frontmatter = doc.build_frontmatter();
-            let blocks = doc.to_core_blocks();
-            let base_rev = Some(doc.rev);
-            doc.dirty = false;
-            doc.dirty_since = None;
-            doc.save_in_flight = true;
-            Some((path, frontmatter, blocks, base_rev))
-        } else {
-            None
-        };
-        let old_client = self.client.clone();
-        let tx = self.msg_tx.clone();
-        let waker = self.waker.clone();
-        self.rt.spawn(async move {
-            if let Some((path, frontmatter, blocks, base_rev)) = save_payload {
-                let _ = old_client
-                    .update_page_blocks(&path, &frontmatter, &blocks, base_rev)
-                    .await;
-            }
-            let _ = tx.send(AppMsg::RemoteConnectedApply {
-                url,
-                token,
-                device_id,
-            });
-            if let Some(w) = waker {
-                w();
-            }
+            self.show_quit_confirm(
+                crate::ui::quit_modal::QuitConfirmAction::Switch {
+                    url,
+                    token,
+                    device_id,
+                },
+                Some("Some Spreadsheet edits could not be saved.".to_owned()),
+            );
+            return;
+        }
+        let page_busy = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| doc.dirty || doc.save_in_flight);
+        if !self.has_unsaved_sheet_edits()
+            && !page_busy
+            && self.persistence.is_idle()
+        {
+            self.apply_remote_switch(url, token, device_id);
+            return;
+        }
+        self.begin_leave(crate::app::LeaveIntent::Switch {
+            url,
+            token,
+            device_id,
         });
     }
 
