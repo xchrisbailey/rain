@@ -3056,6 +3056,9 @@ impl RainApp {
                         "That change was not applied because the Spreadsheet structure changed since you saw it."
                             .to_owned(),
                     );
+                    if self.spreadsheet.path.as_ref() == Some(&path) {
+                        self.spreadsheet.refresh_overview_now();
+                    }
                 }
                 let mut conflicted_cells = Vec::new();
                 let mut remaining = Vec::new();
@@ -3115,12 +3118,18 @@ impl RainApp {
                     .map(|c| format!("{}!{}", c.sheet, c.cell.to_a1()))
                     .collect();
                 let label = if names.is_empty() {
-                    "A cell".to_owned()
+                    "That change".to_owned()
                 } else {
                     names.join(", ")
                 };
                 self.spreadsheet.edit.notice =
                     Some(format!("{label} changed by someone else; left alone."));
+                if cells.is_empty()
+                    && !sent_batch.ops.is_empty()
+                    && self.spreadsheet.path.as_ref() == Some(&path)
+                {
+                    self.spreadsheet.refresh_overview_now();
+                }
                 let filtered = filter_conflicted_ops(&sent_batch.ops, &conflicted);
                 if filtered.is_empty() || sent_batch.requires_full_reindex() || cells.is_empty() {
                     // Nothing safe could be undone; leave the changed cells alone.
@@ -3514,8 +3523,12 @@ impl RainApp {
             return;
         };
         let entries = self.spreadsheet.edit.take_failed_edits_for(&path);
+        let mut discarded_ops = false;
         for entry in entries {
             if entry.purpose == EditPurpose::User {
+                if !entry.ops.is_empty() {
+                    discarded_ops = true;
+                }
                 for cell in &entry.cells {
                     self.spreadsheet.edit.remove_overlay_owned(
                         &path,
@@ -3525,6 +3538,9 @@ impl RainApp {
                     );
                 }
             }
+        }
+        if discarded_ops && self.spreadsheet.path.as_ref() == Some(&path) {
+            self.spreadsheet.refresh_overview_now();
         }
         self.spreadsheet.sync_edit_to_selection();
     }

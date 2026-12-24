@@ -1102,6 +1102,11 @@ impl SpreadsheetState {
         Some((path, self.epoch))
     }
 
+    /// Refreshes the overview on the next frame, discarding optimistic formatting.
+    pub(crate) fn refresh_overview_now(&mut self) {
+        self.schedule_overview_refresh(Duration::ZERO);
+    }
+
     fn schedule_overview_refresh(&mut self, delay: Duration) {
         self.overview_dirty = true;
         let at = Instant::now() + delay;

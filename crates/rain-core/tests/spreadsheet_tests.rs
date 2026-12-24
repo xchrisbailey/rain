@@ -4229,6 +4229,13 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
         .find(|change| change.cell.to_a1() == "A1")
         .expect("formatted cell result reported");
     assert_eq!(a1.displayed, "500.0%");
+    let formatted_hits = vault.search("500", 10).unwrap();
+    assert!(
+        formatted_hits
+            .iter()
+            .any(|hit| matches!(hit, rain_core::SearchHit::Spreadsheet(h) if h.path == path)),
+        "search should index formatted displayed values: {formatted_hits:?}"
+    );
     let after = vault
         .read_spreadsheet_cells(&path, Some("Sheet1"), None, None, 2000)
         .unwrap();
