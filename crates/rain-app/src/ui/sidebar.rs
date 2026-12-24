@@ -797,6 +797,8 @@ fn render_folder_node(
         path: node.path.clone(),
         icon: node.icon.clone(),
         color: node.color.clone(),
+        page_count: node.total_pages(),
+        spreadsheet_count: 0,
     };
     let hover_target = drop_target.clone();
     let leave_target = drop_target;
