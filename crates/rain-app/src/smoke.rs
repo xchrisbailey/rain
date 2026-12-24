@@ -27,7 +27,7 @@ use crate::editor::ops::{
     indent_block, split_block_on_enter, sync_slash_menu, sync_wikilink_menu,
 };
 use crate::spreadsheet_edit::{
-    DateOrder, DecimalMark, EditMode, SHEET_CELL_EDITOR_KEY, SHEET_FORMULA_INPUT_KEY, SheetRegion,
+    DateOrder, DecimalMark, EditMode, SHEET_FORMULA_INPUT_KEY, SheetRegion,
 };
 use crate::ui::palette;
 
@@ -125,6 +125,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 10: Type, edit, save, undo/redo, conflicts, regional dates and Kept Values.
     scenario_9_sheet_editing(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
+    // Scenario 11: Formatting toolbar, shortcuts, column resizing/fitting and freezing.
+    scenario_10_sheet_formatting(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -1597,15 +1600,15 @@ fn scenario_9_sheet_editing(
             rt.frame(1.0 / 60.0);
         }
     };
-    // The editor announces the cell address and contents.
+    // The selected grid cell announces the cell address and contents.
     let label = rt
         .elements()
         .into_iter()
-        .find(|e| e.key.as_deref() == Some(SHEET_CELL_EDITOR_KEY))
+        .find(|e| e.key.as_deref() == Some("sheet-grid-cell-0-0"))
         .and_then(|e| e.label)
         .unwrap_or_default();
     if !label.contains("A1") || !label.contains("Name") {
-        return Err(format!("scenario 9: editor label wrong: {label:?}"));
+        return Err(format!("scenario 9: cell label wrong: {label:?}"));
     }
 
     // Clicking the formula bar edits the same text and mirrors the cell editor.
@@ -2511,6 +2514,383 @@ fn scenario_9_organise_spreadsheets(
     })?;
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 9 (long sheet view)")?;
+    Ok(())
+}
+
+
+
+fn scenario_10_sheet_formatting(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    let path = SpreadsheetPath::new("Formatting.sheet").map_err(|e| e.to_string())?;
+    let created = tokio_rt
+        .block_on(client.create_spreadsheet(&path, Some("Data")))
+        .map_err(|e| format!("scenario 10: create: {e}"))?;
+    let cells = [
+        ("A1", "Name"),
+        ("B1", "Amount"),
+        ("A2", "Rent"),
+        ("B2", "1450"),
+        ("A3", "Rate"),
+        ("B3", "0.05"),
+        ("A50", "A much wider hidden cell"),
+    ];
+    let batch = EditBatch {
+        base_rev: created.rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".to_owned(),
+            cells: CellAssignments(
+                cells
+                    .iter()
+                    .map(|(a1, value)| rain_core::CellAssignment {
+                        cell: CellRef::parse_a1(a1).unwrap(),
+                        value: (*value).into(),
+                        kept: None,
+                    })
+                    .collect(),
+            ),
+        }],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&path, &batch))
+        .map_err(|e| format!("scenario 10: seed cells: {e}"))?;
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
+        app.open_spreadsheet(path.clone());
+    });
+    pump_until(rt, "scenario 10: Formatting open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .is_some_and(|cell| cell.displayed == "Name")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 10 (open)")?;
+    let read_file = || {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .map_err(|e| format!("scenario 10: read file: {e}"))
+    };
+    let select = |rt: &mut Runtime<RainApp>, selection: crate::ui::grid::GridSelection| {
+        rt.update(|app, _tx| {
+            app.spreadsheet.set_selection(selection);
+            app.spreadsheet.sync_edit_to_selection();
+        });
+        rt.frame(1.0 / 60.0);
+    };
+    let type_text = |rt: &mut Runtime<RainApp>, text: &str| {
+        for ch in text.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    };
+
+    // Cmd+B toggles bold for the selection using the active cell's state.
+    select(
+        rt,
+        crate::ui::grid::GridSelection::cells(
+            crate::ui::grid::GridCellPos::new(0, 0),
+            crate::ui::grid::GridCellPos::new(0, 1),
+        ),
+    );
+    send_cmd(rt, 'b', false);
+    if !crate::ui::spreadsheet_toolbar::active_format(&rt.state).bold {
+        return Err("scenario 10: Cmd+B did not optimistically bold".into());
+    }
+    rt.frame(1.0 / 60.0);
+    let bold_label = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-tool-bold"))
+        .and_then(|e| e.label)
+        .unwrap_or_default();
+    if !bold_label.contains("on") {
+        return Err(format!("scenario 10: bold toolbar label {bold_label:?}"));
+    }
+    pump_until(rt, "scenario 10: bold saved", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("@format A1:B1 bold"))
+    })?;
+    send_cmd(rt, 'b', false);
+    if crate::ui::spreadsheet_toolbar::active_format(&rt.state).bold {
+        return Err("scenario 10: second Cmd+B did not remove bold".into());
+    }
+    pump_until(rt, "scenario 10: bold cleared", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| !text.contains("@format A1:B1 bold"))
+    })?;
+    send_cmd(rt, 'b', false);
+    pump_until(rt, "scenario 10: bold restored", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("@format A1:B1 bold"))
+    })?;
+
+    // Fill and text colours via the toolbar menus, with names exposed to accessibility.
+    rt.click("sheet-tool-fill-color");
+    rt.frame(1.0 / 60.0);
+    let swatch = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-tool-fill-blue"))
+        .ok_or_else(|| "scenario 10: fill blue swatch missing".to_owned())?;
+    if swatch.label.as_deref() != Some("Fill Blue") {
+        return Err(format!("scenario 10: fill swatch label {:?}", swatch.label));
+    }
+    rt.click("sheet-tool-fill-blue");
+    rt.frame(1.0 / 60.0);
+    if crate::ui::spreadsheet_toolbar::active_format(&rt.state).fill
+        != Some(rain_core::NamedColor::Blue)
+    {
+        return Err("scenario 10: fill colour not optimistic".into());
+    }
+    pump_until(rt, "scenario 10: fill saved", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("fill=blue"))
+    })?;
+    rt.click("sheet-tool-text-color");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-text-amber");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: text colour saved", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("text=amber"))
+    })?;
+    rt.click("sheet-tool-align");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-align-center");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: alignment saved", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("align=center"))
+    })?;
+
+    // Number formats: currency, percentage, and typing 5 in a percent cell.
+    select(rt, crate::ui::grid::GridSelection::single(1, 1));
+    rt.click("sheet-tool-currency");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: currency display", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+            .is_some_and(|cell| cell.displayed == "$1,450.00")
+    })?;
+    select(rt, crate::ui::grid::GridSelection::single(2, 1));
+    rt.click("sheet-tool-percent");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: percent display", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B3").unwrap())
+            .is_some_and(|cell| cell.displayed == "5.0%")
+    })?;
+    select(rt, crate::ui::grid::GridSelection::single(3, 1));
+    rt.click("sheet-tool-percent");
+    rt.frame(1.0 / 60.0);
+    type_text(rt, "5");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 10: typed percent", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B4").unwrap())
+            .is_some_and(|cell| cell.displayed == "5.0%")
+    })?;
+    let text = read_file()?;
+    if text.matches("0.05").count() < 2 {
+        return Err(format!("scenario 10: percent typing not stored as 0.05:\n{text}"));
+    }
+
+    // Formatting while editing applies to the edited cell and keeps the typed text.
+    select(rt, crate::ui::grid::GridSelection::single(4, 0));
+    type_text(rt, "draft");
+    if rt.state.spreadsheet.edit.mode != EditMode::Replace {
+        return Err("scenario 10: typing did not enter Replace mode".into());
+    }
+    send_cmd(rt, 'b', false);
+    if rt.state.spreadsheet.edit.mode != EditMode::Replace
+        || rt.state.spreadsheet.edit.buffer.text != "draft"
+    {
+        return Err("scenario 10: formatting while editing lost typed text".into());
+    }
+    if !crate::ui::spreadsheet_toolbar::active_format(&rt.state).bold {
+        return Err("scenario 10: formatting while editing did not apply to cell".into());
+    }
+    pump_until(rt, "scenario 10: editing format saved", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("@format A5 bold"))
+    })?;
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 10: draft saved", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("A5").unwrap())
+            .is_some_and(|cell| cell.displayed == "draft")
+    })?;
+
+    // Cmd+B belongs to the grid, not to a Page.
+    let before_page = read_file()?;
+    rt.update(|app, _tx| app.open_page("Welcome"));
+    pump_until(rt, "scenario 10: page open", |app| {
+        app.active_view == ActiveView::Editor
+    })?;
+    send_cmd(rt, 'b', false);
+    if read_file()? != before_page {
+        return Err("scenario 10: Cmd+B on a Page changed the Spreadsheet".into());
+    }
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(rt, "scenario 10: reopen sheet", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .is_some_and(|cell| cell.displayed == "Name")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 10 (reopened)")?;
+
+    // Column resize by dragging the header edge, with a resize cursor.
+    let handle_key = crate::ui::grid::column_resize_key(crate::spreadsheet::SHEET_GRID_KEY, 0);
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(handle_key.as_str()))
+        .map(|e| e.rect)
+        .ok_or_else(|| "scenario 10: column resize handle missing".to_owned())?;
+    let hx = rect[0] + rect[2] * 0.5;
+    let hy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    if rt.cursor() != rune::Cursor::ResizeColumn {
+        return Err(format!("scenario 10: resize cursor {:?}", rt.cursor()));
+    }
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx + 40.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx + 40.0, hy);
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: drag resize saved", |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .and_then(|sheet| sheet.column_widths.get(&1).copied())
+            == Some(136)
+    })?;
+    if !read_file()?.contains("@columns A=136") {
+        return Err("scenario 10: dragged width not in file".into());
+    }
+
+    // Several selected columns all change together.
+    select(
+        rt,
+        crate::ui::grid::GridSelection {
+            anchor: crate::ui::grid::GridCellPos::new(0, 0),
+            focus: crate::ui::grid::GridCellPos::new(0, 1),
+            kind: crate::ui::grid::GridSelectionKind::Columns,
+        },
+    );
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(handle_key.as_str()))
+        .map(|e| e.rect)
+        .ok_or_else(|| "scenario 10: resize handle missing for columns".to_owned())?;
+    let hx = rect[0] + rect[2] * 0.5;
+    let hy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx + 20.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx + 20.0, hy);
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: multi-column resize saved", |app| {
+        let sheet = app.spreadsheet.active_sheet_overview();
+        sheet.and_then(|s| s.column_widths.get(&1).copied()) == Some(156)
+            && sheet.and_then(|s| s.column_widths.get(&2).copied()) == Some(116)
+    })?;
+
+    // Double-click fits all filled cells, including the hidden row 50.
+    select(rt, crate::ui::grid::GridSelection::single(0, 0));
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(handle_key.as_str()))
+        .map(|e| e.rect)
+        .ok_or_else(|| "scenario 10: resize handle missing for fit".to_owned())?;
+    let hx = rect[0] + rect[2] * 0.5;
+    let hy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: fit hidden contents", |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .and_then(|sheet| sheet.column_widths.get(&1).copied())
+            .is_some_and(|width| width >= 150)
+    })?;
+    if rt.state.spreadsheet.edit.mode != EditMode::Select {
+        return Err("scenario 10: double-click fit started cell editing".into());
+    }
+
+    // Freeze at selection, first row, and unfreeze; undo restores frozen panes too.
+    select(rt, crate::ui::grid::GridSelection::single(1, 1));
+    rt.click("sheet-tool-freeze");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-freeze-selection");
+    rt.frame(1.0 / 60.0);
+    if let Some(sheet) = rt.state.spreadsheet.active_sheet_overview() {
+        if sheet.frozen.rows != 1 || sheet.frozen.columns != 1 {
+            return Err(format!("scenario 10: freeze not optimistic: {:?}", sheet.frozen));
+        }
+    }
+    pump_until(rt, "scenario 10: freeze saved", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("@frozen rows=1 columns=1"))
+    })?;
+    rt.click("sheet-tool-freeze");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-unfreeze");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: unfreeze saved", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| !text.contains("@frozen"))
+    })?;
+    rt.click("sheet-tool-freeze");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-freeze-first-row");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 10: first row frozen", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("@frozen rows=1"))
+    })?;
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 10: undo freeze", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| !text.contains("@frozen"))
+    })?;
+    send_cmd(rt, 'z', true);
+    pump_until(rt, "scenario 10: redo freeze", |_| {
+        fs::read_to_string(vault.join("Formatting.sheet"))
+            .is_ok_and(|text| text.contains("@frozen rows=1"))
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 10 (formatted sheet)")?;
     Ok(())
 }
 

@@ -36,6 +36,9 @@ enum Shot {
     Home,
     Palette,
     Backlinks,
+    ToolbarFormatted,
+    ColorMenu,
+    NarrowWindow,
 }
 
 /// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
@@ -55,6 +58,9 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
             (Shot::Home, None, "home"),
             (Shot::Palette, None, "palette"),
             (Shot::Backlinks, Some("Budget.sheet"), "backlinks"),
+            (Shot::ToolbarFormatted, Some("Budget.sheet"), "toolbar-formatted"),
+            (Shot::ColorMenu, Some("Budget.sheet"), "color-menu"),
+            (Shot::NarrowWindow, Some("Budget.sheet"), "narrow"),
         ] {
             capture(out, mode, label, file, name, shot)
                 .map_err(|e| format!("{name}-{label}: {e}"))?;
@@ -101,6 +107,9 @@ fn capture(
             | Shot::Damaged
             | Shot::Palette
             | Shot::Backlinks
+            | Shot::ToolbarFormatted
+            | Shot::ColorMenu
+            | Shot::NarrowWindow
     ) {
         crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
     }
@@ -147,9 +156,13 @@ fn capture(
     let app = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
         .with_state(app_state)
         .titlebar(app_titlebar());
+    let size = match shot {
+        Shot::NarrowWindow => (760.0, 560.0),
+        _ => SIZE,
+    };
     let mut stepper: HeadlessStepper<RainApp> = app
         .headless_stepper(HeadlessStepperConfig {
-            size: Some(SIZE),
+            size: Some(size),
             scale: 2.0,
             dark: matches!(mode, ThemeMode::Dark),
             ..HeadlessStepperConfig::default()
@@ -272,7 +285,14 @@ fn capture(
                     .contains_key(&CellRef::parse_a1("A1048576").unwrap())
             })?;
         }
-        Shot::BudgetKept | Shot::Range | Shot::Typing | Shot::Conflict | Shot::FailedSave => {
+        Shot::BudgetKept
+        | Shot::Range
+        | Shot::Typing
+        | Shot::Conflict
+        | Shot::FailedSave
+        | Shot::ToolbarFormatted
+        | Shot::ColorMenu
+        | Shot::NarrowWindow => {
             wait_for(&mut stepper, "budget loaded", |app| {
                 app.spreadsheet.active_sheet_name() == Some("Budget")
                     && app
@@ -374,6 +394,7 @@ fn capture(
                                     raw: "1250".to_owned(),
                                     typed: "1250".to_owned(),
                                 }],
+                                ops: Vec::new(),
                                 batch: None,
                                 base_rev: Some(base_rev),
                             },
@@ -390,6 +411,8 @@ fn capture(
                 _ => {
                     let selection = match shot {
                         Shot::BudgetKept => GridSelection::single(1, 4),
+                        Shot::ToolbarFormatted | Shot::NarrowWindow => GridSelection::single(1, 1),
+                        Shot::ColorMenu => GridSelection::single(4, 0),
                         _ => GridSelection::cells(GridCellPos::new(1, 1), GridCellPos::new(4, 2)),
                     };
                     stepper.update(move |app, _tx| app.spreadsheet.set_selection(selection));
@@ -406,6 +429,12 @@ fn capture(
                 }
             }
         }
+    }
+    if matches!(shot, Shot::ColorMenu) {
+        stepper.update(|app, _tx| {
+            app.spreadsheet.toolbar.menu =
+                Some(crate::ui::spreadsheet_toolbar::ToolbarMenu::FillColor);
+        });
     }
     for _ in 0..3 {
         stepper.step_frame().map_err(|e| format!("frame: {e}"))?;

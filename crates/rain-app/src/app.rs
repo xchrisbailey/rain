@@ -190,6 +190,12 @@ pub enum AppMsg {
         result: Result<rain_core::EditSpreadsheetResponse, ClientError>,
     },
     SpreadsheetConflictChecked(crate::spreadsheet_edit::SheetConflictCheck),
+    SpreadsheetFitColumns {
+        path: SpreadsheetPath,
+        epoch: u64,
+        sheet: String,
+        widths: Result<Vec<(u32, u32)>, ClientError>,
+    },
     FoldersLoaded {
         request_id: u64,
         folders: Vec<FolderSummary>,
@@ -1833,6 +1839,14 @@ impl RainApp {
                 }
                 AppMsg::SpreadsheetConflictChecked(check) => {
                     self.apply_sheet_conflict_checked(check);
+                }
+                AppMsg::SpreadsheetFitColumns {
+                    path,
+                    epoch,
+                    sheet,
+                    widths,
+                } => {
+                    self.apply_spreadsheet_fit(path, epoch, sheet, widths);
                 }
                 AppMsg::FoldersLoaded {
                     request_id,

@@ -875,6 +875,7 @@ fn queued_edits_follow_structure_and_deleted_conflict_keep_mine_is_safe() {
                         raw: text.clone(),
                         typed: text,
                     }],
+                    ops: Vec::new(),
                     batch: None,
                     base_rev: Some(base_rev),
                 }));
@@ -1372,5 +1373,115 @@ fn property_two_clients_random_edits_clears_undos_and_redos_never_overwrite_newe
             "seed {seed}: full undo did not restore the file"
         );
         stop(rt, &tokio_rt);
+    }
+}
+
+#[test]
+fn narrow_window_toolbar_fits_and_keyboard_reaches_formatting() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Narrow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nRent\t1450\n",
+    )
+    .unwrap();
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    cfg.seed_if_empty = false;
+    cfg.enable_watcher = false;
+    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Local,
+        server_url: handle.base_url().to_owned(),
+        ws_connected: false,
+        embedded_server: Some(handle),
+    };
+    let app_state = RainApp::from_existing_client(
+        Arc::clone(&tokio_rt),
+        client,
+        conn,
+        AppSettings::default(),
+        tmp.path().join(".rain/settings.json"),
+    )
+    .unwrap();
+    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((760.0, 520.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    let path = SpreadsheetPath::new("Narrow.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(&mut rt, "narrow cell loaded", Duration::from_secs(4), |app| {
+        app.spreadsheet
+            .cells
+            .contains_key(&CellRef::parse_a1("A1").unwrap())
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "narrow toolbar overflow: {:?}",
+        rt.overflow_warnings()
+    );
+    // Compact mode moves secondary controls into More.
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    assert!(keys.iter().any(|k| k == "sheet-tool-more"));
+    assert!(!keys.iter().any(|k| k == "sheet-tool-date"));
+    // F6 reaches the toolbar from the grid; Return activates the focused button.
+    select(&mut rt, 0, 0);
+    rt.key(KeyEvent {
+        key: Key::Function(6),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.focused)
+        .and_then(|e| e.key)
+        .unwrap_or_default();
+    assert_eq!(focused, "sheet-tool-bold", "focused key after F6");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, "keyboard bold saved", Duration::from_secs(4), |_| {
+        fs::read_to_string(tmp.path().join("Narrow.sheet"))
+            .is_ok_and(|text| text.contains("@format A1 bold"))
+    });
+    assert!(rt.overflow_warnings().is_empty());
+    rt.click("sheet-tool-more");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "narrow More menu overflow: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(rt.state.spreadsheet.toolbar.menu.is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.toolbar.menu.is_none());
+    if let Some(task) = rt.state.ws_task.take() {
+        task.abort();
+    }
+    let server = rt.state.connection.embedded_server.take();
+    drop(rt);
+    if let Some(server) = server {
+        tokio_rt.block_on(server.shutdown());
     }
 }

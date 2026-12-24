@@ -106,10 +106,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .window_drag()
         .child(left)
         .child(
-            text(status_label)
-                .key("sheet-status")
-                .font(palette.ui_font(12.0, 450.0))
-                .color(palette.fg_subtle),
+            row()
+                .key("sheet-topbar-right")
+                .gap(10.0)
+                .center_y()
+                .shrink()
+                .child(crate::ui::spreadsheet_toolbar::toolbar(state, palette))
+                .child(
+                    text(status_label)
+                        .key("sheet-status")
+                        .font(palette.ui_font(12.0, 450.0))
+                        .color(palette.fg_subtle)
+                        .shrink(),
+                ),
         );
 
     let mut shell = col()
@@ -169,6 +178,10 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
         return shell;
+    }
+
+    if let Some(panel) = crate::ui::spreadsheet_toolbar::menu_panel(state, palette) {
+        shell = shell.child(panel);
     }
 
     let address = state.spreadsheet.selection_address();
@@ -619,7 +632,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 )
                 .on_press(move |app: &mut RainApp, tx: &mut Tx| {
                     app.switch_sheet(index);
-                    tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                    app.focus_sheet_editor(tx);
                 })
                 .child(
                     text(name)
@@ -745,6 +758,22 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
             OverlayKind::Conflict => "changed by someone else",
         })
         .unwrap_or("");
+    let editing = state.spreadsheet.edit.mode != EditMode::Select;
+    let input_color = if editing {
+        text_color
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let input_caret = if editing {
+        palette.accent
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let input_selection = if editing {
+        palette.accent_soft
+    } else {
+        rune::Color::TRANSPARENT
+    };
     let input = text_input(&state.spreadsheet.edit.buffer, style)
         .key(SHEET_CELL_EDITOR_KEY)
         .label(label)
@@ -754,8 +783,8 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         .min_w(0.0)
         .px(6.0)
         .align(alignment)
-        .color(text_color)
-        .caret(palette.accent, palette.accent_soft)
+        .color(input_color)
+        .caret(input_caret, input_selection)
         .on_edit(|app: &mut RainApp| &mut app.spreadsheet.edit.buffer)
         .on_input_change(|app: &mut RainApp, _tx| app.handle_sheet_editor_changed())
         .on_focus_change(|app: &mut RainApp, focused: bool, tx: &mut Tx| {
@@ -774,16 +803,71 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
     } else {
         None
     };
-    let mut wrapper = row()
+    let mut wrapper = el()
         .key("sheet-cell-editor-wrap")
         .absolute(rect.x, rect.y)
         .w(rect.width)
         .h(rect.height)
         .fill(fill)
         .border(2.0, palette.accent)
-        .clip_soft(0.0)
-        .center_y()
-        .child(input);
+        .clip_soft(0.0);
+    if !editing {
+        // In Select mode the visible text is the formatted result; a transparent input
+        // remains mounted so IME composition and direct typing still start an edit.
+        let anchor = state.spreadsheet.selection.anchor;
+        let shown = state
+            .spreadsheet
+            .grid_cell(anchor.row, anchor.col, palette);
+        let shown_style = shown.style;
+        let mut shown_font = palette.ui_font(12.0, if shown_style.bold { 650.0 } else { 450.0 });
+        if shown_style.italic {
+            shown_font = shown_font.italic();
+        }
+        let mut display_row = row()
+            .key("sheet-cell-display")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .px(6.0)
+            .center_y();
+        display_row = match shown_style.align {
+            crate::ui::grid::GridAlign::Center => display_row.justify_center(),
+            crate::ui::grid::GridAlign::Right => display_row.justify_end(),
+            crate::ui::grid::GridAlign::Left => display_row,
+        };
+        if let Some((glyph, color)) = mark {
+            display_row = display_row.child(
+                text(glyph)
+                    .key("sheet-cell-editor-mark")
+                    .font(palette.ui_font(10.0, 700.0))
+                    .color(color)
+                    .pr(4.0)
+                    .shrink(),
+            );
+        }
+        wrapper = wrapper
+            .child(
+                display_row.child(
+                    text(shown.text)
+                        .font(shown_font)
+                        .color(shown_style.color.unwrap_or(palette.fg))
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+            )
+            .child(
+                row()
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .px(6.0)
+                    .center_y()
+                    .child(input),
+            );
+        return Some(wrapper);
+    }
+    wrapper = wrapper.center_y().child(input);
     if let Some((glyph, color)) = mark {
         wrapper = wrapper.child(
             text(glyph)

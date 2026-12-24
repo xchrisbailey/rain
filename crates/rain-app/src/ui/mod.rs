@@ -16,3 +16,4 @@ pub mod sidebar;
 pub mod spreadsheet_view;
 pub mod theme;
 pub mod todos_view;
+pub mod spreadsheet_toolbar;
