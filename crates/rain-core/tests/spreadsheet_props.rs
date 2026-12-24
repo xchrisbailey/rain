@@ -1532,6 +1532,7 @@ fn random_formulas_and_structural_edits_never_silently_change_results() {
                     prop_assert!(
                         message.contains("past the last")
                             || message.contains("change its result")
+                            || message.contains("would change")
                             || message.contains("reference check"),
                         "unexpected refusal: {message}"
                     );

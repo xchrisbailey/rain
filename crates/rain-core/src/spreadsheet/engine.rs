@@ -2797,6 +2797,7 @@ fn position_function_name(text: &str) -> Option<&'static str> {
         "CELL",
         "INFO",
         "FORMULATEXT",
+        "COUNTBLANK",
     ];
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0;
@@ -2935,11 +2936,11 @@ pub(crate) fn check_structural_results(
         }
     }
 
-    let mut rewrite_flags: HashMap<(String, CellRef), (bool, bool)> = HashMap::new();
+    let mut rewrite_flags: HashMap<(String, CellRef), bool> = HashMap::new();
     for record in rewrites {
         rewrite_flags.insert(
             (record.new_sheet.to_lowercase(), record.new_cell),
-            (record.introduced_ref_error, record.range_extent_changed),
+            record.introduced_ref_error,
         );
     }
     let old_names: Vec<String> = old_spreadsheet
@@ -3012,45 +3013,52 @@ pub(crate) fn check_structural_results(
             if formula_result_may_change(old_text) || formula_result_may_change(new_text) {
                 continue;
             }
-            if let Some((introduced_ref_error, range_changed)) =
-                rewrite_flags.get(&(new_sheet_name.to_lowercase(), new_cell))
-                && (*introduced_ref_error || *range_changed)
+            if rewrite_flags
+                .get(&(new_sheet_name.to_lowercase(), new_cell))
+                .copied()
+                .unwrap_or(false)
             {
                 continue;
             }
-            let refs = collect_formula_references(
-                &mut parser,
-                old_text,
-                &old_sheet.name,
-                cell.row,
-                cell.column,
-                &old_names,
-            );
+            // Position and size functions read the shape of a range, not just
+            // the cells inside it; any result change must be agreed to.
+            let positional = position_function_name(old_text).is_some()
+                || position_function_name(new_text).is_some();
             let mut explained = false;
-            for reference in refs {
-                match reference {
-                    FormulaRef::Single { sheet, cell } => {
-                        if changed
-                            .get(&sheet.to_lowercase())
-                            .is_some_and(|set| set.contains(&cell))
-                        {
-                            explained = true;
-                            break;
-                        }
-                    }
-                    FormulaRef::Range { sheet, start, end } => {
-                        if let Some(set) = changed.get(&sheet.to_lowercase()) {
-                            let hit =
-                                set.range(start..=CellRef::new(end.row, MAX_COLUMNS))
-                                    .any(|cell| {
-                                        cell.row >= start.row
-                                            && cell.row <= end.row
-                                            && cell.column >= start.column
-                                            && cell.column <= end.column
-                                    });
-                            if hit {
+            if !positional {
+                let refs = collect_formula_references(
+                    &mut parser,
+                    old_text,
+                    &old_sheet.name,
+                    cell.row,
+                    cell.column,
+                    &old_names,
+                );
+                for reference in refs {
+                    match reference {
+                        FormulaRef::Single { sheet, cell } => {
+                            if changed
+                                .get(&sheet.to_lowercase())
+                                .is_some_and(|set| set.contains(&cell))
+                            {
                                 explained = true;
                                 break;
+                            }
+                        }
+                        FormulaRef::Range { sheet, start, end } => {
+                            if let Some(set) = changed.get(&sheet.to_lowercase()) {
+                                let hit =
+                                    set.range(start..=CellRef::new(end.row, MAX_COLUMNS))
+                                        .any(|cell| {
+                                            cell.row >= start.row
+                                                && cell.row <= end.row
+                                                && cell.column >= start.column
+                                                && cell.column <= end.column
+                                        });
+                                if hit {
+                                    explained = true;
+                                    break;
+                                }
                             }
                         }
                     }

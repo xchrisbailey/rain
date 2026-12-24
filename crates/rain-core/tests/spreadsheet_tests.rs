@@ -3717,39 +3717,43 @@ c\t30
 ";
     let base = parse_sheet_fixture(fixture);
     let before = base.to_text();
+    let apply = |ss: &mut rain_core::Spreadsheet, ops: Vec<rain_core::EditOp>| {
+        ss.apply_batch(&rain_core::EditBatch {
+            base_rev: rain_core::SpreadsheetRevision::new(0),
+            ops,
+            allow_changed_results: true,
+            origin: None,
+        })
+    };
     for sheet in base.sheet_names() {
         for row in 1..=8u32 {
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[insert_rows_op(&sheet, row, 1)])
+            let applied = apply(&mut ss, vec![insert_rows_op(&sheet, row, 1)])
                 .unwrap_or_else(|e| panic!("insert row {row} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "insert row {row} on {sheet}");
 
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[delete_rows_op(&sheet, row, 1)])
+            let applied = apply(&mut ss, vec![delete_rows_op(&sheet, row, 1)])
                 .unwrap_or_else(|e| panic!("delete row {row} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "delete row {row} on {sheet}");
         }
         for column in 1..=4u32 {
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[insert_columns_op(&sheet, column, 1)])
+            let applied = apply(&mut ss, vec![insert_columns_op(&sheet, column, 1)])
                 .unwrap_or_else(|e| panic!("insert col {column} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "insert col {column} on {sheet}");
 
             let mut ss = base.clone();
-            let applied = ss
-                .apply_edit(&[delete_columns_op(&sheet, column, 1)])
+            let applied = apply(&mut ss, vec![delete_columns_op(&sheet, column, 1)])
                 .unwrap_or_else(|e| panic!("delete col {column} on {sheet} refused: {e}"));
             let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
-            ss.apply_edit(&reverse.ops).unwrap();
+            apply(&mut ss, reverse.ops).unwrap();
             assert_eq!(ss.to_text(), before, "delete col {column} on {sheet}");
         }
     }
@@ -4989,5 +4993,166 @@ fn reverse_conflicts_name_later_changed_cells_inside_the_restored_area() {
             .iter()
             .any(|item| item.sheet == "S" && item.cell == cell("A2")),
         "{cells:?}"
+    );
+}
+
+#[test]
+fn structural_result_checks_cover_range_size_and_position_functions() {
+    use rain_core::{CellRef, EditOp};
+    let a1_displayed = |vault: &Vault, path: &SpreadsheetPath, a1: &str| {
+        let cell = CellRef::parse_a1(a1).unwrap();
+        vault
+            .read_spreadsheet_cells(
+                path,
+                Some("Data"),
+                Some(CellRange { start: cell, end: cell }),
+                None,
+                5,
+            )
+            .unwrap()
+            .cells
+            .into_iter()
+            .find(|item| item.cell == cell)
+            .map(|item| item.displayed)
+            .unwrap_or_default()
+    };
+
+    // Inserting a blank row inside ranges changes INDEX, OFFSET, ROWS and COUNTBLANK
+    // results, and each must be refused naming the changed cell.
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Growth.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t=SUM(A1:A5)\t=INDEX(A1:A5,3)\t=OFFSET(A1,2,0)\t=ROWS(A1:A5)\t=COUNTBLANK(A1:A5)\n2\n3\n4\n5\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("Growth.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let insert = EditBatch {
+        base_rev: rev,
+        ops: vec![EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 3,
+            count: 1,
+            restore: None,
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    let error = vault.edit_spreadsheet(&path, &insert).unwrap_err();
+    let VaultError::SpreadsheetResultChange {
+        changes, message, ..
+    } = error
+    else {
+        panic!("expected changed-result refusal, got {error:?}");
+    };
+    let named: Vec<String> = changes
+        .iter()
+        .map(|change| change.cell.to_a1())
+        .collect();
+    assert!(named.contains(&"C1".to_owned()), "{named:?}");
+    assert!(named.contains(&"D1".to_owned()), "{named:?}");
+    assert!(named.contains(&"E1".to_owned()), "{named:?}");
+    assert!(named.contains(&"F1".to_owned()), "{named:?}");
+    assert!(!named.contains(&"B1".to_owned()), "SUM must not be named: {named:?}");
+    assert!(message.contains("INDEX") || message.contains("OFFSET"), "{message}");
+    let accepted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                allow_changed_results: true,
+                ..insert.clone()
+            },
+        )
+        .unwrap();
+    assert!(accepted.calculated);
+    assert_eq!(a1_displayed(&vault, &path, "B1"), "15");
+    assert_eq!(a1_displayed(&vault, &path, "C1"), "0");
+    assert_eq!(a1_displayed(&vault, &path, "D1"), "0");
+    assert_eq!(a1_displayed(&vault, &path, "E1"), "6");
+    assert_eq!(a1_displayed(&vault, &path, "F1"), "1");
+
+    // Inserting a blank row outside a SUM range does not change it and needs no question.
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Plain.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t=SUM(A1:A3)\n2\n3\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("Plain.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let _applied = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Data".into(),
+                    row: 2,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(a1_displayed(&vault, &path, "B1"), "6");
+
+    // Deleting a row with content changes SUM as expected and is not questioned for that alone.
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Data".into(),
+                    row: 3,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(a1_displayed(&vault, &path, "B1"), "4");
+
+    // Deleting a row when INDEX now points at another surviving cell must be refused naming it.
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Index.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n\t=INDEX(A2:A6,3)\n1\n2\n3\n4\n5\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("Index.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let error = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Data".into(),
+                    row: 2,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap_err();
+    let VaultError::SpreadsheetResultChange { changes, .. } = error else {
+        panic!("expected changed-result refusal, got {error:?}");
+    };
+    assert!(
+        changes
+            .iter()
+            .any(|change| change.cell == CellRef::parse_a1("B1").unwrap()),
+        "{changes:?}"
     );
 }
