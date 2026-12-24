@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -116,6 +116,9 @@ pub struct SpreadsheetIndexer {
     tx: Option<mpsc::Sender<IndexJob>>,
     pending: Arc<Pending>,
     cancel: Arc<AtomicBool>,
+    interrupt: rusqlite::InterruptHandle,
+    /// Disconnects once the worker has closed its SQLite connection.
+    closed: Mutex<mpsc::Receiver<()>>,
 }
 
 impl SpreadsheetIndexer {
@@ -127,6 +130,8 @@ impl SpreadsheetIndexer {
         pending_paths: Vec<SpreadsheetPath>,
     ) -> Result<Self, VaultError> {
         let db = VaultIndex::open_secondary(&db_path)?;
+        let interrupt = db.interrupt_handle();
+        let (closed_tx, closed) = mpsc::channel::<()>();
         let (tx, rx) = mpsc::channel::<IndexJob>();
         let pending = Arc::new(Pending::new());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -146,11 +151,14 @@ impl SpreadsheetIndexer {
                     pending_worker,
                     cancel_worker,
                 );
+                drop(closed_tx);
             })?;
         let indexer = Self {
             tx: Some(tx),
             pending,
             cancel,
+            interrupt,
+            closed: Mutex::new(closed),
         };
         for path in pending_paths {
             indexer.schedule_full(path);
@@ -194,6 +202,27 @@ impl SpreadsheetIndexer {
         {
             self.pending.done();
         }
+    }
+
+    /// Cancels queued work and waits up to `timeout` for the worker to close its database.
+    ///
+    /// Without this a server restarted on the same vault can meet the old worker still
+    /// writing to the index. Work cut short here is found again by the next start.
+    /// Returns false if the worker is still busy.
+    pub fn stop(&self, timeout: Duration) -> bool {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(IndexJob::Stop);
+        }
+        self.interrupt.interrupt();
+        let closed = self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        matches!(
+            closed.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        )
     }
 
     /// True while stored indexing or displayed calculations are still pending.

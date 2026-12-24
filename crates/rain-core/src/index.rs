@@ -1392,6 +1392,11 @@ impl VaultIndex {
         Ok(Self { conn })
     }
 
+    /// Lets another thread cut a running statement short; its transaction rolls back.
+    pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
+        self.conn.get_interrupt_handle()
+    }
+
     /// Returns whether stored cells for `path` are fully indexed, or `None` if unknown.
     pub(crate) fn spreadsheet_stored_indexed(
         &self,
