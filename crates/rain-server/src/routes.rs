@@ -345,7 +345,7 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
         Ok(batch) => batch,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid edit batch: {e}")),
     };
-    let (committed, snapshot, touched) = {
+    let (committed, snapshot, touched, full_reindex) = {
         let mut vault = state.vault.lock().await;
         let committed = match vault.commit_spreadsheet_edit(&path, &batch) {
             Ok(committed) => committed,
@@ -353,13 +353,14 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
         };
         let snapshot = committed.display_index_snapshot();
         let touched = committed.touched_cells().to_vec();
+        let full_reindex = committed.requires_full_reindex();
         // Publish the edited cells immediately, under the lock, in commit order.
         let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
             path: committed.path().clone(),
             rev: committed.rev(),
             changed_ranges: committed.touched_ranges(),
         });
-        (committed, snapshot, touched)
+        (committed, snapshot, touched, full_reindex)
     };
     let state_for_task = Arc::clone(&state);
     let task = tokio::spawn(async move {
@@ -384,16 +385,25 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
     match task.await {
         Ok(Some((outcome, is_current))) => {
             if is_current {
-                let display = if !outcome.calculated {
+                let display = if outcome.calculated
+                    && outcome.changed_results_known
+                    && outcome.changed_total <= MAX_CHANGED_RESULTS
+                {
+                    EditDisplayUpdate::Direct {
+                        updates: outcome.changed.clone(),
+                        ranges: outcome.changed_ranges.clone(),
+                    }
+                } else if outcome.changed_ranges.is_empty() {
                     EditDisplayUpdate::None
-                } else if outcome.changed_total <= MAX_CHANGED_RESULTS {
-                    EditDisplayUpdate::Direct(outcome.changed.clone())
                 } else {
                     EditDisplayUpdate::Ranges(outcome.changed_ranges.clone())
                 };
-                state
-                    .spreadsheet_indexer
-                    .schedule_edit_update(snapshot, touched, display);
+                state.spreadsheet_indexer.schedule_edit_update(
+                    snapshot,
+                    touched,
+                    display,
+                    full_reindex,
+                );
             }
             Json(outcome).into_response()
         }
@@ -828,16 +838,14 @@ pub(crate) async fn search(
     Query(query): Query<SearchQuery>,
 ) -> Response {
     let limit = query.limit.unwrap_or(20).clamp(1, 200);
-    // Let background Spreadsheet indexing/calculation catch up; this never
-    // holds the vault lock and only delays this search, not Page requests.
-    let _ = state
-        .spreadsheet_indexer
-        .wait_idle(std::time::Duration::from_secs(5));
+    let indexing = state.spreadsheet_indexer.is_indexing();
     let vault = state.vault.lock().await;
-    match vault.search(&query.q, limit) {
-        Ok(hits) => Json(SearchResponse { hits }).into_response(),
-        Err(e) => map_vault_error(e),
-    }
+    let hits = match vault.search(&query.q, limit) {
+        Ok(hits) => hits,
+        Err(e) => return map_vault_error(e),
+    };
+    drop(vault);
+    Json(SearchResponse { hits, indexing }).into_response()
 }
 
 pub(crate) async fn backlinks(

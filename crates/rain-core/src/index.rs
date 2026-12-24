@@ -14,11 +14,11 @@ use crate::domain::{
     SpreadsheetSearchHit, TodoItem, VaultItemPath,
 };
 use crate::markdown::{extract_wikilinks_from_blocks, inline_to_plain, parse_markdown};
-use crate::spreadsheet::{CellRef, CellValue, Sheet, SheetCellRef, Spreadsheet};
+use crate::spreadsheet::{CellRef, CellValue, ChangedRange, Sheet, SheetCellRef, Spreadsheet};
 use crate::vault::VaultError;
 
 /// Schema version stored in SQLite `PRAGMA user_version`.
-pub const INDEX_USER_VERSION: u32 = 3;
+pub const INDEX_USER_VERSION: u32 = 4;
 
 /// Maximum hits returned for one Spreadsheet so its many rows cannot crowd out Pages.
 pub const MAX_HITS_PER_SPREADSHEET: usize = 5;
@@ -125,6 +125,8 @@ CREATE INDEX idx_spreadsheet_rows_fts ON spreadsheet_rows(fts_rowid);
 
 CREATE VIRTUAL TABLE spreadsheet_fts USING fts5(
     content,
+    displayed,
+    stored,
     tokenize = 'unicode61 remove_diacritics 2'
 );
 ";
@@ -225,7 +227,7 @@ impl VaultIndex {
 
         let mut report = SyncReport::default();
         let mut any_changed = false;
-        let metadata_changed = self.sync_spreadsheet_metadata(vault_root)?;
+        self.sync_spreadsheet_metadata(vault_root)?;
 
         let to_remove: Vec<String> = indexed_meta
             .keys()
@@ -271,7 +273,7 @@ impl VaultIndex {
             any_changed = true;
         }
 
-        if any_changed || metadata_changed {
+        if any_changed {
             self.resolve_all_links()?;
         }
 
@@ -305,6 +307,8 @@ impl VaultIndex {
         }
 
         let mut changed = false;
+        let mut removed_names = BTreeSet::new();
+        let mut removed_paths = BTreeSet::new();
         let removed: Vec<String> = indexed
             .keys()
             .filter(|p| {
@@ -318,11 +322,20 @@ impl VaultIndex {
                 .conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for path in &removed {
+                if let Ok(sheet_path) = SpreadsheetPath::new(path.clone()) {
+                    removed_names.extend(spreadsheet_link_names(
+                        &sheet_path,
+                        &sheet_path.file_stem().to_owned(),
+                    ));
+                }
+                removed_paths.insert(path.to_ascii_lowercase());
                 delete_spreadsheet_index_in_tx(&tx, path)?;
             }
             tx.commit()?;
         }
 
+        let mut added_names = BTreeSet::new();
+        let mut added_paths = BTreeSet::new();
         for (path, (mtime_ns, size_bytes)) in &disk_files {
             if let Some(&(old_mtime, old_size)) = indexed.get(path.as_str())
                 && old_mtime == *mtime_ns
@@ -336,6 +349,8 @@ impl VaultIndex {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if indexed.contains_key(path.as_str()) {
                 delete_spreadsheet_index_in_tx(&tx, path.as_str())?;
+                let title = path.file_stem().to_owned();
+                removed_names.extend(spreadsheet_link_names(path, &title));
             }
             let title = path.file_stem();
             let rowid = insert_fts_content(&tx, title)?;
@@ -345,7 +360,16 @@ impl VaultIndex {
                  VALUES (?1, ?2, '', ?3, ?4, 0, 0, ?5)",
                 params![path.as_str(), title, mtime_ns, size_bytes, rowid],
             )?;
+            added_names.extend(spreadsheet_link_names(path, title));
+            added_paths.insert(path.as_str().to_ascii_lowercase());
             tx.commit()?;
+        }
+        let mut names = removed_names;
+        names.extend(added_names);
+        let mut paths = removed_paths;
+        paths.extend(added_paths);
+        if changed {
+            self.resolve_links_for_names(&names, &paths)?;
         }
         Ok(changed)
     }
@@ -402,14 +426,38 @@ impl VaultIndex {
                 .map_or(PageRevision::new(1), PageRevision::next),
         };
 
+        let old_title: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT title FROM pages WHERE path = ?1",
+                params![path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let page = parse_markdown(path.clone(), rev, &content);
         self.upsert_parsed_page(&page, mtime_ns, size_bytes)?;
-        self.resolve_all_links()?;
+        self.resolve_links_for_source(path)?;
+        if old_title.as_deref() != Some(page.title.as_str()) {
+            let mut names = page_link_names(path, &page.title);
+            if let Some(old_title) = old_title {
+                names.extend(page_link_names(path, &old_title));
+            }
+            let paths = BTreeSet::from([path.as_str().to_ascii_lowercase()]);
+            self.resolve_links_for_names(&names, &paths)?;
+        }
         Ok(page)
     }
 
     /// Removes a page and cascades its todos/links from the index.
     pub fn remove_page(&mut self, path: &PagePath) -> Result<(), VaultError> {
+        let old_title: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT title FROM pages WHERE path = ?1",
+                params![path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -419,7 +467,11 @@ impl VaultIndex {
             params![path.as_str()],
         )?;
         tx.commit()?;
-        self.resolve_all_links()?;
+        if let Some(old_title) = old_title {
+            let names = page_link_names(path, &old_title);
+            let paths = BTreeSet::from([path.as_str().to_ascii_lowercase()]);
+            self.resolve_links_for_names(&names, &paths)?;
+        }
         Ok(())
     }
 
@@ -566,12 +618,14 @@ impl VaultIndex {
             return Ok(hits);
         }
 
-        let Some(fts_query) = build_fts_query(trimmed) else {
+        let Some(terms) = query_terms(trimmed) else {
             return Ok(Vec::new());
         };
+        let prefix_query = build_fts_from_terms(&terms, true);
+        let exact_query = build_fts_from_terms(&terms, false);
 
-        let mut hits = self.search_pages(&fts_query, limit)?;
-        hits.extend(self.search_spreadsheets(&fts_query, trimmed, limit)?);
+        let mut hits = self.search_pages(&prefix_query, limit)?;
+        hits.extend(self.search_spreadsheets(&exact_query, &prefix_query, trimmed, limit)?);
         hits.sort_by(|a, b| {
             b.score()
                 .total_cmp(&a.score())
@@ -614,13 +668,15 @@ impl VaultIndex {
         Ok(hits)
     }
 
-    fn search_spreadsheets(
+    fn fetch_spreadsheet_matches(
         &self,
         fts_query: &str,
-        raw_query: &str,
         limit: usize,
-    ) -> Result<Vec<SearchHit>, VaultError> {
-        let fetch_limit = limit.saturating_mul(MAX_HITS_PER_SPREADSHEET).max(limit);
+    ) -> Result<Vec<SpreadsheetMatchRow>, VaultError> {
+        let per_path_cap = MAX_HITS_PER_SPREADSHEET * 4;
+        let fetch_limit = limit
+            .saturating_mul(MAX_HITS_PER_SPREADSHEET * 4)
+            .max(limit);
         let mut stmt = self.conn.prepare(
             "WITH matched AS MATERIALIZED (
                  SELECT
@@ -635,7 +691,7 @@ impl VaultIndex {
                      COALESCE(r.cells, '') AS cells,
                      spreadsheet_fts.content AS content,
                      COALESCE(p.title, '') AS title,
-                     -bm25(spreadsheet_fts) AS score,
+                     -bm25(spreadsheet_fts, 4.0, 4.0, 1.0) AS score,
                      spreadsheet_fts.rowid AS fts_rowid
                  FROM spreadsheet_fts
                  LEFT JOIN spreadsheets s ON s.file_fts_rowid = spreadsheet_fts.rowid
@@ -644,7 +700,7 @@ impl VaultIndex {
                  LEFT JOIN spreadsheets p ON p.path = COALESCE(s.path, sh.path, r.path)
                  WHERE spreadsheet_fts MATCH ?1
              )
-             SELECT path, kind, sheet, row_num, cells, content, title, score FROM (
+             SELECT path, kind, sheet, row_num, cells, content, title, score, fts_rowid FROM (
                  SELECT *, ROW_NUMBER() OVER (
                      PARTITION BY path ORDER BY score DESC, fts_rowid ASC
                  ) AS rn
@@ -655,67 +711,117 @@ impl VaultIndex {
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            params![
-                fts_query,
-                MAX_HITS_PER_SPREADSHEET as i64,
-                fetch_limit as i64
-            ],
+            params![fts_query, per_path_cap as i64, fetch_limit as i64],
             |row| {
-                Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, f64>(7)?,
-                ))
+                Ok(SpreadsheetMatchRow {
+                    rowid: row.get(8)?,
+                    path: row.get(0)?,
+                    kind: row.get(1)?,
+                    sheet: row.get(2)?,
+                    row_num: row.get(3)?,
+                    cells_json: row.get(4)?,
+                    content: row.get(5)?,
+                    title: row.get(6)?,
+                    base_score: row.get(7)?,
+                })
             },
         )?;
-        let tokens = query_tokens(raw_query);
-        let mut hits = Vec::new();
+        let mut out = Vec::new();
         for row in rows {
-            let (path_str, kind, sheet, row_num, cells_json, content, title, score) = row?;
-            let Some(path_str) = path_str else {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn search_spreadsheets(
+        &self,
+        exact_query: &str,
+        prefix_query: &str,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, VaultError> {
+        let exact_rows = self.fetch_spreadsheet_matches(exact_query, limit)?;
+        let prefix_rows = self.fetch_spreadsheet_matches(prefix_query, limit)?;
+        let mut candidates: HashMap<i64, (SpreadsheetMatchRow, bool)> = HashMap::new();
+        for row in exact_rows {
+            candidates.insert(row.rowid, (row, true));
+        }
+        for row in prefix_rows {
+            candidates.entry(row.rowid).or_insert((row, false));
+        }
+        let tokens = query_tokens(raw_query);
+        let mut hits: Vec<SpreadsheetSearchHit> = Vec::new();
+        for (row, exact) in candidates.into_values() {
+            let Some(path_str) = row.path else {
                 continue;
             };
             let Ok(path) = SpreadsheetPath::new(path_str) else {
                 continue;
             };
-            let (sheet, cell, row_preview) = match kind {
+            let (sheet, cell, row_preview, displayed_match) = match row.kind {
                 0 => {
                     let first_sheet = self.first_sheet_name(&path)?;
                     let preview = self.first_row_preview(&path, &first_sheet)?;
-                    (first_sheet, "A1".to_owned(), preview)
+                    (first_sheet, "A1".to_owned(), preview, true)
                 }
                 1 => {
-                    let preview = self.first_row_preview(&path, &sheet)?;
-                    (sheet, "A1".to_owned(), preview)
+                    let preview = self.first_row_preview(&path, &row.sheet)?;
+                    (row.sheet, "A1".to_owned(), preview, true)
                 }
                 _ => {
-                    let cells = parse_indexed_cells(&cells_json).unwrap_or_default();
-                    let (cell, preview) = row_hit_location(&cells, row_num.max(1) as u32, &tokens);
-                    (sheet, cell, preview)
+                    let cells = parse_indexed_cells(&row.cells_json).unwrap_or_default();
+                    let (cell, preview) =
+                        row_hit_location(&cells, row.row_num.max(1) as u32, &tokens);
+                    let displayed_match = tokens.iter().any(|token| {
+                        cells
+                            .iter()
+                            .any(|cell| cell.d.to_lowercase().contains(token.as_str()))
+                    });
+                    (row.sheet, cell, preview, displayed_match)
                 }
             };
             let snippet = if row_preview.is_empty() {
-                truncate_snippet(&content, ROW_PREVIEW_CHARS)
+                truncate_snippet(&row.content, ROW_PREVIEW_CHARS)
             } else {
                 row_preview.clone()
             };
-            hits.push(SearchHit::Spreadsheet(SpreadsheetSearchHit {
+            let band = match (exact, displayed_match) {
+                (true, true) => 4.0,
+                (false, true) => 3.0,
+                (true, false) => 2.0,
+                (false, false) => 1.0,
+            };
+            let base = row.base_score.max(0.0);
+            let score = band + (base / (base + 10.0)) * 0.9;
+            hits.push(SpreadsheetSearchHit {
                 kind: "spreadsheet".to_owned(),
                 path,
-                title,
+                title: row.title,
                 sheet,
                 cell,
                 row: row_preview,
                 snippet,
                 score,
-            }));
+            });
         }
-        Ok(hits)
+        hits.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.sheet.cmp(&b.sheet))
+                .then_with(|| a.cell.cmp(&b.cell))
+        });
+        let mut per_path: HashMap<SpreadsheetPath, usize> = HashMap::new();
+        let mut out = Vec::new();
+        for hit in hits {
+            let count = per_path.entry(hit.path.clone()).or_insert(0);
+            if *count >= MAX_HITS_PER_SPREADSHEET {
+                continue;
+            }
+            *count += 1;
+            out.push(SearchHit::Spreadsheet(hit));
+        }
+        Ok(out)
     }
 
     fn first_sheet_name(&self, path: &SpreadsheetPath) -> Result<String, VaultError> {
@@ -1180,6 +1286,86 @@ impl VaultIndex {
         Ok(())
     }
 
+    fn resolve_links_for_source(&mut self, source: &PagePath) -> Result<(), VaultError> {
+        let candidates = self.load_link_candidates()?;
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT rowid, target_raw FROM links WHERE source_path = ?1")?;
+            stmt.query_map(params![source.as_str()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut update = tx.prepare("UPDATE links SET target_path = ?1 WHERE rowid = ?2")?;
+            for (rowid, target_raw) in rows {
+                let resolved = resolve_link_against(&candidates, &target_raw);
+                update.execute(params![resolved.as_ref().map(VaultItemPath::as_str), rowid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn resolve_links_for_names(
+        &mut self,
+        names: &BTreeSet<String>,
+        paths: &BTreeSet<String>,
+    ) -> Result<(), VaultError> {
+        let candidates = self.load_link_candidates()?;
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT rowid, target_raw, target_path FROM links")?;
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut affected = Vec::new();
+        for (rowid, target_raw, target_path) in rows {
+            let raw_lower = target_raw.trim().replace('\\', "/").to_ascii_lowercase();
+            let resolved_lower = target_path.as_deref().map(str::to_ascii_lowercase);
+            let is_affected = target_path.is_none()
+                || resolved_lower.as_ref().is_some_and(|p| paths.contains(p))
+                || names.contains(&raw_lower)
+                || names.iter().any(|name| {
+                    raw_lower == *name
+                        || raw_lower == format!("{name}.sheet")
+                        || raw_lower == format!("{name}.md")
+                });
+            if is_affected {
+                affected.push((rowid, target_raw));
+            }
+        }
+        if affected.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut update = tx.prepare("UPDATE links SET target_path = ?1 WHERE rowid = ?2")?;
+            for (rowid, target_raw) in affected {
+                let resolved = resolve_link_against(&candidates, &target_raw);
+                update.execute(params![resolved.as_ref().map(VaultItemPath::as_str), rowid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Opens a second connection to an existing index for the background Spreadsheet indexer.
     pub(crate) fn open_secondary(db_path: &Path) -> Result<Self, VaultError> {
         let conn = Connection::open(db_path)?;
@@ -1398,6 +1584,9 @@ impl VaultIndex {
             )?;
         }
         tx.commit()?;
+        let names = spreadsheet_link_names(path, title);
+        let paths = BTreeSet::from([path.as_str().to_ascii_lowercase()]);
+        self.resolve_links_for_names(&names, &paths)?;
         Ok(())
     }
 
@@ -1524,8 +1713,7 @@ impl VaultIndex {
                 )?;
             } else {
                 let json = serde_json::to_string(&new_cells)?;
-                let content = indexed_row_content(&new_cells);
-                let fts_rowid = insert_fts_content(&tx, &content)?;
+                let fts_rowid = insert_fts_row(&tx, &new_cells)?;
                 tx.execute(
                     "INSERT INTO spreadsheet_rows (path, sheet, row_num, cells, fts_rowid)
                      VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1627,8 +1815,7 @@ impl VaultIndex {
                     )?;
                 } else {
                     let json = serde_json::to_string(&new_cells)?;
-                    let content = indexed_row_content(&new_cells);
-                    let fts_rowid = insert_fts_content(&tx, &content)?;
+                    let fts_rowid = insert_fts_row(&tx, &new_cells)?;
                     tx.execute(
                         "INSERT INTO spreadsheet_rows (path, sheet, row_num, cells, fts_rowid)
                          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1670,16 +1857,181 @@ impl VaultIndex {
         Ok(true)
     }
 
+    /// Clears displayed results within ranges so stale results are never searchable as current.
+    ///
+    /// Marks the Spreadsheet's displayed index incomplete until a newer calculation is written.
+    pub(crate) fn clear_spreadsheet_displayed_ranges(
+        &mut self,
+        path: &SpreadsheetPath,
+        expected_digest: &str,
+        ranges: &[ChangedRange],
+    ) -> Result<bool, VaultError> {
+        let mut by_sheet: BTreeMap<&str, Vec<ChangedRange>> = BTreeMap::new();
+        for range in ranges {
+            by_sheet
+                .entry(range.sheet.as_str())
+                .or_default()
+                .push(range.clone());
+        }
+        let mut checked_digest = false;
+        for (sheet, sheet_ranges) in by_sheet {
+            for range in sheet_ranges {
+                let row_start = range.range.start.row;
+                let row_end = range.range.end.row;
+                let col_start = range.range.start.column;
+                let col_end = range.range.end.column;
+                let mut cursor = row_start;
+                loop {
+                    let batch: Vec<(u32, String, i64)> = {
+                        let mut stmt = self.conn.prepare(
+                            "SELECT row_num, cells, fts_rowid FROM spreadsheet_rows
+                             WHERE path = ?1 AND sheet = ?2 AND row_num >= ?3 AND row_num <= ?4
+                               AND row_num >= ?5
+                             ORDER BY row_num ASC LIMIT 256",
+                        )?;
+                        let rows = stmt.query_map(
+                            params![
+                                path.as_str(),
+                                sheet,
+                                row_start as i64,
+                                row_end as i64,
+                                cursor as i64
+                            ],
+                            |row| {
+                                Ok((
+                                    row.get::<_, i64>(0)? as u32,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, i64>(2)?,
+                                ))
+                            },
+                        )?;
+                        let mut out = Vec::new();
+                        for row in rows {
+                            let (row_num, json, fts_rowid) = row?;
+                            out.push((row_num, json, fts_rowid));
+                        }
+                        out
+                    };
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let last_row = batch.last().map_or(row_end, |(row, _, _)| *row);
+                    let tx = self
+                        .conn
+                        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    if !checked_digest {
+                        let current: Option<String> = tx
+                            .query_row(
+                                "SELECT digest FROM spreadsheets WHERE path = ?1",
+                                params![path.as_str()],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if current.as_deref() != Some(expected_digest) {
+                            return Ok(false);
+                        }
+                        checked_digest = true;
+                    }
+                    for (row_num, json, fts_rowid) in &batch {
+                        let mut cells: Vec<IndexedCell> =
+                            parse_indexed_cells(json).unwrap_or_default();
+                        for cell in &mut cells {
+                            if cell.c >= col_start
+                                && cell.c <= col_end
+                                && (*row_num) >= row_start
+                                && (*row_num) <= row_end
+                            {
+                                cell.d.clear();
+                            }
+                        }
+                        cells.retain(|cell| !(cell.s.is_empty() && cell.d.is_empty()));
+                        tx.execute(
+                            "DELETE FROM spreadsheet_fts WHERE rowid = ?1",
+                            params![fts_rowid],
+                        )?;
+                        if cells.is_empty() {
+                            tx.execute(
+                                "DELETE FROM spreadsheet_rows WHERE path = ?1 AND sheet = ?2 AND row_num = ?3",
+                                params![path.as_str(), sheet, *row_num as i64],
+                            )?;
+                        } else {
+                            let json = serde_json::to_string(&cells)?;
+                            let new_fts = insert_fts_row(&tx, &cells)?;
+                            tx.execute(
+                                "UPDATE spreadsheet_rows SET cells = ?1, fts_rowid = ?2
+                                 WHERE path = ?3 AND sheet = ?4 AND row_num = ?5",
+                                params![json, new_fts, path.as_str(), sheet, *row_num as i64],
+                            )?;
+                        }
+                    }
+                    tx.commit()?;
+                    if last_row >= row_end {
+                        break;
+                    }
+                    cursor = last_row.saturating_add(1);
+                }
+            }
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT digest FROM spreadsheets WHERE path = ?1",
+                params![path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current.as_deref() != Some(expected_digest) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE spreadsheets SET displayed_indexed = 0 WHERE path = ?1",
+            params![path.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Returns whether displayed results for a Spreadsheet are marked complete.
+    pub(crate) fn spreadsheet_displayed_indexed(
+        &self,
+        path: &SpreadsheetPath,
+    ) -> Result<Option<bool>, VaultError> {
+        let value: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT displayed_indexed FROM spreadsheets WHERE path = ?1",
+                params![path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value.map(|v| v != 0))
+    }
+
     /// Removes all index rows for one Spreadsheet.
     pub(crate) fn remove_spreadsheet_index(
         &mut self,
         path: &SpreadsheetPath,
     ) -> Result<(), VaultError> {
+        let old_title: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT title FROM spreadsheets WHERE path = ?1",
+                params![path.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         delete_spreadsheet_index_in_tx(&tx, path.as_str())?;
         tx.commit()?;
+        if let Some(old_title) = old_title {
+            let names = spreadsheet_link_names(path, &old_title);
+            let paths = BTreeSet::from([path.as_str().to_ascii_lowercase()]);
+            self.resolve_links_for_names(&names, &paths)?;
+        }
         Ok(())
     }
 
@@ -1689,24 +2041,35 @@ impl VaultIndex {
         folder: &str,
     ) -> Result<(), VaultError> {
         let prefix = format!("{folder}/");
-        let paths: Vec<String> = {
+        let identities: Vec<(String, String)> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT path FROM spreadsheets WHERE path LIKE ?1 ESCAPE '\\'")?;
+                .prepare("SELECT path, title FROM spreadsheets WHERE path LIKE ?1 ESCAPE '\\'")?;
             let pattern = format!("{}%", escape_like(&prefix));
-            stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?
+            stmt.query_map(params![pattern], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
         };
-        if paths.is_empty() {
+        if identities.is_empty() {
             return Ok(());
         }
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        for path in paths {
-            delete_spreadsheet_index_in_tx(&tx, &path)?;
+        for (path, _) in &identities {
+            delete_spreadsheet_index_in_tx(&tx, path)?;
         }
         tx.commit()?;
+        let mut names = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        for (path, title) in identities {
+            if let Ok(sheet_path) = SpreadsheetPath::new(path.clone()) {
+                names.extend(spreadsheet_link_names(&sheet_path, &title));
+            }
+            paths.insert(path.to_ascii_lowercase());
+        }
+        self.resolve_links_for_names(&names, &paths)?;
         Ok(())
     }
 
@@ -1717,6 +2080,14 @@ impl VaultIndex {
         to: &SpreadsheetPath,
         new_title: &str,
     ) -> Result<(), VaultError> {
+        let old_title: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT title FROM spreadsheets WHERE path = ?1",
+                params![from.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1750,6 +2121,15 @@ impl VaultIndex {
             params![to.as_str(), from.as_str()],
         )?;
         tx.commit()?;
+        let mut names = spreadsheet_link_names(to, new_title);
+        if let Some(old_title) = old_title {
+            names.extend(spreadsheet_link_names(from, &old_title));
+        }
+        let paths = BTreeSet::from([
+            from.as_str().to_ascii_lowercase(),
+            to.as_str().to_ascii_lowercase(),
+        ]);
+        self.resolve_links_for_names(&names, &paths)?;
         Ok(())
     }
 
@@ -1762,32 +2142,41 @@ impl VaultIndex {
         size_bytes: i64,
     ) -> Result<(), VaultError> {
         let title = path.file_stem();
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if spreadsheet_index_exists(&tx, path.as_str())? {
-            clear_spreadsheet_content_in_tx(&tx, path.as_str(), true)?;
+        let existed = {
+            let tx = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let existed = spreadsheet_index_exists(&tx, path.as_str())?;
+            if existed {
+                clear_spreadsheet_content_in_tx(&tx, path.as_str(), true)?;
+                tx.execute(
+                    "UPDATE spreadsheets
+                     SET title = ?1, digest = ?2, mtime_ns = ?3, size_bytes = ?4,
+                         stored_indexed = 0, displayed_indexed = 0, file_fts_rowid = NULL
+                     WHERE path = ?5",
+                    params![title, digest, mtime_ns, size_bytes, path.as_str()],
+                )?;
+            } else {
+                tx.execute(
+                    "INSERT INTO spreadsheets
+                     (path, title, digest, mtime_ns, size_bytes, stored_indexed, displayed_indexed, file_fts_rowid)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL)",
+                    params![path.as_str(), title, digest, mtime_ns, size_bytes],
+                )?;
+            }
+            let file_rowid = insert_fts_content(&tx, title)?;
             tx.execute(
-                "UPDATE spreadsheets
-                 SET title = ?1, digest = ?2, mtime_ns = ?3, size_bytes = ?4,
-                     stored_indexed = 0, displayed_indexed = 0, file_fts_rowid = NULL
-                 WHERE path = ?5",
-                params![title, digest, mtime_ns, size_bytes, path.as_str()],
+                "UPDATE spreadsheets SET file_fts_rowid = ?1 WHERE path = ?2",
+                params![file_rowid, path.as_str()],
             )?;
-        } else {
-            tx.execute(
-                "INSERT INTO spreadsheets
-                 (path, title, digest, mtime_ns, size_bytes, stored_indexed, displayed_indexed, file_fts_rowid)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, NULL)",
-                params![path.as_str(), title, digest, mtime_ns, size_bytes],
-            )?;
+            tx.commit()?;
+            existed
+        };
+        if !existed {
+            let names = spreadsheet_link_names(path, title);
+            let paths = BTreeSet::from([path.as_str().to_ascii_lowercase()]);
+            self.resolve_links_for_names(&names, &paths)?;
         }
-        let file_rowid = insert_fts_content(&tx, title)?;
-        tx.execute(
-            "UPDATE spreadsheets SET file_fts_rowid = ?1 WHERE path = ?2",
-            params![file_rowid, path.as_str()],
-        )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1990,6 +2379,31 @@ fn truncate_snippet(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn page_link_names(path: &PagePath, title: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let path_lower = path.as_str().to_ascii_lowercase();
+    names.insert(path_lower.clone());
+    if let Some(without_md) = path_lower.strip_suffix(".md") {
+        names.insert(without_md.to_owned());
+    }
+    names.insert(path.file_stem().to_ascii_lowercase());
+    names.insert(title.to_ascii_lowercase());
+    names
+}
+
+fn spreadsheet_link_names(path: &SpreadsheetPath, title: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let path_lower = path.as_str().to_ascii_lowercase();
+    names.insert(path_lower.clone());
+    if let Some(without_sheet) = path_lower.strip_suffix(".sheet") {
+        names.insert(without_sheet.to_owned());
+    }
+    names.insert(path.file_stem().to_ascii_lowercase());
+    names.insert(title.to_ascii_lowercase());
+    names.insert(format!("{}.sheet", title.to_ascii_lowercase()));
+    names
+}
+
 /// Current Page and Spreadsheet identities used by the single link resolution rule.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LinkCandidates {
@@ -2162,7 +2576,7 @@ fn resolve_spreadsheet_against(
     stem_matches.first().map(|p| (*p).clone())
 }
 
-fn build_fts_query(raw: &str) -> Option<String> {
+fn query_terms(raw: &str) -> Option<Vec<String>> {
     let mut terms = Vec::new();
     for part in raw.split_whitespace() {
         let mut current = String::new();
@@ -2170,19 +2584,40 @@ fn build_fts_query(raw: &str) -> Option<String> {
             if ch.is_alphanumeric() || ch == '_' || ch == '-' {
                 current.push(ch);
             } else if !current.is_empty() {
-                terms.push(format!("\"{current}\"*"));
-                current.clear();
+                terms.push(std::mem::take(&mut current));
             }
         }
         if !current.is_empty() {
-            terms.push(format!("\"{current}\"*"));
+            terms.push(current);
         }
     }
-    if terms.is_empty() {
-        None
-    } else {
-        Some(terms.join(" AND "))
-    }
+    (!terms.is_empty()).then_some(terms)
+}
+
+fn build_fts_from_terms(terms: &[String], prefix: bool) -> String {
+    terms
+        .iter()
+        .map(|term| {
+            if prefix {
+                format!("\"{term}\"*")
+            } else {
+                format!("\"{term}\"")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
+struct SpreadsheetMatchRow {
+    rowid: i64,
+    path: Option<String>,
+    kind: i64,
+    sheet: String,
+    row_num: i64,
+    cells_json: String,
+    content: String,
+    title: String,
+    base_score: f64,
 }
 
 /// File identity digest and stat captured when a Spreadsheet was indexed.
@@ -2303,14 +2738,21 @@ fn cell_value_text(value: &CellValue) -> String {
     }
 }
 
-fn indexed_row_content(cells: &[IndexedCell]) -> String {
+fn indexed_row_displayed(cells: &[IndexedCell]) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for cell in cells {
-        if !cell.s.is_empty() {
-            parts.push(cell.s.as_str());
-        }
-        if !cell.d.is_empty() && cell.d != cell.s {
+        if !cell.d.is_empty() {
             parts.push(cell.d.as_str());
+        }
+    }
+    parts.join(" ")
+}
+
+fn indexed_row_stored(cells: &[IndexedCell]) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for cell in cells {
+        if !cell.s.is_empty() && (cell.d.is_empty() || cell.s != cell.d) {
+            parts.push(cell.s.as_str());
         }
     }
     parts.join(" ")
@@ -2395,8 +2837,16 @@ fn escape_like(raw: &str) -> String {
 
 fn insert_fts_content(conn: &Connection, content: &str) -> Result<i64, rusqlite::Error> {
     conn.execute(
-        "INSERT INTO spreadsheet_fts (content) VALUES (?1)",
+        "INSERT INTO spreadsheet_fts (content, displayed, stored) VALUES (?1, '', '')",
         params![content],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn insert_fts_row(conn: &Connection, cells: &[IndexedCell]) -> Result<i64, rusqlite::Error> {
+    conn.execute(
+        "INSERT INTO spreadsheet_fts (content, displayed, stored) VALUES ('', ?1, ?2)",
+        params![indexed_row_displayed(cells), indexed_row_stored(cells)],
     )?;
     Ok(conn.last_insert_rowid())
 }
@@ -2492,8 +2942,7 @@ fn insert_indexed_row_chunk(
     }
     for (sheet, row_num, json) in chunk.drain(..) {
         let cells = parse_indexed_cells(&json)?;
-        let content = indexed_row_content(&cells);
-        let fts_rowid = insert_fts_content(&tx, &content)?;
+        let fts_rowid = insert_fts_row(&tx, &cells)?;
         tx.execute(
             "INSERT INTO spreadsheet_rows (path, sheet, row_num, cells, fts_rowid)
              VALUES (?1, ?2, ?3, ?4, ?5)",

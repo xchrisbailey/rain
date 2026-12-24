@@ -1416,13 +1416,26 @@ async fn cli_search_and_backlinks_handle_spreadsheets_against_live_server() {
 
         let mut search = base_args(true);
         search.extend(["search", "2000", "--limit", "10"]);
-        let (ok, val) = run_json(&search, None);
-        assert!(ok && val["ok"] == true, "{val}");
-        let hits = val["data"]["hits"].as_array().unwrap();
-        let sheet_hit = hits
-            .iter()
-            .find(|h| h["kind"] == "spreadsheet")
-            .expect("spreadsheet hit in CLI JSON");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let sheet_hit = loop {
+            let (ok, val) = run_json(&search, None);
+            assert!(ok && val["ok"] == true, "{val}");
+            assert!(val["data"].get("indexing").is_some(), "{val}");
+            let indexing = val["data"]["indexing"].as_bool().unwrap();
+            let hits = val["data"]["hits"].as_array().unwrap();
+            if !indexing {
+                let hit = hits
+                    .iter()
+                    .find(|h| h["kind"] == "spreadsheet")
+                    .unwrap_or_else(|| panic!("spreadsheet hit in CLI JSON: {val}"));
+                break hit.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cli search did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         assert_eq!(sheet_hit["path"], "Budget.sheet");
         assert_eq!(sheet_hit["sheet"], "Spending");
         assert_eq!(sheet_hit["cell"], "C1");
@@ -1437,11 +1450,17 @@ async fn cli_search_and_backlinks_handle_spreadsheets_against_live_server() {
         // Human-readable output also handles both hit kinds.
         let mut human_search = base_args(false);
         human_search.extend(["search", "Groceries"]);
-        let out = rain_cmd().args(&human_search).output().unwrap();
-        assert!(out.status.success());
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(stdout.contains("Budget.sheet"), "{stdout}");
-        assert!(stdout.contains("spreadsheet"), "{stdout}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let out = rain_cmd().args(&human_search).output().unwrap();
+            assert!(out.status.success());
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            if stdout.contains("Budget.sheet") && stdout.contains("spreadsheet") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{stdout}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     })
     .await
     .unwrap();

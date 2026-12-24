@@ -539,6 +539,7 @@ pub struct CommittedSpreadsheetEdit {
     pub(crate) path: SpreadsheetPath,
     pub(crate) rev: SpreadsheetRevision,
     pub(crate) reverse: EditBatch,
+    full_reindex: bool,
     touched: Vec<SheetCellRef>,
     formula_ranges: Vec<ChangedRange>,
     calculations: Arc<SpreadsheetCalculations>,
@@ -550,6 +551,7 @@ impl CommittedSpreadsheetEdit {
         path: SpreadsheetPath,
         rev: SpreadsheetRevision,
         reverse: EditBatch,
+        full_reindex: bool,
         calculations: Arc<SpreadsheetCalculations>,
         request: EditCalculationRequest,
     ) -> Self {
@@ -559,6 +561,7 @@ impl CommittedSpreadsheetEdit {
             path,
             rev,
             reverse,
+            full_reindex,
             touched,
             formula_ranges,
             calculations,
@@ -588,6 +591,12 @@ impl CommittedSpreadsheetEdit {
     #[must_use]
     pub fn touched_cells(&self) -> &[SheetCellRef] {
         &self.touched
+    }
+
+    /// True when the batch used operations that require a full background re-index.
+    #[must_use]
+    pub fn requires_full_reindex(&self) -> bool {
+        self.full_reindex
     }
 
     /// Snapshot of the committed Spreadsheet for the background displayed-result indexer.

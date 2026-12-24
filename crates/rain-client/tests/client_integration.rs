@@ -1753,7 +1753,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
     assert_eq!(sheet_bl.backlinks[0].source_path, referrer);
 
     // Search returns both kinds with distinct shapes and detailed Spreadsheet hits.
-    let hits = client.search("2000", 10).await.unwrap();
+    let hits = search_settled(&client, "2000", 10).await;
     let page_hit = hits
         .iter()
         .find(|hit| matches!(hit, SearchHit::Page(h) if h.path == page))
@@ -1796,13 +1796,13 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
         .await
         .unwrap();
     assert!(edited.calculated);
-    let updated = client.search("3000", 10).await.unwrap();
+    let updated = search_settled(&client, "3000", 10).await;
     assert!(
         updated.iter().any(
             |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == sheet && h.cell == "C1")
         )
     );
-    let old = client.search("2000", 10).await.unwrap();
+    let old = search_settled(&client, "2000", 10).await;
     assert!(
         !old.iter()
             .any(|hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == sheet))
@@ -1859,7 +1859,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
         }
     }
     assert!(created, "outside sheet creation event");
-    let outside_hits = client.search("External Marker", 10).await.unwrap();
+    let outside_hits = search_settled(&client, "External Marker", 10).await;
     assert!(
         outside_hits
             .iter()
@@ -1874,7 +1874,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
     }
     let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
     let client = RainClient::new(handle.base_url(), handle.local_token());
-    let rebuilt = client.search("3000", 10).await.unwrap();
+    let rebuilt = search_settled(&client, "3000", 10).await;
     assert!(rebuilt.iter().any(
         |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == renamed && h.sheet == "Spending")
     ));
@@ -1896,11 +1896,11 @@ async fn client_search_finds_failed_calculation_by_stored_contents() {
     cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
     let handle = RainServer::start(cfg).await.unwrap();
     let client = RainClient::new(handle.base_url(), handle.local_token());
-    let hits = client.search("Quarterly", 10).await.unwrap();
+    let hits = search_settled(&client, "Quarterly", 10).await;
     assert!(hits.iter().any(
         |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == SpreadsheetPath::new("Slow.sheet").unwrap())
     ));
-    let formula = client.search("SUMPRODUCT", 10).await.unwrap();
+    let formula = search_settled(&client, "SUMPRODUCT", 10).await;
     assert!(formula.iter().any(
         |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == SpreadsheetPath::new("Slow.sheet").unwrap())
     ));
@@ -1987,6 +1987,204 @@ async fn benchmarks_server_start_pages_open_with_large_sheets() {
     assert_eq!(page.title, "Page");
     eprintln!(
         "server start with three 100,000-cell sheets: {start_elapsed:?}; first Page open: {page_elapsed:?}"
+    );
+    handle.shutdown().await;
+}
+async fn search_settled(
+    client: &RainClient,
+    query: &str,
+    limit: usize,
+) -> Vec<rain_core::SearchHit> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let results = client.search_results(query, limit).await.unwrap();
+        if !results.indexing {
+            return results.hits;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "search indexing did not settle for query {query:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
+    use rain_core::{PagePath, SearchHit};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("Page.md"), "# Page\n\nhello\n").unwrap();
+    let mut text = String::from("# rain-spreadsheet 1\n\n@sheet Heavy\n@rows 1\n");
+    for row in 1..=200_000u32 {
+        use std::fmt::Write as _;
+        let _ = write!(&mut text, "{row}");
+        if row <= 40 {
+            text.push_str("\t=SUM(A1:A100)");
+        }
+        text.push('\n');
+    }
+    std::fs::write(tmp.path().join("Heavy.sheet"), text).unwrap();
+    let started = std::time::Instant::now();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let search_started = std::time::Instant::now();
+    let first = client.search_results("199999", 10).await.unwrap();
+    let search_elapsed = search_started.elapsed();
+    assert!(
+        search_elapsed < Duration::from_millis(500),
+        "search waited for indexing: {search_elapsed:?}"
+    );
+    assert!(first.indexing, "heavy Spreadsheet should still be indexing");
+    assert!(search_elapsed < started.elapsed());
+
+    // Concurrent searches must not block opening a Page either.
+    let page_started = std::time::Instant::now();
+    let page = client
+        .read_page(PagePath::new("Page.md").unwrap().as_str())
+        .await
+        .unwrap();
+    assert_eq!(page.title, "Page");
+    assert!(
+        page_started.elapsed() < Duration::from_millis(500),
+        "Page open blocked by search: {:?}",
+        page_started.elapsed()
+    );
+
+    let hits = search_settled(&client, "199999", 10).await;
+    assert!(hits.iter().any(
+        |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path.as_str() == "Heavy.sheet" && h.cell == "A199999")
+    ));
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
+    use rain_core::{EditBatch, SearchHit, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    let mut text = String::from("# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n1\t=A1+1\n");
+    for row in 2..=300u32 {
+        use std::fmt::Write as _;
+        let _ = writeln!(&mut text, "\t=A1+{row}");
+    }
+    std::fs::write(tmp.path().join("Grid.sheet"), text).unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(500);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Grid.sheet").unwrap();
+    let _ = search_settled(&client, "301", 10).await;
+
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let first = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![sheet_set("Data", &[("A1", "100")])],
+            },
+        )
+        .await
+        .unwrap();
+    let second = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: first.rev,
+                ops: vec![sheet_set("Data", &[("Z9", "5")])],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(second.calculated);
+    let hits = search_settled(&client, "400", 10).await;
+    assert!(
+        hits.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path && h.cell == "B300")
+        ),
+        "new combined result missing: {hits:?}"
+    );
+    let old = search_settled(&client, "301", 10).await;
+    assert!(
+        !old.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path && h.cell == "B300")
+        ),
+        "old result still indexed: {old:?}"
+    );
+    assert!(
+        search_settled(&client, "5", 10).await.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path && h.cell == "Z9")
+        )
+    );
+    handle.shutdown().await;
+
+    // A failed calculation must clear older displayed results rather than leave them current.
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Fail.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n100\t=A1+1\t1\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Fail.sheet").unwrap();
+    let initial = search_settled(&client, "101", 10).await;
+    assert!(
+        initial.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path && h.cell == "B1")
+        )
+    );
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let timed_out = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![sheet_set(
+                    "Data",
+                    &[
+                        ("A1", "200"),
+                        ("C1", "=SUMPRODUCT(A100:A900000,B100:B900000)"),
+                    ],
+                )],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!timed_out.calculated);
+    let stale = search_settled(&client, "101", 10).await;
+    assert!(
+        !stale.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path && h.cell == "B1")
+        ),
+        "stale result stayed searchable: {stale:?}"
+    );
+    let formula = search_settled(&client, "SUMPRODUCT", 10).await;
+    assert!(
+        formula.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path && h.cell == "C1")
+        )
+    );
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let repaired = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![sheet_set("Data", &[("C1", "=1")])],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(repaired.calculated);
+    let repaired_hits = search_settled(&client, "201", 10).await;
+    assert!(
+        repaired_hits.iter().any(
+            |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path && h.cell == "B1")
+        ),
+        "owed ranges were not retried: {repaired_hits:?}"
     );
     handle.shutdown().await;
 }

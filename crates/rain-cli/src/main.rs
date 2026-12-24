@@ -239,15 +239,21 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         }
         Command::Search { query, limit } => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
-            let hits = match backend {
-                Backend::Remote(client) => client
-                    .search(&query, limit)
-                    .await
-                    .map_err(|e| e.to_string())?,
-                Backend::Local(vault) => vault.search(&query, limit).map_err(|e| e.to_string())?,
+            let (hits, indexing) = match backend {
+                Backend::Remote(client) => {
+                    let results = client
+                        .search_results(&query, limit)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    (results.hits, results.indexing)
+                }
+                Backend::Local(vault) => (
+                    vault.search(&query, limit).map_err(|e| e.to_string())?,
+                    false,
+                ),
             };
             if json_out {
-                emit_json_ok(&json!({ "hits": hits }));
+                emit_json_ok(&json!({ "hits": hits, "indexing": indexing }));
             } else if hits.is_empty() {
                 println!("No matches.");
             } else {

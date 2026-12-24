@@ -987,7 +987,6 @@ impl Vault {
         if from != to {
             self.index
                 .rename_spreadsheet_index(from, to, to.file_stem())?;
-            self.index.resolve_all_links()?;
             let after_candidates = self.index.load_link_candidates()?;
             let renames = vec![(
                 VaultItemPath::Spreadsheet(from.clone()),
@@ -1055,7 +1054,6 @@ impl Vault {
         store.remove_path(path);
         drop(store);
         self.index.remove_spreadsheet_index(path)?;
-        self.index.resolve_all_links()?;
         Ok(())
     }
 
@@ -1100,7 +1098,6 @@ impl Vault {
             &sheet_names,
             true,
         )?;
-        self.index.resolve_all_links()?;
         let rev = {
             let mut store = self
                 .spreadsheets
@@ -1256,6 +1253,7 @@ impl Vault {
             path.clone(),
             new_rev,
             reverse,
+            batch.requires_full_reindex(),
             Arc::clone(&self.calculations),
             request,
         ))
@@ -1496,7 +1494,6 @@ impl Vault {
             None
         };
         let mut events = Vec::new();
-        let mut metadata_changed = false;
         for path in paths {
             let abs = self.root.join(path.to_relative_path());
             match fs::read(&abs) {
@@ -1541,7 +1538,6 @@ impl Vault {
                             mtime_ns,
                             size_bytes,
                         )?;
-                        metadata_changed = true;
                         events.push(VaultEvent::SpreadsheetCreated {
                             path: path.clone(),
                             rev: outcome.rev,
@@ -1553,7 +1549,6 @@ impl Vault {
                             mtime_ns,
                             size_bytes,
                         )?;
-                        metadata_changed = true;
                         let mut changed_ranges = new_ranges;
                         if changed_ranges.is_empty() {
                             changed_ranges = before_ranges;
@@ -1579,15 +1574,11 @@ impl Vault {
                     };
                     if removed {
                         self.index.remove_spreadsheet_index(path)?;
-                        metadata_changed = true;
                         events.push(VaultEvent::SpreadsheetDeleted { path: path.clone() });
                     }
                 }
                 Err(error) => return Err(VaultError::Io(error)),
             }
-        }
-        if metadata_changed {
-            self.index.resolve_all_links()?;
         }
         Ok(events)
     }
@@ -1631,7 +1622,6 @@ impl Vault {
                     self.index.remove_spreadsheet_index(path)?;
                 }
             }
-            self.index.resolve_all_links()?;
         }
         events.extend(self.resync_spreadsheets_with_lock(&paths, false)?);
         Ok(events)
@@ -2214,7 +2204,6 @@ impl Vault {
             self.index
                 .rename_spreadsheet_index(old_sheet, new_sheet, new_sheet.file_stem())?;
         }
-        self.index.resolve_all_links()?;
 
         // Rewrite only links that resolved to a moved Page or Spreadsheet before.
         if update_links {
@@ -2305,7 +2294,6 @@ impl Vault {
                 store.remove_under_folder(path);
             }
             self.index.remove_spreadsheet_index_under(path.as_str())?;
-            self.index.resolve_all_links()?;
             fs::remove_dir_all(&abs)?;
         } else {
             let trash_dir = self.root.join(".rain").join("trash");
@@ -2341,7 +2329,6 @@ impl Vault {
                 store.remove_under_folder(path);
             }
             self.index.remove_spreadsheet_index_under(path.as_str())?;
-            self.index.resolve_all_links()?;
             remove_folder_tree_safely(&self.root, &abs)?;
             if abs.exists() {
                 return Err(VaultError::InvalidFolderOp(format!(

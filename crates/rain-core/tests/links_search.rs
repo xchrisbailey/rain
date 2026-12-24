@@ -533,3 +533,111 @@ fn deleting_and_trashing_a_sheet_updates_backlinks_and_search() {
     );
     assert_eq!(vault.backlinks(&page).unwrap().len(), 1);
 }
+
+#[test]
+fn search_ranks_exact_displayed_values_above_prefixes_and_formula_text() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let sheet = SpreadsheetPath::new("Numbers.sheet").unwrap();
+    vault.create_spreadsheet(&sheet, Some("Data")).unwrap();
+    edit_from(
+        &mut vault,
+        &sheet,
+        set_cells(
+            "Data",
+            &[
+                ("A1", "29007"),
+                ("A2", "29000"),
+                ("A3", "2900"),
+                ("A4", "=2900+7"),
+                ("A5", "=SUM(2900,1)"),
+            ],
+        ),
+    );
+    let hits = vault.search("2900", 10).unwrap();
+    let sheet_hits: Vec<_> = hits
+        .iter()
+        .filter_map(|hit| match hit {
+            SearchHit::Spreadsheet(h) if h.path == sheet => Some(h),
+            _ => None,
+        })
+        .collect();
+    assert!(!sheet_hits.is_empty());
+    assert_eq!(
+        sheet_hits[0].cell, "A3",
+        "exact displayed value first: {sheet_hits:?}"
+    );
+    assert!(sheet_hits[0].row.starts_with("2900"));
+    let formula_cells: Vec<&str> = sheet_hits
+        .iter()
+        .filter(|h| h.cell == "A4" || h.cell == "A5")
+        .map(|h| h.cell.as_str())
+        .collect();
+    let displayed_prefix_cells: Vec<&str> = sheet_hits
+        .iter()
+        .filter(|h| h.cell == "A1" || h.cell == "A2")
+        .map(|h| h.cell.as_str())
+        .collect();
+    assert_eq!(displayed_prefix_cells.len(), 2);
+    assert!(!formula_cells.is_empty());
+    let last_displayed = sheet_hits
+        .iter()
+        .rposition(|h| h.cell == "A1" || h.cell == "A2")
+        .unwrap();
+    let first_formula = sheet_hits
+        .iter()
+        .position(|h| h.cell == "A4" || h.cell == "A5")
+        .unwrap();
+    assert!(
+        last_displayed < first_formula,
+        "displayed values must rank above formula text: {sheet_hits:?}"
+    );
+}
+
+#[test]
+fn saving_a_page_resolves_only_its_links_and_title_changes_update_incoming() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let old = PagePath::new("Old.md").unwrap();
+    let referrer = PagePath::new("Referrer.md").unwrap();
+    vault
+        .create_page(old.clone(), Some("Original".into()), Some("x".into()))
+        .unwrap();
+    vault
+        .create_page(
+            referrer.clone(),
+            Some("Referrer".into()),
+            Some("See [[Original]] and [[Old]]".into()),
+        )
+        .unwrap();
+    assert_eq!(vault.backlinks(&old).unwrap().len(), 2);
+
+    // Same-identity content save still resolves the saved page's own links.
+    let page = vault.read_page_by_path(&old).unwrap();
+    let mut blocks = page.blocks;
+    blocks.push(rain_core::Block {
+        id: "new".into(),
+        indent: 0,
+        kind: rain_core::BlockKind::Paragraph {
+            text: "Now links [[Referrer]]".into(),
+        },
+    });
+    vault
+        .write_page(&old, page.frontmatter, blocks, Some(page.rev))
+        .unwrap();
+    let outgoing = vault.outgoing_links(&old).unwrap();
+    assert!(outgoing.iter().any(
+        |link| link.target_raw == "Referrer" && link.resolved_path.as_ref() == Some(&referrer)
+    ));
+
+    // Changing the Page title re-resolves only links that could match old/new names.
+    let saved = vault.read_page_by_path(&old).unwrap();
+    let mut frontmatter = saved.frontmatter;
+    frontmatter.title = Some("Renamed Title".into());
+    vault
+        .write_page(&old, frontmatter, saved.blocks, Some(saved.rev))
+        .unwrap();
+    let text = fs::read_to_string(tmp.path().join("Referrer.md")).unwrap();
+    assert!(text.contains("[[Old]]"));
+    assert_eq!(vault.backlinks(&old).unwrap().len(), 1);
+}

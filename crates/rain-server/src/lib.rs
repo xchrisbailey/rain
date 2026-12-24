@@ -234,7 +234,7 @@ pub struct RainServer;
 impl RainServer {
     /// Starts the server on `config.bind_addr` and returns a [`ServerHandle`].
     pub async fn start(config: ServerConfig) -> Result<ServerHandle, ServerError> {
-        let mut vault = if config.seed_if_empty {
+        let vault = if config.seed_if_empty {
             Vault::open_or_seed_deferred_spreadsheets(&config.vault_path)?
         } else {
             Vault::open_deferred_spreadsheets(&config.vault_path)?
@@ -243,9 +243,6 @@ impl RainServer {
         if let Some(timezone) = &config.spreadsheet_timezone {
             vault.set_spreadsheet_timezone(timezone);
         }
-        // Small files are indexed before serving so immediate searches find them;
-        // large files stay deferred so startup never blocks opening Pages.
-        vault.sync_pending_spreadsheets(Some(64 * 1024), None, false)?;
         let spreadsheet_indexer = Arc::new(vault.start_spreadsheet_indexer()?);
         let vault_path = vault.root().to_path_buf();
         let self_writes = vault.self_write_cache();

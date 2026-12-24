@@ -164,9 +164,20 @@ pub(crate) struct TodoListEnvelope {
     pub(crate) todos: Vec<TodoItem>,
 }
 
+/// Search hits plus whether more Spreadsheet indexing is still in progress.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResults {
+    /// Ranked full-text search hits returned now.
+    pub hits: Vec<SearchHit>,
+    /// True while one or more Spreadsheets are still being indexed or calculated.
+    pub indexing: bool,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct SearchEnvelope {
     pub(crate) hits: Vec<SearchHit>,
+    #[serde(default)]
+    pub(crate) indexing: bool,
 }
 
 #[derive(Deserialize)]
