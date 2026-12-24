@@ -565,9 +565,9 @@ fn changed_sentence(kind: NoticeKind, notices: &[&ImportNotice]) -> String {
         }
         NoticeKind::Color => {
             if count == 1 {
-                "1 colour was changed to the nearest saved colour.".to_owned()
+                "1 colour was changed to the nearest of Rain's colours.".to_owned()
             } else {
-                format!("{count} colours were changed to the nearest saved colours.")
+                format!("{count} colours were changed to the nearest of Rain's colours.")
             }
         }
         NoticeKind::TimeOrDuration => {
