@@ -39,6 +39,7 @@ enum Shot {
     ToolbarFormatted,
     ColorMenu,
     NarrowWindow,
+    PercentEdit,
 }
 
 /// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
@@ -65,6 +66,7 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
             ),
             (Shot::ColorMenu, Some("Budget.sheet"), "color-menu"),
             (Shot::NarrowWindow, Some("Budget.sheet"), "narrow"),
+            (Shot::PercentEdit, Some("Percent.sheet"), "percent-edit"),
         ] {
             capture(out, mode, label, file, name, shot)
                 .map_err(|e| format!("{name}-{label}: {e}"))?;
@@ -116,6 +118,13 @@ fn capture(
             | Shot::NarrowWindow
     ) {
         crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
+    }
+    if matches!(shot, Shot::PercentEdit) {
+        fs::write(
+            tmp.path().join("Percent.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:A3 \"0.0%\"\n@rows 1\n0.05\tName\n0.011\tRate\n=0.05\tFormula\n",
+        )
+        .map_err(|e| format!("screenshot fixture Percent.sheet: {e}"))?;
     }
     if matches!(
         shot,
@@ -288,6 +297,20 @@ fn capture(
                     .cells
                     .contains_key(&CellRef::parse_a1("A1048576").unwrap())
             })?;
+        }
+        Shot::PercentEdit => {
+            wait_for(&mut stepper, "percent sheet loaded", |app| {
+                app.spreadsheet.active_sheet_name() == Some("Data")
+                    && app
+                        .spreadsheet
+                        .cells
+                        .contains_key(&CellRef::parse_a1("A1").unwrap())
+            })?;
+            stepper.update(|app, _tx| {
+                app.spreadsheet.set_selection(GridSelection::single(0, 0));
+                app.spreadsheet.sync_edit_to_selection();
+                app.begin_sheet_edit_current();
+            });
         }
         Shot::BudgetKept
         | Shot::Range

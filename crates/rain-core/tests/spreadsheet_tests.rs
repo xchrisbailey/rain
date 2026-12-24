@@ -4306,3 +4306,135 @@ fn formatting_never_conflicts_with_typing_but_refuses_after_structural_moves() {
         other => panic!("expected conflict, got {other:?}"),
     }
 }
+
+#[test]
+fn edit_batch_json_accepts_compact_format_ranges_colours_widths_and_align() {
+    let mut sheet = Sheet::new("S");
+    sheet.column_widths.insert(4, 100);
+    sheet
+        .cells
+        .insert(CellRef::parse_a1("B2").unwrap(), CellValue::Number(0.05));
+    let mut spreadsheet = Spreadsheet::new(vec![sheet]);
+    let batch: rain_core::EditBatch = serde_json::from_value(serde_json::json!({
+        "base_rev": 0,
+        "ops": [
+            {
+                "op": "format",
+                "sheet": "S",
+                "range": "B2:C5",
+                "format": {
+                    "bold": true,
+                    "fill": "blue",
+                    "text": "auto",
+                    "align": "right",
+                    "number_format": "0.0%"
+                }
+            },
+            {"op": "format", "sheet": "S", "range": "A:C", "format": {"fill": "none"}},
+            {"op": "format", "sheet": "S", "range": "2:4", "format": {"strike": true}},
+            {"op": "format", "sheet": "S", "range": "*", "format": {"italic": true}},
+            {
+                "op": "set_column_widths",
+                "sheet": "S",
+                "widths": {"B": 90, "D": null}
+            },
+            {
+                "op": "set_frozen",
+                "sheet": "S",
+                "frozen": {"rows": 1, "columns": 2}
+            }
+        ]
+    }))
+    .expect("compact edit batch JSON");
+    let applied = spreadsheet
+        .apply_edit(&batch.ops)
+        .expect("compact batch applies");
+    let sheet = &spreadsheet.sheets[0];
+    let b2 = sheet.cell_format(CellRef::parse_a1("B2").unwrap());
+    assert!(b2.bold && b2.italic && b2.strike);
+    assert_eq!(b2.align, Alignment::Right);
+    assert_eq!(
+        b2.fill, None,
+        "A:C fill none should clear the earlier blue fill"
+    );
+    assert_eq!(b2.number_format.as_deref(), Some("0.0%"));
+    let d9 = sheet.cell_format(CellRef::parse_a1("D9").unwrap());
+    assert!(d9.italic && !d9.bold);
+    assert_eq!(sheet.column_widths.get(&2), Some(&90));
+    assert_eq!(sheet.column_widths.get(&4), None);
+    assert_eq!(
+        sheet.frozen,
+        FrozenPanes {
+            rows: 1,
+            columns: 2
+        }
+    );
+    // Serialized existing forms still round-trip for reversals.
+    let json = serde_json::to_string(&applied.reverse_ops).unwrap();
+    let _: Vec<rain_core::EditOp> = serde_json::from_str(&json).unwrap();
+    spreadsheet.apply_edit(&applied.reverse_ops).unwrap();
+    assert_eq!(spreadsheet.sheets[0].column_widths.get(&4), Some(&100));
+}
+
+#[test]
+fn edit_batch_json_errors_say_what_is_allowed() {
+    fn error(value: serde_json::Value) -> String {
+        serde_json::from_value::<rain_core::EditBatch>(value)
+            .unwrap_err()
+            .to_string()
+    }
+    let range = error(serde_json::json!({
+        "base_rev": 0,
+        "ops": [{"op": "format", "sheet": "S", "range": "nope", "format": {"bold": true}}]
+    }));
+    for expected in ["A1", "B2:C5", "A:C", "2:4", "*"] {
+        assert!(
+            range.contains(expected),
+            "range error should mention {expected}: {range}"
+        );
+    }
+    let color = error(serde_json::json!({
+        "base_rev": 0,
+        "ops": [{"op": "format", "sheet": "S", "range": "A1", "format": {"fill": "pink"}}]
+    }));
+    for expected in [
+        "rose", "amber", "green", "blue", "violet", "grey", "none", "auto",
+    ] {
+        assert!(
+            color.contains(expected),
+            "colour error should mention {expected}: {color}"
+        );
+    }
+    let align = error(serde_json::json!({
+        "base_rev": 0,
+        "ops": [{"op": "format", "sheet": "S", "range": "A1", "format": {"align": "middle"}}]
+    }));
+    for expected in ["auto", "left", "center", "right"] {
+        assert!(
+            align.contains(expected),
+            "align error should mention {expected}: {align}"
+        );
+    }
+    let width = error(serde_json::json!({
+        "base_rev": 0,
+        "ops": [{"op": "set_column_widths", "sheet": "S", "widths": {"1": 90}}]
+    }));
+    assert!(
+        width.contains("column") || width.contains("letter"),
+        "width key error: {width}"
+    );
+    let too_small: rain_core::EditBatch = serde_json::from_value(serde_json::json!({
+        "base_rev": 0,
+        "ops": [{"op": "set_column_widths", "sheet": "S", "widths": {"B": 5}}]
+    }))
+    .unwrap();
+    let mut spreadsheet = Spreadsheet::new(vec![Sheet::new("S")]);
+    let error = spreadsheet
+        .apply_edit(&too_small.ops)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("width") && error.contains("24") && error.contains("2048"),
+        "width value error: {error}"
+    );
+}

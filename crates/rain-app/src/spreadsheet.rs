@@ -659,8 +659,13 @@ impl SpreadsheetState {
         let Some(cell) = self.selected_cell() else {
             return String::new();
         };
-        // The formula bar shows the same regional text the cell editor uses.
-        crate::spreadsheet_edit::display_cell_text(&cell.contents, &self.sheet_region)
+        // The formula bar shows the same regional, format-aware text the cell editor uses.
+        let number_format = self.prepared_formats.resolve(cell_ref).number_format;
+        crate::spreadsheet_edit::display_cell_text_for_format(
+            &cell.contents,
+            &self.sheet_region,
+            number_format.as_deref(),
+        )
     }
 
     /// Reason shown beside the formula bar for the selected cell.

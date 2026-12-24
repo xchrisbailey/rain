@@ -195,6 +195,74 @@ pub fn display_cell_text(value: &CellValue, region: &SheetRegion) -> String {
     }
 }
 
+/// Formats a stored cell value for editing, including percent cells shown as Excel does.
+///
+/// A percent-formatted number moves its decimal point two places right in text and
+/// gains a percent sign, so 0.05 opens as 5% and 0.011 as 1.1%.
+#[must_use]
+pub fn display_cell_text_for_format(
+    value: &CellValue,
+    region: &SheetRegion,
+    number_format: Option<&str>,
+) -> String {
+    if let CellValue::Number(_) = value
+        && number_format.is_some_and(|format| format.contains('%'))
+    {
+        let base = display_cell_text(value, region);
+        let mark = match region.decimal {
+            DecimalMark::Dot => '.',
+            DecimalMark::Comma => ',',
+        };
+        if let Some(moved) = rain_core::move_decimal_point(&base, 2, mark) {
+            return format!("{moved}%");
+        }
+    }
+    display_cell_text(value, region)
+}
+
+fn parse_edit_cell_text(
+    raw: &str,
+    region: &SheetRegion,
+    percent_cell: bool,
+) -> (String, Option<CellValue>, bool) {
+    if raw.is_empty() {
+        return (String::new(), None, false);
+    }
+    if raw.starts_with('=') || raw.starts_with('\'') {
+        let normalized = normalize_cell_text(raw, region);
+        let value = parse_typed_cell(&normalized);
+        return (normalized, value, false);
+    }
+    if let Some(body) = raw.strip_suffix('%')
+        && !body.is_empty()
+    {
+        let normalized_body = normalize_cell_text(body, region);
+        if matches!(
+            parse_typed_cell(&normalized_body),
+            Some(CellValue::Number(_))
+        ) {
+            let percent_text = format!("{normalized_body}%");
+            if let Some(CellValue::Number(number)) = parse_typed_cell(&percent_text) {
+                let value = CellValue::Number(number);
+                return (typed_cell_text(&value), Some(value), true);
+            }
+        }
+        let normalized = normalize_cell_text(raw, region);
+        let value = parse_typed_cell(&normalized);
+        return (normalized, value, false);
+    }
+    let normalized = normalize_cell_text(raw, region);
+    if percent_cell && matches!(parse_typed_cell(&normalized), Some(CellValue::Number(_))) {
+        let percent_text = format!("{normalized}%");
+        if let Some(CellValue::Number(number)) = parse_typed_cell(&percent_text) {
+            let value = CellValue::Number(number);
+            return (typed_cell_text(&value), Some(value), false);
+        }
+    }
+    let value = parse_typed_cell(&normalized);
+    (normalized, value, false)
+}
+
 fn parse_regional_date(raw: &str, region: &SheetRegion) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.len() != raw.len() || trimmed.is_empty() {
@@ -1044,8 +1112,13 @@ impl SpreadsheetState {
             let value = parse_typed_cell(&overlay.typed);
             (overlay.raw.clone(), value)
         } else if let Some(cell_data) = self.cells.get(&cell) {
+            let number_format = self.prepared_formats.resolve(cell).number_format.clone();
             (
-                display_cell_text(&cell_data.contents, &self.sheet_region),
+                display_cell_text_for_format(
+                    &cell_data.contents,
+                    &self.sheet_region,
+                    number_format.as_deref(),
+                ),
                 Some(cell_data.contents.clone()),
             )
         } else {
@@ -1094,7 +1167,11 @@ impl SpreadsheetState {
         };
         let chars = self.edit.buffer.text.chars().count() as f32;
         let cell_width = self.column_width(col);
-        let wanted = (chars * 8.0 + 30.0).max(cell_width + 2.0).max(110.0);
+        let wanted = if self.edit.mode == EditMode::Select {
+            cell_width
+        } else {
+            (chars * 8.0 + 24.0).max(cell_width)
+        };
         let (vp_w, _) = self.grid.viewport_size();
         let max_width = (vp_w - x - 4.0).max(cell_width);
         Some(EditorRect {
@@ -2247,28 +2324,18 @@ impl RainApp {
             return false;
         }
         let raw = self.spreadsheet.edit.buffer.text.clone();
-        let mut normalized = normalize_cell_text(&raw, &self.sheet_region);
         let edit_cell = self
             .spreadsheet
             .edit
             .edit_cell
             .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
-        // Excel treats a plain number typed into a percent-formatted cell as a percentage.
-        if let Some(rain_core::CellValue::Number(value)) = parse_typed_cell(&normalized)
-            && self
-                .spreadsheet
-                .prepared_formats
-                .resolve(edit_cell)
-                .number_format
-                .is_some_and(|format| format.contains('%'))
-        {
-            normalized = rain_core::typed_cell_text(&rain_core::CellValue::Number(value / 100.0));
-        }
-        let new_value = if normalized.is_empty() {
-            None
-        } else {
-            parse_typed_cell(&normalized)
-        };
+        let resolved = self.spreadsheet.prepared_formats.resolve(edit_cell);
+        let percent_cell = resolved
+            .number_format
+            .as_deref()
+            .is_some_and(|format| format.contains('%'));
+        let (normalized, new_value, explicit_percent) =
+            parse_edit_cell_text(&raw, &self.sheet_region, percent_cell);
         if new_value == self.spreadsheet.edit.original_value {
             self.spreadsheet.edit.mode = EditMode::Select;
             self.spreadsheet.edit.edit_base_rev = None;
@@ -2319,6 +2386,23 @@ impl RainApp {
             .retain(|c| !(c.path == path && c.sheet == sheet && c.cell == cell));
         self.spreadsheet.edit.mode = EditMode::Select;
         self.spreadsheet.edit.notice = None;
+        let mut extra_ops = Vec::new();
+        let has_number_format = resolved
+            .number_format
+            .as_deref()
+            .is_some_and(|format| !format.is_empty() && !format.eq_ignore_ascii_case("general"));
+        if explicit_percent && !has_number_format {
+            extra_ops.push(EditOp::Format {
+                sheet: sheet.clone(),
+                range: rain_core::FormatRange::Cells(CellRange::single(cell)),
+                format: rain_core::CellFormat {
+                    number_format: Some("0.0%".to_owned()),
+                    ..rain_core::CellFormat::default()
+                },
+                restore: None,
+            });
+            self.spreadsheet.apply_optimistic_ops(&extra_ops);
+        }
         if let Some(history) = self.spreadsheet.edit.histories.get_mut(&path) {
             history.redo.clear();
         }
@@ -2330,7 +2414,7 @@ impl RainApp {
                 path: path.clone(),
                 purpose: EditPurpose::User,
                 cells: vec![cell_draft],
-                ops: Vec::new(),
+                ops: extra_ops,
                 batch: None,
                 base_rev,
             }));
@@ -3006,18 +3090,22 @@ impl RainApp {
                             .push_front(QueueItem::Edit(entry));
                         return;
                     };
-                    if !entry.ops.is_empty() {
-                        EditBatch {
-                            base_rev,
-                            ops: entry.ops.clone(),
-                            allow_changed_results: false,
-                            own_revs: Vec::new(),
-                        }
-                    } else {
-                        let Some(batch) = build_user_batch(base_rev, &entry.cells) else {
+                    let mut ops = Vec::new();
+                    if !entry.cells.is_empty() {
+                        let Some(cell_batch) = build_user_batch(base_rev, &entry.cells) else {
                             continue;
                         };
-                        batch
+                        ops.extend(cell_batch.ops);
+                    }
+                    ops.extend(entry.ops.clone());
+                    if ops.is_empty() {
+                        continue;
+                    }
+                    EditBatch {
+                        base_rev,
+                        ops,
+                        allow_changed_results: false,
+                        own_revs: Vec::new(),
                     }
                 }
             };

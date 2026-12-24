@@ -30,7 +30,7 @@ use super::{
     FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
     MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet,
     SpreadsheetDate, StructureChange, apply_format_rule, apply_structural, format_number,
-    is_structural, parse_number, validate_structural,
+    is_structural, parse_column_letters, parse_number, validate_structural,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
@@ -505,6 +505,7 @@ pub enum EditOp {
         /// Sheet name.
         sheet: String,
         /// Column width changes.
+        #[serde(deserialize_with = "deserialize_column_widths")]
         widths: Vec<ColumnWidth>,
         /// Exact earlier widths restored by a reversing operation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1036,6 +1037,47 @@ impl Spreadsheet {
     }
 }
 
+fn deserialize_column_widths<'de, D>(deserializer: D) -> Result<Vec<ColumnWidth>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct WidthsVisitor;
+    impl<'de> Visitor<'de> for WidthsVisitor {
+        type Value = Vec<ColumnWidth>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(
+                "a map of column letters to widths such as {\"B\": 90, \"D\": null}, or a list of {\"column\": 2, \"width\": 90} objects",
+            )
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let column = parse_column_letters(&key).ok_or_else(|| {
+                    de::Error::custom(format!(
+                        "invalid column '{key}': use column letters such as A, B or AA"
+                    ))
+                })?;
+                if column == 0 || column > MAX_COLUMNS {
+                    return Err(de::Error::custom(format!(
+                        "invalid column '{key}': column must be between A and XFD"
+                    )));
+                }
+                let width = map.next_value::<Option<u32>>()?;
+                out.push(ColumnWidth { column, width });
+            }
+            Ok(out)
+        }
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<ColumnWidth>()? {
+                out.push(item);
+            }
+            Ok(out)
+        }
+    }
+    deserializer.deserialize_any(WidthsVisitor)
+}
+
 fn validate_format_range(range: &FormatRange) -> Result<(), EditError> {
     match range {
         FormatRange::Cells(range) => {
@@ -1130,6 +1172,9 @@ pub fn parse_typed_cell(raw: &str) -> Option<CellValue> {
         return Some(CellValue::Bool(false));
     }
     if let Some(number) = parse_number(raw) {
+        return Some(CellValue::Number(number));
+    }
+    if let Some(number) = super::parse_percent_number(raw) {
         return Some(CellValue::Number(number));
     }
     if let Some(date) = SpreadsheetDate::parse(raw) {

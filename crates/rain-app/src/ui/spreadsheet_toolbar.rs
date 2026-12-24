@@ -1,10 +1,12 @@
 //! Spreadsheet formatting toolbar, its menus, and keyboard formatting actions.
 
+use std::collections::HashMap;
+
 use rain_core::{
     Alignment, CellFormat, CellRange, CellRef, ColorChoice, EditOp, FormatRange, MAX_COLUMNS,
     MAX_ROWS, NamedColor,
 };
-use rune::{Color, El, Tx, el, row, text};
+use rune::{Color, El, Tx, col, el, row, text};
 
 use crate::app::RainApp;
 use crate::spreadsheet::{HEADING_HEIGHT, HEADING_WIDTH, ROW_HEIGHT, named_fill, named_text};
@@ -45,6 +47,8 @@ pub enum ToolbarMenu {
 pub struct ToolbarState {
     pub menu: Option<ToolbarMenu>,
     pub focused: bool,
+    pub rects: HashMap<String, [f32; 4]>,
+    pub shell_rect: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -402,6 +406,7 @@ impl ToolbarPainter<'_> {
     ) -> El {
         let palette = self.palette;
         let key: String = key.into();
+        let layout_key = key.clone();
         let label: String = text.0.into();
         let help: String = text.1.into();
         palette
@@ -431,6 +436,25 @@ impl ToolbarPainter<'_> {
                     .hover(palette.surface_hover)
                     .on_focus_change(|app: &mut RainApp, focused: bool, _tx: &mut Tx| {
                         app.spreadsheet.toolbar.focused = focused;
+                    })
+                    .on_layout_tx(move |app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
+                        let changed =
+                            app.spreadsheet
+                                .toolbar
+                                .rects
+                                .get(&layout_key)
+                                .is_none_or(|old| {
+                                    old.iter()
+                                        .zip(rect.iter())
+                                        .any(|(a, b)| (a - b).abs() > 0.25)
+                                });
+                        if changed {
+                            app.spreadsheet
+                                .toolbar
+                                .rects
+                                .insert(layout_key.clone(), rect);
+                            tx.live_only();
+                        }
                     })
                     .on_press(move |app: &mut RainApp, tx: &mut Tx| {
                         apply_action(app, action, tx);
@@ -485,6 +509,7 @@ impl ToolbarPainter<'_> {
     ) -> El {
         let palette = self.palette;
         let key: String = key.into();
+        let layout_key = key.clone();
         let label: String = title.0.into();
         let help: String = title.1.into();
         let mut swatch = palette.style_control(
@@ -510,6 +535,25 @@ impl ToolbarPainter<'_> {
                 .hover(palette.surface_hover)
                 .on_focus_change(|app: &mut RainApp, focused: bool, _tx: &mut Tx| {
                     app.spreadsheet.toolbar.focused = focused;
+                })
+                .on_layout_tx(move |app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
+                    let changed =
+                        app.spreadsheet
+                            .toolbar
+                            .rects
+                            .get(&layout_key)
+                            .is_none_or(|old| {
+                                old.iter()
+                                    .zip(rect.iter())
+                                    .any(|(a, b)| (a - b).abs() > 0.25)
+                            });
+                    if changed {
+                        app.spreadsheet
+                            .toolbar
+                            .rects
+                            .insert(layout_key.clone(), rect);
+                        tx.live_only();
+                    }
                 })
                 .on_press(move |app: &mut RainApp, tx: &mut Tx| {
                     apply_action(app, action, tx);
@@ -765,7 +809,7 @@ pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
     bar
 }
 
-/// Builds the open toolbar menu panel, if any.
+/// Builds the open toolbar menu panel, anchored over the grid, if any.
 #[must_use]
 pub fn menu_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
     let menu = state.spreadsheet.toolbar.menu?;
@@ -782,13 +826,42 @@ pub fn menu_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
         ToolbarMenu::Freeze => freeze_row(palette, state),
         ToolbarMenu::More => more_panel(palette, state, &active),
     };
+    let anchor_key = match menu {
+        ToolbarMenu::TextColor => "sheet-tool-text-color",
+        ToolbarMenu::FillColor => "sheet-tool-fill-color",
+        ToolbarMenu::Date => "sheet-tool-date",
+        ToolbarMenu::Align => "sheet-tool-align",
+        ToolbarMenu::Freeze => "sheet-tool-freeze",
+        ToolbarMenu::More | ToolbarMenu::Decimals => "sheet-tool-more",
+    };
+    let shell = state
+        .spreadsheet
+        .toolbar
+        .shell_rect
+        .unwrap_or([0.0, 0.0, 1280.0, 820.0]);
+    let anchor = state
+        .spreadsheet
+        .toolbar
+        .rects
+        .get(anchor_key)
+        .copied()
+        .unwrap_or([shell[0] + shell[2] - 70.0, shell[1] + 20.0, 44.0, 26.0]);
+    let wanted_width: f32 = match menu {
+        ToolbarMenu::TextColor | ToolbarMenu::FillColor => 286.0,
+        ToolbarMenu::Date => 420.0,
+        ToolbarMenu::Align => 300.0,
+        ToolbarMenu::Freeze => 470.0,
+        ToolbarMenu::More => 560.0,
+        ToolbarMenu::Decimals => 170.0,
+    };
+    let width = wanted_width.min((shell[2] - 16.0).max(120.0));
+    let x = (anchor[0] - shell[0]).clamp(8.0, (shell[2] - width - 8.0).max(8.0));
+    let y = (anchor[1] - shell[1]) + anchor[3] + 4.0;
     Some(
         row()
             .key("sheet-toolbar-menu")
-            .w_full()
-            .min_w(0.0)
-            .px(16.0)
-            .pb(6.0)
+            .absolute(x, y)
+            .w(width)
             .child(
                 palette
                     .style_modal(content.padding(8.0).gap(6.0).w_full().min_w(0.0))
@@ -813,28 +886,32 @@ fn color_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat, fil
         .min_w(0.0)
         .flex_wrap();
     let selected = if fill { active.fill } else { active.text };
-    row_el = row_el.child(ui.color_swatch(
-        format!("{prefix}-none"),
-        (
+    row_el = row_el.child(named_swatch(
+        palette,
+        ui.color_swatch(
+            format!("{prefix}-none"),
+            (
+                if fill {
+                    "No fill".to_owned()
+                } else {
+                    "Automatic text colour".to_owned()
+                },
+                if fill {
+                    "No fill".to_owned()
+                } else {
+                    "Automatic text colour".to_owned()
+                },
+            ),
+            None,
+            None,
+            selected.is_none(),
             if fill {
-                "No fill".to_owned()
+                ToolbarAction::FillColor(None)
             } else {
-                "Automatic text colour".to_owned()
-            },
-            if fill {
-                "No fill".to_owned()
-            } else {
-                "Automatic text colour".to_owned()
+                ToolbarAction::TextColor(None)
             },
         ),
-        None,
-        None,
-        selected.is_none(),
-        if fill {
-            ToolbarAction::FillColor(None)
-        } else {
-            ToolbarAction::TextColor(None)
-        },
+        if fill { "None" } else { "Auto" },
     ));
     for color in ALL_COLORS {
         let name = color_name(color);
@@ -848,16 +925,28 @@ fn color_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat, fil
         } else {
             ToolbarAction::TextColor(Some(color))
         };
-        row_el = row_el.child(ui.color_swatch(
-            format!("{prefix}-{}", color.as_str()),
-            (label.clone(), label),
-            fill.then(|| named_fill(palette, color)),
-            (!fill).then(|| named_text(palette, color)),
-            selected == Some(color),
-            action,
+        row_el = row_el.child(named_swatch(
+            palette,
+            ui.color_swatch(
+                format!("{prefix}-{}", color.as_str()),
+                (label.clone(), label),
+                fill.then(|| named_fill(palette, color)),
+                (!fill).then(|| named_text(palette, color)),
+                selected == Some(color),
+                action,
+            ),
+            name,
         ));
     }
     row_el
+}
+
+fn named_swatch(palette: &ThemePalette, swatch: El, name: &str) -> El {
+    col().gap(2.0).center().child(swatch).child(
+        text(name.to_owned())
+            .font(palette.ui_font(9.5, 500.0))
+            .color(palette.fg_muted),
+    )
 }
 
 fn date_row(palette: &ThemePalette, active: &rain_core::ResolvedCellFormat) -> El {

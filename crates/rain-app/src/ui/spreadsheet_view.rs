@@ -130,6 +130,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .on_key_preview(|app: &mut RainApp, ev: &rune::KeyEvent, tx: &mut Tx| {
             app.handle_sheet_key_preview(ev, tx)
         })
+        .on_layout_tx(|app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
+            let changed = app.spreadsheet.toolbar.shell_rect.is_none_or(|old| {
+                old.iter()
+                    .zip(rect.iter())
+                    .any(|(a, b)| (a - b).abs() > 0.25)
+            });
+            if changed {
+                app.spreadsheet.toolbar.shell_rect = Some(rect);
+                tx.live_only();
+            }
+        })
         .child(topbar);
 
     let damaged_problem = state.spreadsheet.damaged_problem.clone().or_else(|| {
@@ -178,10 +189,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
         return shell;
-    }
-
-    if let Some(panel) = crate::ui::spreadsheet_toolbar::menu_panel(state, palette) {
-        shell = shell.child(panel);
     }
 
     let address = state.spreadsheet.selection_address();
@@ -703,6 +710,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(tabs)
         .child(stats_row);
     shell = shell.child(footer);
+    if let Some(panel) = crate::ui::spreadsheet_toolbar::menu_panel(state, palette) {
+        shell = shell
+            .child(
+                el().key("sheet-toolbar-backdrop")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.spreadsheet.toolbar.menu = None;
+                    }),
+            )
+            .child(panel);
+    }
 
     shell
 }
@@ -808,64 +828,25 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         .absolute(rect.x, rect.y)
         .w(rect.width)
         .h(rect.height)
-        .fill(fill)
-        .border(2.0, palette.accent)
         .clip_soft(0.0);
     if !editing {
-        // In Select mode the visible text is the formatted result; a transparent input
-        // remains mounted so IME composition and direct typing still start an edit.
-        let anchor = state.spreadsheet.selection.anchor;
-        let shown = state.spreadsheet.grid_cell(anchor.row, anchor.col, palette);
-        let shown_style = shown.style;
-        let mut shown_font = palette.ui_font(12.0, if shown_style.bold { 650.0 } else { 450.0 });
-        if shown_style.italic {
-            shown_font = shown_font.italic();
-        }
-        let mut display_row = row()
-            .key("sheet-cell-display")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .px(6.0)
-            .center_y();
-        display_row = match shown_style.align {
-            crate::ui::grid::GridAlign::Center => display_row.justify_center(),
-            crate::ui::grid::GridAlign::Right => display_row.justify_end(),
-            crate::ui::grid::GridAlign::Left => display_row,
-        };
-        if let Some((glyph, color)) = mark {
-            display_row = display_row.child(
-                text(glyph)
-                    .key("sheet-cell-editor-mark")
-                    .font(palette.ui_font(10.0, 700.0))
-                    .color(color)
-                    .pr(4.0)
-                    .shrink(),
-            );
-        }
-        wrapper = wrapper
-            .child(
-                display_row.child(
-                    text(shown.text)
-                        .font(shown_font)
-                        .color(shown_style.color.unwrap_or(palette.fg))
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                ),
-            )
-            .child(
-                row()
-                    .absolute(0.0, 0.0)
-                    .w_full()
-                    .h_full()
-                    .px(6.0)
-                    .center_y()
-                    .child(input),
-            );
+        // In Select mode the grid cell already draws the formatted value and selection border.
+        // A transparent input stays mounted for IME and direct typing without moving anything.
+        wrapper = wrapper.child(
+            row()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center_y()
+                .child(input),
+        );
         return Some(wrapper);
     }
-    wrapper = wrapper.center_y().child(input);
+    wrapper = wrapper
+        .fill(fill)
+        .border(2.0, palette.accent)
+        .center_y()
+        .child(input);
     if let Some((glyph, color)) = mark {
         wrapper = wrapper.child(
             text(glyph)

@@ -765,31 +765,64 @@ fn rename_move_and_delete_while_typing_keep_text() {
 
 #[test]
 fn open_and_commit_without_typing_changes_nothing_in_any_region() {
-    use rain_core::{CellValue, Sheet, Spreadsheet, SpreadsheetDate};
-    let mut sheet = Sheet::new("Data");
-    sheet
-        .cells
-        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(1.234));
-    sheet.cells.insert(
-        CellRef::parse_a1("A2").unwrap(),
+    use rain_core::{
+        CellFormat, CellRange, CellValue, FormatRange, FormatRule, Sheet, Spreadsheet,
+        SpreadsheetDate,
+    };
+    let values = [
+        CellValue::Number(1.234),
+        CellValue::Number(0.05),
+        CellValue::Number(0.011),
+        CellValue::Number(1.1),
+        CellValue::Number(-0.25),
         CellValue::Text("12/24/26".into()),
-    );
-    sheet.cells.insert(
-        CellRef::parse_a1("A3").unwrap(),
         CellValue::Text("1.234".into()),
-    );
-    sheet.cells.insert(
-        CellRef::parse_a1("A4").unwrap(),
         CellValue::Date(SpreadsheetDate::parse("2026-12-24").unwrap()),
-    );
-    sheet
-        .cells
-        .insert(CellRef::parse_a1("A5").unwrap(), CellValue::Bool(true));
+        CellValue::Bool(true),
+        CellValue::Formula("=0.05".into()),
+    ];
+    let number_formats = [
+        None,
+        Some("$#,##0.00"),
+        Some("0.0%"),
+        Some("0%"),
+        Some("#,##0.00"),
+        Some("0.00"),
+        Some("yyyy-mm-dd"),
+        Some("yyyy-mm-dd hh:mm"),
+    ];
+    let mut sheet = Sheet::new("Data");
+    let mut row = 1u32;
+    let mut number_row = None;
+    let mut percent_row = None;
+    for format in number_formats {
+        for (index, value) in values.iter().enumerate() {
+            let cell = CellRef::new(row, 1);
+            sheet.cells.insert(cell, value.clone());
+            if let Some(code) = format {
+                sheet.formats.push(FormatRule {
+                    target: FormatRange::Cells(CellRange::single(cell)),
+                    format: CellFormat {
+                        number_format: Some(code.to_owned()),
+                        ..CellFormat::default()
+                    },
+                });
+            }
+            if index == 0 && format.is_none() {
+                number_row = Some(row);
+            }
+            if index == 1 && format == Some("0.0%") {
+                percent_row = Some(row);
+            }
+            row += 1;
+        }
+    }
+    let row_count = row - 1;
     let text = Spreadsheet::new(vec![sheet]).to_text();
-    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Region.sheet", &text)]);
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("Region.sheet", &text)]);
     let path = SpreadsheetPath::new("Region.sheet").unwrap();
     open_sheet(&mut rt, &path);
-    let original = fs::read_to_string(_tmp.path().join("Region.sheet")).unwrap();
+    let original = fs::read_to_string(tmp.path().join("Region.sheet")).unwrap();
     for region in [
         SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot),
         SheetRegion::fixed(DateOrder::Dmy, DecimalMark::Comma),
@@ -797,13 +830,16 @@ fn open_and_commit_without_typing_changes_nothing_in_any_region() {
     ] {
         rt.update(move |app, _tx| app.sheet_region = region);
         rt.frame(1.0 / 60.0);
-        for row in 0..5 {
-            select(&mut rt, row, 0);
-            if region.decimal == DecimalMark::Comma && row == 0 {
+        for row in 0..row_count {
+            select(&mut rt, row as usize, 0);
+            if region.decimal == DecimalMark::Comma && Some(row + 1) == number_row {
                 assert_eq!(rt.state.spreadsheet.formula_contents(), "1,234");
             }
-            if region.date_order == DateOrder::Mdy && row == 1 {
+            if region.date_order == DateOrder::Mdy && Some(row + 1) == number_row.map(|r| r + 5) {
                 assert_eq!(rt.state.spreadsheet.formula_contents(), "'12/24/26");
+            }
+            if Some(row + 1) == percent_row {
+                assert_eq!(rt.state.spreadsheet.formula_contents(), "5%");
             }
             rt.update(|app, tx| {
                 let ev = KeyEvent {
@@ -811,7 +847,11 @@ fn open_and_commit_without_typing_changes_nothing_in_any_region() {
                     mods: Mods::default(),
                 };
                 let _ = app.handle_sheet_key_preview(&ev, tx);
-                assert!(!app.commit_sheet_edit_no_sync());
+                assert!(
+                    !app.commit_sheet_edit_no_sync(),
+                    "unchanged row {} format changed",
+                    row + 1
+                );
                 app.spreadsheet.sync_edit_to_selection();
             });
             rt.frame(1.0 / 60.0);
@@ -823,7 +863,7 @@ fn open_and_commit_without_typing_changes_nothing_in_any_region() {
     rt.update(|app, _tx| {
         app.drain_messages();
     });
-    let after = fs::read_to_string(_tmp.path().join("Region.sheet")).unwrap();
+    let after = fs::read_to_string(tmp.path().join("Region.sheet")).unwrap();
     assert_eq!(after, original);
     stop(rt, &tokio_rt);
 }
@@ -1524,4 +1564,562 @@ fn narrow_window_toolbar_fits_and_keyboard_reaches_formatting() {
     if let Some(server) = server {
         tokio_rt.block_on(server.shutdown());
     }
+}
+
+fn element_rect(rt: &Runtime<RainApp>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key}"))
+        .rect
+}
+
+#[test]
+fn percent_cells_show_edit_and_parse_like_excel() {
+    use rain_core::CellValue;
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:A5 \"0.0%\"\n@format B3 \"0.0%\"\n@format C1 \"$#,##0.00\"\n@rows 1\n0.05\t5%\t10\n0.011\ttext\t\n=0.05\t\t\nhello\t\t\n2026-03-14\t\t\n";
+    let (tmp, tokio_rt, client, mut rt) = start_app(&[("Pct.sheet", initial)]);
+    let path = SpreadsheetPath::new("Pct.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(
+        &mut rt,
+        "percent cells loaded",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A1").unwrap())
+        },
+    );
+    let shown = |rt: &mut Runtime<RainApp>, row: usize| {
+        select(rt, row, 0);
+        rt.state.spreadsheet.formula_contents()
+    };
+    assert_eq!(shown(&mut rt, 0), "5%");
+    assert_eq!(shown(&mut rt, 1), "1.1%");
+    assert_eq!(shown(&mut rt, 2), "=0.05");
+    assert_eq!(shown(&mut rt, 3), "hello");
+    assert_eq!(shown(&mut rt, 4), "2026-03-14");
+
+    // F2 opens the percent editing text and committing it unchanged saves nothing.
+    select(&mut rt, 0, 0);
+    rt.key(KeyEvent {
+        key: Key::Function(2),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.spreadsheet.edit.buffer.text, "5%");
+    let rev_before = rt.state.spreadsheet.rev;
+    send_key(&mut rt, Key::Enter, Mods::default());
+    pump_until(
+        &mut rt,
+        "unchanged percent commit settles",
+        Duration::from_secs(2),
+        |app| app.spreadsheet.edit.queue.is_empty() && app.spreadsheet.edit.in_flight.is_none(),
+    );
+    assert_eq!(rt.state.spreadsheet.rev, rev_before);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Pct.sheet")).unwrap(),
+        initial
+    );
+
+    let cell_contents = |rt: &mut Runtime<RainApp>, a1: &str| {
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.state
+            .spreadsheet
+            .cells
+            .get(&CellRef::parse_a1(a1).unwrap())
+            .map(|cell| cell.contents.clone())
+    };
+
+    // Typed 5% becomes 0.05 in any cell and adds a percent format as one undo step.
+    select(&mut rt, 0, 3); // D1, no format
+    type_and_commit(&mut rt, "5%");
+    pump_until(&mut rt, "D1 5% saved", Duration::from_secs(4), |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("D1").unwrap())
+            .is_some_and(|cell| {
+                cell.contents == CellValue::Number(0.05) && cell.displayed == "5.0%"
+            })
+    });
+    let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
+    assert!(
+        overview.sheets[0].format_rules.iter().any(|rule| {
+            matches!(
+                &rule.target,
+                rain_core::FormatRange::Cells(range)
+                    if range.start == CellRef::parse_a1("D1").unwrap()
+                        && range.end == CellRef::parse_a1("D1").unwrap()
+            ) && rule.format.number_format.as_deref() == Some("0.0%")
+        }),
+        "5% should set a percent format: {:?}",
+        overview.sheets[0].format_rules
+    );
+    send_cmd(&mut rt, 'z', false);
+    pump_until(
+        &mut rt,
+        "percent edit undone in one step",
+        Duration::from_secs(4),
+        |app| app.spreadsheet.cell(0, 3).is_none(),
+    );
+    let after_undo = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
+    assert!(
+        !after_undo.sheets[0].format_rules.iter().any(|rule| {
+            matches!(
+                &rule.target,
+                rain_core::FormatRange::Cells(range)
+                    if range.start == CellRef::parse_a1("D1").unwrap()
+                        && range.end == CellRef::parse_a1("D1").unwrap()
+            )
+        }),
+        "undo should remove the added percent format too"
+    );
+    send_cmd(&mut rt, 'z', true);
+    pump_until(
+        &mut rt,
+        "percent edit redone",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("D1").unwrap())
+                .is_some_and(|cell| cell.contents == CellValue::Number(0.05))
+        },
+    );
+
+    // Decimal point moves in text, not by dividing the double.
+    select(&mut rt, 1, 3); // D2
+    type_and_commit(&mut rt, "1.1%");
+    pump_until(&mut rt, "D2 1.1% saved", Duration::from_secs(4), |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("D2").unwrap())
+            .is_some_and(|cell| cell.contents == CellValue::Number(0.011))
+    });
+
+    // Comma region understands 1,5%.
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Dmy, DecimalMark::Comma);
+    });
+    rt.frame(1.0 / 60.0);
+    select(&mut rt, 2, 3); // D3
+    type_and_commit(&mut rt, "1,5%");
+    pump_until(
+        &mut rt,
+        "D3 comma percent saved",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("D3").unwrap())
+                .is_some_and(|cell| cell.contents == CellValue::Number(0.015))
+        },
+    );
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Plain numbers in a percent cell are percentages: 0.5 -> 0.005, 1.1 -> 0.011.
+    select(&mut rt, 1, 0); // A2 = 0.011 percent
+    type_and_commit(&mut rt, "1.1");
+    pump_until(
+        &mut rt,
+        "A2 plain number percent",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A2").unwrap())
+                .is_some_and(|cell| cell.contents == CellValue::Number(0.011))
+        },
+    );
+    select(&mut rt, 2, 1); // B3 empty percent format
+    type_and_commit(&mut rt, "0.5");
+    pump_until(&mut rt, "B3 half percent", Duration::from_secs(4), |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B3").unwrap())
+            .is_some_and(|cell| cell.contents == CellValue::Number(0.005))
+    });
+
+    // 5% in a currency-formatted cell becomes 0.05 without changing the format.
+    select(&mut rt, 0, 2); // C1
+    type_and_commit(&mut rt, "5%");
+    pump_until(
+        &mut rt,
+        "C1 percent in currency cell",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("C1").unwrap())
+                .is_some_and(|cell| cell.contents == CellValue::Number(0.05))
+        },
+    );
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .prepared_formats
+            .resolve(CellRef::parse_a1("C1").unwrap())
+            .number_format
+            .as_deref(),
+        Some("$#,##0.00")
+    );
+
+    // Formula, text and date in a percent cell are left alone.
+    select(&mut rt, 2, 0); // A3 formula
+    type_and_commit(&mut rt, "=0.5");
+    pump_until(
+        &mut rt,
+        "A3 formula untouched",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A3").unwrap())
+                .is_some_and(|cell| cell.contents == CellValue::Formula("=0.5".into()))
+        },
+    );
+    select(&mut rt, 3, 0); // A4 text
+    type_and_commit(&mut rt, "still text");
+    pump_until(
+        &mut rt,
+        "A4 text untouched",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A4").unwrap())
+                .is_some_and(|cell| cell.contents == CellValue::Text("still text".into()))
+        },
+    );
+    select(&mut rt, 4, 0); // A5 date
+    type_and_commit(&mut rt, "2026-03-15");
+    pump_until(
+        &mut rt,
+        "A5 date untouched",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A5").unwrap())
+                .is_some_and(|cell| matches!(cell.contents, CellValue::Date(_)))
+        },
+    );
+    assert!(cell_contents(&mut rt, "A5").is_some());
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn percent_conflict_banner_failed_save_and_keep_mine() {
+    use rain_core::CellValue;
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1 \"0.0%\"\n@rows 1\n0.05\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("PctConflict.sheet", initial)]);
+    let path = SpreadsheetPath::new("PctConflict.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(
+        &mut rt,
+        "percent conflict cell loaded",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A1").unwrap())
+        },
+    );
+    select(&mut rt, 0, 0);
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "5%");
+
+    start_typing(&mut rt, "10%");
+    let rev = rt.state.spreadsheet.rev.unwrap();
+    let external = EditBatch {
+        base_rev: rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".into(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: "0.2".into(),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&path, &external))
+        .unwrap();
+    commit_edit(&mut rt);
+    pump_until(
+        &mut rt,
+        "percent conflict kept",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .edit
+                .conflicts
+                .iter()
+                .any(|c| c.cell == CellRef::parse_a1("A1").unwrap())
+        },
+    );
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|c| c.cell == CellRef::parse_a1("A1").unwrap())
+        .map(|c| c.id)
+        .unwrap();
+    let banner = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(format!("sheet-conflict-text-{conflict_id}").as_str()))
+        .and_then(|e| e.text)
+        .unwrap_or_default();
+    assert!(
+        banner.contains("10%") && banner.contains("20.0%"),
+        "conflict banner: {banner:?}"
+    );
+    rt.click(&format!("sheet-conflict-keep-{conflict_id}"));
+    pump_until(
+        &mut rt,
+        "percent keep mine saved",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .is_some_and(|cell| {
+                    cell.contents == CellValue::Number(0.1) && cell.displayed == "10.0%"
+                })
+        },
+    );
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "10%");
+
+    // Failed save keeps the typed percent text; retry saves 0.12.
+    let real_client = rt.state.client.clone();
+    select(&mut rt, 0, 0);
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+    });
+    start_typing(&mut rt, "12%");
+    commit_edit(&mut rt);
+    pump_until(
+        &mut rt,
+        "percent failed save",
+        Duration::from_secs(4),
+        |app| app.spreadsheet.edit.has_failed_for(&path),
+    );
+    let failure_text = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-save-failure-text"))
+        .and_then(|e| e.text)
+        .unwrap_or_default();
+    assert!(
+        failure_text.contains("Your text is kept."),
+        "failure text: {failure_text:?}"
+    );
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .edit
+            .overlay(&path, "Data", CellRef::parse_a1("A1").unwrap())
+            .map(|overlay| overlay.raw.as_str()),
+        Some("12%")
+    );
+    rt.update(|app, _tx| app.client = real_client);
+    rt.update(|app, tx| app.retry_failed_sheet_save(tx));
+    pump_until(
+        &mut rt,
+        "percent failed save retried",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .is_some_and(|cell| {
+                    cell.contents == CellValue::Number(0.12) && cell.displayed == "12.0%"
+                })
+                && !app.spreadsheet.edit.has_failed_for(&path)
+        },
+    );
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "12%");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn selection_box_matches_cell_and_editor_grows_only_when_needed() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=96 B=96\n@format B2 \"$#,##0.00\"\n@rows 1\nName\tAmount\nRent\t1450\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Select.sheet", initial)]);
+    let path = SpreadsheetPath::new("Select.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(
+        &mut rt,
+        "selection cell loaded",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("B2").unwrap())
+        },
+    );
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    select(&mut rt, 1, 1);
+    let cell = element_rect(&rt, "sheet-grid-cell-1-1");
+    let wrap = element_rect(&rt, "sheet-cell-editor-wrap");
+    assert!(
+        (cell[0] - wrap[0]).abs() < 0.5
+            && (cell[1] - wrap[1]).abs() < 0.5
+            && (cell[2] - wrap[2]).abs() < 0.5
+            && (cell[3] - wrap[3]).abs() < 0.5,
+        "selected box {wrap:?} should match cell {cell:?}"
+    );
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    assert!(
+        !keys.iter().any(|key| key == "sheet-cell-display"),
+        "selected cell should not draw a second copy of its text"
+    );
+
+    select(&mut rt, 2, 0);
+    start_typing(&mut rt, "x");
+    let cell = element_rect(&rt, "sheet-grid-cell-2-0");
+    let wrap = element_rect(&rt, "sheet-cell-editor-wrap");
+    assert!(
+        (cell[2] - wrap[2]).abs() < 0.5,
+        "short edit should not grow: cell={cell:?} wrap={wrap:?}"
+    );
+    send_key(&mut rt, Key::Escape, Mods::default());
+    start_typing(
+        &mut rt,
+        "This is a much longer piece of text that needs room",
+    );
+    let wrap = element_rect(&rt, "sheet-cell-editor-wrap");
+    assert!(
+        wrap[2] > cell[2] + 10.0,
+        "long edit should grow: cell={cell:?} wrap={wrap:?}"
+    );
+    send_key(&mut rt, Key::Escape, Mods::default());
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn toolbar_menus_overlay_grid_and_close() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nRent\t1450\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Menu.sheet", initial)]);
+    let path = SpreadsheetPath::new("Menu.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(
+        &mut rt,
+        "menu sheet loaded",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A1").unwrap())
+        },
+    );
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    let formula_before = element_rect(&rt, "sheet-formula-bar");
+    let grid_before = element_rect(&rt, "sheet-grid-wrap");
+    rt.click("sheet-tool-fill-color");
+    rt.frame(1.0 / 60.0);
+    let formula_after = element_rect(&rt, "sheet-formula-bar");
+    let grid_after = element_rect(&rt, "sheet-grid-wrap");
+    assert!(
+        (formula_before[1] - formula_after[1]).abs() < 0.5
+            && (grid_before[1] - grid_after[1]).abs() < 0.5,
+        "colour menu moved layout: formula {formula_before:?}->{formula_after:?}, grid {grid_before:?}->{grid_after:?}"
+    );
+    let menu = element_rect(&rt, "sheet-toolbar-menu");
+    let button_after = element_rect(&rt, "sheet-tool-fill-color");
+    assert!(
+        menu[1] >= button_after[1] + button_after[3] - 1.0
+            && menu[1] <= button_after[1] + button_after[3] + 20.0,
+        "menu {menu:?} should attach below button {button_after:?}"
+    );
+    assert!(
+        menu[0] <= button_after[0] + 10.0 && menu[0] + menu[2] >= button_after[0],
+        "menu {menu:?} should align with button {button_after:?}"
+    );
+    assert!(
+        menu[1] < grid_before[1] + 120.0 && menu[1] + menu[3] > grid_before[1],
+        "menu {menu:?} should sit over the grid {grid_before:?}"
+    );
+    let labels: Vec<String> = rt.elements().into_iter().filter_map(|e| e.label).collect();
+    for name in ["Rose", "Amber", "Green", "Blue", "Violet", "Grey"] {
+        assert!(
+            labels.iter().any(|label| label.contains(name)),
+            "missing colour name {name} in {labels:?}"
+        );
+    }
+    // Escape closes.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.toolbar.menu.is_none());
+    // Click elsewhere closes.
+    rt.click("sheet-tool-fill-color");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.toolbar.menu.is_some());
+    rt.click("sheet-formula-bar");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.toolbar.menu.is_none());
+    // Choice closes and applies.
+    rt.click("sheet-tool-fill-color");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-tool-fill-blue");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.spreadsheet.toolbar.menu.is_none());
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .prepared_formats
+            .resolve(CellRef::parse_a1("A1").unwrap())
+            .fill,
+        Some(rain_core::NamedColor::Blue)
+    );
+    // Other menus also overlay without moving the layout.
+    rt.click("sheet-tool-more");
+    rt.frame(1.0 / 60.0);
+    let formula_more = element_rect(&rt, "sheet-formula-bar");
+    let grid_more = element_rect(&rt, "sheet-grid-wrap");
+    assert!(
+        (formula_before[1] - formula_more[1]).abs() < 0.5
+            && (grid_before[1] - grid_more[1]).abs() < 0.5,
+        "More menu moved layout"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    stop(rt, &tokio_rt);
+}
+
+fn send_key(rt: &mut Runtime<RainApp>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+}
+
+fn send_cmd(rt: &mut Runtime<RainApp>, ch: char, shift: bool) {
+    rt.key(KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
 }

@@ -1605,16 +1605,19 @@ fn cli_sheet_edit_accepts_format_widths_and_freeze_with_reverse() {
             {
                 "op": "format",
                 "sheet": "Sheet1",
-                "range": {"kind": "cells", "range": "A1:B2"},
-                "format": {"bold": true, "number_format": "$#,##0.00"}
+                "range": "A1:B2",
+                "format": {
+                    "bold": true,
+                    "number_format": "$#,##0.00",
+                    "fill": "blue",
+                    "align": "right",
+                    "text": "auto"
+                }
             },
             {
                 "op": "set_column_widths",
                 "sheet": "Sheet1",
-                "widths": [
-                    {"column": 1, "width": 140},
-                    {"column": 2, "width": null}
-                ]
+                "widths": {"A": 140, "B": null}
             },
             {
                 "op": "set_frozen",
@@ -1632,7 +1635,7 @@ fn cli_sheet_edit_accepts_format_widths_and_freeze_with_reverse() {
     assert!(edited.contains("@columns A=140"), "{edited}");
     assert!(edited.contains("@frozen rows=1 columns=1"), "{edited}");
     assert!(
-        edited.contains("@format A1:B2 bold \"$#,##0.00\""),
+        edited.contains("@format A1:B2 bold align=right fill=blue \"$#,##0.00\""),
         "{edited}"
     );
     let (ok, read) = run_json(
@@ -1894,4 +1897,24 @@ async fn cli_sheet_import_remote_reads_source_locally_and_server_writes() {
         .unwrap();
     assert_eq!(overview.sheets[0].name, "Remote");
     handle.shutdown().await;
+}
+
+#[test]
+fn cli_sheet_edit_help_examples_each_new_operation() {
+    let out = rain_cmd()
+        .args(["sheet", "edit", "--help"])
+        .output()
+        .expect("run help");
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).expect("utf8 help");
+    for needle in [
+        "\"op\": \"format\"",
+        "\"range\": \"B2:C5\"",
+        "\"op\": \"set_column_widths\"",
+        "\"widths\": {\"B\": 90, \"D\": null}",
+        "\"op\": \"set_frozen\"",
+        "\"frozen\": {\"rows\": 1, \"columns\": 1}",
+    ] {
+        assert!(help.contains(needle), "help missing {needle}:\n{help}");
+    }
 }
