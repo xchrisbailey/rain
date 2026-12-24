@@ -861,7 +861,7 @@ impl SheetEditState {
             })
     }
 
-    fn remove_overlay_owned(
+    pub(crate) fn remove_overlay_owned(
         &mut self,
         path: &SpreadsheetPath,
         sheet: &str,
@@ -1274,6 +1274,20 @@ impl RainApp {
             .edit
             .applied_structure_revs
             .insert(path.clone(), rev);
+        self.apply_sheet_structure_to_chrome(path, structure);
+        let mut clear_pending_target = false;
+        if let Some(pending) = self.pending_sheet_target.as_mut()
+            && &pending.path == path
+            && let Some(target_sheet) = pending.sheet.as_mut()
+        {
+            match crate::sheet_actions::map_sheet_name_through_structure(target_sheet, structure) {
+                Some(mapped) => *target_sheet = mapped,
+                None => clear_pending_target = true,
+            }
+        }
+        if clear_pending_target {
+            self.pending_sheet_target = None;
+        }
         let map = |sheet: &str, cell: CellRef| map_cell_through_structure(sheet, cell, structure);
 
         // Move overlays first so pending cells and their marks stay aligned.
@@ -1379,8 +1393,17 @@ impl RainApp {
                             }
                         }
                     }
-                    if !kept_cells.is_empty() {
-                        entry.cells = kept_cells;
+                    entry.cells = kept_cells;
+                    if !entry.ops.is_empty() {
+                        entry.ops = entry
+                            .ops
+                            .iter()
+                            .filter_map(|op| {
+                                crate::sheet_actions::map_edit_op_through_structure(op, structure)
+                            })
+                            .collect();
+                    }
+                    if !entry.cells.is_empty() || !entry.ops.is_empty() {
                         entry.base_rev = Some(rev);
                         self.spreadsheet
                             .edit
@@ -1420,8 +1443,17 @@ impl RainApp {
                         }
                     }
                 }
-                if !kept_cells.is_empty() {
-                    entry.cells = kept_cells;
+                entry.cells = kept_cells;
+                if !entry.ops.is_empty() {
+                    entry.ops = entry
+                        .ops
+                        .iter()
+                        .filter_map(|op| {
+                            crate::sheet_actions::map_edit_op_through_structure(op, structure)
+                        })
+                        .collect();
+                }
+                if !entry.cells.is_empty() || !entry.ops.is_empty() {
                     entry.base_rev = Some(rev);
                     kept_entries.push(entry);
                 }
@@ -1735,12 +1767,12 @@ impl RainApp {
     }
 }
 
-enum StructureCellMap {
+pub(crate) enum StructureCellMap {
     Kept { sheet: String, cell: CellRef },
     Deleted,
 }
 
-fn map_cell_through_structure(
+pub(crate) fn map_cell_through_structure(
     sheet: &str,
     cell: CellRef,
     structure: &StructureChange,
@@ -2834,7 +2866,24 @@ impl RainApp {
         if self.active_view != ActiveView::Spreadsheet {
             return false;
         }
+        if self.handle_sheet_menu_key(ev, tx) {
+            return true;
+        }
         if crate::ui::spreadsheet_toolbar::handle_menu_key(self, &ev.key, tx) {
+            return true;
+        }
+        if self.spreadsheet.chrome.rename.is_some()
+            || self.spreadsheet.chrome.focused_tab.is_some()
+            || self.spreadsheet.chrome.add_focused
+        {
+            return false;
+        }
+        if (matches!(&ev.key, Key::ContextMenu)
+            || (matches!(&ev.key, Key::Function(10)) && ev.mods.shift))
+            && self.spreadsheet.edit.mode == EditMode::Select
+            && self.spreadsheet.chrome.focused_tab.is_none()
+        {
+            self.open_selection_menu_keyboard(tx);
             return true;
         }
         if ev.key == Key::Function(6) {
@@ -2950,7 +2999,7 @@ impl RainApp {
         self.pump_sheet_edits();
     }
 
-    fn sheet_base_rev(&self, path: &SpreadsheetPath) -> Option<SpreadsheetRevision> {
+    pub(crate) fn sheet_base_rev(&self, path: &SpreadsheetPath) -> Option<SpreadsheetRevision> {
         self.spreadsheet
             .edit
             .base_revs
@@ -3009,6 +3058,9 @@ impl RainApp {
                 && can_advance(base)
             {
                 entry.base_rev = Some(new_rev);
+                if let Some(batch) = entry.batch.as_mut() {
+                    batch.base_rev = new_rev;
+                }
             }
         }
         if let Some(entries) = self.spreadsheet.edit.failed_edits.get_mut(path) {
@@ -3302,6 +3354,9 @@ impl RainApp {
         let sent_batch = in_flight.batch;
         match result {
             Ok(response) => {
+                if let Some(structure) = &response.structure {
+                    self.apply_sheet_structure_change(&path, response.rev, structure);
+                }
                 self.spreadsheet
                     .edit
                     .base_revs
@@ -3312,6 +3367,10 @@ impl RainApp {
                     .entry(path.clone())
                     .or_default()
                     .push(response.rev);
+                if self.spreadsheet.path.as_ref() == Some(&path) {
+                    self.spreadsheet.chrome.result_refusal = None;
+                    self.spreadsheet.sheet_notice = None;
+                }
                 self.advance_pending_base_revs(&path, response.rev);
                 match entry.purpose {
                     EditPurpose::User => {
@@ -3343,6 +3402,9 @@ impl RainApp {
                             .entry(path.clone())
                             .or_default();
                         history.redo.push(response.reverse.clone());
+                        if let Some(next) = history.undo.last_mut() {
+                            next.base_rev = response.rev;
+                        }
                     }
                     EditPurpose::Redo => {
                         let history = self
@@ -3355,6 +3417,9 @@ impl RainApp {
                         if history.undo.len() > MAX_UNDO_ENTRIES {
                             history.undo.remove(0);
                         }
+                        if let Some(next) = history.redo.last_mut() {
+                            next.base_rev = response.rev;
+                        }
                     }
                 }
                 if self.spreadsheet.path.as_ref() == Some(&path) {
@@ -3363,11 +3428,94 @@ impl RainApp {
                         let touched = sent_batch.touched_cells();
                         if !touched.is_empty() {
                             self.spreadsheet.edit.pending_reveal = Some((path.clone(), touched));
+                        } else if let Some(sheet) = history_focus_sheet(&sent_batch.ops) {
+                            self.spreadsheet.chrome.pending_history_sheet =
+                                Some((path.clone(), sheet));
+                        }
+                    }
+                    let deleted_sheet = sent_batch.ops.iter().find_map(|op| match op {
+                        EditOp::DeleteSheet { sheet, .. } => Some(sheet.clone()),
+                        _ => None,
+                    });
+                    if let Some(deleted) = deleted_sheet {
+                        let ref_errors = response
+                            .new_errors
+                            .iter()
+                            .filter(|error| error.error == "#REF!")
+                            .count();
+                        if ref_errors > 0 {
+                            self.spreadsheet.sheet_notice = Some(format!(
+                                "Deleted Sheet \"{deleted}\". {ref_errors} formula{} in other Sheets point at it and now show #REF!. Undo restores it.",
+                                if ref_errors == 1 { "" } else { "s" }
+                            ));
                         }
                     }
                 }
                 self.spreadsheet.edit.failure = None;
                 self.spreadsheet.edit.failed_path = None;
+            }
+            Err(ClientError::ResultChangeRefused {
+                message,
+                changes,
+                total,
+            }) if entry.purpose == EditPurpose::User
+                && is_structural_entry(&entry, &sent_batch) =>
+            {
+                self.clear_pending_add_for_ops(&sent_batch.ops);
+                let apply_label = result_refusal_label(&sent_batch.ops);
+                self.spreadsheet.chrome.result_refusal =
+                    Some(crate::sheet_actions::SheetResultRefusal {
+                        path: path.clone(),
+                        entry,
+                        batch: sent_batch,
+                        message,
+                        changes,
+                        total,
+                        apply_label,
+                    });
+                self.spreadsheet.edit.notice = None;
+            }
+            Err(ClientError::BadRequest(message))
+                if entry.purpose == EditPurpose::User
+                    && is_structural_entry(&entry, &sent_batch) =>
+            {
+                self.clear_pending_add_for_ops(&sent_batch.ops);
+                self.spreadsheet.edit.notice =
+                    Some(crate::sheet_actions::friendly_edit_refusal(&message));
+            }
+            Err(ClientError::Server {
+                status: 413,
+                message,
+            }) if entry.purpose == EditPurpose::User
+                && is_structural_entry(&entry, &sent_batch) =>
+            {
+                self.clear_pending_add_for_ops(&sent_batch.ops);
+                let _ = message;
+                self.spreadsheet.edit.notice = Some(crate::sheet_actions::friendly_edit_refusal(
+                    "edit batch body is over the limit",
+                ));
+            }
+            Err(ClientError::SpreadsheetConflict {
+                current_rev,
+                reason,
+                ..
+            }) if entry.purpose == EditPurpose::User
+                && is_structural_entry(&entry, &sent_batch) =>
+            {
+                self.clear_pending_add_for_ops(&sent_batch.ops);
+                self.spreadsheet
+                    .edit
+                    .base_revs
+                    .insert(path.clone(), current_rev);
+                if self.spreadsheet.path.as_ref() == Some(&path) {
+                    if self.spreadsheet.rev.is_none_or(|rev| rev.0 < current_rev.0) {
+                        self.spreadsheet.rev = Some(current_rev);
+                    }
+                    self.spreadsheet.apply_updated_event(current_rev, &[], None);
+                    self.spreadsheet.refresh_overview_now();
+                }
+                self.spreadsheet.edit.notice =
+                    Some(crate::sheet_actions::friendly_edit_refusal(&reason));
             }
             Err(ClientError::SpreadsheetConflict {
                 current_rev, cells, ..
@@ -3720,6 +3868,63 @@ impl RainApp {
         );
         self.spreadsheet.sync_edit_to_selection();
     }
+}
+
+fn is_structural_entry(entry: &PendingEdit, batch: &EditBatch) -> bool {
+    entry.cells.is_empty()
+        && batch.ops.iter().any(|op| {
+            matches!(
+                op,
+                EditOp::InsertRows { .. }
+                    | EditOp::DeleteRows { .. }
+                    | EditOp::InsertColumns { .. }
+                    | EditOp::DeleteColumns { .. }
+                    | EditOp::AddSheet { .. }
+                    | EditOp::RenameSheet { .. }
+                    | EditOp::MoveSheet { .. }
+                    | EditOp::DeleteSheet { .. }
+            )
+        })
+}
+
+fn result_refusal_label(ops: &[EditOp]) -> String {
+    if ops
+        .iter()
+        .any(|op| matches!(op, EditOp::InsertRows { .. } | EditOp::InsertColumns { .. }))
+    {
+        "Insert anyway".to_owned()
+    } else if ops.iter().any(|op| {
+        matches!(
+            op,
+            EditOp::DeleteRows { .. } | EditOp::DeleteColumns { .. } | EditOp::DeleteSheet { .. }
+        )
+    }) {
+        "Delete anyway".to_owned()
+    } else {
+        "Apply anyway".to_owned()
+    }
+}
+
+fn history_focus_sheet(ops: &[EditOp]) -> Option<String> {
+    for op in ops {
+        match op {
+            EditOp::AddSheet { name, .. } | EditOp::RenameSheet { name, .. } => {
+                return Some(name.clone());
+            }
+            EditOp::InsertRows { sheet, .. }
+            | EditOp::DeleteRows { sheet, .. }
+            | EditOp::InsertColumns { sheet, .. }
+            | EditOp::DeleteColumns { sheet, .. }
+            | EditOp::MoveSheet { sheet, .. }
+            | EditOp::Format { sheet, .. }
+            | EditOp::SetColumnWidths { sheet, .. }
+            | EditOp::SetFrozen { sheet, .. }
+            | EditOp::SetCells { sheet, .. }
+            | EditOp::ClearCells { sheet, .. } => return Some(sheet.clone()),
+            EditOp::DeleteSheet { .. } => {}
+        }
+    }
+    None
 }
 
 fn measure_cell_width(text: &str) -> u32 {

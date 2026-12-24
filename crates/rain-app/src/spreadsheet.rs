@@ -186,6 +186,8 @@ pub struct SpreadsheetState {
     pub toolbar: crate::ui::spreadsheet_toolbar::ToolbarState,
     pub column_resize: Option<ColumnResizeSession>,
     pub edit: SheetEditState,
+    pub chrome: crate::sheet_actions::SheetChromeState,
+    applied_structure_selection_rev: Option<rain_core::SpreadsheetRevision>,
     pub pending_edge: Option<EdgeRequest>,
     pub next_edge_request: u64,
     pub reveal_pending: bool,
@@ -233,6 +235,8 @@ impl Default for SpreadsheetState {
             toolbar: crate::ui::spreadsheet_toolbar::ToolbarState::default(),
             column_resize: None,
             edit: SheetEditState::default(),
+            chrome: crate::sheet_actions::SheetChromeState::default(),
+            applied_structure_selection_rev: None,
             pending_edge: None,
             next_edge_request: 0,
             reveal_pending: false,
@@ -294,6 +298,8 @@ impl SpreadsheetState {
         self.prepared_formats = PreparedFormats::default();
         self.toolbar.menu = None;
         self.toolbar.focused = false;
+        self.chrome = crate::sheet_actions::SheetChromeState::default();
+        self.applied_structure_selection_rev = None;
         self.column_resize = None;
         self.pending_edge = None;
         self.reveal_pending = false;
@@ -329,7 +335,15 @@ impl SpreadsheetState {
             return;
         }
         self.active_sheet = index;
+        self.chrome.tab_scroll_target = Some(index);
         self.sheet_notice = None;
+        self.chrome.menu = None;
+        self.chrome.rename = None;
+        self.chrome.drag = Default::default();
+        self.chrome.result_refusal = None;
+        self.chrome.pending_open_sheet = None;
+        self.chrome.focused_tab = None;
+        self.chrome.add_focused = false;
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.cells.clear();
         self.blocks.clear();
@@ -1195,6 +1209,45 @@ impl SpreadsheetState {
             self.rev = Some(rev);
         }
         let active_sheet = self.active_sheet_name().map(str::to_owned);
+        if let Some(change) = structure
+            && self
+                .applied_structure_selection_rev
+                .is_none_or(|applied| rev > applied)
+        {
+            let active_renamed = active_sheet.as_deref().is_some_and(|active| {
+                change.moves.iter().any(|movement| {
+                    matches!(
+                        movement,
+                        rain_core::StructureMove::RenameSheet { sheet, .. } if sheet == active
+                    )
+                })
+            });
+            if active_renamed {
+                self.chrome.tab_scroll_target = Some(self.active_sheet);
+            }
+            if let Some(name) = active_sheet.as_deref() {
+                let mapped = crate::sheet_actions::map_selection_through_structure(
+                    name,
+                    self.selection,
+                    change,
+                );
+                if mapped != self.selection {
+                    self.selection = mapped;
+                    self.reveal_pending = true;
+                }
+                if change
+                    .rows_or_columns_moved
+                    .iter()
+                    .any(|moved| moved.eq_ignore_ascii_case(name))
+                {
+                    self.reveal_pending = true;
+                }
+            }
+            if let Some(overview) = self.overview.as_mut() {
+                crate::sheet_actions::apply_structure_to_overview_names(overview, change);
+            }
+            self.applied_structure_selection_rev = Some(rev);
+        }
         let active_moved = structure.is_some_and(|change| {
             active_sheet.as_ref().is_some_and(|name| {
                 change
@@ -1477,18 +1530,36 @@ impl SpreadsheetState {
                 let sheet_missing = previous_sheet
                     .as_deref()
                     .is_some_and(|name| !overview.sheets.iter().any(|sheet| sheet.name == name));
-                let new_active = previous_sheet
+                let old_active_index = self.active_sheet;
+                let mut new_active = previous_sheet
                     .as_deref()
                     .and_then(|name| overview.sheets.iter().position(|sheet| sheet.name == name))
                     .unwrap_or_else(|| {
-                        self.active_sheet
-                            .min(overview.sheets.len().saturating_sub(1))
+                        old_active_index.min(overview.sheets.len().saturating_sub(1))
                     });
-                let active_changed =
-                    previous_sheet.is_none() || sheet_missing || new_active != self.active_sheet;
+                let mut reset_active = previous_sheet.is_none() || sheet_missing;
+                if let Some(pending) = self.chrome.pending_open_sheet.clone() {
+                    if let Some(index) = overview
+                        .sheets
+                        .iter()
+                        .position(|sheet| sheet.name == pending)
+                    {
+                        new_active = index;
+                        reset_active = true;
+                        self.chrome.pending_open_sheet = None;
+                    } else if self.chrome.result_refusal.is_some()
+                        || self.edit.has_failed_for(&path)
+                    {
+                        self.chrome.pending_open_sheet = None;
+                    }
+                }
                 self.overview = Some(overview);
-                if active_changed {
+                if reset_active {
                     self.active_sheet = new_active;
+                    self.chrome.tab_scroll_target = Some(new_active);
+                    self.chrome.menu = None;
+                    self.chrome.rename = None;
+                    self.chrome.drag = Default::default();
                     self.cells.clear();
                     self.blocks.clear();
                     self.lru.clear();
@@ -1511,6 +1582,9 @@ impl SpreadsheetState {
                     self.pending_edge = None;
                     self.reveal_pending = false;
                     self.reset_stats_schedule();
+                } else if new_active != self.active_sheet {
+                    self.active_sheet = new_active;
+                    self.chrome.tab_scroll_target = Some(new_active);
                 }
                 self.rebuild_col_offsets();
                 let new_rules = self.format_rules();
@@ -1875,6 +1949,38 @@ impl RainApp {
             return false;
         }
         let mut changed = false;
+        if let Some(index) = self.spreadsheet.chrome.tab_scroll_target {
+            let ready = self
+                .spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|overview| index < overview.sheets.len())
+                && self.spreadsheet.chrome.tab_rects.contains_key(&index);
+            if ready {
+                self.spreadsheet.chrome.tab_scroll_target = None;
+                tx.scroll_into_view_in("sheet-tabs-scroll", format!("sheet-tab-{index}"));
+                changed = true;
+            }
+        }
+        if let Some((path, sheet)) = self.spreadsheet.chrome.pending_history_sheet.clone() {
+            if self.spreadsheet.path.as_ref() == Some(&path) && self.spreadsheet.overview.is_some()
+            {
+                if let Some(index) = self
+                    .spreadsheet
+                    .overview
+                    .as_ref()
+                    .and_then(|overview| overview.sheets.iter().position(|s| s.name == sheet))
+                {
+                    self.spreadsheet.chrome.pending_history_sheet = None;
+                    if self.spreadsheet.active_sheet != index {
+                        self.spreadsheet.set_active_sheet(index);
+                        changed = true;
+                    }
+                }
+            } else {
+                self.spreadsheet.chrome.pending_history_sheet = None;
+            }
+        }
         if let Some((path, cells)) = self.spreadsheet.edit.pending_reveal.take()
             && self.spreadsheet.path.as_ref() == Some(&path)
             && let Some(first) = cells.first()
@@ -2008,6 +2114,12 @@ impl RainApp {
             })
             .on_column_fit(|app: &mut RainApp, col, _tx| {
                 app.fit_columns(col);
+            })
+            .on_row_header_menu(|app: &mut RainApp, row, press, tx| {
+                app.open_row_heading_menu(row, [press.x, press.y], tx);
+            })
+            .on_column_header_menu(|app: &mut RainApp, col, press, tx| {
+                app.open_column_heading_menu(col, [press.x, press.y], tx);
             })
             .keyboard_when(|app: &RainApp| {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select

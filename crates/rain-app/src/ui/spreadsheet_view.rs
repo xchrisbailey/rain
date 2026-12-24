@@ -583,7 +583,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     text(format!("Not calculated: {reason}"))
                         .font(palette.ui_font(12.5, 500.0))
                         .color(palette.fg)
-                        .wrap(),
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
                 ),
         );
     }
@@ -605,6 +607,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         );
     }
 
+    if let Some(banner) = crate::ui::sheet_chrome::rename_error_banner(state, palette) {
+        shell = shell.child(banner);
+    }
+    if let Some(banner) = crate::ui::sheet_chrome::result_refusal_banner(state, palette) {
+        shell = shell.child(banner);
+    }
+
     let grid = state.build_spreadsheet_grid(palette);
     shell = shell.child(
         el().key("sheet-grid-wrap")
@@ -613,46 +622,22 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .min_h(0.0)
             .fill(palette.surface)
             .border(1.0, palette.border)
+            .on_layout_tx(|app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
+                let changed = app.spreadsheet.chrome.grid_rect.is_none_or(|old| {
+                    old.iter()
+                        .zip(rect.iter())
+                        .any(|(a, b)| (a - b).abs() > 0.25)
+                });
+                if changed {
+                    app.spreadsheet.chrome.grid_rect = Some(rect);
+                    tx.live_only();
+                }
+            })
             .child(grid),
     );
 
     // Sheet tabs and selection statistics
-    let mut tabs = row().key("sheet-tabs").gap(2.0).center_y();
-    if let Some(overview) = &state.spreadsheet.overview {
-        for (index, info) in overview.sheets.iter().enumerate() {
-            let active = index == state.spreadsheet.active_sheet;
-            let name = info.name.clone();
-            let button = palette
-                .style_control(
-                    el().key(format!("sheet-tab-{index}"))
-                        .role("button")
-                        .label(name.clone())
-                        .a11y_selected(active)
-                        .px(10.0)
-                        .py(4.0)
-                        .fill(if active {
-                            palette.accent_soft
-                        } else {
-                            rune::Color::TRANSPARENT
-                        })
-                        .hover(palette.surface_hover),
-                )
-                .on_press(move |app: &mut RainApp, tx: &mut Tx| {
-                    app.switch_sheet(index);
-                    app.focus_sheet_editor(tx);
-                })
-                .child(
-                    text(name)
-                        .font(palette.ui_font(12.5, if active { 560.0 } else { 450.0 }))
-                        .color(if active {
-                            palette.accent
-                        } else {
-                            palette.fg_muted
-                        }),
-                );
-            tabs = tabs.child(button);
-        }
-    }
+    let tabs = crate::ui::sheet_chrome::tabs_strip(state, palette);
 
     let sum_text = match &state.spreadsheet.stats {
         Some(stats) => format!("Sum {}", format_stat_number(stats.sum)),
@@ -719,6 +704,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     .h_full()
                     .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                         app.spreadsheet.toolbar.menu = None;
+                    }),
+            )
+            .child(panel);
+    }
+    if let Some(panel) = crate::ui::sheet_chrome::menu_panel(state, palette) {
+        shell = shell
+            .child(
+                el().key("sheet-menu-backdrop")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                        app.close_sheet_menu(tx);
                     }),
             )
             .child(panel);

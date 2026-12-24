@@ -11,8 +11,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use rune::{
-    Color, Cursor, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Phase, ScrollSpec, Shadow,
-    TextDecoration, TextStyle, Tx, col, el, row, text,
+    Color, Cursor, Direction, Drag, El, GrowthSpec, Key, KeyEvent, Phase, PointerPress, ScrollSpec,
+    Shadow, TextDecoration, TextStyle, Tx, col, el, row, text,
 };
 use rune_headless::TableRole;
 use rune_headless::table::{
@@ -42,6 +42,7 @@ pub enum ColumnResizePhase {
 
 type OnColumnResizeFn<S> = Rc<dyn Fn(&mut S, usize, ColumnResizePhase, f32, &mut Tx)>;
 type OnColumnFitFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
+type OnHeaderMenuFn<S> = Rc<dyn Fn(&mut S, usize, PointerPress, &mut Tx)>;
 
 const INITIAL_VIEW_W: f32 = 1280.0;
 const INITIAL_VIEW_H: f32 = 600.0;
@@ -784,6 +785,7 @@ struct RowRender<S: 'static> {
     cell_font: TextStyle,
     heading_font: TextStyle,
     cell: CellFn<S>,
+    on_row_header_menu: Option<OnHeaderMenuFn<S>>,
 }
 
 impl<S: 'static> RowRender<S> {
@@ -827,6 +829,11 @@ impl<S: 'static> RowRender<S> {
             if self.frozen_cols == 0 {
                 cell = cell.stuck_shadow(self.divider_shadow());
             }
+        }
+        if let Some(menu) = self.on_row_header_menu.clone() {
+            cell = cell.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| {
+                menu(s, r, p, tx);
+            });
         }
         cell.child(
             text(label)
@@ -1029,6 +1036,7 @@ struct HeaderSpec<'a, S: 'static> {
     header_font: TextStyle,
     on_resize: Option<OnColumnResizeFn<S>>,
     on_fit: Option<OnColumnFitFn<S>>,
+    on_column_header_menu: Option<OnHeaderMenuFn<S>>,
 }
 
 fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
@@ -1044,6 +1052,7 @@ fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
         header_font,
         on_resize,
         on_fit,
+        on_column_header_menu,
     } = spec;
     let (_, _, left, right) = bounds;
     let mut h = aria_row(
@@ -1118,6 +1127,13 @@ fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
                         if col + 1 == frozen_cols {
                             cell = cell.stuck_shadow(divider);
                         }
+                    }
+                    if let Some(menu) = on_column_header_menu.clone() {
+                        cell = cell.on_secondary_press(
+                            move |s: &mut S, p: PointerPress, tx: &mut Tx| {
+                                menu(s, col, p, tx);
+                            },
+                        );
                     }
                     let mut handle = el()
                         .key(column_resize_key(key, col))
@@ -1200,6 +1216,8 @@ pub struct Grid<S: 'static> {
     keyboard_when: Option<GateFn<S>>,
     column_resize: Option<OnColumnResizeFn<S>>,
     column_fit: Option<OnColumnFitFn<S>>,
+    row_header_menu: Option<OnHeaderMenuFn<S>>,
+    col_header_menu: Option<OnHeaderMenuFn<S>>,
 }
 
 impl<S: 'static> Grid<S> {
@@ -1225,6 +1243,8 @@ impl<S: 'static> Grid<S> {
             keyboard_when: None,
             column_resize: None,
             column_fit: None,
+            row_header_menu: None,
+            col_header_menu: None,
         }
     }
 
@@ -1337,6 +1357,26 @@ impl<S: 'static> Grid<S> {
         self
     }
 
+    /// Called on a right-click (or Menu key) over a row heading with its zero-based row.
+    #[must_use]
+    pub fn on_row_header_menu(
+        mut self,
+        f: impl Fn(&mut S, usize, PointerPress, &mut Tx) + 'static,
+    ) -> Self {
+        self.row_header_menu = Some(Rc::new(f));
+        self
+    }
+
+    /// Called on a right-click (or Menu key) over a column heading with its zero-based column.
+    #[must_use]
+    pub fn on_column_header_menu(
+        mut self,
+        f: impl Fn(&mut S, usize, PointerPress, &mut Tx) + 'static,
+    ) -> Self {
+        self.col_header_menu = Some(Rc::new(f));
+        self
+    }
+
     pub fn build(self, grid_state: &GridState, s: &S) -> El {
         let Grid {
             key,
@@ -1359,6 +1399,8 @@ impl<S: 'static> Grid<S> {
             keyboard_when,
             column_resize,
             column_fit,
+            row_header_menu,
+            col_header_menu,
         } = self;
         let heading_width = finite_positive(heading_width, 48.0).max(heading_width_for_rows(rows));
         let heading_height = finite_positive(heading_height, 26.0);
@@ -1411,6 +1453,7 @@ impl<S: 'static> Grid<S> {
             cell_font,
             heading_font,
             cell,
+            on_row_header_menu: row_header_menu,
         });
 
         let header = header_row(HeaderSpec {
@@ -1425,6 +1468,7 @@ impl<S: 'static> Grid<S> {
             header_font,
             on_resize: column_resize,
             on_fit: column_fit,
+            on_column_header_menu: col_header_menu,
         });
 
         let body_rows = rows.saturating_sub(frozen_rows);
