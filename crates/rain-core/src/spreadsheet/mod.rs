@@ -1149,6 +1149,21 @@ pub struct ChangedResult {
     pub spilled: bool,
 }
 
+/// One cell whose result would change without a legitimate cause.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultChange {
+    /// Sheet name.
+    pub sheet: String,
+    /// Cell address.
+    pub cell: CellRef,
+    /// Displayed result before the edit.
+    pub old: String,
+    /// Displayed result after the edit.
+    pub new: String,
+    /// Why the result changed.
+    pub reason: String,
+}
+
 /// One new formula error introduced by an edit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewCellError {

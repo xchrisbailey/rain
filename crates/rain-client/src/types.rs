@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary,
-    TodoItem,
+    PageSummary, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision,
+    SpreadsheetSummary, TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,6 +109,13 @@ pub(crate) struct PageListEnvelope {
 #[derive(Deserialize)]
 pub(crate) struct SpreadsheetListEnvelope {
     pub(crate) spreadsheets: Vec<SpreadsheetSummary>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ResultChangeEnvelope {
+    pub(crate) error: String,
+    pub(crate) changes: Vec<ResultChange>,
+    pub(crate) total: usize,
 }
 
 #[derive(Deserialize)]

@@ -20,8 +20,8 @@ use crate::domain::{
 use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit,
     EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange, EditOp, MAX_EDIT_BODY_BYTES,
-    PrecomputedStructural, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, Sheet,
-    SheetCellRef, Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetEdge,
+    PrecomputedStructural, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange,
+    Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetEdge,
     SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange, file_validator,
     structural_changed_ranges, verify_formula_references,
 };
@@ -450,6 +450,18 @@ pub enum VaultError {
         /// Why the batch was refused.
         reason: String,
     },
+    /// Result check (b) found cells whose results would change without a legitimate cause.
+    #[error("{message}")]
+    SpreadsheetResultChange {
+        /// Spreadsheet path.
+        path: SpreadsheetPath,
+        /// Human-readable explanation naming up to five cells.
+        message: String,
+        /// Up to five changed cells with their old/new values and reasons.
+        changes: Vec<ResultChange>,
+        /// Total number of cells whose results would change.
+        total: usize,
+    },
     /// A malformed or newer-version Spreadsheet cannot be edited.
     #[error("spreadsheet is damaged: {message}")]
     SpreadsheetDamaged {
@@ -650,7 +662,17 @@ impl PreparedEditSnapshot {
                 check.rewrites,
             );
             if let Some(refusal) = outcome.refusal {
-                return Err(VaultError::InvalidEdit(refusal));
+                if batch.allow_changed_results {
+                    // Reference check (a) has already passed; the caller accepts
+                    // result check (b) changes for this batch.
+                } else {
+                    return Err(VaultError::SpreadsheetResultChange {
+                        path: self.path.clone(),
+                        message: refusal.message,
+                        changes: refusal.changes,
+                        total: refusal.total,
+                    });
+                }
             }
             if !outcome.compared {
                 results_compared = false;

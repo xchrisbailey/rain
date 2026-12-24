@@ -61,6 +61,13 @@ fn formula_gen() -> Gen<String> {
                 "=IF(A1>0,\"y\",\"n\")",
                 "=WEBSERVICE(\"https://example.test/a b\")",
                 "=1+1",
+                "=SUM(A2:C1048576)",
+                "=SUM(A2:XFD4)",
+                "=SUM(A:A)",
+                "=SUM(1:1)",
+                "=SUM(A2:INDEX(A:A,5))",
+                "=SUM(A2:OFFSET(A2,2,0))",
+                "=SUM('Sheet 1'!A1:A4)",
             ]
             .map(str::to_owned),
         ),
@@ -708,7 +715,7 @@ fn edit_spec_gen() -> Gen<Vec<EditSpecOp>> {
             pbt_gen::u32_range(1..=3),
             pbt_gen::vec(cell, 1..=4),
         )),
-        1..=3,
+        2..=5,
     )
 }
 
@@ -745,7 +752,7 @@ fn insert_extras(text: &str, extras: &[String]) -> String {
     modified
 }
 
-#[tear_pbt::test(runs = 150)]
+#[tear_pbt::test(runs = 2000)]
 fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
     property(
         pbt_gen::tuple((spreadsheet_gen(), extras_gen(), edit_spec_gen())),

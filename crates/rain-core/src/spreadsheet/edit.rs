@@ -647,6 +647,17 @@ pub struct EditBatch {
     /// Ordered operations.
     #[serde(alias = "operations")]
     pub ops: Vec<EditOp>,
+    /// Accept result-check (b) changes without refusing; reference check (a) still runs.
+    #[serde(
+        default,
+        alias = "accept_changed_results",
+        skip_serializing_if = "is_false"
+    )]
+    pub allow_changed_results: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl EditBatch {
@@ -685,6 +696,7 @@ impl AppliedEdit {
         EditBatch {
             base_rev: new_rev,
             ops: self.reverse_ops.clone(),
+            allow_changed_results: false,
         }
     }
 }

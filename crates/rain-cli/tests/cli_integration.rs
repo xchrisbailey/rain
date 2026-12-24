@@ -1437,3 +1437,44 @@ async fn cli_sheet_structural_edits_json_live_server() {
 
     handle.shutdown().await;
 }
+
+#[test]
+fn cli_sheet_edit_allow_changed_results_flag() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let text = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1 H\n=SUM(A3:INDEX(A:F,4,2))\n@rows 3\n5\t4\n@rows 4\n\t7\n";
+    fs::write(tmp.path().join("Data.sheet"), text).unwrap();
+    let batch = serde_json::json!({
+        "ops": [{"op": "insert_rows", "sheet": "Data", "row": 2, "count": 1}]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Data"],
+        Some(&batch.to_string()),
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    let error = val["error"].as_str().unwrap();
+    assert!(
+        error.contains(
+            "Data!H1 would show 9 instead of 16, because it finds cells by position (INDEX)"
+        ),
+        "{error}"
+    );
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "sheet",
+            "edit",
+            "Data",
+            "--allow-changed-results",
+        ],
+        Some(&batch.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(
+        fs::read_to_string(tmp.path().join("Data.sheet"))
+            .unwrap()
+            .contains("=SUM(A4:INDEX(A:F,4,2))")
+    );
+}

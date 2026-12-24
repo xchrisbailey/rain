@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary,
-    TodoItem,
+    PageSummary, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision,
+    SpreadsheetSummary, TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +79,17 @@ pub struct SpreadsheetConflictResponse {
     /// Why the batch was refused (cells changed, rows or columns moved, Sheets changed).
     #[serde(default)]
     pub reason: String,
+}
+
+/// Result-check refusal response for applying an Edit Batch (\`400 Bad Request\`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultChangeResponse {
+    /// Human-readable explanation naming up to five cells and the total.
+    pub error: String,
+    /// Up to five cells whose results would change without a legitimate cause.
+    pub changes: Vec<ResultChange>,
+    /// Total number of cells whose results would change.
+    pub total: usize,
 }
 
 /// Request body for `POST /v1/pages`.

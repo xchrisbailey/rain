@@ -28,9 +28,9 @@ use crate::protocol::{
     DeletePageResponse, DeleteSpreadsheetResponse, DeviceListResponse, ErrorResponse,
     FolderListResponse, HealthResponse, PageListResponse, PairClaimRequest, PairClaimResponse,
     PairStartRequest, RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest,
-    RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse,
-    TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest,
-    UpdatePageRequest, VaultInfoResponse,
+    ResultChangeResponse, RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse,
+    SpreadsheetListResponse, TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest,
+    UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
 };
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -71,6 +71,20 @@ fn map_vault_error(err: VaultError) -> Response {
                 current_rev,
                 cells,
                 reason,
+            }),
+        )
+            .into_response(),
+        VaultError::SpreadsheetResultChange {
+            path: _,
+            message,
+            changes,
+            total,
+        } => (
+            StatusCode::BAD_REQUEST,
+            Json(ResultChangeResponse {
+                error: message,
+                changes,
+                total,
             }),
         )
             .into_response(),

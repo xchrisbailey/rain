@@ -22,6 +22,7 @@ fn set_cell(sheet: &str, cell: &str, value: &str) -> EditBatch {
                 kept: None,
             }]),
         }],
+        allow_changed_results: false,
     }
 }
 

@@ -1,6 +1,6 @@
 //! Errors returned by [`crate::RainClient`].
 
-use rain_core::{Page, PageRevision, SheetCellRef, SpreadsheetRevision};
+use rain_core::{Page, PageRevision, ResultChange, SheetCellRef, SpreadsheetRevision};
 use thiserror::Error;
 
 /// Client-side error covering network, auth, conflict, and protocol failures.
@@ -41,6 +41,16 @@ pub enum ClientError {
         cells: Vec<SheetCellRef>,
         /// Why the batch was refused.
         reason: String,
+    },
+    /// Result check (b) refused cells whose results would change without a legitimate cause.
+    #[error("{message}")]
+    ResultChangeRefused {
+        /// Human-readable explanation naming up to five cells.
+        message: String,
+        /// Up to five cells whose results would change.
+        changes: Vec<ResultChange>,
+        /// Total number of cells whose results would change.
+        total: usize,
     },
     /// Invalid request (`400 Bad Request`).
     #[error("bad request: {0}")]

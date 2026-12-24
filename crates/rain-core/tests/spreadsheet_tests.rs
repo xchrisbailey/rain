@@ -1962,6 +1962,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: rev1,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "1"), ("B1", "=A1+1")])],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -1990,6 +1991,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "10")])],
+                allow_changed_results: false,
             },
         )
         .unwrap()
@@ -2000,6 +2002,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("D1", "11")])],
+                allow_changed_results: false,
             },
         )
         .unwrap()
@@ -2011,6 +2014,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: base,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "12")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -2036,6 +2040,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: rev_d,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+                allow_changed_results: false,
             },
         )
         .unwrap()
@@ -2046,6 +2051,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: rev_d,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -2064,6 +2070,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: rev_e,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -2074,6 +2081,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: rev_e,
                 ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -2085,6 +2093,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: SpreadsheetRevision::new(999_999),
                 ops: vec![set_cells_op("Sheet1", &[("F1", "x")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -2113,6 +2122,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                     },
                     set_cells_op("Sheet1", &[("H1", "'02139")]),
                 ],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -2135,6 +2145,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: old_rev,
                 ops: vec![set_cells_op("Sheet1", &[("G1", "x")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -2169,6 +2180,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
             &EditBatch {
                 base_rev: fail_created.rev,
                 ops: vec![set_cells_op("Data", &[("A1", "blocked")])],
+                allow_changed_results: false,
             },
         );
         fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2185,6 +2197,7 @@ fn vault_create_edit_conflicts_restart_and_write_failure() {
                 &EditBatch {
                     base_rev: fail_created.rev,
                     ops: vec![set_cells_op("Data", &[("A1", "ok")])],
+                    allow_changed_results: false,
                 },
             )
             .unwrap();
@@ -2240,6 +2253,7 @@ fn slow_formula_timeout_edit_replaces_formula_and_saves_without_waiting() {
             &EditBatch {
                 base_rev: rev,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "=1+1")])],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -2272,6 +2286,7 @@ fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
                 &EditBatch {
                     base_rev: current,
                     ops: vec![set_cells_op("Sheet1", &[("A1", &index.to_string())])],
+                    allow_changed_results: false,
                 },
             )
             .unwrap();
@@ -2283,6 +2298,7 @@ fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
             &EditBatch {
                 base_rev: created.rev,
                 ops: vec![set_cells_op("Sheet1", &[("B1", "x")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -2323,6 +2339,7 @@ fn listing_many_spreadsheets_keeps_revisions_after_content_cache_eviction() {
             &EditBatch {
                 base_rev: rev_before,
                 ops: vec![set_cells_op("Sheet1", &[("A1", "99")])],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3056,6 +3073,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                     },
                     set_cells_op("Second", &[("A1", "=Sheet1!B1")]),
                 ],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3068,6 +3086,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
             &EditBatch {
                 base_rev: second_rev,
                 ops: vec![insert_rows_op("Sheet1", 1, 1)],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3101,6 +3120,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
             &EditBatch {
                 base_rev: second_rev,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "x")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -3123,6 +3143,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
             &EditBatch {
                 base_rev: inserted.rev,
                 ops: reverse.ops.clone(),
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3142,6 +3163,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
                     sheet: "Second".into(),
                     index: 0,
                 }],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3151,6 +3173,7 @@ fn vault_structural_edits_report_structure_changes_ranges_and_conflicts() {
             &EditBatch {
                 base_rev: before_move,
                 ops: vec![set_cells_op("Sheet1", &[("C1", "x")])],
+                allow_changed_results: false,
             },
         )
         .unwrap_err();
@@ -3187,6 +3210,7 @@ fn vault_undoes_deleting_rows_with_more_than_edit_cell_limit() {
             &EditBatch {
                 base_rev: base,
                 ops: vec![delete_rows_op("Sheet1", 1, 10_001)],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3201,6 +3225,7 @@ fn vault_undoes_deleting_rows_with_more_than_edit_cell_limit() {
             &EditBatch {
                 base_rev: deleted.rev,
                 ops: deleted.reverse.ops.clone(),
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3288,6 +3313,7 @@ fn spilled_results_move_and_changed_ranges_cover_them() {
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![insert_rows_op("S", 1, 1)],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3330,6 +3356,7 @@ fn spilled_results_move_and_changed_ranges_cover_them() {
             &EditBatch {
                 base_rev: edited.rev,
                 ops: edited.reverse.ops.clone(),
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3453,6 +3480,7 @@ Total\t=SUM(B2:B5)\t
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![delete_rows_op("Budget", 4, 1)],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3479,6 +3507,7 @@ Total\t=SUM(B2:B5)\t
             &EditBatch {
                 base_rev: overview.rev,
                 ops: vec![insert_rows_op("List", 2, 1)],
+                allow_changed_results: false,
             },
         )
         .unwrap();
@@ -3721,4 +3750,38 @@ fn unreadable_formulas_must_stay_unchanged_or_the_edit_is_refused() {
         ss.sheet("S").unwrap().cells.get(&CellRef::new(2, 1)),
         Some(&CellValue::Formula("=INVALID".into()))
     );
+}
+
+#[test]
+fn undo_restores_ranges_ending_at_the_last_row_or_column_after_inserts() {
+    let fixture = "\
+# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+=SUM(A2:C1048576)\t=SUM(A2:XFD4)\t=SUM(A:A)\t=SUM(1:1)
+";
+    for row in [2u32, 12] {
+        let mut ss = parse_sheet_fixture(fixture);
+        let before = ss.to_text();
+        let applied = ss.apply_edit(&[insert_rows_op("S", row, 1)]).unwrap();
+        let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+        ss.apply_edit(&reverse.ops).unwrap();
+        assert_eq!(ss.to_text(), before, "insert row {row}");
+    }
+    for column in [2u32, 12] {
+        let mut ss = parse_sheet_fixture(fixture);
+        let before = ss.to_text();
+        let applied = ss.apply_edit(&[insert_columns_op("S", column, 1)]).unwrap();
+        let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+        ss.apply_edit(&reverse.ops).unwrap();
+        assert_eq!(ss.to_text(), before, "insert column {column}");
+    }
+    // Three rows inserted at once.
+    let mut ss = parse_sheet_fixture(fixture);
+    let before = ss.to_text();
+    let applied = ss.apply_edit(&[insert_rows_op("S", 12, 3)]).unwrap();
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    ss.apply_edit(&reverse.ops).unwrap();
+    assert_eq!(ss.to_text(), before);
 }

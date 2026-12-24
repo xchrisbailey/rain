@@ -19,9 +19,9 @@ use crate::types::{
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DeviceInfo,
     DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope,
     PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
-    RenameSpreadsheetBody, SearchEnvelope, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope,
-    TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateCalendarPreferencesBody,
-    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
+    RenameSpreadsheetBody, ResultChangeEnvelope, SearchEnvelope, SpreadsheetConflictEnvelope,
+    SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody,
+    UpdateCalendarPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -855,6 +855,15 @@ async fn decode_error(status: StatusCode, resp: Response) -> ClientError {
         };
     }
 
+    if status == StatusCode::BAD_REQUEST
+        && let Ok(refused) = serde_json::from_str::<ResultChangeEnvelope>(&text)
+    {
+        return ClientError::ResultChangeRefused {
+            message: refused.error,
+            changes: refused.changes,
+            total: refused.total,
+        };
+    }
     let message = serde_json::from_str::<ErrorEnvelope>(&text)
         .map(|e| e.error)
         .unwrap_or(text);

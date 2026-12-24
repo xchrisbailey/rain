@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 use crate::domain::SpreadsheetPath;
 
-use super::engine::{ChangedCell, ReferenceMove, check_structural_results, diff_engines};
+use super::engine::{
+    ChangedCell, ReferenceMove, ResultCheckFailure, check_structural_results, diff_engines,
+};
 use super::structure::RewriteRecord;
 use super::{
     CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, EdgeDirection, EditBatch,
@@ -670,14 +672,14 @@ pub(crate) struct EditCalculationRequest {
 pub(crate) struct StructuralCheckOutcome {
     pub(crate) compared: bool,
     pub(crate) problem: Option<String>,
-    pub(crate) refusal: Option<String>,
+    pub(crate) refusal: Option<ResultCheckFailure>,
     pub(crate) after_engine: Option<Box<Engine>>,
     pub(crate) changed: Option<Vec<ChangedCell>>,
 }
 
 enum CheckWorkerError {
     Engine(EngineError),
-    Refuse(String),
+    Refuse(ResultCheckFailure),
 }
 
 impl From<EngineError> for CheckWorkerError {
@@ -879,7 +881,7 @@ impl SpreadsheetCalculations {
                         &rewrites,
                     ) {
                         Ok(()) => Ok((new_engine, changed)),
-                        Err(message) => Err(CheckWorkerError::Refuse(message)),
+                        Err(failure) => Err(CheckWorkerError::Refuse(failure)),
                     }
                 }))
                 .unwrap_or_else(|payload| {
@@ -908,10 +910,10 @@ impl SpreadsheetCalculations {
                 after_engine: Some(after_engine),
                 changed: Some(changed),
             },
-            Ok(Err(CheckWorkerError::Refuse(message))) => StructuralCheckOutcome {
+            Ok(Err(CheckWorkerError::Refuse(failure))) => StructuralCheckOutcome {
                 compared: true,
                 problem: None,
-                refusal: Some(message),
+                refusal: Some(failure),
                 after_engine: None,
                 changed: None,
             },

@@ -25,8 +25,8 @@ use ironcalc_base::types::{
 use super::formula::formula_result_may_change;
 use super::structure::RewriteRecord;
 use super::{
-    CellRange, CellRef, CellValue, CellValueType, MAX_COLUMNS, MAX_ROWS, Sheet, Spreadsheet,
-    SpreadsheetDate,
+    CellRange, CellRef, CellValue, CellValueType, MAX_COLUMNS, MAX_ROWS, ResultChange, Sheet,
+    Spreadsheet, SpreadsheetDate,
 };
 
 /// Maximum formula length Rain passes to the engine (Excel's limit).
@@ -2488,6 +2488,109 @@ fn collect_node_refs(
     }
 }
 
+/// A result-check refusal with up to five named cells and the total count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResultCheckFailure {
+    pub(crate) message: String,
+    pub(crate) changes: Vec<ResultChange>,
+    pub(crate) total: usize,
+}
+
+fn position_function_name(text: &str) -> Option<&'static str> {
+    const NAMES: &[&str] = &[
+        "INDEX",
+        "OFFSET",
+        "INDIRECT",
+        "ROW",
+        "COLUMN",
+        "ROWS",
+        "COLUMNS",
+        "SHEET",
+        "SHEETS",
+        "CELL",
+        "INFO",
+        "FORMULATEXT",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '"' {
+            index = skip_double_quoted_chars(&chars, index);
+            continue;
+        }
+        if ch == '\'' {
+            index = skip_single_quoted_chars(&chars, index);
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || chars[index] == '_'
+                    || chars[index] == '.')
+            {
+                index += 1;
+            }
+            let name: String = chars[start..index].iter().collect();
+            let mut look = index;
+            while look < chars.len() && chars[look].is_whitespace() {
+                look += 1;
+            }
+            if look < chars.len()
+                && chars[look] == '('
+                && let Some(found) = NAMES
+                    .iter()
+                    .find(|candidate| name.eq_ignore_ascii_case(candidate))
+            {
+                return Some(found);
+            }
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
+fn skip_double_quoted_chars(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == '"' {
+            if index + 1 < chars.len() && chars[index + 1] == '"' {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn skip_single_quoted_chars(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == '\'' {
+            if index + 1 < chars.len() && chars[index + 1] == '\'' {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn result_change_reason(text: &str) -> String {
+    if let Some(name) = position_function_name(text) {
+        format!("it finds cells by position ({name})")
+    } else {
+        "its result changed without a legitimate cause".to_owned()
+    }
+}
+
 /// Check (b): compares old and new results for a structural operation and
 /// refuses only a changed cell that no legitimate cause explains.
 pub(crate) fn check_structural_results(
@@ -2497,7 +2600,7 @@ pub(crate) fn check_structural_results(
     new_spreadsheet: &Spreadsheet,
     movement: &ReferenceMove,
     rewrites: &[RewriteRecord],
-) -> Result<(), String> {
+) -> Result<(), ResultCheckFailure> {
     if matches!(movement, ReferenceMove::None) {
         return Ok(());
     }
@@ -2546,7 +2649,8 @@ pub(crate) fn check_structural_results(
         .map(|s| s.name.clone())
         .collect();
     let mut parser = new_parser_english(old_names.clone(), Vec::new(), HashMap::new());
-    let mut checked_cells = 0usize;
+    let mut changes: Vec<ResultChange> = Vec::new();
+    let mut total = 0usize;
     for old_sheet in &old_spreadsheet.sheets {
         for (cell, value) in &old_sheet.cells {
             let CellValue::Formula(old_text) = value else {
@@ -2570,26 +2674,29 @@ pub(crate) fn check_structural_results(
             };
             let old_result = old_engine
                 .result_at(old_index as u32, *cell)
-                .map_err(|error| {
-                    format!(
+                .map_err(|error| ResultCheckFailure {
+                    message: format!(
                         "result check failed for {}!{}: {error}",
                         old_sheet.name,
                         cell.to_a1()
-                    )
+                    ),
+                    changes: Vec::new(),
+                    total: 0,
                 })?;
             let new_result =
                 new_engine
                     .result_at(*new_index as u32, new_cell)
-                    .map_err(|error| {
-                        format!(
+                    .map_err(|error| ResultCheckFailure {
+                        message: format!(
                             "result check failed for {new_sheet_name}!{}: {error}",
                             new_cell.to_a1()
-                        )
+                        ),
+                        changes: Vec::new(),
+                        total: 0,
                     })?;
             if old_result == new_result {
                 continue;
             }
-            checked_cells += 1;
             let new_text = new_spreadsheet
                 .sheet(&new_sheet_name)
                 .and_then(|sheet| match sheet.cells.get(&new_cell) {
@@ -2645,15 +2752,57 @@ pub(crate) fn check_structural_results(
                 }
             }
             if !explained {
-                return Err(format!(
-                    "result check failed for {new_sheet_name}!{}: result changed without a legitimate cause",
-                    new_cell.to_a1()
-                ));
+                total += 1;
+                if changes.len() < 5 {
+                    let old_displayed = old_result
+                        .as_ref()
+                        .map(|result| result.displayed.clone())
+                        .unwrap_or_default();
+                    let new_displayed = new_result
+                        .as_ref()
+                        .map(|result| result.displayed.clone())
+                        .unwrap_or_default();
+                    changes.push(ResultChange {
+                        sheet: new_sheet_name.clone(),
+                        cell: new_cell,
+                        old: old_displayed,
+                        new: new_displayed,
+                        reason: result_change_reason(new_text),
+                    });
+                }
             }
         }
     }
-    let _ = checked_cells;
-    Ok(())
+    if total == 0 {
+        return Ok(());
+    }
+    let mut parts: Vec<String> = changes
+        .iter()
+        .map(|change| {
+            format!(
+                "{}!{} would show {} instead of {}, because {}",
+                change.sheet,
+                change.cell.to_a1(),
+                change.new,
+                change.old,
+                change.reason
+            )
+        })
+        .collect();
+    if total > changes.len() {
+        parts.push(format!("and {} more", total - changes.len()));
+    }
+    let message = format!(
+        "{} ({} cell{} would change)",
+        parts.join("; "),
+        total,
+        if total == 1 { "" } else { "s" }
+    );
+    Err(ResultCheckFailure {
+        message,
+        changes,
+        total,
+    })
 }
 
 #[cfg(test)]

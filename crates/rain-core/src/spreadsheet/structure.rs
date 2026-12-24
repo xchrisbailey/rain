@@ -121,13 +121,32 @@ impl StructureChange {
     }
 }
 
-/// One formula text override, remembering whether it targets a cell formula or a Kept Value.
+/// Formula text overrides for one cell, for its cell formula and/or its Kept Value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormulaOverride {
-    /// True when restoring a Kept Value instead of a cell's formula.
-    pub kept: bool,
-    /// Exact earlier formula text.
-    pub formula: String,
+    /// Exact earlier cell formula text, when it must be restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<String>,
+    /// Exact earlier Kept Value formula text, when it must be restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+}
+
+fn add_formula_override(
+    map: &mut BTreeMap<SheetCellRef, FormulaOverride>,
+    key: SheetCellRef,
+    kept: bool,
+    text: String,
+) {
+    let entry = map.entry(key).or_insert(FormulaOverride {
+        cell: None,
+        kept: None,
+    });
+    if kept {
+        entry.kept = Some(text);
+    } else {
+        entry.cell = Some(text);
+    }
 }
 
 /// Formula text overrides used by a reversing operation.
@@ -456,7 +475,12 @@ fn validate_formula_restore(restore: &FormulaRestore) -> Result<(), EditError> {
     for (key, entry) in &restore.formulas {
         validate_cell_ref(key.cell)?;
         validate_sheet_name(&key.sheet)?;
-        validate_kept(&entry.formula)?;
+        if let Some(text) = &entry.cell {
+            validate_kept(text)?;
+        }
+        if let Some(text) = &entry.kept {
+            validate_kept(text)?;
+        }
     }
     Ok(())
 }
@@ -791,6 +815,33 @@ impl AxisMove {
         let mut new_cell = cell;
         self.axis.set_coord(&mut new_cell, moved);
         Some(new_cell)
+    }
+
+    fn inverse_cell(self, target_sheet: &str, sheet: &str, cell: CellRef) -> Option<CellRef> {
+        if !sheet.eq_ignore_ascii_case(target_sheet) {
+            return Some(cell);
+        }
+        let value = self.axis.coord(cell);
+        let old_value = if self.insert {
+            if value < self.at {
+                value
+            } else if value < self.at + self.count {
+                return None;
+            } else {
+                value - self.count
+            }
+        } else if value >= self.at {
+            let old = value.checked_add(self.count)?;
+            if old > self.axis.limit() {
+                return None;
+            }
+            old
+        } else {
+            value
+        };
+        let mut old_cell = cell;
+        self.axis.set_coord(&mut old_cell, old_value);
+        Some(old_cell)
     }
 
     fn reverse(self) -> Self {
@@ -1199,26 +1250,59 @@ fn apply_axis(
 
     let reverse_edit = movement.reverse().reference_edit(&target_name);
     let mut formula_restore = BTreeMap::new();
+    let mut old_texts: BTreeMap<(String, CellRef, bool), String> = BTreeMap::new();
     for record in &rewrites {
-        if movement.insert
-            && !record.noncanonical
-            && !record.introduced_ref_error
-            && !record.range_extent_changed
-        {
-            continue;
+        old_texts.insert(
+            (record.new_sheet.clone(), record.new_cell, record.kept),
+            record.old_text.clone(),
+        );
+    }
+    for sheet in &spreadsheet.sheets {
+        let sheet_name = sheet.name.clone();
+        for (cell, value) in &sheet.cells {
+            let CellValue::Formula(text) = value else {
+                continue;
+            };
+            let Some(old_cell) = movement.inverse_cell(&target_name, &sheet_name, *cell) else {
+                continue;
+            };
+            let old_text = old_texts
+                .get(&(sheet_name.clone(), *cell, false))
+                .cloned()
+                .unwrap_or_else(|| text.clone());
+            let predicted = rewrite_formula(text, &sheet_name, &reverse_edit);
+            if predicted.text != old_text {
+                add_formula_override(
+                    &mut formula_restore,
+                    SheetCellRef {
+                        sheet: sheet_name.clone(),
+                        cell: old_cell,
+                    },
+                    false,
+                    old_text,
+                );
+            }
         }
-        let predicted = rewrite_formula(&record.new_text, &record.new_sheet, &reverse_edit);
-        if predicted.text != record.old_text {
-            formula_restore.insert(
-                SheetCellRef {
-                    sheet: record.old_sheet.clone(),
-                    cell: record.old_cell,
-                },
-                FormulaOverride {
-                    kept: record.kept,
-                    formula: record.old_text.clone(),
-                },
-            );
+        for (cell, text) in &sheet.kept_values {
+            let Some(old_cell) = movement.inverse_cell(&target_name, &sheet_name, *cell) else {
+                continue;
+            };
+            let old_text = old_texts
+                .get(&(sheet_name.clone(), *cell, true))
+                .cloned()
+                .unwrap_or_else(|| text.clone());
+            let predicted = rewrite_formula(text, &sheet_name, &reverse_edit);
+            if predicted.text != old_text {
+                add_formula_override(
+                    &mut formula_restore,
+                    SheetCellRef {
+                        sheet: sheet_name.clone(),
+                        cell: old_cell,
+                    },
+                    true,
+                    old_text,
+                );
+            }
         }
     }
 
@@ -1460,9 +1544,22 @@ fn apply_formula_restore(
                 key.sheet
             )));
         };
-        if entry.kept {
+        if let Some(text) = &entry.cell {
+            if matches!(sheet.cells.get(&key.cell), Some(CellValue::Formula(_))) {
+                sheet
+                    .cells
+                    .insert(key.cell, CellValue::Formula(text.clone()));
+            } else {
+                return Err(EditError(format!(
+                    "restore references missing formula cell {}!{}",
+                    key.sheet,
+                    key.cell.to_a1()
+                )));
+            }
+        }
+        if let Some(text) = &entry.kept {
             if let Some(slot) = sheet.kept_values.get_mut(&key.cell) {
-                *slot = entry.formula.clone();
+                *slot = text.clone();
             } else {
                 return Err(EditError(format!(
                     "restore references missing kept formula cell {}!{}",
@@ -1470,16 +1567,6 @@ fn apply_formula_restore(
                     key.cell.to_a1()
                 )));
             }
-        } else if matches!(sheet.cells.get(&key.cell), Some(CellValue::Formula(_))) {
-            sheet
-                .cells
-                .insert(key.cell, CellValue::Formula(entry.formula.clone()));
-        } else {
-            return Err(EditError(format!(
-                "restore references missing formula cell {}!{}",
-                key.sheet,
-                key.cell.to_a1()
-            )));
         }
     }
     Ok(())
@@ -1502,15 +1589,14 @@ fn apply_add_sheet(
                     &ReferenceEdit::DeleteSheet { name: name.clone() },
                 );
                 if outcome.changed {
-                    formulas_to_restore.insert(
+                    add_formula_override(
+                        &mut formulas_to_restore,
                         SheetCellRef {
                             sheet: sheet.name.clone(),
                             cell: *cell,
                         },
-                        FormulaOverride {
-                            kept: false,
-                            formula: text.clone(),
-                        },
+                        false,
+                        text.clone(),
                     );
                 }
             }
@@ -1522,15 +1608,14 @@ fn apply_add_sheet(
                 &ReferenceEdit::DeleteSheet { name: name.clone() },
             );
             if outcome.changed {
-                formulas_to_restore.insert(
+                add_formula_override(
+                    &mut formulas_to_restore,
                     SheetCellRef {
                         sheet: sheet.name.clone(),
                         cell: *cell,
                     },
-                    FormulaOverride {
-                        kept: true,
-                        formula: text.clone(),
-                    },
+                    true,
+                    text.clone(),
                 );
             }
         }
@@ -1677,15 +1762,14 @@ fn apply_rename_sheet(
     for record in &rewrites {
         let predicted = rewrite_formula(&record.new_text, &record.new_sheet, &reverse_edit);
         if predicted.text != record.old_text {
-            formula_restore.insert(
+            add_formula_override(
+                &mut formula_restore,
                 SheetCellRef {
                     sheet: record.old_sheet.clone(),
                     cell: record.old_cell,
                 },
-                FormulaOverride {
-                    kept: record.kept,
-                    formula: record.old_text.clone(),
-                },
+                record.kept,
+                record.old_text.clone(),
             );
         }
     }
@@ -1834,21 +1918,18 @@ fn apply_delete_sheet(
             restore: None,
         }]
     } else {
-        let formulas: BTreeMap<SheetCellRef, FormulaOverride> = rewrites
-            .iter()
-            .map(|record| {
-                (
-                    SheetCellRef {
-                        sheet: record.old_sheet.clone(),
-                        cell: record.old_cell,
-                    },
-                    FormulaOverride {
-                        kept: record.kept,
-                        formula: record.old_text.clone(),
-                    },
-                )
-            })
-            .collect();
+        let mut formulas: BTreeMap<SheetCellRef, FormulaOverride> = BTreeMap::new();
+        for record in &rewrites {
+            add_formula_override(
+                &mut formulas,
+                SheetCellRef {
+                    sheet: record.old_sheet.clone(),
+                    cell: record.old_cell,
+                },
+                record.kept,
+                record.old_text.clone(),
+            );
+        }
         vec![EditOp::AddSheet {
             name: old_name,
             index: Some(target_index as u32),
@@ -1887,7 +1968,7 @@ pub(crate) fn verify_structural_checks_sync(checks: &[StructuralCheck]) -> Resul
             &check.movement,
             &check.rewrites,
         )
-        .map_err(EditError)?;
+        .map_err(|failure| EditError(failure.message))?;
     }
     Ok(())
 }
@@ -1979,6 +2060,6 @@ mod tests {
         let error =
             check_structural_results(&old_engine, &new_engine, &before, &after, &movement, &[])
                 .unwrap_err();
-        assert!(error.contains("Sheet1!D1"), "{error}");
+        assert!(error.message.contains("Sheet1!D1"), "{}", error.message);
     }
 }
