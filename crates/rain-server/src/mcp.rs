@@ -1,18 +1,22 @@
 //! Reusable JSON-RPC 2.0 MCP handler shared by Streamable HTTP `POST /mcp`
 //! and the stdio `rain mcp` bridge.
 
-use std::fs;
-
 use std::collections::BTreeMap;
+use std::fs;
+use std::sync::Arc;
 
-use rain_core::spreadsheet::CELL_TEXT_LIMIT;
+use rain_core::spreadsheet::{CELL_TEXT_LIMIT, SpreadsheetErrors};
 use rain_core::{
-    CellRange, CellRef, CellValueType, ChangedResult, EditBatch, EditOp, FolderPath,
-    MAX_READ_CELLS, PagePath, PageRevision, SheetCell, SpreadsheetPath, SpreadsheetRevision,
-    TodoFilter, Vault, VaultError, VaultEvent, parse_markdown, serialize_page, typed_cell_text,
+    CellRange, CellRef, CellValueType, ChangedResult, EditBatch, EditOp, EditSpreadsheetResponse,
+    FolderPath, MAX_READ_CELLS, PagePath, PageRevision, SheetCell, SpreadsheetCells,
+    SpreadsheetPath, SpreadsheetRevision, TodoFilter, Vault, VaultError, VaultEvent,
+    parse_markdown, serialize_page, typed_cell_text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::spreadsheet_ops::{self, EditError, ReadError};
 
 /// Incoming JSON-RPC 2.0 request or notification.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -775,6 +779,46 @@ fn edit_ops_schema() -> Value {
     })
 }
 
+pub(crate) async fn handle_mcp_request_with_state(
+    state: Arc<AppState>,
+    req: JsonRpcRequest,
+) -> (Option<JsonRpcResponse>, Vec<VaultEvent>) {
+    let Some(id) = req.id.clone() else {
+        return (None, Vec::new());
+    };
+    if req.method == "tools/call" {
+        let name = req
+            .params
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let args = req
+            .params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let result = match name.as_str() {
+            "read_spreadsheet" => read_spreadsheet_tool_http(Arc::clone(&state), &args).await,
+            "read_cells" => read_cells_tool_http(Arc::clone(&state), &args).await,
+            "edit_spreadsheet" => edit_spreadsheet_tool_http(Arc::clone(&state), &args).await,
+            _ => {
+                let mut vault = state.vault.lock().await;
+                let (result, events) = call_tool(&mut vault, &name, &args);
+                drop(vault);
+                return (Some(JsonRpcResponse::ok(id, result)), events);
+            }
+        };
+        let wrapped = match result {
+            Ok(value) => tool_result_ok(value),
+            Err(message) => tool_result_err(message),
+        };
+        return (Some(JsonRpcResponse::ok(id, wrapped)), Vec::new());
+    }
+    let mut vault = state.vault.lock().await;
+    handle_mcp_request(&mut vault, req)
+}
+
 /// Returns the static MCP tool definitions for all Rain vault tools.
 #[must_use]
 pub fn tool_specs() -> Vec<Value> {
@@ -1016,7 +1060,7 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "read_cells",
-            "description": "Read non-empty cells from one Sheet as contents (formulas as text), displayed value and type or error; Kept Values are marked kept:true. Returns at most 2,000 cells, omits empty cells, gives next as a cursor to pass back as from unchanged, and cuts long cell text at max_chars with a hint. Example arguments: {\"path\":\"Work/Budget.sheet\",\"sheet\":\"Budget\",\"range\":\"A1:C10\"}",
+            "description": "Read non-empty cells from one Sheet as contents (formulas as text), displayed value and type or error; Kept Values are marked kept:true and spilled cells are marked spilled:true (spilled cells show their own number format, or the formula's cell format when they have none). Returns at most 2,000 cells, omits empty cells, gives next as a cursor to pass back as from unchanged, and cuts long cell text at max_chars with a hint. Example arguments: {\"path\":\"Work/Budget.sheet\",\"sheet\":\"Budget\",\"range\":\"A1:C10\"}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1048,7 +1092,7 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "edit_spreadsheet",
-            "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet and delete_sheet. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
+            "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total; spilled cells show their own number format, or the formula's cell format when they have none) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet and delete_sheet. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1179,53 +1223,70 @@ fn create_spreadsheet_tool(
     }
 }
 
-fn read_spreadsheet_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
-    let path = parse_spreadsheet_path(args)?;
-    let overview = vault
-        .read_spreadsheet_overview(&path)
-        .map_err(|error| map_read_error(vault, &path, error))?;
-    if let Some(problem) = &overview.problem {
-        return Ok(json!({
-            "path": overview.path,
-            "rev": overview.rev,
-            "sheets": [],
-            "problem": problem,
-            "text": overview.text,
-            "hint": "This Spreadsheet is damaged or from a newer Rain version and opens read-only; read_cells and edit_spreadsheet will refuse it. Fix the problem line outside Rain with a text editor, or create a new Spreadsheet."
-        }));
-    }
+struct SheetReadData {
+    sheet: rain_core::SheetOverview,
+    preview: Option<SpreadsheetCells>,
+    errors: Option<SpreadsheetErrors>,
+}
+
+fn preview_bounds(used: CellRange) -> (CellRange, bool) {
+    let end_row = used
+        .end
+        .row
+        .min(used.start.row.saturating_add(AGENT_PREVIEW_ROWS - 1));
+    let end_column = used
+        .end
+        .column
+        .min(used.start.column.saturating_add(AGENT_PREVIEW_COLUMNS - 1));
+    let truncated = end_row < used.end.row || end_column < used.end.column;
+    (
+        CellRange {
+            start: used.start,
+            end: CellRef::new(end_row, end_column),
+        },
+        truncated,
+    )
+}
+
+fn preview_cell_limit() -> usize {
+    usize::try_from(AGENT_PREVIEW_ROWS * AGENT_PREVIEW_COLUMNS).unwrap_or(60)
+}
+
+fn damaged_read_spreadsheet_response(overview: &rain_core::SpreadsheetOverview) -> Value {
+    json!({
+        "path": overview.path,
+        "rev": overview.rev,
+        "sheets": [],
+        "problem": overview.problem,
+        "text": overview.text,
+        "hint": "This Spreadsheet is damaged or from a newer Rain version and opens read-only; read_cells and edit_spreadsheet will refuse it. Fix the problem line outside Rain with a text editor, or create a new Spreadsheet."
+    })
+}
+
+fn build_read_spreadsheet_response(
+    path: SpreadsheetPath,
+    rev: SpreadsheetRevision,
+    sheets_data: Vec<SheetReadData>,
+) -> Value {
     let mut sheets = Vec::new();
     let mut any_kept = false;
     let mut any_preview_truncated = false;
     let mut any_text_truncated = false;
     let mut any_calculation_problem = false;
-    for sheet in overview.sheets {
-        let sheet_name = sheet.name.clone();
+    for data in sheets_data {
+        let SheetReadData {
+            sheet,
+            preview,
+            errors: error_cells,
+        } = data;
         let mut first_rows = Vec::new();
         let mut preview_truncated = false;
         let mut preview_text_truncated = false;
         let mut preview_calculation_problem = None;
         if let Some(used) = sheet.used_range {
-            let end_row = used
-                .end
-                .row
-                .min(used.start.row.saturating_add(AGENT_PREVIEW_ROWS - 1));
-            let end_column = used
-                .end
-                .column
-                .min(used.start.column.saturating_add(AGENT_PREVIEW_COLUMNS - 1));
-            preview_truncated = end_row < used.end.row || end_column < used.end.column;
-            let preview_range = CellRange {
-                start: used.start,
-                end: CellRef::new(end_row, end_column),
-            };
-            if let Ok(cells) = vault.read_spreadsheet_cells(
-                &path,
-                Some(&sheet_name),
-                Some(preview_range),
-                None,
-                usize::try_from(AGENT_PREVIEW_ROWS * AGENT_PREVIEW_COLUMNS).unwrap_or(60),
-            ) {
+            let (_, truncated) = preview_bounds(used);
+            preview_truncated = truncated;
+            if let Some(cells) = preview {
                 preview_calculation_problem = cells.calculation_problem.clone();
                 let calc_failed = cells.calculation_problem.is_some();
                 let mut rows: BTreeMap<u32, Vec<Value>> = BTreeMap::new();
@@ -1243,9 +1304,7 @@ fn read_spreadsheet_tool(vault: &mut Vault, args: &Value) -> Result<Value, Strin
         }
         let mut errors = Vec::new();
         let mut errors_truncated = false;
-        if let Ok(found) =
-            vault.read_spreadsheet_errors(&path, Some(&sheet_name), AGENT_ERROR_LIMIT + 1)
-        {
+        if let Some(found) = error_cells {
             if found.calculation_problem.is_some() && preview_calculation_problem.is_none() {
                 preview_calculation_problem = found.calculation_problem.clone();
             }
@@ -1308,8 +1367,8 @@ fn read_spreadsheet_tool(vault: &mut Vault, args: &Value) -> Result<Value, Strin
         sheets.push(Value::Object(out));
     }
     let mut result = Map::new();
-    result.insert("path".to_owned(), json!(overview.path));
-    result.insert("rev".to_owned(), json!(overview.rev));
+    result.insert("path".to_owned(), json!(path));
+    result.insert("rev".to_owned(), json!(rev));
     result.insert("sheets".to_owned(), json!(sheets));
     if any_kept {
         result.insert("kept_values_note".to_owned(), json!(KEPT_VALUES_NOTE));
@@ -1340,15 +1399,136 @@ fn read_spreadsheet_tool(vault: &mut Vault, args: &Value) -> Result<Value, Strin
     if let Some(hint) = hint {
         result.insert("hint".to_owned(), json!(hint));
     }
-    Ok(Value::Object(result))
+    Value::Object(result)
 }
 
-fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
+fn read_spreadsheet_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
     let path = parse_spreadsheet_path(args)?;
     let overview = vault
         .read_spreadsheet_overview(&path)
         .map_err(|error| map_read_error(vault, &path, error))?;
-    if let Some(problem) = overview.problem {
+    if overview.problem.is_some() {
+        return Ok(damaged_read_spreadsheet_response(&overview));
+    }
+    let mut sheets_data = Vec::new();
+    for sheet in overview.sheets {
+        let sheet_name = sheet.name.clone();
+        let preview = if let Some(used) = sheet.used_range {
+            let (preview_range, _) = preview_bounds(used);
+            vault
+                .read_spreadsheet_cells(
+                    &path,
+                    Some(&sheet_name),
+                    Some(preview_range),
+                    None,
+                    preview_cell_limit(),
+                )
+                .ok()
+        } else {
+            None
+        };
+        let errors = vault
+            .read_spreadsheet_errors(&path, Some(&sheet_name), AGENT_ERROR_LIMIT + 1)
+            .ok();
+        sheets_data.push(SheetReadData {
+            sheet,
+            preview,
+            errors,
+        });
+    }
+    Ok(build_read_spreadsheet_response(
+        overview.path,
+        overview.rev,
+        sheets_data,
+    ))
+}
+
+async fn read_spreadsheet_tool_http(state: Arc<AppState>, args: &Value) -> Result<Value, String> {
+    let path = parse_spreadsheet_path(args)?;
+    let overview = {
+        let vault = state.vault.lock().await;
+        vault
+            .read_spreadsheet_overview(&path)
+            .map_err(|error| map_read_error(&vault, &path, error))?
+    };
+    if overview.problem.is_some() {
+        return Ok(damaged_read_spreadsheet_response(&overview));
+    }
+    let mut sheets_data = Vec::new();
+    for sheet in overview.sheets {
+        let sheet_name = sheet.name.clone();
+        let preview = if let Some(used) = sheet.used_range {
+            let (preview_range, _) = preview_bounds(used);
+            spreadsheet_ops::read_spreadsheet_cells(
+                Arc::clone(&state),
+                path.clone(),
+                Some(sheet_name.clone()),
+                Some(preview_range),
+                None,
+                preview_cell_limit(),
+            )
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let errors = spreadsheet_ops::read_spreadsheet_errors(
+            Arc::clone(&state),
+            path.clone(),
+            Some(sheet_name),
+            AGENT_ERROR_LIMIT + 1,
+        )
+        .await
+        .ok();
+        sheets_data.push(SheetReadData {
+            sheet,
+            preview,
+            errors,
+        });
+    }
+    Ok(build_read_spreadsheet_response(
+        overview.path,
+        overview.rev,
+        sheets_data,
+    ))
+}
+
+struct ReadCellsPlan {
+    path: SpreadsheetPath,
+    sheet: String,
+    range: Option<CellRange>,
+    from: Option<CellRef>,
+    limit: usize,
+    max_chars: usize,
+    overview_rev: SpreadsheetRevision,
+}
+
+fn damaged_cells_refusal(
+    plan: &ReadCellsPlan,
+    problem: &rain_core::SpreadsheetParseError,
+) -> String {
+    refusal(
+        "damaged",
+        format!(
+            "spreadsheet {} is damaged or newer than Rain supports (line {}: {}); cells cannot be read",
+            plan.path, problem.line, problem.message
+        ),
+        "Call read_spreadsheet to read the raw file text. Rain never edits a damaged or newer file; fix the problem line outside Rain or create a new Spreadsheet.",
+        json!({
+            "path": plan.path.as_str(),
+            "current_rev": plan.overview_rev.value(),
+            "problem": problem,
+        }),
+    )
+}
+
+fn plan_read_cells(vault: &Vault, args: &Value) -> Result<ReadCellsPlan, String> {
+    let path = parse_spreadsheet_path(args)?;
+    let overview = vault
+        .read_spreadsheet_overview(&path)
+        .map_err(|error| map_read_error(vault, &path, error))?;
+    let overview_rev = overview.rev;
+    if let Some(problem) = &overview.problem {
         return Err(refusal(
             "damaged",
             format!(
@@ -1358,7 +1538,7 @@ fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
             "Call read_spreadsheet to read the raw file text. Rain never edits a damaged or newer file; fix the problem line outside Rain or create a new Spreadsheet.",
             json!({
                 "path": path.as_str(),
-                "current_rev": overview.rev.value(),
+                "current_rev": overview_rev.value(),
                 "problem": problem,
             }),
         ));
@@ -1418,29 +1598,18 @@ fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
         CELL_TEXT_LIMIT,
         "Retry read_cells with max_chars between 1 and 32767.",
     )?;
-    let cells = vault
-        .read_spreadsheet_cells(&path, Some(&sheet), range, from, limit)
-        .map_err(|error| match error {
-            VaultError::NotFound(message) if message.contains("sheet '") => {
-                unknown_sheet_refusal(vault, &path, &sheet, Some(message))
-            }
-            other => map_read_error(vault, &path, other),
-        })?;
-    if let Some(problem) = &cells.problem {
-        return Err(refusal(
-            "damaged",
-            format!(
-                "spreadsheet {path} is damaged or newer than Rain supports (line {}: {}); cells cannot be read",
-                problem.line, problem.message
-            ),
-            "Call read_spreadsheet to read the raw file text. Rain never edits a damaged or newer file; fix the problem line outside Rain or create a new Spreadsheet.",
-            json!({
-                "path": path.as_str(),
-                "current_rev": overview.rev.value(),
-                "problem": problem,
-            }),
-        ));
-    }
+    Ok(ReadCellsPlan {
+        path,
+        sheet,
+        range,
+        from,
+        limit,
+        max_chars,
+        overview_rev,
+    })
+}
+
+fn build_read_cells_response(plan: &ReadCellsPlan, cells: SpreadsheetCells) -> Value {
     let calc_failed = cells.calculation_problem.is_some();
     let mut returned = Vec::new();
     let mut any_kept = false;
@@ -1448,13 +1617,13 @@ fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
     for cell in &cells.cells {
         let kept = is_kept_cell(cell, calc_failed);
         any_kept |= kept;
-        let (value, cut) = agent_cell(cell, max_chars, kept, None);
+        let (value, cut) = agent_cell(cell, plan.max_chars, kept, None);
         any_truncated |= cut;
         returned.push(value);
     }
     let mut result = Map::new();
     result.insert("path".to_owned(), json!(cells.path));
-    result.insert("rev".to_owned(), json!(overview.rev));
+    result.insert("rev".to_owned(), json!(plan.overview_rev));
     result.insert("sheet".to_owned(), json!(cells.sheet));
     result.insert("range".to_owned(), json!(cells.range.to_string()));
     result.insert("cells".to_owned(), json!(returned));
@@ -1472,7 +1641,8 @@ fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
         append_hint(
             &mut hint,
             format!(
-                "Cell text was cut to {max_chars} characters; call read_cells again with max_chars up to {CELL_TEXT_LIMIT} (and range=<cell> if needed) to read the full text."
+                "Cell text was cut to {} characters; call read_cells again with max_chars up to {CELL_TEXT_LIMIT} (and range=<cell> if needed) to read the full text.",
+                plan.max_chars
             ),
         );
     }
@@ -1485,7 +1655,81 @@ fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
     if let Some(hint) = hint {
         result.insert("hint".to_owned(), json!(hint));
     }
-    Ok(Value::Object(result))
+    Value::Object(result)
+}
+
+fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
+    let plan = plan_read_cells(vault, args)?;
+    let cells = vault
+        .read_spreadsheet_cells(
+            &plan.path,
+            Some(&plan.sheet),
+            plan.range,
+            plan.from,
+            plan.limit,
+        )
+        .map_err(|error| match error {
+            VaultError::NotFound(message) if message.contains("sheet '") => {
+                unknown_sheet_refusal(vault, &plan.path, &plan.sheet, Some(message))
+            }
+            other => map_read_error(vault, &plan.path, other),
+        })?;
+    if let Some(problem) = &cells.problem {
+        return Err(damaged_cells_refusal(&plan, problem));
+    }
+    Ok(build_read_cells_response(&plan, cells))
+}
+
+async fn read_cells_tool_http(state: Arc<AppState>, args: &Value) -> Result<Value, String> {
+    let plan = {
+        let vault = state.vault.lock().await;
+        plan_read_cells(&vault, args)?
+    };
+    let cells = match spreadsheet_ops::read_spreadsheet_cells(
+        Arc::clone(&state),
+        plan.path.clone(),
+        Some(plan.sheet.clone()),
+        plan.range,
+        plan.from,
+        plan.limit,
+    )
+    .await
+    {
+        Ok(cells) => cells,
+        Err(ReadError::Vault(VaultError::NotFound(message))) if message.contains("sheet '") => {
+            let vault = state.vault.lock().await;
+            return Err(unknown_sheet_refusal(
+                &vault,
+                &plan.path,
+                &plan.sheet,
+                Some(message),
+            ));
+        }
+        Err(ReadError::Vault(error)) => {
+            let vault = state.vault.lock().await;
+            return Err(map_read_error(&vault, &plan.path, error));
+        }
+        Err(ReadError::Changing) => {
+            return Err(refusal(
+                "conflict",
+                "Spreadsheet kept changing while calculating",
+                "Retry read_cells.",
+                json!({ "path": plan.path.as_str() }),
+            ));
+        }
+        Err(ReadError::TaskFailed(message)) => {
+            return Err(refusal(
+                "invalid",
+                message,
+                "Retry read_cells.",
+                json!({ "path": plan.path.as_str() }),
+            ));
+        }
+    };
+    if let Some(problem) = &cells.problem {
+        return Err(damaged_cells_refusal(&plan, problem));
+    }
+    Ok(build_read_cells_response(&plan, cells))
 }
 
 fn sheet_not_found_name(message: &str) -> Option<&str> {
@@ -1613,10 +1857,14 @@ fn edit_error_refusal(
     }
 }
 
-fn edit_spreadsheet_tool(
-    vault: &mut Vault,
-    args: &Value,
-) -> Result<(Value, Vec<VaultEvent>), String> {
+struct ParsedEdit {
+    path: SpreadsheetPath,
+    base_rev: u64,
+    batch: EditBatch,
+    include_reverse: bool,
+}
+
+fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
     let path = parse_spreadsheet_path(args)?;
     let base_rev = match args.get("base_rev").and_then(Value::as_u64) {
         Some(rev) if rev > 0 => rev,
@@ -1667,22 +1915,20 @@ fn edit_spreadsheet_tool(
         .get("include_reverse")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let batch = EditBatch {
-        base_rev: SpreadsheetRevision::new(base_rev),
-        ops,
-        allow_changed_results,
-        own_revs: Vec::new(),
-    };
-    let report = vault
-        .edit_spreadsheet_report(&path, &batch)
-        .map_err(|error| edit_error_refusal(vault, &path, base_rev, error))?;
-    let rain_core::SpreadsheetEditReport {
-        response,
-        touched_ranges,
-        structure,
-    } = report;
-    let rev = response.rev;
-    let changed_ranges = response.changed_ranges.clone();
+    Ok(ParsedEdit {
+        path,
+        base_rev,
+        batch: EditBatch {
+            base_rev: SpreadsheetRevision::new(base_rev),
+            ops,
+            allow_changed_results,
+            own_revs: Vec::new(),
+        },
+        include_reverse,
+    })
+}
+
+fn build_edit_tool_response(response: &EditSpreadsheetResponse, include_reverse: bool) -> Value {
     let mut changed = Vec::new();
     let mut any_truncated = false;
     let mut any_kept = false;
@@ -1694,7 +1940,7 @@ fn edit_spreadsheet_tool(
     }
     let mut out = Map::new();
     out.insert("path".to_owned(), json!(response.path));
-    out.insert("rev".to_owned(), json!(rev));
+    out.insert("rev".to_owned(), json!(response.rev));
     out.insert("calculated".to_owned(), json!(response.calculated));
     out.insert(
         "changed_results_known".to_owned(),
@@ -1703,7 +1949,7 @@ fn edit_spreadsheet_tool(
     out.insert("changed".to_owned(), json!(changed));
     out.insert("changed_total".to_owned(), json!(response.changed_total));
     out.insert("new_errors".to_owned(), json!(response.new_errors));
-    out.insert("changed_ranges".to_owned(), json!(changed_ranges));
+    out.insert("changed_ranges".to_owned(), json!(response.changed_ranges));
     out.insert(
         "results_compared".to_owned(),
         json!(response.results_compared),
@@ -1751,21 +1997,61 @@ fn edit_spreadsheet_tool(
     if let Some(hint) = hint {
         out.insert("hint".to_owned(), json!(hint));
     }
+    Value::Object(out)
+}
+
+fn edit_spreadsheet_tool(
+    vault: &mut Vault,
+    args: &Value,
+) -> Result<(Value, Vec<VaultEvent>), String> {
+    let parsed = parse_edit_args(args)?;
+    let report = vault
+        .edit_spreadsheet_report(&parsed.path, &parsed.batch)
+        .map_err(|error| edit_error_refusal(vault, &parsed.path, parsed.base_rev, error))?;
+    let value = build_edit_tool_response(&report.response, parsed.include_reverse);
+    let rev = report.response.rev;
+    let changed_ranges = report.response.changed_ranges.clone();
     let events = vec![
         VaultEvent::SpreadsheetUpdated {
-            path: path.clone(),
+            path: parsed.path.clone(),
             rev,
-            changed_ranges: touched_ranges,
-            structure: structure.clone(),
+            changed_ranges: report.touched_ranges,
+            structure: report.structure.clone(),
         },
         VaultEvent::SpreadsheetUpdated {
-            path,
+            path: parsed.path,
             rev,
             changed_ranges,
-            structure,
+            structure: report.structure,
         },
     ];
-    Ok((Value::Object(out), events))
+    Ok((value, events))
+}
+
+async fn edit_spreadsheet_tool_http(state: Arc<AppState>, args: &Value) -> Result<Value, String> {
+    let parsed = parse_edit_args(args)?;
+    let path = parsed.path;
+    let base_rev = parsed.base_rev;
+    let include_reverse = parsed.include_reverse;
+    match spreadsheet_ops::edit_spreadsheet(
+        Arc::clone(&state),
+        path.clone(),
+        Arc::new(parsed.batch),
+    )
+    .await
+    {
+        Ok(response) => Ok(build_edit_tool_response(&response, include_reverse)),
+        Err(EditError::Vault(error)) => {
+            let vault = state.vault.lock().await;
+            Err(edit_error_refusal(&vault, &path, base_rev, error))
+        }
+        Err(EditError::TaskFailed(message)) => Err(refusal(
+            "invalid_edit",
+            message,
+            "Read the Spreadsheet again, then retry edit_spreadsheet.",
+            json!({ "path": path.as_str() }),
+        )),
+    }
 }
 
 fn agent_search_hits(hits: Vec<rain_core::SearchHit>) -> Vec<Value> {
@@ -2070,25 +2356,27 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
     })();
 
     match res {
-        Ok(val) => (
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_owned())
-                }],
-                "isError": false
-            }),
-            events,
-        ),
-        Err(msg) => (
-            json!({
-                "content": [{
-                    "type": "text",
-                    "text": msg
-                }],
-                "isError": true
-            }),
-            events,
-        ),
+        Ok(val) => (tool_result_ok(val), events),
+        Err(msg) => (tool_result_err(msg), events),
     }
+}
+
+fn tool_result_ok(value: Value) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_owned())
+        }],
+        "isError": false
+    })
+}
+
+fn tool_result_err(message: String) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": message
+        }],
+        "isError": true
+    })
 }

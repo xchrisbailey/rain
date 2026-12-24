@@ -61,7 +61,7 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain sheet set <target> <sheet> CELL=VALUE... [--clear <cell>] [--base-rev <rev>] --json` (CELL=VALUE pairs such as `A1=Rent B1=1450 C1==B1*2`)
 - `rain sheet edit <target> [--base-rev <rev>] [--allow-changed-results] --json` (reads an Edit Batch `{"ops":[...]}` or array from stdin; both omit `--base-rev` default to the current revision, pass it to make stale edits refuse)
 - `rain sheet import <file.xlsx|file.csv> [--to <path>] [--yes] [--all-text] --json` (source is read locally; shows the import report)
-- `rain sheet export <target> <file.xlsx|file.csv>` (one line for the export command; CSV writes one Sheet's displayed values)
+- `rain sheet export <target> <output.xlsx|output.csv> [--to <path>] [--sheet <name>] [--force] [--escape-formulas] --json` (exports a new .xlsx, or one Sheet to CSV; `--sheet` picks the Sheet when there are several; `--force` overwrites an existing output file; `--escape-formulas` prefixes CSV text that could run as a formula with an apostrophe)
 - `rain sheet rename <target> <to> [--base-rev <rev>] --json`
 - `rain sheet delete <target> [--permanent] --json` (moves to `.rain/trash/` unless `--permanent`)
 
@@ -78,7 +78,7 @@ Spreadsheet MCP tools:
 
 - `list_spreadsheets {folder?}`: paths, revisions, Sheet names, and any problem.
 - `read_spreadsheet {path}`: revision, every Sheet's used range and cell count, first rows (5 rows x 12 columns), first formula errors, Kept Values; never every cell. Damaged/newer files return problem and raw text read-only.
-- `read_cells {path, sheet?, range?, from?, limit?, max_chars?}`: non-empty cells only, each with `cell`, `contents` (formulas as text), `displayed`, `type`, and optional `error`, `kept:true`, `spilled:true`, `truncated:true`. Default `limit` 200, maximum 2,000; pass `next` back as `from` unchanged. Default `max_chars` 200, maximum 32,767; hints say how to read cut text.
+- `read_cells {path, sheet?, range?, from?, limit?, max_chars?}`: non-empty cells only, each with `cell`, `contents` (formulas as text), `displayed`, `type`, and optional `error`, `kept:true`, `spilled:true`, `truncated:true`. Spilled cells show their own number format, or the formula cell's format when they have none. Default `limit` 200, maximum 2,000; pass `next` back as `from` unchanged. Default `max_chars` 200, maximum 32,767; hints say how to read cut text.
 - `create_spreadsheet {path, sheet?}`: creates a Spreadsheet with one empty Sheet; refuses an existing path.
 - `edit_spreadsheet {path, base_rev, ops, allow_changed_results?, include_reverse?}`: `base_rev` is required so stale edits are refused instead of overwriting newer changes. Reply has `rev`, `changed` (at most 200 results), `changed_total`, `new_errors`, `changed_ranges`; the reverse batch is omitted unless `include_reverse:true` because it can be very large.
 - Refusals set `isError:true` with JSON text: `refused:true`, `kind`, `message`, `next`, plus details such as `current_rev`, `cells`, `available_sheets`, `changes`. Read again for the current revision and retry. Import, export, rename and delete are not offered over MCP.

@@ -1,12 +1,17 @@
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 
-use rain_core::CellRef;
+use futures_util::StreamExt as _;
+use rain_core::{CellRef, SpreadsheetPath, VaultEvent};
 use rain_server::mcp::JsonRpcResponse;
 use rain_server::{RainServer, ServerConfig};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
 fn ephemeral_config(tmp: &TempDir) -> ServerConfig {
     let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
@@ -1252,6 +1257,546 @@ async fn mcp_spreadsheet_schemas_describe_every_operation_and_examples_work() {
         let reply = ok_json(&result);
         rev = reply["rev"].as_u64().unwrap();
     }
+
+    handle.shutdown().await;
+}
+
+async fn rest_edit(
+    client: &Client,
+    base: &str,
+    token: &str,
+    path: &str,
+    base_rev: u64,
+    cells: Value,
+    sheet: &str,
+) -> reqwest::Response {
+    client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(token)
+        .json(&json!({
+            "base_rev": base_rev,
+            "ops": [{ "op": "set_cells", "sheet": sheet, "cells": cells }]
+        }))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn mcp_slow_spreadsheet_tools_do_not_block_rest_or_other_tools() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(500);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let mcp_url = format!("{base}/mcp");
+    let token = handle.local_token();
+
+    ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "create_page",
+            json!({ "path": "Other.md", "title": "Other", "body": "Fast to read." }),
+        )
+        .await,
+    );
+    let other = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "create_spreadsheet",
+            json!({ "path": "Other", "sheet": "Sheet1" }),
+        )
+        .await,
+    );
+    ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "edit_spreadsheet",
+            json!({
+                "path": "Other",
+                "base_rev": other["rev"],
+                "ops": [{ "op": "set_cells", "sheet": "Sheet1", "cells": { "A1": "fast" } }]
+            }),
+        )
+        .await,
+    );
+    let slow = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "create_spreadsheet",
+            json!({ "path": "Slow", "sheet": "Sheet1" }),
+        )
+        .await,
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let ws_url = format!("ws://{}/v1/events", handle.addr());
+    let mut req = ws_url.into_client_request().unwrap();
+    req.headers_mut()
+        .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    let (mut ws, _) = connect_async(req).await.unwrap();
+
+    let slow_formula = {
+        let mut terms = Vec::new();
+        for index in 0..60u32 {
+            let column_letters = |column: u32| {
+                let a1 = CellRef::new(1, column).to_a1();
+                a1.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned()
+            };
+            let a = column_letters(index * 2 + 1);
+            let b = column_letters(index * 2 + 2);
+            terms.push(format!("SUMPRODUCT({a}100:{a}900000,{b}100:{b}900000)"));
+        }
+        format!("={}", terms.join("+"))
+    };
+    let edit_task = tokio::spawn({
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let token = token.to_owned();
+        let base_rev = slow["rev"].clone();
+        let slow_formula = slow_formula.clone();
+        async move {
+            call_tool(
+                &client,
+                &mcp_url,
+                &token,
+                "edit_spreadsheet",
+                json!({
+                    "path": "Slow",
+                    "base_rev": base_rev,
+                    "ops": [{ "op": "set_cells", "sheet": "Sheet1", "cells": {
+                        "B1": slow_formula
+                    }}]
+                }),
+            )
+            .await
+        }
+    });
+
+    let slow_path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let mut edit_rev = None;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(message) = ws.next().await {
+            if let Ok(WsMessage::Text(text)) = message
+                && let Ok(VaultEvent::SpreadsheetUpdated { path, rev, .. }) =
+                    serde_json::from_str::<VaultEvent>(&text)
+                && path == slow_path
+            {
+                edit_rev = Some(rev);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("waiting for the committed edit event");
+    assert!(edit_rev.is_some());
+
+    // Each REST read and other MCP tool answers while the slow calculation runs.
+    let page = client
+        .get(format!("{base}/v1/pages/Other.md"))
+        .bearer_auth(token)
+        .timeout(Duration::from_millis(400))
+        .send()
+        .await
+        .expect("REST page read blocked behind the MCP edit");
+    assert_eq!(page.status(), StatusCode::OK);
+    let sheet = client
+        .get(format!("{base}/v1/spreadsheets/Other.sheet"))
+        .bearer_auth(token)
+        .timeout(Duration::from_millis(400))
+        .send()
+        .await
+        .expect("REST Spreadsheet read blocked behind the MCP edit");
+    assert_eq!(sheet.status(), StatusCode::OK);
+    let search = tokio::time::timeout(
+        Duration::from_millis(400),
+        call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "search_pages",
+            json!({ "query": "fast" }),
+        ),
+    )
+    .await
+    .expect("MCP search blocked behind the MCP edit");
+    assert_eq!(search["isError"], false);
+    let created = tokio::time::timeout(
+        Duration::from_millis(400),
+        call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "create_spreadsheet",
+            json!({ "path": "MadeDuringEdit", "sheet": "Sheet1" }),
+        ),
+    )
+    .await
+    .expect("MCP create_spreadsheet blocked behind the MCP edit");
+    assert_eq!(created["isError"], false);
+    assert!(
+        !edit_task.is_finished(),
+        "slow edit must still be waiting for its calculation"
+    );
+    let edit_result = edit_task.await.unwrap();
+    assert_eq!(edit_result["isError"], false, "{edit_result}");
+    let edit_json = ok_json(&edit_result);
+    assert_eq!(edit_json["calculated"], false, "{edit_json}");
+    assert!(
+        edit_json["calculation_problem"]
+            .as_str()
+            .unwrap()
+            .contains("took too long"),
+        "{edit_json}"
+    );
+
+    // MCP read_cells calculates outside the lock too.
+    let read_cells_task = tokio::spawn({
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let token = token.to_owned();
+        async move {
+            call_tool(
+                &client,
+                &mcp_url,
+                &token,
+                "read_cells",
+                json!({ "path": "Slow", "sheet": "Sheet1", "range": "A1:B1" }),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let page = tokio::time::timeout(
+        Duration::from_millis(400),
+        client
+            .get(format!("{base}/v1/pages/Other.md"))
+            .bearer_auth(token)
+            .send(),
+    )
+    .await
+    .expect("REST page read blocked behind MCP read_cells");
+    assert_eq!(page.unwrap().status(), StatusCode::OK);
+    let search = tokio::time::timeout(
+        Duration::from_millis(400),
+        call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "search_pages",
+            json!({ "query": "fast" }),
+        ),
+    )
+    .await
+    .expect("MCP search blocked behind MCP read_cells");
+    assert_eq!(search["isError"], false);
+    let created = tokio::time::timeout(
+        Duration::from_millis(400),
+        call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "create_spreadsheet",
+            json!({ "path": "MadeDuringRead", "sheet": "Sheet1" }),
+        ),
+    )
+    .await
+    .expect("MCP create_spreadsheet blocked behind MCP read_cells");
+    assert_eq!(created["isError"], false);
+    assert!(
+        !read_cells_task.is_finished(),
+        "slow read_cells must still be waiting for its calculation"
+    );
+    let read_cells_result = read_cells_task.await.unwrap();
+    assert_eq!(read_cells_result["isError"], false, "{read_cells_result}");
+    let read_cells_json = ok_json(&read_cells_result);
+    assert_eq!(read_cells_json["path"], "Slow.sheet");
+    assert!(
+        read_cells_json["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cell| cell["cell"] == "B1"),
+        "{read_cells_json}"
+    );
+
+    // MCP read_spreadsheet calculates outside the lock too.
+    let read_overview_task = tokio::spawn({
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let token = token.to_owned();
+        async move {
+            call_tool(
+                &client,
+                &mcp_url,
+                &token,
+                "read_spreadsheet",
+                json!({ "path": "Slow" }),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let page = tokio::time::timeout(
+        Duration::from_millis(400),
+        client
+            .get(format!("{base}/v1/pages/Other.md"))
+            .bearer_auth(token)
+            .send(),
+    )
+    .await
+    .expect("REST page read blocked behind MCP read_spreadsheet");
+    assert_eq!(page.unwrap().status(), StatusCode::OK);
+    let sheet = tokio::time::timeout(
+        Duration::from_millis(400),
+        client
+            .get(format!("{base}/v1/spreadsheets/Other.sheet"))
+            .bearer_auth(token)
+            .send(),
+    )
+    .await
+    .expect("REST Spreadsheet read blocked behind MCP read_spreadsheet");
+    assert_eq!(sheet.unwrap().status(), StatusCode::OK);
+    let search = tokio::time::timeout(
+        Duration::from_millis(400),
+        call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "search_pages",
+            json!({ "query": "fast" }),
+        ),
+    )
+    .await
+    .expect("MCP search blocked behind MCP read_spreadsheet");
+    assert_eq!(search["isError"], false);
+    assert!(
+        !read_overview_task.is_finished(),
+        "slow read_spreadsheet must still be waiting for its calculation"
+    );
+    let read_overview_result = read_overview_task.await.unwrap();
+    assert_eq!(
+        read_overview_result["isError"], false,
+        "{read_overview_result}"
+    );
+    let read_overview_json = ok_json(&read_overview_result);
+    assert_eq!(read_overview_json["path"], "Slow.sheet");
+    assert_eq!(read_overview_json["sheets"][0]["name"], "Sheet1");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_and_rest_concurrent_edits_keep_different_cells_and_refuse_same_cell() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let mcp_url = format!("{base}/mcp");
+    let token = handle.local_token();
+
+    let created = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "create_spreadsheet",
+            json!({ "path": "Concurrent", "sheet": "Sheet1" }),
+        )
+        .await,
+    );
+    let base_rev = created["rev"].as_u64().unwrap();
+
+    // Different cells from the same base revision: both accepted, neither lost.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mcp_future = {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let token = token.to_owned();
+        let barrier = std::sync::Arc::clone(&barrier);
+        async move {
+            barrier.wait().await;
+            call_tool(
+                &client,
+                &mcp_url,
+                &token,
+                "edit_spreadsheet",
+                json!({
+                    "path": "Concurrent",
+                    "base_rev": base_rev,
+                    "ops": [{ "op": "set_cells", "sheet": "Sheet1", "cells": { "A1": "from mcp" } }]
+                }),
+            )
+            .await
+        }
+    };
+    let rest_future = {
+        let client = client.clone();
+        let base = base.to_owned();
+        let token = token.to_owned();
+        let barrier = std::sync::Arc::clone(&barrier);
+        async move {
+            barrier.wait().await;
+            rest_edit(
+                &client,
+                &base,
+                &token,
+                "Concurrent.sheet",
+                base_rev,
+                json!({ "B1": "from rest" }),
+                "Sheet1",
+            )
+            .await
+        }
+    };
+    let (mcp_result, rest_response) = tokio::join!(mcp_future, rest_future);
+    assert_eq!(mcp_result["isError"], false, "{mcp_result}");
+    assert!(
+        rest_response.status().is_success(),
+        "REST edit failed: {}",
+        rest_response.status()
+    );
+
+    let overview = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "read_spreadsheet",
+            json!({ "path": "Concurrent" }),
+        )
+        .await,
+    );
+    let rev = overview["rev"].as_u64().unwrap();
+    let cells = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "read_cells",
+            json!({ "path": "Concurrent", "sheet": "Sheet1", "range": "A1:B1" }),
+        )
+        .await,
+    );
+    let values: Vec<(String, String)> = cells["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|cell| {
+            (
+                cell["cell"].as_str().unwrap().to_owned(),
+                cell["displayed"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        values.contains(&("A1".to_owned(), "from mcp".to_owned())),
+        "{values:?}"
+    );
+    assert!(
+        values.contains(&("B1".to_owned(), "from rest".to_owned())),
+        "{values:?}"
+    );
+
+    // Same cell from the same base revision: one wins, the other gets a refusal.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mcp_future = {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let token = token.to_owned();
+        let barrier = std::sync::Arc::clone(&barrier);
+        async move {
+            barrier.wait().await;
+            call_tool(
+                &client,
+                &mcp_url,
+                &token,
+                "edit_spreadsheet",
+                json!({
+                    "path": "Concurrent",
+                    "base_rev": rev,
+                    "ops": [{ "op": "set_cells", "sheet": "Sheet1", "cells": { "A1": "mcp wins" } }]
+                }),
+            )
+            .await
+        }
+    };
+    let rest_future = {
+        let client = client.clone();
+        let base = base.to_owned();
+        let token = token.to_owned();
+        let barrier = std::sync::Arc::clone(&barrier);
+        async move {
+            barrier.wait().await;
+            rest_edit(
+                &client,
+                &base,
+                &token,
+                "Concurrent.sheet",
+                rev,
+                json!({ "A1": "rest wins" }),
+                "Sheet1",
+            )
+            .await
+        }
+    };
+    let (mcp_result, rest_response) = tokio::join!(mcp_future, rest_future);
+    let mcp_ok = mcp_result["isError"] == false;
+    let rest_ok = rest_response.status().is_success();
+    assert!(
+        mcp_ok ^ rest_ok,
+        "exactly one same-cell edit should win: mcp={mcp_result}, rest={}",
+        rest_response.status()
+    );
+    let winner = if mcp_ok { "mcp wins" } else { "rest wins" };
+    if mcp_ok {
+        assert_eq!(
+            rest_response.status(),
+            StatusCode::CONFLICT,
+            "losing REST edit should be a conflict"
+        );
+    } else {
+        let refused = err_json(&mcp_result);
+        assert_eq!(refused["kind"], "conflict", "{refused}");
+        assert_eq!(refused["cells"], json!(["Sheet1!A1"]), "{refused}");
+        assert!(refused["current_rev"].as_u64().unwrap() > rev, "{refused}");
+    }
+    let cells = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "read_cells",
+            json!({ "path": "Concurrent", "sheet": "Sheet1", "range": "A1:B1" }),
+        )
+        .await,
+    );
+    let a1 = cells["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cell| cell["cell"] == "A1")
+        .unwrap();
+    assert_eq!(a1["displayed"], winner);
+    let b1 = cells["cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|cell| cell["cell"] == "B1")
+        .unwrap();
+    assert_eq!(
+        b1["displayed"], "from rest",
+        "the other cell's concurrent edit must survive"
+    );
 
     handle.shutdown().await;
 }

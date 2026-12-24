@@ -494,6 +494,51 @@ fn verify_mcp_stdio_spreadsheet_edit(args: &[&str]) {
     assert_eq!(conflict["kind"], "conflict");
     assert_eq!(conflict["current_rev"], new_rev);
 
+    let mut search = Value::Null;
+    for _ in 0..40 {
+        let response = request(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_pages","arguments":{"query":"hello"}}}"#,
+        );
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        search = serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+        if search["hits"].as_array().is_some_and(|hits| {
+            hits.iter().any(|hit| {
+                hit["kind"] == "spreadsheet"
+                    && hit["path"] == "StdioSheet.sheet"
+                    && hit["cell"] == "A1"
+            })
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        search["hits"].as_array().unwrap().iter().any(|hit| {
+            hit["kind"] == "spreadsheet" && hit["path"] == "StdioSheet.sheet" && hit["cell"] == "A1"
+        }),
+        "{search}"
+    );
+
+    let error_edit = request(&format!(
+        r#"{{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{{"name":"edit_spreadsheet","arguments":{{"path":"StdioSheet","base_rev":{new_rev},"ops":[{{"op":"set_cells","sheet":"Sheet1","cells":{{"C1":"=1/0"}}}}]}}}}}}"#
+    ));
+    assert_eq!(error_edit["result"]["isError"], false, "{error_edit}");
+    let error_edit: Value =
+        serde_json::from_str(error_edit["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(error_edit["new_errors"][0]["cell"], "C1");
+    assert_eq!(error_edit["new_errors"][0]["error"], "#DIV/0!");
+
+    let overview = request(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_spreadsheet","arguments":{"path":"StdioSheet"}}}"#,
+    );
+    assert_eq!(overview["result"]["isError"], false, "{overview}");
+    let overview: Value =
+        serde_json::from_str(overview["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(overview["sheets"][0]["name"], "Sheet1");
+    assert_eq!(overview["sheets"][0]["errors"][0]["cell"], "C1");
+    assert_eq!(overview["sheets"][0]["errors"][0]["error"], "#DIV/0!");
+
     drop(stdin);
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
