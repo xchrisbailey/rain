@@ -1978,7 +1978,19 @@ impl Vault {
         let meta = fs::metadata(self.root.join(path.to_relative_path()))?;
         let (mtime_ns, size_bytes) = stat_tuple(&meta);
         let digest = hex::encode(snapshot.digest);
-        if full_reindex {
+        let incremental = if full_reindex {
+            false
+        } else {
+            self.index.update_spreadsheet_stored_after_edit(
+                path,
+                &snapshot.spreadsheet,
+                &touched,
+                &digest,
+                mtime_ns,
+                size_bytes,
+            )?
+        };
+        if !incremental {
             self.index
                 .reset_spreadsheet_for_reindex(path, &digest, mtime_ns, size_bytes)?;
             let title = path.file_stem().to_owned();
@@ -2005,15 +2017,7 @@ impl Vault {
             }
             return Ok(report(outcome));
         }
-        let incremental = self.index.update_spreadsheet_stored_after_edit(
-            path,
-            &snapshot.spreadsheet,
-            &touched,
-            &digest,
-            mtime_ns,
-            size_bytes,
-        )?;
-        if incremental && outcome.calculated {
+        if outcome.calculated {
             if outcome.changed_total <= crate::spreadsheet::MAX_CHANGED_RESULTS {
                 let updates: Vec<IndexedDisplayUpdate> = outcome
                     .changed
