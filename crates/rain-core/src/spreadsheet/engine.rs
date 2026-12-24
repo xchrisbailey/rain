@@ -2906,9 +2906,9 @@ fn skip_single_quoted_chars(chars: &[char], start: usize) -> usize {
 
 fn result_change_reason(text: &str) -> String {
     if let Some(name) = position_function_name(text) {
-        format!("it finds cells by position ({name})")
+        format!("{name} depends on where cells are in its range")
     } else {
-        "its result changed without a legitimate cause".to_owned()
+        "the formula depends on where cells are in its range".to_owned()
     }
 }
 

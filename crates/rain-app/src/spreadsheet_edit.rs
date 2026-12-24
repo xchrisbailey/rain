@@ -3197,7 +3197,7 @@ impl RainApp {
             EditPurpose::User => {
                 if entry.cells.is_empty() && !entry.ops.is_empty() {
                     self.spreadsheet.edit.notice = Some(
-                        "That change was not applied because the Spreadsheet structure changed since you saw it."
+                        "That change was not applied because rows, columns or Sheets changed since you saw it."
                             .to_owned(),
                     );
                     if self.spreadsheet.path.as_ref() == Some(&path) {

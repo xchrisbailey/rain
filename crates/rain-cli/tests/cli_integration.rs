@@ -1630,7 +1630,7 @@ fn cli_sheet_edit_allow_changed_results_flag() {
     let error = val["error"].as_str().unwrap();
     assert!(
         error.contains(
-            "Data!H1 would show 9 instead of 16, because it finds cells by position (INDEX)"
+            "Data!H1 would show 9 instead of 16, because INDEX depends on where cells are in its range"
         ),
         "{error}"
     );
