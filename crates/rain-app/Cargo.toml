@@ -16,6 +16,7 @@ rain-client.workspace = true
 rain-core.workspace = true
 rain-server.workspace = true
 rune.workspace = true
+rune-headless.workspace = true
 rune-markdown.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -14,6 +14,24 @@ fn placeholder_init() -> RainApp {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--grid-bench") {
+        return match rain_app::grid_proof::run_bench() {
+            Ok(()) => {
+                println!("[rain-grid-bench] done");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("[rain-grid-bench] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.iter().any(|a| a == "--grid-proof") {
+        let state = rain_app::grid_proof::GridProofState::new(1_000, 100, 1, 1);
+        let app = App::new(rain_app::grid_proof::app_spec()).with_state(state);
+        app.run();
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
