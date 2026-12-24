@@ -7,8 +7,12 @@ A native, local-first second brain where humans and AI agents share a plain Mark
 ### Storage and Notes
 
 **Vault**:
-The directory of plain GFM `.md` files that is the sole source of truth for a user's notes (default `~/Documents/Rain`), plus internal disposable/runtime state inside `.rain/`.
+The directory of plain-text **Vault Items** (GFM `.md` files and `.sheet` files) that is the sole source of truth for a user's notes (default `~/Documents/Rain`), plus internal disposable/runtime state inside `.rain/`.
 _Avoid_: Workspace, repo, database
+
+**Vault Item**:
+A **Page** or a **Spreadsheet**.
+_Avoid_: File, document, entry
 
 **Page**:
 A single Markdown file inside the **Vault**, parsed into optional **Frontmatter**, a derived title, a monotonic **PageRevision**, and an ordered list of **Blocks**.
@@ -25,6 +29,26 @@ _Avoid_: Space, notebook, collection
 **FolderPath**:
 A validated vault-relative forward-slash directory path (for example `Work` or `Work/Projects`). Rejects traversal (`..`), absolute paths, backslashes, `.rain`, and `.git`.
 _Avoid_: Directory path, category
+
+**Spreadsheet**:
+A single plain-text `.sheet` file inside the **Vault** holding one or more **Sheets** of cells and formulas. It sits beside **Pages** in **Folders** but is not a **Page**.
+_Avoid_: Workbook, sheet (when referring to the file), table
+
+**Sheet**:
+One named grid of cells inside a **Spreadsheet**, shown as a tab. Formulas can refer to cells in other **Sheets** of the same **Spreadsheet**.
+_Avoid_: Tab, worksheet, page
+
+**SpreadsheetPath**:
+A validated vault-relative forward-slash path ending in `.sheet` (for example `Household/Budget.sheet`), with the same safety rules as a **PagePath**.
+_Avoid_: File path, slug
+
+**Edit Batch**:
+A list of changes to one **Spreadsheet** that is applied completely or not at all, such as setting cells, formatting, or inserting rows.
+_Avoid_: Patch, transaction, diff
+
+**Kept Value**:
+The last known result of an imported formula that Rain cannot calculate, shown in place of a live result.
+_Avoid_: Cached value, fallback
 
 **Frontmatter**:
 Optional minimal YAML header at the top of a **Page** carrying `id`, `title`, `created`, `updated`, and any unknown `extra` keys preserved verbatim. External frontmatter-free `.md` files remain valid without rewriting.
