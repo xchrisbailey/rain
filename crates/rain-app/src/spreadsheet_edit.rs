@@ -696,6 +696,8 @@ pub enum QueueItem {
 pub struct InFlightEdit {
     pub entry: PendingEdit,
     pub batch: EditBatch,
+    /// Path the request was actually sent to, before any rename meanwhile.
+    pub sent_path: SpreadsheetPath,
 }
 
 /// Result of checking whether a conflict's server cell contents equal the typed text.
@@ -758,6 +760,8 @@ pub struct SheetEditState {
     pub failed_edits: HashMap<SpreadsheetPath, Vec<PendingEdit>>,
     /// Last failure message per Spreadsheet.
     pub failure_messages: HashMap<SpreadsheetPath, String>,
+    /// Failed edits that only failed because their file had just been renamed.
+    pub retry_failed_on_rename: HashSet<u64>,
     /// Set while the server cell values for a conflict are being checked.
     pub pending_conflict_check: Option<u64>,
     pub next_id: u64,
@@ -796,6 +800,7 @@ impl Default for SheetEditState {
             failed_edit: None,
             failed_edits: HashMap::new(),
             failure_messages: HashMap::new(),
+            retry_failed_on_rename: HashSet::new(),
             pending_conflict_check: None,
             next_id: 0,
             histories: HashMap::new(),
@@ -3539,6 +3544,7 @@ impl RainApp {
         self.spreadsheet.edit.in_flight = Some(InFlightEdit {
             entry,
             batch: batch.clone(),
+            sent_path: path.clone(),
         });
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
@@ -3808,11 +3814,15 @@ impl RainApp {
         let Some(in_flight) = self.spreadsheet.edit.in_flight.take() else {
             return;
         };
-        if in_flight.entry.id != id || in_flight.entry.path != path {
+        if in_flight.entry.id != id
+            || (in_flight.entry.path != path && in_flight.sent_path != path)
+        {
             self.spreadsheet.edit.in_flight = Some(in_flight);
             return;
         }
-        let entry = in_flight.entry;
+        let sent_path = in_flight.sent_path;
+        let mut entry = in_flight.entry;
+        let path = entry.path.clone();
         let sent_batch = in_flight.batch;
         match result {
             Ok(response) => {
@@ -4061,6 +4071,34 @@ impl RainApp {
                 }
                 self.spreadsheet.edit.notice = Some(message);
             }
+            Err(ClientError::NotFound(_)) if path != sent_path => {
+                // The file was renamed before this request reached the server, so
+                // it never applied; send it once more to the new path.
+                let id = entry.id;
+                entry.id = id;
+                entry.batch = Some(EditBatch {
+                    base_rev: sent_batch.base_rev,
+                    ops: sent_batch.ops.clone(),
+                    allow_changed_results: sent_batch.allow_changed_results,
+                    origin: sent_batch.origin.clone(),
+                });
+                entry.base_rev = Some(sent_batch.base_rev);
+                self.spreadsheet
+                    .edit
+                    .queue
+                    .push_front(QueueItem::Edit(entry));
+            }
+            Err(error) if matches!(error, ClientError::NotFound(_)) => {
+                let message = format!("Could not save: {error}");
+                let failed_id = entry.id;
+                self.spreadsheet
+                    .edit
+                    .add_failed_edit(path.clone(), message, entry);
+                self.spreadsheet
+                    .edit
+                    .retry_failed_on_rename
+                    .insert(failed_id);
+            }
             Err(error) => {
                 let message = format!("Could not save: {error}");
                 let refocus = if self.spreadsheet.path.as_ref() == Some(&path)
@@ -4205,6 +4243,43 @@ impl RainApp {
         self.spreadsheet.edit.failure = None;
         self.spreadsheet.edit.failed_path = None;
         self.pump_sheet_edits();
+    }
+
+    /// Retries edits that failed only because their file was renamed under them.
+    pub(crate) fn retry_failed_edits_after_rename(&mut self, path: &SpreadsheetPath) {
+        let mut to_retry = Vec::new();
+        if let Some(entries) = self.spreadsheet.edit.failed_edits.get_mut(path) {
+            let mut kept = Vec::new();
+            for mut entry in std::mem::take(entries) {
+                if self.spreadsheet.edit.retry_failed_on_rename.remove(&entry.id) {
+                    entry.path = path.clone();
+                    to_retry.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            *entries = kept;
+        }
+        if self
+            .spreadsheet
+            .edit
+            .failed_edits
+            .get(path)
+            .is_some_and(Vec::is_empty)
+        {
+            self.spreadsheet.edit.failed_edits.remove(path);
+            self.spreadsheet.edit.failure_messages.remove(path);
+        }
+        self.spreadsheet.edit.sync_failure_compat();
+        for entry in to_retry.into_iter().rev() {
+            self.spreadsheet
+                .edit
+                .queue
+                .push_front(QueueItem::Edit(entry));
+        }
+        if !self.spreadsheet.edit.queue.is_empty() {
+            self.pump_sheet_edits();
+        }
     }
 
     pub fn retry_failed_sheet_save(&mut self, tx: &mut Tx) {

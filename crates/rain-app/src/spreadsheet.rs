@@ -2480,14 +2480,15 @@ impl RainApp {
         to: &SpreadsheetPath,
         rev: SpreadsheetRevision,
     ) {
-        if self.spreadsheet.path.as_ref() != Some(from) {
-            return;
-        }
         self.spreadsheet.edit.rename_path(from, to);
         if let Some(pending) = self.spreadsheet.filters.pending_hidden.as_mut()
             && &pending.path == from
         {
             pending.path = to.clone();
+        }
+        if self.spreadsheet.path.as_ref() != Some(from) {
+            self.retry_failed_edits_after_rename(to);
+            return;
         }
         self.spreadsheet.path = Some(to.clone());
         self.spreadsheet.title = to.file_stem().to_owned();
@@ -2514,6 +2515,7 @@ impl RainApp {
         self.spreadsheet.overview_retry_delay = Duration::ZERO;
         self.spreadsheet.reset_stats_schedule();
         self.spreadsheet.schedule_overview_refresh(Duration::ZERO);
+        self.retry_failed_edits_after_rename(to);
     }
 
     pub(crate) fn handle_spreadsheet_rescan(&mut self) {
