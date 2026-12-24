@@ -1303,27 +1303,27 @@ impl SpreadsheetCalculations {
                 _ => None,
             }
         };
-        if let Some(engine) = &old_engine {
-            if let Ok(spilled) = engine.spilled_cells() {
-                for (sheet_index, cell, anchor) in spilled {
-                    let Some(sheet_name) = engine.sheet_name(sheet_index) else {
-                        continue;
-                    };
-                    let old_sheet = old_spreadsheet
-                        .sheets
-                        .iter()
-                        .find(|sheet| sheet.name.eq_ignore_ascii_case(sheet_name));
-                    let new_sheet = new_spreadsheet
-                        .sheets
-                        .iter()
-                        .find(|sheet| sheet.name.eq_ignore_ascii_case(sheet_name));
-                    let old_format = old_sheet
-                        .and_then(|sheet| effective_spill_number_format(sheet, cell, anchor));
-                    let new_format = new_sheet
-                        .and_then(|sheet| effective_spill_number_format(sheet, cell, anchor));
-                    if old_format != new_format {
-                        affected.push((sheet_name.to_owned(), cell));
-                    }
+        if let Some(engine) = &old_engine
+            && let Ok(spilled) = engine.spilled_cells()
+        {
+            for (sheet_index, cell, anchor) in spilled {
+                let Some(sheet_name) = engine.sheet_name(sheet_index) else {
+                    continue;
+                };
+                let old_sheet = old_spreadsheet
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.name.eq_ignore_ascii_case(sheet_name));
+                let new_sheet = new_spreadsheet
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.name.eq_ignore_ascii_case(sheet_name));
+                let old_format =
+                    old_sheet.and_then(|sheet| effective_spill_number_format(sheet, cell, anchor));
+                let new_format =
+                    new_sheet.and_then(|sheet| effective_spill_number_format(sheet, cell, anchor));
+                if old_format != new_format {
+                    affected.push((sheet_name.to_owned(), cell));
                 }
             }
         }

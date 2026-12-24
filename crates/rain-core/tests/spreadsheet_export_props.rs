@@ -547,7 +547,7 @@ fn check_strict_formats(spreadsheet: &Spreadsheet, exported: &[u8], results: &Ex
             }
             format
         };
-        for (&cell, _) in &strict.cells {
+        for &cell in strict.cells.keys() {
             assert_eq!(
                 resolved(cell),
                 expected(cell),
