@@ -1,8 +1,9 @@
 //! Typed async HTTP client for `rain-server`.
 
 use rain_core::{
-    Block, CalendarSource, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, TodoFilter, TodoItem,
+    Block, CalendarSource, CellRange, CellRef, FolderPath, FolderSummary, Frontmatter, Page,
+    PagePath, PageRevision, PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview,
+    SpreadsheetPath, SpreadsheetSummary, TodoFilter, TodoItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -17,8 +18,8 @@ use crate::types::{
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, DeviceInfo, DeviceListEnvelope,
     ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope, PairClaimBody, PairClaimInfo,
     PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody, SearchEnvelope,
-    TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateCalendarPreferencesBody,
-    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
+    SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody,
+    UpdateCalendarPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -113,6 +114,53 @@ impl RainClient {
     /// `GET /v1/pages/{*path}`
     pub async fn read_page(&self, target: &str) -> Result<Page, ClientError> {
         let url = self.path_endpoint(&["v1", "pages"], target, None)?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/spreadsheets`
+    pub async fn list_spreadsheets(&self) -> Result<Vec<SpreadsheetSummary>, ClientError> {
+        let url = self.endpoint(&["v1", "spreadsheets"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: SpreadsheetListEnvelope = decode_response(resp).await?;
+        Ok(env.spreadsheets)
+    }
+
+    /// `GET /v1/spreadsheets/{*path}` overview (or plain-text fallback when invalid).
+    pub async fn read_spreadsheet(
+        &self,
+        path: &SpreadsheetPath,
+    ) -> Result<SpreadsheetOverview, ClientError> {
+        let url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), None)?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/spreadsheets/{*path}/read` range cells (at most 2,000).
+    pub async fn read_spreadsheet_cells(
+        &self,
+        path: &SpreadsheetPath,
+        sheet: Option<&str>,
+        range: Option<CellRange>,
+        from: Option<CellRef>,
+        limit: Option<usize>,
+    ) -> Result<SpreadsheetCells, ClientError> {
+        let mut url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("read"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(sheet) = sheet {
+                q.append_pair("sheet", sheet);
+            }
+            if let Some(range) = range {
+                q.append_pair("range", &range.to_string());
+            }
+            if let Some(from) = from {
+                q.append_pair("from", &from.to_string());
+            }
+            if let Some(limit) = limit {
+                q.append_pair("limit", &limit.to_string());
+            }
+        }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         decode_response(resp).await
     }

@@ -151,3 +151,127 @@ async fn client_crud_spaces_conflict_pairing_and_ws() {
     sub.close().await;
     handle.shutdown().await;
 }
+
+const SHEET_SAMPLE: &str = "\
+# rain-spreadsheet 1
+
+@sheet Budget
+@columns A=130 B=96
+@frozen rows=1 columns=1
+@format A1:C1 bold
+@rows 1
+Category\tPlanned\tActual
+Rent\t1450\t1450
+Total\t=SUM(B2:B3)\t=SUM(C2:C3)
+";
+
+#[tokio::test]
+async fn client_lists_reads_overview_and_cells_without_rewriting() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("Work")).unwrap();
+    std::fs::write(tmp.path().join("Work/Budget.sheet"), SHEET_SAMPLE).unwrap();
+    let bad_text = "# rain-spreadsheet 1\n\n@sheet Bad\n@rows 1\nbad\\q\n";
+    std::fs::write(tmp.path().join("Bad.sheet"), bad_text).unwrap();
+
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let listed = client.list_spreadsheets().await.unwrap();
+    let paths: Vec<&str> = listed.iter().map(|s| s.path.as_str()).collect();
+    assert_eq!(paths, vec!["Bad.sheet", "Work/Budget.sheet"]);
+    assert_eq!(listed[0].problem.as_ref().unwrap().line, 5);
+    assert_eq!(listed[1].sheets, vec!["Budget"]);
+
+    let path = rain_core::SpreadsheetPath::new("Work/Budget.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert!(overview.problem.is_none());
+    assert_eq!(overview.sheets[0].name, "Budget");
+    assert_eq!(overview.sheets[0].cells, 9);
+    assert_eq!(overview.sheets[0].frozen.rows, 1);
+
+    let range = rain_core::CellRange::parse_a1("A2:C3").unwrap();
+    let cells = client
+        .read_spreadsheet_cells(&path, Some("Budget"), Some(range), None, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(cells.cells.len(), 2);
+    assert_eq!(
+        cells.next,
+        Some(rain_core::CellRef::parse_a1("C2").unwrap())
+    );
+    let rest = client
+        .read_spreadsheet_cells(&path, Some("Budget"), Some(range), cells.next, None)
+        .await
+        .unwrap();
+    assert_eq!(rest.cells.len(), 4);
+    assert!(rest.next.is_none());
+
+    let bad = rain_core::SpreadsheetPath::new("Bad.sheet").unwrap();
+    let bad_overview = client.read_spreadsheet(&bad).await.unwrap();
+    assert_eq!(bad_overview.problem.as_ref().unwrap().line, 5);
+    assert_eq!(bad_overview.text.as_deref(), Some(bad_text));
+    let bad_cells = client
+        .read_spreadsheet_cells(&bad, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(bad_cells.cells.is_empty());
+    assert_eq!(bad_cells.text.as_deref(), Some(bad_text));
+
+    let missing = client
+        .read_spreadsheet(&rain_core::SpreadsheetPath::new("Missing.sheet").unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, ClientError::NotFound(_)));
+
+    assert_eq!(
+        std::fs::read(tmp.path().join("Work/Budget.sheet")).unwrap(),
+        SHEET_SAMPLE.as_bytes()
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Bad.sheet")).unwrap(),
+        bad_text
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_lists_and_reads_invalid_utf8_sheet_as_damaged_text() {
+    let tmp = TempDir::new().unwrap();
+    let damaged: &[u8] = b"# rain-spreadsheet 1\n\n@sheet Broken\n@rows 1\nreadable\n\xff\xfe\n";
+    std::fs::write(tmp.path().join("Damaged.sheet"), damaged).unwrap();
+    std::fs::write(tmp.path().join("Good.sheet"), SHEET_SAMPLE).unwrap();
+
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let listed = client.list_spreadsheets().await.unwrap();
+    assert_eq!(listed.len(), 2);
+    let damaged_summary = listed
+        .iter()
+        .find(|s| s.path.as_str() == "Damaged.sheet")
+        .expect("damaged sheet listed");
+    let problem = damaged_summary.problem.as_ref().expect("problem reported");
+    assert_eq!(problem.line, 1);
+    assert!(problem.message.contains("UTF-8"), "{}", problem.message);
+
+    let path = rain_core::SpreadsheetPath::new("Damaged.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert!(overview.problem.is_some());
+    let text = overview.text.as_deref().unwrap();
+    assert!(text.contains("readable"), "{text:?}");
+    assert!(text.contains('\u{fffd}'), "{text:?}");
+
+    let cells = client
+        .read_spreadsheet_cells(&path, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(cells.cells.is_empty());
+    assert!(cells.problem.is_some());
+    assert!(cells.text.as_deref().unwrap().contains("readable"));
+
+    assert_eq!(
+        std::fs::read(tmp.path().join("Damaged.sheet")).unwrap(),
+        damaged
+    );
+    handle.shutdown().await;
+}

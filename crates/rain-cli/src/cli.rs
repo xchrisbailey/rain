@@ -64,6 +64,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: FolderCmd,
     },
+    /// List, show an overview of, or read cells from spreadsheet .sheet files.
+    Sheet {
+        #[command(subcommand)]
+        cmd: SheetCmd,
+    },
     /// List, add, or toggle todos across the vault.
     Todo {
         #[command(subcommand)]
@@ -226,6 +231,34 @@ pub enum FolderCmd {
         /// Permanently delete the folder and its contents instead of moving pages to trash.
         #[arg(long)]
         permanent: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SheetCmd {
+    /// List spreadsheet files in the vault.
+    List,
+    /// Show a spreadsheet overview, or its problem line and plain text when invalid.
+    Info {
+        /// Vault-relative path (appends .sheet if omitted).
+        target: String,
+    },
+    /// Read cells from a Sheet range (at most 2,000 cells per call).
+    Read {
+        /// Vault-relative path (appends .sheet if omitted).
+        target: String,
+        /// Sheet name (defaults to the first sheet).
+        #[arg(long)]
+        sheet: Option<String>,
+        /// A1 range such as A1:C10 (defaults to the sheet's used range).
+        #[arg(long)]
+        range: Option<String>,
+        /// Continuation cell from a previous read's `next` field.
+        #[arg(long)]
+        from: Option<String>,
+        /// Maximum cells to return (clamped to 2,000).
+        #[arg(long, default_value_t = 2000)]
+        limit: usize,
     },
 }
 

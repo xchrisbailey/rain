@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, TodoItem,
+    PageSummary, SearchHit, SpreadsheetSummary, TodoItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -41,6 +41,13 @@ pub struct VaultInfoResponse {
 pub struct PageListResponse {
     /// Indexed page summaries.
     pub pages: Vec<PageSummary>,
+}
+
+/// Response for `GET /v1/spreadsheets`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpreadsheetListResponse {
+    /// Spreadsheet file summaries.
+    pub spreadsheets: Vec<SpreadsheetSummary>,
 }
 
 /// Request body for `POST /v1/pages`.

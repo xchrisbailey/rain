@@ -9,8 +9,8 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    FolderPath, Frontmatter, PagePath, PageRevision, TodoFilter, VaultError, VaultEvent,
-    parse_markdown,
+    CellRange, CellRef, FolderPath, Frontmatter, MAX_READ_CELLS, PagePath, PageRevision,
+    SpreadsheetPath, TodoFilter, VaultError, VaultEvent, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -24,9 +24,9 @@ use crate::protocol::{
     CreateFolderRequest, CreatePageRequest, DeleteFolderResponse, DeletePageResponse,
     DeviceListResponse, ErrorResponse, FolderListResponse, HealthResponse, PageListResponse,
     PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
-    RevokeDeviceResponse, SearchResponse, TodoListResponse, ToggleTodoRequest,
-    UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest,
-    VaultInfoResponse,
+    RevokeDeviceResponse, SearchResponse, SpreadsheetListResponse, TodoListResponse,
+    ToggleTodoRequest, UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest,
+    UpdatePageRequest, VaultInfoResponse,
 };
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -173,6 +173,66 @@ pub(crate) async fn list_pages(
     let vault = state.vault.lock().await;
     match vault.list_pages(query.folder.as_deref()) {
         Ok(pages) => Json(PageListResponse { pages }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn list_spreadsheets(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.list_spreadsheets() {
+        Ok(spreadsheets) => Json(SpreadsheetListResponse { spreadsheets }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SpreadsheetReadQuery {
+    sheet: Option<String>,
+    range: Option<String>,
+    from: Option<String>,
+    limit: Option<usize>,
+}
+
+pub(crate) async fn get_spreadsheet(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    Query(query): Query<SpreadsheetReadQuery>,
+) -> Response {
+    if let Some(raw) = raw_path.strip_suffix("/read") {
+        let path = match SpreadsheetPath::new(raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let range = match query.range.as_deref() {
+            Some(raw) => match CellRange::parse_a1(raw) {
+                Ok(r) => Some(r),
+                Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+            },
+            None => None,
+        };
+        let from = match query.from.as_deref() {
+            Some(raw) => match CellRef::parse_a1(raw) {
+                Ok(c) => Some(c),
+                Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+            },
+            None => None,
+        };
+        let limit = query.limit.unwrap_or(MAX_READ_CELLS).min(MAX_READ_CELLS);
+        let vault = state.vault.lock().await;
+        return match vault.read_spreadsheet_cells(&path, query.sheet.as_deref(), range, from, limit)
+        {
+            Ok(cells) => Json(cells).into_response(),
+            Err(e) => map_vault_error(e),
+        };
+    }
+
+    let path = match SpreadsheetPath::new(&raw_path) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let vault = state.vault.lock().await;
+    match vault.read_spreadsheet_overview(&path) {
+        Ok(overview) => Json(overview).into_response(),
         Err(e) => map_vault_error(e),
     }
 }
