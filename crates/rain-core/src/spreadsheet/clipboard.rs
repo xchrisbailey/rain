@@ -34,6 +34,13 @@ pub struct ClipboardCell {
     /// Kept Value formula, when this cell holds a Kept Value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept: Option<String>,
+    /// True when this cell was a spilled result copied as its current value.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spilled: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One clipped format rule inside a clipboard block, using 0-based inclusive offsets.
@@ -85,6 +92,9 @@ pub struct ClipboardBlock {
     /// True when paste should carry formatting (copy within Rain).
     #[serde(default)]
     pub carries_formats: bool,
+    /// True when a cut would take only part of a spilled result.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial_spill: bool,
 }
 
 impl ClipboardBlock {
@@ -166,6 +176,7 @@ pub fn copy_block(
                     column: cell.column - range.start.column,
                     value: Some(value.clone()),
                     kept: sheet.kept_values.get(cell).cloned(),
+                    spilled: false,
                 },
             );
         }
@@ -179,6 +190,7 @@ pub fn copy_block(
                     column: cell.column - range.start.column,
                     value: None,
                     kept: None,
+                    spilled: false,
                 })
                 .kept = Some(kept.clone());
         }
@@ -196,7 +208,93 @@ pub fn copy_block(
             path: None,
         }),
         carries_formats: true,
+        partial_spill: false,
     })
+}
+
+/// Copies a range using calculated results, turning spilled cells whose anchor
+/// is outside the range into their current values and shown formatting.
+#[allow(dead_code)]
+pub(crate) fn copy_block_with_engine(
+    spreadsheet: &Spreadsheet,
+    sheet: &Sheet,
+    sheet_index: u32,
+    range: CellRange,
+    engine: &Engine,
+) -> Result<ClipboardBlock, String> {
+    let mut block =
+        copy_block(spreadsheet, &sheet.name, range).map_err(|error| error.to_string())?;
+    let mut cells_by_offset: BTreeMap<(u32, u32), ClipboardCell> = block
+        .cells
+        .into_iter()
+        .map(|cell| ((cell.row, cell.column), cell))
+        .collect();
+    let spilled = engine.spilled_cells()?;
+    let mut groups: BTreeMap<CellRef, Vec<CellRef>> = BTreeMap::new();
+    for (index, cell, anchor) in &spilled {
+        if *index == sheet_index {
+            let entry = groups.entry(*anchor).or_default();
+            entry.push(*anchor);
+            entry.push(*cell);
+        }
+    }
+    for coords in groups.values() {
+        let intersect = coords.iter().any(|coord| range.contains(*coord));
+        let all = coords.iter().all(|coord| range.contains(*coord));
+        if intersect && !all {
+            block.partial_spill = true;
+            break;
+        }
+    }
+    for (index, cell, anchor) in spilled {
+        if index != sheet_index || !range.contains(cell) || range.contains(anchor) {
+            continue;
+        }
+        let row = cell.row - range.start.row;
+        let column = cell.column - range.start.column;
+        if cells_by_offset.contains_key(&(row, column)) {
+            continue;
+        }
+        let Some(result) = engine.result_at(sheet_index, cell)? else {
+            continue;
+        };
+        let mut value = result.value;
+        if let Some(error) = result.error {
+            value = CellValue::Text(error);
+        } else if let CellValue::Number(serial) = value
+            && engine.formula_returns_date(sheet_index, anchor)
+            && let Some(iso) = super::engine::serial_to_iso_date(serial)
+            && let Some(date) = super::SpreadsheetDate::parse(&iso)
+        {
+            value = CellValue::Date(date);
+        }
+        cells_by_offset.insert(
+            (row, column),
+            ClipboardCell {
+                row,
+                column,
+                value: Some(value),
+                kept: None,
+                spilled: true,
+            },
+        );
+        if sheet.cell_format(cell).number_format.is_none()
+            && let Some(number_format) = sheet.cell_format(anchor).number_format
+        {
+            block.formats.push(ClipboardFormatRule {
+                start_row: row,
+                end_row: row,
+                start_column: column,
+                end_column: column,
+                format: CellFormat {
+                    number_format: Some(number_format),
+                    ..CellFormat::default()
+                },
+            });
+        }
+    }
+    block.cells = cells_by_offset.into_values().collect();
+    Ok(block)
 }
 
 fn validate_range(range: CellRange) -> Result<(), EditError> {
@@ -433,6 +531,41 @@ fn spill_conflict(
     Ok(())
 }
 
+fn range_partials_spill(
+    spreadsheet: &Spreadsheet,
+    sheet: &Sheet,
+    sheet_index: u32,
+    range: CellRange,
+) -> Result<bool, EditError> {
+    if !sheet
+        .cells
+        .values()
+        .any(|value| matches!(value, CellValue::Formula(_)))
+    {
+        return Ok(false);
+    }
+    let engine = Engine::new(Arc::new(spreadsheet.clone()), "UTC").map_err(|error| {
+        EditError(format!(
+            "cannot check spilled cells because results were not calculated: {}",
+            error.message()
+        ))
+    })?;
+    let spilled = engine.spilled_cells().map_err(EditError)?;
+    let mut groups: BTreeMap<CellRef, Vec<CellRef>> = BTreeMap::new();
+    for (index, cell, anchor) in spilled {
+        if index == sheet_index {
+            let entry = groups.entry(anchor).or_default();
+            entry.push(anchor);
+            entry.push(cell);
+        }
+    }
+    Ok(groups.values().any(|coords| {
+        let intersect = coords.iter().any(|coord| range.contains(*coord));
+        let all = coords.iter().all(|coord| range.contains(*coord));
+        intersect && !all
+    }))
+}
+
 /// Validates a paste operation.
 pub(crate) fn validate_paste(
     spreadsheet: &Spreadsheet,
@@ -476,6 +609,20 @@ pub(crate) fn validate_paste(
                     source.sheet
                 ))
             })?;
+        let source_index = spreadsheet
+            .sheets
+            .iter()
+            .position(|sheet| sheet.name == source.sheet)
+            .expect("source sheet exists") as u32;
+        if block.cells.iter().any(|cell| cell.spilled)
+            || block.partial_spill
+            || range_partials_spill(spreadsheet, source_sheet, source_index, source.range)?
+        {
+            return Err(EditError(
+                "Cannot cut part of a spilled result; copy it or cut the formula cell instead."
+                    .to_owned(),
+            ));
+        }
         verify_cut_source(source_sheet, block, source)?;
     }
     spill_conflict(spreadsheet, sheet_name, target, "paste")?;
@@ -1117,6 +1264,7 @@ pub fn block_from_tsv(
                     column: c as u32,
                     value: Some(value),
                     kept: None,
+                    spilled: false,
                 });
             }
         }
@@ -1128,5 +1276,6 @@ pub fn block_from_tsv(
         formats: Vec::new(),
         source: None,
         carries_formats: false,
+        partial_spill: false,
     }
 }

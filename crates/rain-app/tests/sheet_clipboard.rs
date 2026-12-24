@@ -7,7 +7,7 @@ use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar}
 use rain_app::spreadsheet_edit::{DateOrder, DecimalMark, SheetRegion};
 use rain_app::ui::grid::{GridCellPos, GridSelection, GridSelectionKind};
 use rain_client::RainClient;
-use rain_core::{AppSettings, CellRef, SpreadsheetPath};
+use rain_core::{AppSettings, CellRange, CellRef, SpreadsheetPath};
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, ClipboardContent, Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
@@ -942,6 +942,327 @@ fn typing_immediately_after_paste_follows_the_queue() {
     assert_eq!(
         sheet.cells.get(&CellRef::parse_a1("C1").unwrap()),
         Some(&rain_core::CellValue::Number(9.0))
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn copies_spilled_values_without_the_formula_and_refuses_partial_cut() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@format A1 \"0.00\"\n@rows 1\n=SEQUENCE(3)\n";
+    let (tmp, tokio_rt, _client, mut rt, clipboard) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // Copy just spilled cells A2:A3: paste their current values with their shown format.
+    select(&mut rt, "A2", "A3");
+    send_cmd(&mut rt, 'c', false);
+    pump_until(&mut rt, "partial spill copied", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("2.00\n3.00")
+    );
+    select(&mut rt, "C1", "C1");
+    send_cmd(&mut rt, 'v', false);
+    wait_idle(&mut rt, "partial spill paste");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C1").unwrap()),
+        Some(&rain_core::CellValue::Number(2.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C2").unwrap()),
+        Some(&rain_core::CellValue::Number(3.0))
+    );
+    assert_eq!(
+        sheet
+            .cell_format(CellRef::parse_a1("C2").unwrap())
+            .number_format
+            .as_deref(),
+        Some("0.00")
+    );
+
+    // Copying the anchor too pastes the formula and spills again, not stored values.
+    select(&mut rt, "A1", "A3");
+    send_cmd(&mut rt, 'c', false);
+    pump_until(&mut rt, "spill anchor copied", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
+    select(&mut rt, "E1", "E1");
+    send_cmd(&mut rt, 'v', false);
+    wait_idle(&mut rt, "spill anchor paste");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("E1").unwrap()),
+        Some(&rain_core::CellValue::Formula("=SEQUENCE(3)".into()))
+    );
+    assert!(!sheet.cells.contains_key(&CellRef::parse_a1("E2").unwrap()));
+
+    let spilled = parsed
+        .calculate_cells("S", CellRange::parse_a1("E1:E3").unwrap(), None, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        spilled
+            .cells
+            .iter()
+            .map(|c| c.displayed.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1.00", "2.00", "3.00"]
+    );
+
+    // Filling from spilled cells uses their values.
+    select(&mut rt, "A2", "A3");
+    let h = element_rect(&rt, "sheet-fill-handle");
+    let hx = h[0] + h[2] * 0.5;
+    let hy = h[1] + h[3] * 0.5;
+    let target = element_rect(&rt, "sheet-grid-cell-4-0");
+    let tx = target[0] + target[2] * 0.5;
+    let ty = target[1] + target[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let t = step as f32 / 6.0;
+        rt.pointer_move(hx + (tx - hx) * t, hy + (ty - hy) * t);
+        frame_pump(&mut rt);
+    }
+    rt.pointer_up(tx, ty);
+    frame_pump(&mut rt);
+    wait_idle(&mut rt, "spill fill");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A5").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0))
+    );
+
+    // Cutting just spilled cells is refused with a message.
+    select(&mut rt, "A2", "A3");
+    send_cmd(&mut rt, 'x', false);
+    pump_until(&mut rt, "partial spill cut refused", |app| {
+        app.spreadsheet.clipboard.copy_request.is_none() && app.spreadsheet.edit.notice.is_some()
+    });
+    let notice = rt.state.spreadsheet.edit.notice.clone().unwrap();
+    assert!(notice.contains("spilled"), "{notice}");
+    assert!(
+        !rt.state
+            .spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
+    );
+    // Cutting the formula plus only some of its spilled cells is also refused.
+    rt.update(|app, _tx| app.spreadsheet.edit.notice = None);
+    select(&mut rt, "A1", "A2");
+    send_cmd(&mut rt, 'x', false);
+    pump_until(&mut rt, "partial anchored spill cut refused", |app| {
+        app.spreadsheet.clipboard.copy_request.is_none() && app.spreadsheet.edit.notice.is_some()
+    });
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .unwrap()
+            .contains("spilled")
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn two_fills_over_the_combined_limit_are_refused_over_rest() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t\t1\n";
+    let (tmp, tokio_rt, client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
+    let batch = rain_core::EditBatch {
+        base_rev: overview.rev,
+        ops: vec![
+            rain_core::EditOp::Fill {
+                sheet: "S".into(),
+                source: CellRange::parse_a1("A1").unwrap(),
+                target: CellRange::parse_a1("A2:A50002").unwrap(),
+            },
+            rain_core::EditOp::Fill {
+                sheet: "S".into(),
+                source: CellRange::parse_a1("C1").unwrap(),
+                target: CellRange::parse_a1("C2:C50002").unwrap(),
+            },
+        ],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    let result = tokio_rt.block_on(client.edit_spreadsheet(&path, &batch));
+    let err = result.expect_err("combined fills must be refused");
+    let message = err.to_string();
+    assert!(
+        message.contains("100000") && message.contains("maximum"),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn cmd_r_fills_right_and_undo_restores() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n7\n";
+    let (tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, "A1", "C1");
+    send_cmd(&mut rt, 'r', false);
+    wait_idle(&mut rt, "cmd+r fill");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&rain_core::CellValue::Number(7.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("C1").unwrap()),
+        Some(&rain_core::CellValue::Number(7.0))
+    );
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "undo cmd+r");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    stop(rt, &tokio_rt);
+}
+
+fn drag_fill(
+    rt: &mut Runtime<RainApp>,
+    from_a1: &str,
+    to_a1: &str,
+    source_a1: &str,
+    source_b1: &str,
+) {
+    let a = CellRef::parse_a1(source_a1).unwrap();
+    let b = CellRef::parse_a1(source_b1).unwrap();
+    rt.update(move |app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::cells(
+            GridCellPos::new(a.row as usize - 1, a.column as usize - 1),
+            GridCellPos::new(b.row as usize - 1, b.column as usize - 1),
+        ));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    let h = element_rect(rt, "sheet-fill-handle");
+    let hx = h[0] + h[2] * 0.5;
+    let hy = h[1] + h[3] * 0.5;
+    let target = CellRef::parse_a1(to_a1).unwrap();
+    let key = format!("sheet-grid-cell-{}-{}", target.row - 1, target.column - 1);
+    let _ = from_a1;
+    let t = element_rect(rt, &key);
+    let tx = t[0] + t[2] * 0.5;
+    let ty = t[1] + t[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    for step in 1..=6 {
+        let f = step as f32 / 6.0;
+        rt.pointer_move(hx + (tx - hx) * f, hy + (ty - hy) * f);
+        frame_pump(rt);
+    }
+    rt.pointer_up(tx, ty);
+    frame_pump(rt);
+    wait_idle(rt, "handle drag fill");
+}
+
+#[test]
+fn fill_handle_drags_up_left_and_right() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n\t\t10\t20\n\t\t\t\n20\n30\n";
+    let (tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    // Drag right: A1:B1? use C1:D1 numbers to E1.
+    let _ = &tmp;
+    drag_fill(&mut rt, "C1", "E1", "C1", "D1");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("E1").unwrap()),
+        Some(&rain_core::CellValue::Number(30.0))
+    );
+    // Drag left: source C1:D1 at row 2? create fresh sheet simpler separate app? Use source C1:D1 down? We already changed E1; source C1:D1 values 10,20 drag left to A1 -> wrap? drag handle at D1 to A1 target A1:B1? fill left gives -10,0.
+    drag_fill(&mut rt, "D1", "A1", "C1", "D1");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&rain_core::CellValue::Number(-10.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&rain_core::CellValue::Number(0.0))
+    );
+    // Drag up: source A3:A4 values 20,30 -> A1:A2 -> 0,10.
+    drag_fill(&mut rt, "A4", "A1", "A3", "A4");
+    let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let sheet = parsed.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&rain_core::CellValue::Number(0.0))
+    );
+    assert_eq!(
+        sheet.cells.get(&CellRef::parse_a1("A2").unwrap()),
+        Some(&rain_core::CellValue::Number(10.0))
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn paste_past_the_last_row_is_refused() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\n2\n";
+    let (tmp, tokio_rt, _client, mut rt, _clipboard) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, "A1", "A2");
+    send_cmd(&mut rt, 'c', false);
+    pump_until(&mut rt, "copied rows", |app| {
+        app.spreadsheet.clipboard.pending_write.is_none()
+            && app.spreadsheet.clipboard.active.is_some()
+    });
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(GridSelection::single(rain_core::MAX_ROWS as usize - 1, 0));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    send_cmd(&mut rt, 'v', false);
+    pump_until(&mut rt, "row limit refusal", |app| {
+        app.spreadsheet.edit.notice.is_some()
+    });
+    let notice = rt.state.spreadsheet.edit.notice.clone().unwrap();
+    assert!(
+        notice.contains("row") && notice.contains("1048576"),
+        "{notice}"
+    );
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        initial
     );
     stop(rt, &tokio_rt);
 }

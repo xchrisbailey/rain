@@ -80,6 +80,7 @@ fn run_paste(rows: u32, cols: u32) -> (f64, f64) {
             column: c,
             value: Some(CellValue::Number(f64::from(r * cols + c + 1))),
             kept: None,
+            spilled: false,
         })
         .collect();
     let block = ClipboardBlock {
@@ -89,6 +90,7 @@ fn run_paste(rows: u32, cols: u32) -> (f64, f64) {
         formats: Vec::new(),
         source: None,
         carries_formats: false,
+        partial_spill: false,
     };
     rt.update(|app, _tx| {
         app.spreadsheet.set_selection(GridSelection::single(0, 0));
@@ -181,4 +183,84 @@ fn paste_10k_and_50k_cells_release_bench() {
             max_frame
         );
     }
+}
+
+#[test]
+#[ignore]
+fn fill_100k_formulas_release_bench() {
+    let tmp = TempDir::new().unwrap();
+    let path = SpreadsheetPath::new("Fill.sheet").unwrap();
+    std::fs::write(
+        tmp.path().join("Fill.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n=ROW()\n",
+    )
+    .unwrap();
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    cfg.seed_if_empty = false;
+    cfg.enable_watcher = false;
+    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
+    let batch = rain_core::EditBatch {
+        base_rev: overview.rev,
+        ops: vec![rain_core::EditOp::Fill {
+            sheet: "S".into(),
+            source: CellRange::parse_a1("A1").unwrap(),
+            target: CellRange::parse_a1("A2:A100001").unwrap(),
+        }],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    let _guard = tokio_rt.enter();
+    let mut events = client.subscribe_events().unwrap();
+    assert!(tokio_rt.block_on(events.wait_connected(Duration::from_secs(2))));
+    let start = Instant::now();
+    let reply = tokio_rt
+        .block_on(client.edit_spreadsheet(&path, &batch))
+        .unwrap();
+    let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+    let reply_len = serde_json::to_vec(&reply).unwrap().len();
+    let event_ranges = tokio_rt.block_on(async {
+        let mut ranges = Vec::new();
+        for _ in 0..2 {
+            if let Ok(Some(rain_core::VaultEvent::SpreadsheetUpdated { changed_ranges, .. })) =
+                tokio::time::timeout(Duration::from_secs(2), events.recv()).await
+            {
+                ranges.push(changed_ranges.len());
+            }
+        }
+        ranges
+    });
+    println!(
+        "[fill-bench] 100000 formulas: {:.1} ms, changed {} (total {}), ranges {}, event ranges {:?}, reverse json {} bytes, reply json {} bytes",
+        elapsed,
+        reply.changed.len(),
+        reply.changed_total,
+        reply.changed_ranges.len(),
+        event_ranges,
+        serde_json::to_vec(&reply.reverse).unwrap().len(),
+        reply_len,
+    );
+    assert!(reply.changed.len() <= 200);
+    assert!(reply.changed_ranges.len() <= 4);
+    let last = tokio_rt
+        .block_on(client.read_spreadsheet_cells(
+            &path,
+            Some("S"),
+            Some(CellRange::single(CellRef::parse_a1("A100001").unwrap())),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(last.cells[0].displayed, "100001");
+    tokio_rt.block_on(handle.shutdown());
 }

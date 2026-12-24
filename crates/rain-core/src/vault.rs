@@ -30,7 +30,7 @@ use crate::spreadsheet::{
     PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef,
     Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot,
     SpreadsheetEdge, SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
-    copy_block, export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
+    export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
     verify_formula_references,
 };
 
@@ -1939,36 +1939,38 @@ impl Vault {
         }
     }
 
-    /// Captures a copied range as a compact clipboard block.
+    /// Captures a copied range as a compact clipboard block, including spilled
+    /// results and their shown formatting.
     pub fn read_spreadsheet_clipboard(
         &self,
         path: &SpreadsheetPath,
         sheet_name: &str,
         range: CellRange,
     ) -> Result<ClipboardBlock, VaultError> {
-        self.prepare_revisions(false, false)?;
-        let bytes = self.read_spreadsheet_bytes(path)?;
-        let mut store = self
-            .spreadsheets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.touch_and_update(path, &bytes)?;
-        let Some(content) = store.contents.get(path) else {
-            return Err(VaultError::NotFound(path.to_string()));
-        };
-        match &content.state {
-            CachedSpreadsheetState::Valid { spreadsheet } => {
-                let mut block = copy_block(spreadsheet, sheet_name, range)
-                    .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
-                if let Some(source) = &mut block.source {
-                    source.path = Some(path.to_string());
+        for _ in 0..8 {
+            let prepared = self.prepare_spreadsheet_clipboard(path, Some(sheet_name), range)?;
+            match prepared.read() {
+                PreparedSpreadsheetReadOutcome::Clipboard(Ok(mut block)) => {
+                    if let Some(source) = &mut block.source {
+                        source.path = Some(path.to_string());
+                    }
+                    return Ok(block);
                 }
-                Ok(block)
+                PreparedSpreadsheetReadOutcome::Clipboard(Err(reason)) => {
+                    return Err(VaultError::InvalidEdit(format!(
+                        "cannot copy because the spilled results were not calculated: {reason}"
+                    )));
+                }
+                PreparedSpreadsheetReadOutcome::Cells(_)
+                | PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
-            CachedSpreadsheetState::Invalid { error, .. } => Err(VaultError::InvalidEdit(format!(
-                "cannot copy from a damaged Spreadsheet: {error}"
-            ))),
         }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
     }
 
     /// Sets the time limit used for Spreadsheet calculations (default 10 s).
@@ -2023,6 +2025,16 @@ impl Vault {
         limit: usize,
     ) -> Result<PreparedSpreadsheetRead, VaultError> {
         self.prepare_spreadsheet_query(path, sheet_name, CalcQuery::Errors { limit })
+    }
+
+    /// Prepares a clipboard copy snapshot outside the vault lock.
+    pub fn prepare_spreadsheet_clipboard(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: CellRange,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_spreadsheet_query(path, sheet_name, CalcQuery::Clipboard { range })
     }
 
     fn prepare_spreadsheet_query(
@@ -2097,6 +2109,12 @@ impl Vault {
                         };
                         return Ok(PreparedSpreadsheetRead::immediate(cells));
                     }
+                    CalcQuery::Clipboard { .. } => {
+                        let _ = text;
+                        return Err(VaultError::InvalidEdit(format!(
+                            "cannot copy from a damaged Spreadsheet: {error}"
+                        )));
+                    }
                 },
                 CachedSpreadsheetState::Valid { spreadsheet } => Arc::clone(spreadsheet),
             }
@@ -2149,7 +2167,8 @@ impl Vault {
                 PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
                 PreparedSpreadsheetReadOutcome::Stats(_)
                 | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
+                | PreparedSpreadsheetReadOutcome::Errors(_)
+                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }
@@ -2171,7 +2190,8 @@ impl Vault {
                 PreparedSpreadsheetReadOutcome::Stats(stats) => return Ok(stats),
                 PreparedSpreadsheetReadOutcome::Cells(_)
                 | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
+                | PreparedSpreadsheetReadOutcome::Errors(_)
+                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }
@@ -2194,7 +2214,8 @@ impl Vault {
                 PreparedSpreadsheetReadOutcome::Edge(edge) => return Ok(edge),
                 PreparedSpreadsheetReadOutcome::Cells(_)
                 | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_) => {}
+                | PreparedSpreadsheetReadOutcome::Errors(_)
+                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }
@@ -2216,7 +2237,8 @@ impl Vault {
                 PreparedSpreadsheetReadOutcome::Errors(errors) => return Ok(errors),
                 PreparedSpreadsheetReadOutcome::Cells(_)
                 | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_) => {}
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }

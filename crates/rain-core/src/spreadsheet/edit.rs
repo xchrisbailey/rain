@@ -849,6 +849,31 @@ impl EditOp {
         Ok(reverse_for_sheet(&sheet.name, before))
     }
 
+    /// Cells counted against the clipboard batch limit for this operation.
+    #[must_use]
+    pub fn clipboard_cell_count(&self) -> usize {
+        match self {
+            Self::Paste {
+                block,
+                tiles_rows,
+                tiles_cols,
+                ..
+            } => block
+                .cell_count()
+                .saturating_mul(*tiles_rows as usize)
+                .saturating_mul(*tiles_cols as usize),
+            Self::Fill { target, .. } => {
+                let rows = (target.end.row - target.start.row + 1) as usize;
+                let cols = (target.end.column - target.start.column + 1) as usize;
+                rows.saturating_mul(cols)
+            }
+            // Undo snapshots can cover the old and new sides of a move; they are
+            // bounded by the edit body limit rather than the clipboard cell limit.
+            Self::RestoreCells { .. } => 0,
+            _ => 0,
+        }
+    }
+
     /// Cells this operation touches (deduplicated within the operation).
     #[must_use]
     pub fn touched_cells(&self) -> Vec<SheetCellRef> {
@@ -1303,6 +1328,13 @@ fn validate_batch(ops: &[EditOp]) -> Result<(), EditError> {
     if total_cells > MAX_EDIT_CELLS {
         return Err(EditError(format!(
             "edit batch has {total_cells} cells; maximum is {MAX_EDIT_CELLS}"
+        )));
+    }
+    let clipboard_cells: usize = ops.iter().map(EditOp::clipboard_cell_count).sum();
+    if clipboard_cells > super::MAX_CLIPBOARD_CELLS {
+        return Err(EditError(format!(
+            "edit batch has {clipboard_cells} pasted, filled or restored cells; maximum is {}",
+            super::MAX_CLIPBOARD_CELLS
         )));
     }
     Ok(())

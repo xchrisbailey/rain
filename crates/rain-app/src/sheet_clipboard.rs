@@ -126,8 +126,8 @@ impl RainApp {
             tx.copy_rich(content);
             changed = true;
         }
-        if self.spreadsheet.clipboard.fill_drag.is_some() && self.tick_fill_autoscroll(tx) {
-            changed = true;
+        if self.spreadsheet.clipboard.fill_drag.is_some() {
+            let _ = self.tick_fill_autoscroll(tx);
         }
         changed
     }
@@ -189,6 +189,14 @@ impl RainApp {
         self.spreadsheet.clipboard.copy_request = None;
         match result {
             Ok((mut block, tsv)) => {
+                if cut && (block.cells.iter().any(|cell| cell.spilled) || block.partial_spill) {
+                    self.spreadsheet.clipboard.active = None;
+                    self.spreadsheet.edit.notice = Some(
+                        "Cannot cut part of a spilled result; copy it or cut the formula cell instead."
+                            .to_owned(),
+                    );
+                    return true;
+                }
                 if cut {
                     block.mark_cut();
                 }
@@ -371,6 +379,7 @@ impl RainApp {
                         column: c as u32,
                         value: Some(value),
                         kept: None,
+                        spilled: false,
                     });
                 }
             }
@@ -382,6 +391,7 @@ impl RainApp {
             formats: Vec::new(),
             source: None,
             carries_formats: false,
+            partial_spill: false,
         };
         let (at, tiles_rows, tiles_cols, _) = match self.paste_target(&block) {
             Ok(target) => target,

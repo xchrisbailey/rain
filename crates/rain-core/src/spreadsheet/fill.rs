@@ -1,18 +1,20 @@
 //! Fill series detection and applying filler ranges as reversible edits.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
 
 use super::clipboard::{
-    CellEditRestore, CellRestoreEntry, MAX_CLIPBOARD_CELLS, SheetCellRestore, clear_format,
-    clip_formats, rect_format, validate_fill_spills,
+    CellEditRestore, CellRestoreEntry, ClipboardFormatRule, MAX_CLIPBOARD_CELLS, SheetCellRestore,
+    clear_format, clip_formats, rect_format, validate_fill_spills,
 };
 use super::edit::EditError;
+use super::engine::Engine;
 use super::formula::{ReferenceEdit, rewrite_formula};
 use super::{
-    CellRange, CellRef, CellValue, FormatRule, FormatsRestore, MAX_COLUMNS, MAX_ROWS, Spreadsheet,
-    SpreadsheetDate,
+    CellFormat, CellRange, CellRef, CellValue, FormatRule, FormatsRestore, MAX_COLUMNS, MAX_ROWS,
+    Sheet, Spreadsheet, SpreadsheetDate,
 };
 
 const MONTHS_FULL: [&str; 12] = [
@@ -124,6 +126,82 @@ enum Series {
         style: TextStyle,
         short: bool,
     },
+    Quarter {
+        first_index: i64,
+        step: i64,
+        year: bool,
+        lower: bool,
+    },
+}
+
+fn round_significant(value: f64) -> f64 {
+    if !value.is_finite() || value == 0.0 {
+        return if value == 0.0 { 0.0 } else { value };
+    }
+    if value.fract() == 0.0 {
+        return value;
+    }
+    format!("{value:.14e}").parse::<f64>().unwrap_or(value)
+}
+
+struct QuarterParts {
+    quarter: i64,
+    year: Option<i32>,
+    lower: bool,
+}
+
+fn parse_quarter(text: &str) -> Option<QuarterParts> {
+    let trimmed = text.trim();
+    if trimmed != text || trimmed.len() < 2 {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    let q = chars.next()?;
+    if q != 'Q' && q != 'q' {
+        return None;
+    }
+    let rest: String = chars.collect();
+    let (quarter_text, year_text) = match rest.split_once(' ') {
+        Some((q, y)) => (q, Some(y)),
+        None => (rest.as_str(), None),
+    };
+    let quarter: i64 = match quarter_text {
+        "1" => 1,
+        "2" => 2,
+        "3" => 3,
+        "4" => 4,
+        _ => return None,
+    };
+    let year = match year_text {
+        Some(raw) => {
+            if raw.is_empty() || raw.len() != 4 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let year: i32 = raw.parse().ok()?;
+            if year < 1 {
+                return None;
+            }
+            Some(year)
+        }
+        None => None,
+    };
+    Some(QuarterParts {
+        quarter,
+        year,
+        lower: q == 'q',
+    })
+}
+
+fn render_quarter(index: i64, year: bool, lower: bool) -> String {
+    let q_char = if lower { 'q' } else { 'Q' };
+    if year {
+        let y = index.div_euclid(4);
+        let q = index.rem_euclid(4) + 1;
+        format!("{q_char}{q} {y}")
+    } else {
+        let q = index.rem_euclid(4) + 1;
+        format!("{q_char}{q}")
+    }
 }
 
 fn is_month_end(date: NaiveDate) -> bool {
@@ -310,6 +388,55 @@ fn detect_series(values: &[Option<CellValue>]) -> Option<Series> {
                 _ => unreachable!(),
             })
             .collect();
+        // Quarters: Q1..Q4 and "Q4 2026".
+        if let Some(parts) = texts
+            .iter()
+            .map(|text| parse_quarter(text))
+            .collect::<Option<Vec<_>>>()
+        {
+            let year = parts[0].year.is_some();
+            if parts.iter().all(|part| part.year.is_some() == year) {
+                let lower = parts[0].lower;
+                let indices: Vec<i64> = parts
+                    .iter()
+                    .map(|part| {
+                        if year {
+                            i64::from(part.year.expect("year")) * 4 + (part.quarter - 1)
+                        } else {
+                            part.quarter - 1
+                        }
+                    })
+                    .collect();
+                let step = if indices.len() == 1 {
+                    Some(1)
+                } else {
+                    let raw = indices[1] - indices[0];
+                    let step = if year { raw } else { raw.rem_euclid(4) };
+                    if step == 0
+                        || !indices.windows(2).all(|pair| {
+                            let diff = pair[1] - pair[0];
+                            if year {
+                                diff == step
+                            } else {
+                                diff.rem_euclid(4) == step
+                            }
+                        })
+                    {
+                        None
+                    } else {
+                        Some(step)
+                    }
+                };
+                if let Some(step) = step {
+                    return Some(Series::Quarter {
+                        first_index: indices[0],
+                        step,
+                        year,
+                        lower,
+                    });
+                }
+            }
+        }
         // Text ending in a number.
         let parsed: Option<Vec<(String, i64, usize)>> = texts
             .iter()
@@ -387,13 +514,9 @@ fn detect_series(values: &[Option<CellValue>]) -> Option<Series> {
 impl Series {
     fn value_at(&self, offset: i64) -> Option<CellValue> {
         match self {
-            Self::Numbers { first, step } => {
-                let mut value = first + step * offset as f64;
-                if value == 0.0 {
-                    value = 0.0;
-                }
-                Some(CellValue::Number(value))
-            }
+            Self::Numbers { first, step } => Some(CellValue::Number(round_significant(
+                first + step * offset as f64,
+            ))),
             Self::DateDay { first, time, step } => {
                 let days = i32::try_from(step.checked_mul(offset)?).ok()?;
                 let date = first.checked_add_signed(Duration::days(i64::from(days)))?;
@@ -462,6 +585,15 @@ impl Series {
                 };
                 Some(CellValue::Text(apply_style(list[index], *style)))
             }
+            Self::Quarter {
+                first_index,
+                step,
+                year,
+                lower,
+            } => {
+                let index = first_index.checked_add(step.checked_mul(offset)?)?;
+                Some(CellValue::Text(render_quarter(index, *year, *lower)))
+            }
         }
     }
 }
@@ -502,6 +634,76 @@ fn fill_layout(source: CellRange, target: CellRange) -> Result<Axis, EditError> 
     ))
 }
 
+fn collect_source_spills(
+    spreadsheet: &Spreadsheet,
+    sheet: &Sheet,
+    sheet_index: u32,
+    source: CellRange,
+) -> Result<(BTreeMap<CellRef, CellValue>, Vec<ClipboardFormatRule>), EditError> {
+    if !sheet
+        .cells
+        .values()
+        .any(|value| matches!(value, CellValue::Formula(_)))
+    {
+        return Ok((BTreeMap::new(), Vec::new()));
+    }
+    let engine = Engine::new(Arc::new(spreadsheet.clone()), "UTC").map_err(|error| {
+        EditError(format!(
+            "cannot fill from spilled results because they were not calculated: {}",
+            error.message()
+        ))
+    })?;
+    let spilled = engine.spilled_cells().map_err(|reason| {
+        EditError(format!(
+            "cannot fill from spilled results because they were not calculated: {reason}"
+        ))
+    })?;
+    let mut values = BTreeMap::new();
+    let mut formats = Vec::new();
+    for (index, cell, anchor) in spilled {
+        if index != sheet_index || !source.contains(cell) || source.contains(anchor) {
+            continue;
+        }
+        if sheet.cells.contains_key(&cell) {
+            continue;
+        }
+        let Some(result) = engine.result_at(sheet_index, cell).map_err(|reason| {
+            EditError(format!(
+                "cannot fill from spilled results because they were not calculated: {reason}"
+            ))
+        })?
+        else {
+            continue;
+        };
+        let mut value = result.value;
+        if let Some(error) = result.error {
+            value = CellValue::Text(error);
+        } else if let CellValue::Number(serial) = value
+            && engine.formula_returns_date(sheet_index, anchor)
+            && let Some(iso) = super::engine::serial_to_iso_date(serial)
+            && let Some(date) = SpreadsheetDate::parse(&iso)
+        {
+            value = CellValue::Date(date);
+        }
+        values.insert(cell, value);
+        if sheet.cell_format(cell).number_format.is_none()
+            && let Some(number_format) = sheet.cell_format(anchor).number_format
+        {
+            formats.push(ClipboardFormatRule {
+                start_row: cell.row - source.start.row,
+                end_row: cell.row - source.start.row,
+                start_column: cell.column - source.start.column,
+                end_column: cell.column - source.start.column,
+                format: CellFormat {
+                    number_format: Some(number_format),
+                    ..CellFormat::default()
+                },
+            });
+        }
+    }
+    Ok((values, formats))
+}
+
 /// Validates a fill operation.
 pub(crate) fn validate_fill(
     spreadsheet: &Spreadsheet,
@@ -525,7 +727,13 @@ pub(crate) fn validate_fill(
     else {
         return Err(EditError(format!("sheet '{sheet_name}' not found")));
     };
-    if !sheet.cells.keys().any(|cell| source.contains(*cell)) {
+    let sheet_index = spreadsheet
+        .sheets
+        .iter()
+        .position(|candidate| candidate.name == sheet_name)
+        .expect("sheet found") as u32;
+    let (spills, _) = collect_source_spills(spreadsheet, sheet, sheet_index, source)?;
+    if !sheet.cells.keys().any(|cell| source.contains(*cell)) && spills.is_empty() {
         return Err(EditError("fill source has no values".to_owned()));
     }
     validate_fill_spills(spreadsheet, sheet_name, target)?;
@@ -558,9 +766,14 @@ pub(crate) fn apply_fill(
         .iter()
         .position(|sheet| sheet.name == sheet_name)
         .expect("validated sheet");
+    let (spill_values, spill_formats) = {
+        let sheet = &spreadsheet.sheets[sheet_idx];
+        collect_source_spills(spreadsheet, sheet, sheet_idx as u32, source)?
+    };
     let original_formats = spreadsheet.sheets[sheet_idx].formats.clone();
     let original_preserved = spreadsheet.sheets[sheet_idx].preserved.clone();
-    let clipped = clip_formats(&original_formats, source);
+    let mut clipped = clip_formats(&original_formats, source);
+    clipped.extend(spill_formats);
 
     let mut final_values: Vec<(CellRef, Option<CellValue>, Option<String>)> = Vec::new();
     let mut before_cells: BTreeMap<CellRef, (Option<CellValue>, Option<String>)> = BTreeMap::new();
@@ -575,7 +788,13 @@ pub(crate) fn apply_fill(
                     let mut kepts = Vec::new();
                     for row in source.start.row..=source.end.row {
                         let cell = CellRef::new(row, col);
-                        values.push(sheet.cells.get(&cell).cloned());
+                        values.push(
+                            sheet
+                                .cells
+                                .get(&cell)
+                                .cloned()
+                                .or_else(|| spill_values.get(&cell).cloned()),
+                        );
                         kepts.push(sheet.kept_values.get(&cell).cloned());
                     }
                     let series = if kepts.iter().all(Option::is_none) {
@@ -619,7 +838,13 @@ pub(crate) fn apply_fill(
                     let mut kepts = Vec::new();
                     for col in source.start.column..=source.end.column {
                         let cell = CellRef::new(row, col);
-                        values.push(sheet.cells.get(&cell).cloned());
+                        values.push(
+                            sheet
+                                .cells
+                                .get(&cell)
+                                .cloned()
+                                .or_else(|| spill_values.get(&cell).cloned()),
+                        );
                         kepts.push(sheet.kept_values.get(&cell).cloned());
                     }
                     let series = if kepts.iter().all(Option::is_none) {

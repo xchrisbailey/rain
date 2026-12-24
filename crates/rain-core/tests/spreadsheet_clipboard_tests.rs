@@ -354,3 +354,210 @@ fn fill_copies_formatting_and_fills_up_left_and_repeats_non_series() {
         Some(&CellValue::Number(4.0))
     );
 }
+
+#[test]
+fn number_fills_round_to_fifteen_significant_digits() {
+    let fill = |s: &mut Spreadsheet, source: &str, target: &str| {
+        s.apply_edit(&[EditOp::Fill {
+            sheet: "S".into(),
+            source: range(source),
+            target: range(target),
+        }])
+        .unwrap();
+    };
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n0.1\n0.2\n");
+    fill(&mut s, "A1:A2", "A3:A5");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(out.cells.get(&cell("A3")), Some(&CellValue::Number(0.3)));
+    assert_eq!(out.cells.get(&cell("A4")), Some(&CellValue::Number(0.4)));
+    assert_eq!(out.cells.get(&cell("A5")), Some(&CellValue::Number(0.5)));
+    assert!(!s.to_text().contains("30000000000000004"));
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1.1\n1.2\n");
+    fill(&mut s, "A1:A2", "A3:A4");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(out.cells.get(&cell("A3")), Some(&CellValue::Number(1.3)));
+    assert_eq!(out.cells.get(&cell("A4")), Some(&CellValue::Number(1.4)));
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n0.0000001\n0.0000002\n");
+    fill(&mut s, "A1:A2", "A3:A5");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(out.cells.get(&cell("A3")), Some(&CellValue::Number(3e-7)));
+    assert_eq!(out.cells.get(&cell("A4")), Some(&CellValue::Number(4e-7)));
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1000000000.1\n1000000000.2\n");
+    fill(&mut s, "A1:A2", "A3:A4");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(
+        out.cells.get(&cell("A3")),
+        Some(&CellValue::Number(1000000000.3))
+    );
+    assert_eq!(
+        out.cells.get(&cell("A4")),
+        Some(&CellValue::Number(1000000000.4))
+    );
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n5\n3\n");
+    fill(&mut s, "A1:A2", "A3:A4");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(out.cells.get(&cell("A3")), Some(&CellValue::Number(1.0)));
+    assert_eq!(out.cells.get(&cell("A4")), Some(&CellValue::Number(-1.0)));
+
+    // Filling upwards.
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 2\n0.2\n0.3\n");
+    fill(&mut s, "A2:A3", "A1:A1");
+    assert_eq!(
+        s.sheet("S").unwrap().cells.get(&cell("A1")),
+        Some(&CellValue::Number(0.1))
+    );
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n2\n3\n");
+    fill(&mut s, "A1:A2", "A3:A6");
+    let out = s.sheet("S").unwrap();
+    for (a1, n) in [("A3", 4.0), ("A4", 5.0), ("A5", 6.0), ("A6", 7.0)] {
+        assert_eq!(out.cells.get(&cell(a1)), Some(&CellValue::Number(n)));
+    }
+}
+
+#[test]
+fn quarter_fills_continue_and_wrap_with_years() {
+    let fill = |s: &mut Spreadsheet, source: &str, target: &str| {
+        s.apply_edit(&[EditOp::Fill {
+            sheet: "S".into(),
+            source: range(source),
+            target: range(target),
+        }])
+        .unwrap();
+    };
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nQ1\nQ2\n");
+    fill(&mut s, "A1:A2", "A3:A4");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(
+        out.cells.get(&cell("A3")),
+        Some(&CellValue::Text("Q3".into()))
+    );
+    assert_eq!(
+        out.cells.get(&cell("A4")),
+        Some(&CellValue::Text("Q4".into()))
+    );
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nQ4\n");
+    fill(&mut s, "A1:A1", "A2:A3");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(
+        out.cells.get(&cell("A2")),
+        Some(&CellValue::Text("Q1".into()))
+    );
+    assert_eq!(
+        out.cells.get(&cell("A3")),
+        Some(&CellValue::Text("Q2".into()))
+    );
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nQ4 2026\n");
+    fill(&mut s, "A1:A1", "A2:A2");
+    assert_eq!(
+        s.sheet("S").unwrap().cells.get(&cell("A2")),
+        Some(&CellValue::Text("Q1 2027".into()))
+    );
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 2\nQ3 2026\nQ4 2026\n");
+    fill(&mut s, "A2:A3", "A4:A5");
+    let out = s.sheet("S").unwrap();
+    assert_eq!(
+        out.cells.get(&cell("A4")),
+        Some(&CellValue::Text("Q1 2027".into()))
+    );
+    assert_eq!(
+        out.cells.get(&cell("A5")),
+        Some(&CellValue::Text("Q2 2027".into()))
+    );
+
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 2\nQ1 2027\nQ2 2027\n");
+    fill(&mut s, "A2:A3", "A1:A1");
+    assert_eq!(
+        s.sheet("S").unwrap().cells.get(&cell("A1")),
+        Some(&CellValue::Text("Q4 2026".into()))
+    );
+}
+
+#[test]
+fn combined_batch_clipboard_ops_share_the_100000_cell_limit() {
+    let mut s = sheet("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n1\t\t1\n");
+    let ops = vec![
+        EditOp::Fill {
+            sheet: "S".into(),
+            source: range("A1"),
+            target: range("A2:A50002"),
+        },
+        EditOp::Fill {
+            sheet: "S".into(),
+            source: range("C1"),
+            target: range("C2:C50002"),
+        },
+    ];
+    let before = s.to_text();
+    let err = s.apply_edit(&ops).unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("100000") && text.contains("maximum"),
+        "{text}"
+    );
+    assert_eq!(s.to_text(), before);
+}
+
+#[test]
+fn copying_reports_when_spilled_results_were_not_calculated() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = rain_core::SpreadsheetPath::new("Slow.sheet").unwrap();
+    let initial = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SEQUENCE(3)\t=SUMPRODUCT(A100:A900000,B100:B900000)\n";
+    std::fs::write(tmp.path().join("Slow.sheet"), initial).unwrap();
+    let vault = rain_core::Vault::open(tmp.path()).unwrap();
+    vault.set_spreadsheet_calculation_timeout(std::time::Duration::from_millis(25));
+    let err = vault
+        .read_spreadsheet_clipboard(&path, "Sheet1", range("A2:A3"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("not calculated") && err.contains("took too long"),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Slow.sheet")).unwrap(),
+        initial
+    );
+}
+
+#[test]
+fn clipboard_copies_spilled_dates_with_their_shown_format() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let path = rain_core::SpreadsheetPath::new("Spill.sheet").unwrap();
+    std::fs::write(
+        tmp.path().join("Spill.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S\n@format A1 \"yyyy-mm-dd\"\n@rows 1\n=DATE(2026,1,1)+SEQUENCE(3)\n",
+    )
+    .unwrap();
+    let vault = rain_core::Vault::open(tmp.path()).unwrap();
+    let block = vault
+        .read_spreadsheet_clipboard(&path, "S", range("A2:A3"))
+        .unwrap();
+    assert!(block.cells.iter().all(|cell| cell.spilled));
+    assert_eq!(
+        block.cells[0].value,
+        Some(CellValue::Date(
+            rain_core::SpreadsheetDate::parse("2026-01-03").unwrap()
+        ))
+    );
+    assert_eq!(
+        block.cells[1].value,
+        Some(CellValue::Date(
+            rain_core::SpreadsheetDate::parse("2026-01-04").unwrap()
+        ))
+    );
+    assert!(
+        block
+            .formats
+            .iter()
+            .any(|rule| rule.format.number_format.as_deref() == Some("yyyy-mm-dd")),
+        "{:?}",
+        block.formats
+    );
+}
