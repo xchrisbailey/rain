@@ -105,7 +105,7 @@ fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&Rain
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {label}: path={:?} rev={:?} mode={:?} notice={:?} failure={:?} menu={:?}",
+            "timed out waiting for {label}: path={:?} rev={:?} mode={:?} notice={:?} failure={:?} menu={:?} deleted={} active={:?} edit_sheet={:?}",
             rt.state.spreadsheet.path,
             rt.state.spreadsheet.rev,
             rt.state.spreadsheet.edit.mode,
@@ -117,6 +117,9 @@ fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&Rain
                 .menu
                 .as_ref()
                 .map(|m| m.target.clone()),
+            rt.state.spreadsheet.edit.edit_deleted,
+            rt.state.spreadsheet.active_sheet_name(),
+            rt.state.spreadsheet.edit.edit_sheet,
         );
         std::thread::sleep(Duration::from_millis(10));
     }

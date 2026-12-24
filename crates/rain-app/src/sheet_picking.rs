@@ -201,6 +201,52 @@ impl RainApp {
         true
     }
 
+    /// Picks the cell being edited from a click on its own editor box.
+    pub(crate) fn handle_self_cell_pick(&mut self, tx: &mut Tx) -> bool {
+        if self.active_view != ActiveView::Spreadsheet
+            || !self.sheet_can_edit()
+            || self.spreadsheet.edit.mode == EditMode::Select
+        {
+            return false;
+        }
+        let (text, caret) = self.active_edit_text_and_caret();
+        if !text.starts_with('=') {
+            return false;
+        }
+        let editable =
+            self.spreadsheet.edit.arrow_pick_mode || may_insert_reference(&text, caret).is_some();
+        if !editable {
+            return false;
+        }
+        let Some(edit_sheet) = self.spreadsheet.edit.edit_sheet.clone() else {
+            return false;
+        };
+        let Some(cell) = self.spreadsheet.edit.edit_cell else {
+            return false;
+        };
+        let Some(target_sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return false;
+        };
+        let reference = crate::reference_pick::format_cell_selection(
+            &target_sheet,
+            &edit_sheet,
+            CellRange::single(cell),
+        );
+        let outcome = if self.spreadsheet.edit.arrow_pick_mode
+            && last_picked_reference(&text, caret).is_some()
+        {
+            replace_picked(&text, caret, &reference)
+        } else {
+            may_insert_reference(&text, caret).map(|at| insert_reference(&text, at, &reference))
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.apply_picked_text(outcome.text, outcome.caret);
+        self.focus_edit_surface(tx);
+        true
+    }
+
     fn cell_from_target(
         row: i64,
         column: i64,

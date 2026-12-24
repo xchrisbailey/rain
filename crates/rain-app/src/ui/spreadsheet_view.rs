@@ -849,6 +849,22 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         .border(2.0, palette.accent)
         .center_y()
         .child(input);
+    if state.formula_pick_fits() {
+        let cell_width = state
+            .spreadsheet
+            .column_width(cell_ref.column.saturating_sub(1) as usize)
+            .max(1.0);
+        wrapper = wrapper.child(
+            el().key("sheet-cell-self-pick")
+                .absolute(0.0, 0.0)
+                .w(cell_width)
+                .h_full()
+                .fill(rune::Color::TRANSPARENT)
+                .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                    app.handle_self_cell_pick(tx);
+                }),
+        );
+    }
     if let Some((glyph, color)) = mark {
         wrapper = wrapper.child(
             text(glyph)

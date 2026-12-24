@@ -2263,7 +2263,9 @@ impl RainApp {
                     self.spreadsheet.edit.buffer.set_caret(len);
                 }
                 self.spreadsheet.edit.origin = EditOrigin::FormulaBar;
-                self.spreadsheet.edit.notice = None;
+                if !self.spreadsheet.edit.edit_deleted {
+                    self.spreadsheet.edit.notice = None;
+                }
             }
             (false, EditOrigin::FormulaBar)
                 if self.spreadsheet.edit.mode != EditMode::Select

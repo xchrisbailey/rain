@@ -871,6 +871,45 @@ fn random_focus_grid(rt: &mut Runtime<RainApp>) {
 }
 
 #[test]
+fn clicking_the_edited_cell_is_allowed_and_warns_about_circular_references() {
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("Pick.sheet", SHEET)]);
+    let path = SpreadsheetPath::new("Pick.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, 3, 2); // C4 blank
+    start_typing(&mut rt, "=");
+    click_cell(&mut rt, 3, 2); // its own cell is not blocked
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "=C4");
+    send_key(&mut rt, Key::Enter, Mods::default());
+    wait_idle(&mut rt, "self reference saved");
+    pump_until(&mut rt, "circular error shown", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("C4").unwrap())
+            .is_some_and(|cell| cell.error.as_deref() == Some("#CIRC!"))
+    });
+    select(&mut rt, 3, 2);
+    let reason = rt.state.spreadsheet.formula_reason().unwrap_or_default();
+    assert!(reason.contains("#CIRC!"), "{reason}");
+    assert!(
+        reason.contains("circular") || reason.contains("itself"),
+        "{reason}"
+    );
+    let notice = rt
+        .state
+        .spreadsheet
+        .sheet_notice
+        .clone()
+        .unwrap_or_default();
+    assert!(notice.contains("Circular reference"), "{notice}");
+    assert!(
+        fs::read_to_string(tmp.path().join("Pick.sheet"))
+            .unwrap()
+            .contains("=C4")
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
 fn formula_bar_explains_every_error_and_its_start_cell() {
     let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n0\t=1/0\t=B1\t=A1\n";
     let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Err.sheet", raw)]);
