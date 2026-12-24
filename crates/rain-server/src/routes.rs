@@ -304,7 +304,8 @@ pub(crate) async fn get_spreadsheet(
                     return Json(edge).into_response();
                 }
                 PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Stats(_) => {
+                | PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "unexpected reply for edge read",
@@ -353,7 +354,8 @@ pub(crate) async fn get_spreadsheet(
                     return Json(stats).into_response();
                 }
                 PreparedSpreadsheetReadOutcome::Cells(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_) => {
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "unexpected cell reply for stats",
@@ -416,7 +418,8 @@ pub(crate) async fn get_spreadsheet(
                     return Json(cells).into_response();
                 }
                 PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Edge(_) => {
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "unexpected stats reply for cell read",

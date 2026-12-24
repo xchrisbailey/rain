@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::{Command, Stdio};
 
@@ -320,6 +320,10 @@ fn verify_mcp_stdio_session(args: &[&str]) {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_page","arguments":{"path":"Mcp.md","title":"MCP Page","body":"created via stdio mcp"}}}"#,
         r#"{"jsonrpc":"2.0","id":4,"method":"resources/list"}"#,
         r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"rain://page/Mcp.md"}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"create_spreadsheet","arguments":{"path":"McpSheet","sheet":"Budget"}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_spreadsheet","arguments":{"path":"McpSheet"}}}"#,
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"read_cells","arguments":{"path":"McpSheet"}}}"#,
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_spreadsheets","arguments":{}}}"#,
     ]
     .join("\n")
         + "\n";
@@ -342,8 +346,8 @@ fn verify_mcp_stdio_session(args: &[&str]) {
 
     let stdout = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
-    // Notification produces no response -> 5 responses total.
-    assert_eq!(lines.len(), 5, "unexpected stdout lines: {lines:?}");
+    // Notification produces no response -> 9 responses total.
+    assert_eq!(lines.len(), 9, "unexpected stdout lines: {lines:?}");
 
     let responses: Vec<Value> = lines
         .iter()
@@ -353,7 +357,7 @@ fn verify_mcp_stdio_session(args: &[&str]) {
     assert!(responses[0]["result"]["protocolVersion"].is_string());
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        18
+        23
     );
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(
@@ -366,6 +370,41 @@ fn verify_mcp_stdio_session(args: &[&str]) {
             .unwrap()
             .contains("created via stdio mcp")
     );
+    for response in &responses[5..=8] {
+        assert_eq!(
+            response["result"]["isError"], false,
+            "spreadsheet tool failed: {response}"
+        );
+    }
+    let created: Value = serde_json::from_str(
+        responses[5]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created["path"], "McpSheet.sheet");
+    let overview: Value = serde_json::from_str(
+        responses[6]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(overview["rev"], created["rev"]);
+    assert_eq!(overview["sheets"][0]["name"], "Budget");
+    let cells: Value = serde_json::from_str(
+        responses[7]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cells["sheet"], "Budget");
+    let list: Value = serde_json::from_str(
+        responses[8]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list["spreadsheets"][0]["path"], "McpSheet.sheet");
 }
 
 #[test]
@@ -385,6 +424,98 @@ async fn cli_mcp_stdio_against_live_server() {
 
     tokio::task::spawn_blocking(move || {
         verify_mcp_stdio_session(&["--server", &url, "--token", &tok, "mcp"]);
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}
+
+fn verify_mcp_stdio_spreadsheet_edit(args: &[&str]) {
+    let mut child = rain_cmd()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rain mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |line: &str| -> Value {
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut out = String::new();
+        reader.read_line(&mut out).unwrap();
+        assert!(!out.is_empty(), "rain mcp produced no response");
+        serde_json::from_str(&out).unwrap()
+    };
+
+    let created = request(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_spreadsheet","arguments":{"path":"StdioSheet","sheet":"Sheet1"}}}"#,
+    );
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let created: Value =
+        serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let base_rev = created["rev"].as_u64().unwrap();
+
+    let edited = request(&format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"edit_spreadsheet","arguments":{{"path":"StdioSheet","base_rev":{base_rev},"ops":[{{"op":"set_cells","sheet":"Sheet1","cells":{{"A1":"hello","B1":"=1+1"}}}}]}}}}}}"#
+    ));
+    assert_eq!(edited["result"]["isError"], false, "{edited}");
+    let edited: Value =
+        serde_json::from_str(edited["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let new_rev = edited["rev"].as_u64().unwrap();
+    assert!(new_rev > base_rev);
+    assert_eq!(
+        edited["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cell| cell["cell"] == "B1")
+            .unwrap()["displayed"],
+        "2"
+    );
+
+    let cells = request(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_cells","arguments":{"path":"StdioSheet","sheet":"Sheet1","range":"A1:B1"}}}"#,
+    );
+    assert_eq!(cells["result"]["isError"], false, "{cells}");
+    let cells: Value =
+        serde_json::from_str(cells["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cells["cells"][0]["contents"], "hello");
+    assert_eq!(cells["cells"][1]["displayed"], "2");
+
+    let conflict = request(&format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"edit_spreadsheet","arguments":{{"path":"StdioSheet","base_rev":{base_rev},"ops":[{{"op":"set_cells","sheet":"Sheet1","cells":{{"A1":"stale"}}}}]}}}}}}"#
+    ));
+    assert_eq!(conflict["result"]["isError"], true, "{conflict}");
+    let conflict: Value =
+        serde_json::from_str(conflict["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(conflict["kind"], "conflict");
+    assert_eq!(conflict["current_rev"], new_rev);
+
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+}
+
+#[test]
+fn cli_mcp_stdio_spreadsheet_edit_offline() {
+    let tmp = TempDir::new().unwrap();
+    verify_mcp_stdio_spreadsheet_edit(&["--vault", tmp.path().to_str().unwrap(), "mcp"]);
+}
+
+#[tokio::test]
+async fn cli_mcp_stdio_spreadsheet_edit_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        verify_mcp_stdio_spreadsheet_edit(&["--server", &url, "--token", &tok, "mcp"]);
     })
     .await
     .unwrap();

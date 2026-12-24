@@ -51,5 +51,5 @@ pub use spreadsheet::{
     encode_typed_cell, move_decimal_point, parse_typed_cell, resolve_format, simplify_format_rules,
     typed_cell_text, whole_sheet_target,
 };
-pub use vault::{SelfWriteCache, Vault, VaultError};
+pub use vault::{SelfWriteCache, SpreadsheetEditReport, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

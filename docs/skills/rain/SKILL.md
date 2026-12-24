@@ -1,16 +1,18 @@
 ---
 name: rain
-description: Read, write, search, and manage notes and todos in a local Rain Markdown vault via the `rain` CLI (`--json`) or MCP (`rain mcp` / `POST /mcp`).
+description: Read, write, search, and manage Rain Pages, Spreadsheets, todos and calendars in a local Rain vault via the `rain` CLI (`--json`) or MCP (`rain mcp` / `POST /mcp`).
 ---
 
 # Rain
 
-Rain stores notes as plain GFM `.md` files in a local vault (`~/Documents/Rain` by default) with a disposable SQLite WAL + FTS5 index at `.rain/index.db`.
+Rain stores notes as plain GFM `.md` Pages and spreadsheets as plain-text `.sheet` Spreadsheets in a local vault (`~/Documents/Rain` by default), with a disposable SQLite WAL + FTS5 index at `.rain/index.db`.
 
 Always pass `--json` for structured scripting. Every `--json` command emits:
 
 - Success: `{"ok":true,"data":...}` (exit code `0`)
 - Failure: `{"ok":false,"error":"..."}` (non-zero exit code)
+
+Spreadsheet revisions are positive integers (usually large; do not assume they start at 1). Read the revision before editing.
 
 ## Global Flags
 
@@ -42,23 +44,110 @@ Always pass `--json` for structured scripting. Every `--json` command emits:
 - `rain folder create <path> [--icon <slug>] [--color <slug>] --json`
 - `rain folder update <path> [--icon <slug>] [--color <slug>] --json`
 - `rain folder rename <from> <to> [--update-links] --json`
-- `rain folder delete <path> [--permanent] --json` (moves contained pages to `.rain/trash/` unless `--permanent`)
+- `rain folder delete <path> [--permanent] --json` (moves contained Pages and Spreadsheets to `.rain/trash/` unless `--permanent`)
 - `rain todo list [--open | --done | --all] [--page <path>] --json`
 - `rain todo add <text> [--page <path>] --json` (defaults to `Inbox.md` / `inbox.md`)
 - `rain todo toggle <page> <block-index> [--checked true|false] --json`
-- `rain search <query> [--limit <n>] --json`
+- `rain search <query> [--limit <n>] --json` (Pages and Spreadsheets; Spreadsheet hits have `kind:"spreadsheet"`, `sheet`, `cell`)
 - `rain backlinks <target> --json`
 - `rain cal status|sources|today|week|sync|note <event-uid> --json`
 
+### Spreadsheets
+
+- `rain sheet list [--folder <dir>] --json`
+- `rain sheet info <target> --json` (Sheets, used ranges, formats, Kept Values, revision; damaged/newer files show problem line and raw text)
+- `rain sheet create <target> [--sheet <name>] --json` (defaults to `Sheet1`; `.sheet` is appended if omitted)
+- `rain sheet read <target> [--sheet <name>] [--range <A1:C10>] [--from <cell>] [--limit <n>] [--show results|formulas|both | --formulas | --both] --json` (defaults to first Sheet's used range; at most 2,000 cells per call)
+- `rain sheet set <target> <sheet> CELL=VALUE... [--clear <cell>] [--base-rev <rev>] --json` (CELL=VALUE pairs such as `A1=Rent B1=1450 C1==B1*2`)
+- `rain sheet edit <target> [--base-rev <rev>] [--allow-changed-results] --json` (reads an Edit Batch `{"ops":[...]}` or array from stdin; both omit `--base-rev` default to the current revision, pass it to make stale edits refuse)
+- `rain sheet import <file.xlsx|file.csv> [--to <path>] [--yes] [--all-text] --json` (source is read locally; shows the import report)
+- `rain sheet export <target> <file.xlsx|file.csv>` (one line for the export command; CSV writes one Sheet's displayed values)
+- `rain sheet rename <target> <to> [--base-rev <rev>] --json`
+- `rain sheet delete <target> [--permanent] --json` (moves to `.rain/trash/` unless `--permanent`)
+
+Against a running Rain server (the normal case), pass `--base-rev` to make a stale edit refuse. Offline with no server, an explicit `base_rev` is always refused because history does not survive a restart, so omit it to apply to the file as it is now.
+
+Edit Batch operations: `set_cells`, `clear_cells`, `format`, `set_column_widths`, `set_frozen`, `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`, `add_sheet`, `rename_sheet`, `move_sheet`, `delete_sheet`. Short forms: ranges `"B2:C5"`, `"A:C"`, `"2:4"`, `"*"`; colours `"blue"`, `"none"`, `"auto"`; widths `{"B": 90, "D": null}`; `set_cells` `{"A1": 5, "B1": "=A1*2"}`. A positional formula change (INDEX, OFFSET) is refused unless `allow_changed_results` is true.
+
 ### MCP
 
-- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 18 tools (`list_pages`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`, `list_calendars`, `list_calendar_events`, `create_event_note`) and `rain://page/<path>` resources.
+- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 23 tools: `list_pages`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`, `list_calendars`, `list_calendar_events`, `create_event_note`, `list_spreadsheets`, `read_spreadsheet`, `read_cells`, `create_spreadsheet`, `edit_spreadsheet`, plus `rain://page/<path>` resources.
 - `POST /mcp`: Streamable HTTP MCP endpoint on `rain-server` with the same tools and resources.
+
+Spreadsheet MCP tools:
+
+- `list_spreadsheets {folder?}`: paths, revisions, Sheet names, and any problem.
+- `read_spreadsheet {path}`: revision, every Sheet's used range and cell count, first rows (5 rows x 12 columns), first formula errors, Kept Values; never every cell. Damaged/newer files return problem and raw text read-only.
+- `read_cells {path, sheet?, range?, from?, limit?, max_chars?}`: non-empty cells only, each with `cell`, `contents` (formulas as text), `displayed`, `type`, and optional `error`, `kept:true`, `spilled:true`, `truncated:true`. Default `limit` 200, maximum 2,000; pass `next` back as `from` unchanged. Default `max_chars` 200, maximum 32,767; hints say how to read cut text.
+- `create_spreadsheet {path, sheet?}`: creates a Spreadsheet with one empty Sheet; refuses an existing path.
+- `edit_spreadsheet {path, base_rev, ops, allow_changed_results?, include_reverse?}`: `base_rev` is required so stale edits are refused instead of overwriting newer changes. Reply has `rev`, `changed` (at most 200 results), `changed_total`, `new_errors`, `changed_ranges`; the reverse batch is omitted unless `include_reverse:true` because it can be very large.
+- Refusals set `isError:true` with JSON text: `refused:true`, `kind`, `message`, `next`, plus details such as `current_rev`, `cells`, `available_sheets`, `changes`. Read again for the current revision and retry. Import, export, rename and delete are not offered over MCP.
+- `search_pages`: returns Pages and Spreadsheets. Page hits keep `path`, `title`, `snippet`, `score` and now add `kind:"page"`; Spreadsheet hits have `kind:"spreadsheet"`, `path`, `title`, `sheet`, `cell`, `row`, `snippet`, `score`. Pass a Spreadsheet hit's `path`, `sheet` and `range: cell` to `read_cells`.
+- Kept Values are formulas Rain cannot calculate; they retain their last saved value and are marked `kept:true` with a sentence explaining them.
+
+## Worked Examples
+
+### 1. A budget from nothing
+
+```sh
+rain sheet create Work/Budget --sheet Budget --json
+rain sheet edit Work/Budget --json <<'JSON'
+{"ops": [
+  {"op": "set_cells", "sheet": "Budget", "cells": {
+    "A1": "Category", "B1": "Planned", "C1": "Actual",
+    "A2": "Rent", "B2": 1450, "C2": 1450,
+    "A3": "Groceries", "B3": 600, "C3": 512.4,
+    "A4": "Total", "B4": "=SUM(B2:B3)", "C4": "=SUM(C2:C3)"
+  }},
+  {"op": "format", "sheet": "Budget", "range": "A1:C1", "format": {"bold": true, "fill": "blue"}},
+  {"op": "format", "sheet": "Budget", "range": "B2:C4", "format": {"number_format": "$#,##0.00"}},
+  {"op": "set_column_widths", "sheet": "Budget", "widths": {"A": 150, "B": 100, "C": 100}},
+  {"op": "set_frozen", "sheet": "Budget", "frozen": {"rows": 1, "columns": 1}}
+]}
+JSON
+rain sheet read Work/Budget --sheet Budget --range A1:C4 --both --json
+```
+
+### 2. Adding a row to a list with totals
+
+```sh
+rain sheet create Work/List --sheet Items --json
+rain sheet edit Work/List --json <<'JSON'
+{"ops": [{"op": "set_cells", "sheet": "Items", "cells": {
+  "A1": "Item", "B1": "Cost",
+  "A2": "Coffee", "B2": 4,
+  "A3": "Lunch", "B3": 12,
+  "A4": "Total", "B4": "=SUM(B2:B3)"
+}}]}
+JSON
+rain sheet edit Work/List --json <<'JSON'
+{"ops": [
+  {"op": "insert_rows", "sheet": "Items", "row": 3, "count": 1},
+  {"op": "set_cells", "sheet": "Items", "cells": {"A3": "Tea", "B3": 3}}
+]}
+JSON
+rain sheet read Work/List --sheet Items --range A1:B5 --json
+```
+
+The inserted row is inside the summed range, so the total moved to `B5`, holds `=SUM(B2:B4)` and shows `19`.
+
+### 3. Handling a refusal
+
+Read the current revision with `rain sheet info Work/List --json` (or `read_spreadsheet` over MCP). If another edit moved on, an edit with an old revision is refused:
+
+```sh
+rain sheet edit Work/List --base-rev <old-rev> --json <<'JSON'
+{"ops": [{"op": "set_cells", "sheet": "Items", "cells": {"A6": "Stale"}}]}
+JSON
+```
+
+With a running server the reply is `{"ok":false,"error":"revision conflict: current revision is N ..."}`; offline it says the `base_rev` is from before a restart and names the current revision. Over MCP the error text is JSON with `kind:"conflict"`, `current_rev`, `cells` (such as `["Items!A6"]`) and `next`. Read the Spreadsheet again (`info` / `read_spreadsheet`) to see what changed, then retry with the current revision: `--base-rev <current-rev>` (or `base_rev` over MCP). A positional-formula refusal (`kind:"result_change"`) lists old/new results and retries with `--allow-changed-results` / `allow_changed_results:true`.
 
 ## Vault Conventions
 
-- Plain GFM `.md` files are the sole source of truth. Never write HTML-comment block IDs into pages.
+- Plain GFM `.md` Pages and plain-text `.sheet` Spreadsheets are the source of truth. Never write HTML-comment block IDs into pages.
 - Minimal YAML frontmatter (`id`, `title`, `created`, `updated`); unknown keys are preserved verbatim.
 - External frontmatter-free `.md` files are valid and never rewritten on read.
-- Connect notes with `[[Target]]` or `[[Target|Alias]]` outside code spans and fenced code blocks.
-- Deleting a page moves it to `.rain/trash/<timestamp>-<name>.md` by default; pass `--permanent` only when explicitly requested.
+- Connect notes with `[[Target]]` or `[[Target|Alias]]` outside code spans and fenced code blocks. `[[Name]]` tries Pages first, then Spreadsheets; `[[Name.sheet]]` always means the Spreadsheet.
+- Deleting a page or Spreadsheet moves it to `.rain/trash/<timestamp>-<name>` by default; pass `--permanent` only when explicitly requested.
+- A damaged or newer-version `.sheet` file is never rewritten or edited; Rain opens it as read-only text naming the first problem line.

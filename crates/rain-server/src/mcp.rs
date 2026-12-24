@@ -3,12 +3,16 @@
 
 use std::fs;
 
+use std::collections::BTreeMap;
+
+use rain_core::spreadsheet::CELL_TEXT_LIMIT;
 use rain_core::{
-    FolderPath, PagePath, PageRevision, TodoFilter, Vault, VaultEvent, parse_markdown,
-    serialize_page,
+    CellRange, CellRef, CellValueType, ChangedResult, EditBatch, EditOp, FolderPath,
+    MAX_READ_CELLS, PagePath, PageRevision, SheetCell, SpreadsheetPath, SpreadsheetRevision,
+    TodoFilter, Vault, VaultError, VaultEvent, parse_markdown, serialize_page, typed_cell_text,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// Incoming JSON-RPC 2.0 request or notification.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -194,7 +198,584 @@ pub fn handle_mcp_request(
     }
 }
 
-/// Returns the static MCP tool definitions for all 18 Rain vault tools.
+const AGENT_CELL_TEXT_DEFAULT: usize = 200;
+const AGENT_PREVIEW_TEXT_LIMIT: usize = 120;
+const AGENT_PREVIEW_ROWS: u32 = 5;
+const AGENT_PREVIEW_COLUMNS: u32 = 12;
+const AGENT_ERROR_LIMIT: usize = 5;
+const KEPT_VALUES_NOTE: &str = "Kept Values are formulas Rain cannot calculate; they keep their last saved value and are marked kept: true.";
+const READ_CELLS_DEFAULT_LIMIT: usize = 200;
+
+fn refusal(
+    kind: &str,
+    message: impl Into<String>,
+    next: impl Into<String>,
+    fields: Value,
+) -> String {
+    let mut out = Map::new();
+    out.insert("refused".to_owned(), Value::Bool(true));
+    out.insert("kind".to_owned(), Value::String(kind.to_owned()));
+    out.insert("message".to_owned(), Value::String(message.into()));
+    out.insert("next".to_owned(), Value::String(next.into()));
+    if let Value::Object(extra) = fields {
+        for (key, value) in extra {
+            out.insert(key, value);
+        }
+    }
+    Value::Object(out).to_string()
+}
+
+fn missing_arg(field: &str, next: &str) -> String {
+    refusal(
+        "missing_argument",
+        format!("missing required argument '{field}'"),
+        next,
+        json!({ "argument": field }),
+    )
+}
+
+fn parse_spreadsheet_path(args: &Value) -> Result<SpreadsheetPath, String> {
+    let raw = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            missing_arg(
+                "path",
+                "Pass a vault-relative Spreadsheet path from list_spreadsheets, for example {\"path\":\"Work/Budget.sheet\"}.",
+            )
+        })?;
+    SpreadsheetPath::normalize_with_extension(raw).map_err(|error| {
+        refusal(
+            "invalid_path",
+            error.to_string(),
+            "Use a vault-relative path ending in .sheet, for example Work/Budget.sheet.",
+            json!({ "path": raw }),
+        )
+    })
+}
+
+fn cut_text(text: &str, max_chars: usize) -> (String, bool) {
+    if text.chars().count() > max_chars {
+        (text.chars().take(max_chars).collect(), true)
+    } else {
+        (text.to_owned(), false)
+    }
+}
+
+fn value_type_name(value_type: CellValueType) -> &'static str {
+    match value_type {
+        CellValueType::Empty => "empty",
+        CellValueType::Number => "number",
+        CellValueType::Text => "text",
+        CellValueType::Boolean => "boolean",
+        CellValueType::Date => "date",
+        CellValueType::Error => "error",
+    }
+}
+
+fn column_letter(column: u32) -> String {
+    let a1 = CellRef::new(1, column).to_a1();
+    a1.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned()
+}
+
+fn is_kept_cell(cell: &SheetCell, calculation_problem: bool) -> bool {
+    !calculation_problem && !cell.live && !cell.calculated
+}
+
+fn agent_cell(
+    cell: &SheetCell,
+    max_chars: usize,
+    kept: bool,
+    sheet: Option<&str>,
+) -> (Value, bool) {
+    let mut out = Map::new();
+    if let Some(sheet) = sheet {
+        out.insert("sheet".to_owned(), Value::String(sheet.to_owned()));
+    }
+    out.insert("cell".to_owned(), Value::String(cell.cell.to_a1()));
+    let (contents, cut_contents) = cut_text(&typed_cell_text(&cell.contents), max_chars);
+    let (displayed, cut_displayed) = cut_text(&cell.displayed, max_chars);
+    out.insert("contents".to_owned(), Value::String(contents));
+    out.insert("displayed".to_owned(), Value::String(displayed));
+    out.insert(
+        "type".to_owned(),
+        Value::String(value_type_name(cell.value_type).to_owned()),
+    );
+    if let Some(error) = &cell.error {
+        out.insert("error".to_owned(), Value::String(error.clone()));
+    }
+    if kept {
+        out.insert("kept".to_owned(), Value::Bool(true));
+    }
+    if cell.spilled {
+        out.insert("spilled".to_owned(), Value::Bool(true));
+    }
+    let cut = cut_contents || cut_displayed;
+    if cut {
+        out.insert("truncated".to_owned(), Value::Bool(true));
+    }
+    (Value::Object(out), cut)
+}
+
+fn agent_changed_cell(cell: &ChangedResult, max_chars: usize) -> (Value, bool, bool) {
+    let mut out = Map::new();
+    out.insert("sheet".to_owned(), Value::String(cell.sheet.clone()));
+    out.insert("cell".to_owned(), Value::String(cell.cell.to_a1()));
+    let (contents, cut_contents) = cut_text(&typed_cell_text(&cell.contents), max_chars);
+    let (displayed, cut_displayed) = cut_text(&cell.displayed, max_chars);
+    out.insert("contents".to_owned(), Value::String(contents));
+    out.insert("displayed".to_owned(), Value::String(displayed));
+    out.insert(
+        "type".to_owned(),
+        Value::String(value_type_name(cell.value_type).to_owned()),
+    );
+    if let Some(error) = &cell.error {
+        out.insert("error".to_owned(), Value::String(error.clone()));
+    }
+    let kept = !cell.live && !cell.calculated;
+    if kept {
+        out.insert("kept".to_owned(), Value::Bool(true));
+    }
+    if cell.spilled {
+        out.insert("spilled".to_owned(), Value::Bool(true));
+    }
+    let cut = cut_contents || cut_displayed;
+    if cut {
+        out.insert("truncated".to_owned(), Value::Bool(true));
+    }
+    (Value::Object(out), cut, kept)
+}
+
+fn append_hint(existing: &mut Option<String>, addition: impl AsRef<str>) {
+    let addition = addition.as_ref();
+    if addition.is_empty() {
+        return;
+    }
+    match existing {
+        Some(text) => {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(addition);
+        }
+        None => *existing = Some(addition.to_owned()),
+    }
+}
+
+fn damaged_refusal(vault: &Vault, path: &SpreadsheetPath, message: &str) -> String {
+    let mut fields = Map::new();
+    fields.insert("path".to_owned(), Value::String(path.as_str().to_owned()));
+    let mut detail = message.to_owned();
+    if let Ok(overview) = vault.read_spreadsheet_overview(path) {
+        fields.insert("current_rev".to_owned(), json!(overview.rev.value()));
+        if !detail.contains("line ")
+            && let Some(problem) = &overview.problem
+        {
+            detail = format!("line {}: {}", problem.line, problem.message);
+        }
+        if let Some(problem) = overview.problem {
+            fields.insert("problem".to_owned(), json!(problem));
+        }
+    }
+    refusal(
+        "damaged",
+        format!("spreadsheet {path} is damaged or newer than Rain supports: {detail}"),
+        "Call read_spreadsheet to read the problem line and raw file text. Rain never edits a damaged or newer file; fix it outside Rain or create a new Spreadsheet.",
+        Value::Object(fields),
+    )
+}
+
+fn unknown_sheet_refusal(
+    vault: &Vault,
+    path: &SpreadsheetPath,
+    sheet: &str,
+    extra: Option<String>,
+) -> String {
+    let (available_sheets, current_rev) =
+        if let Ok(overview) = vault.read_spreadsheet_overview(path) {
+            let names: Vec<String> = overview
+                .sheets
+                .into_iter()
+                .map(|sheet| sheet.name)
+                .collect();
+            (names, Some(overview.rev.value()))
+        } else {
+            (Vec::new(), None)
+        };
+    let mut fields = Map::new();
+    fields.insert("sheet".to_owned(), Value::String(sheet.to_owned()));
+    fields.insert("available_sheets".to_owned(), json!(available_sheets));
+    if let Some(rev) = current_rev {
+        fields.insert("current_rev".to_owned(), json!(rev));
+    }
+    let message = match extra {
+        Some(extra) => format!("sheet '{sheet}' not found in {path}: {extra}"),
+        None => format!("sheet '{sheet}' not found in {path}"),
+    };
+    refusal(
+        "unknown_sheet",
+        message,
+        "Use one of the names in available_sheets, or add a Sheet with edit_spreadsheet op add_sheet.",
+        Value::Object(fields),
+    )
+}
+
+fn cell_address_schema() -> Value {
+    json!({
+        "type": "string",
+        "description": "A1 address such as A1 or B12 (1-based row; columns A..XFD, rows 1..1048576)."
+    })
+}
+
+fn cell_input_schema() -> Value {
+    json!({
+        "oneOf": [
+            { "type": "string" },
+            { "type": "number" },
+            { "type": "boolean" },
+            { "type": "null" }
+        ]
+    })
+}
+
+fn color_choice_schema() -> Value {
+    json!({
+        "description": "Named colour: rose, amber, green, blue, violet, grey; or auto/none (and \"\" for number_format) to clear.",
+        "oneOf": [
+            {
+                "type": "string",
+                "enum": ["rose", "amber", "green", "blue", "violet", "grey", "none", "auto"]
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "named": {
+                        "type": "string",
+                        "enum": ["rose", "amber", "green", "blue", "violet", "grey"]
+                    }
+                },
+                "required": ["named"],
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn format_range_schema() -> Value {
+    json!({
+        "description": "Cells, whole rows, whole columns, or the whole Sheet. Short string forms: \"B2:C5\", \"A:C\", \"2:4\", \"*\" (also \"A1\" for one cell).",
+        "oneOf": [
+            { "type": "string", "minLength": 1 },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "cells" },
+                    "range": { "type": "string", "description": "A1 range such as B2:C5." }
+                },
+                "required": ["kind", "range"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "columns" },
+                    "from": { "type": "integer", "minimum": 1, "maximum": 16384 },
+                    "to": { "type": "integer", "minimum": 1, "maximum": 16384 }
+                },
+                "required": ["kind", "from", "to"],
+                "additionalProperties": false
+            },
+            {
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "rows" },
+                    "from": { "type": "integer", "minimum": 1, "maximum": 1048576 },
+                    "to": { "type": "integer", "minimum": 1, "maximum": 1048576 }
+                },
+                "required": ["kind", "from", "to"],
+                "additionalProperties": false
+            }
+        ]
+    })
+}
+
+fn cell_format_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Attributes to set; omit a field to leave its earlier value alone. false turns a boolean attribute off; align auto, text auto, fill none and number_format \"\" clear.",
+        "properties": {
+            "bold": { "type": "boolean" },
+            "italic": { "type": "boolean" },
+            "underline": { "type": "boolean" },
+            "strike": { "type": "boolean" },
+            "align": {
+                "type": "string",
+                "enum": ["auto", "left", "center", "right"],
+                "description": "Horizontal alignment; auto clears it."
+            },
+            "text": color_choice_schema(),
+            "fill": color_choice_schema(),
+            "number_format": {
+                "type": "string",
+                "description": "Spreadsheet number format such as \"$#,##0.00\", \"0.0%\" or \"yyyy-mm-dd\"; empty string clears to General."
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn edit_ops_schema() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "description": "Ordered operations applied atomically: all apply or none. Any unknown Sheet refuses the batch with available_sheets. At most 10,000 cells may be set or cleared per batch.",
+        "items": {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "description": "Set cells in one Sheet. String values are literal typed text: a leading ' forces text, = starts a formula, \"\" or null clears; JSON numbers, booleans and null keep their exact meaning. Short form: {\"A1\":5,\"B1\":\"=A1*2\"}.",
+                    "properties": {
+                        "op": { "const": "set_cells" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "cells": {
+                            "description": "Cells to set, either an object keyed by A1 address or explicit assignments.",
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "minProperties": 1,
+                                    "description": "Cells keyed by A1 address, for example {\"A1\":5,\"B1\":\"=A1*2\"}.",
+                                    "additionalProperties": cell_input_schema()
+                                },
+                                {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "description": "Explicit cell assignments (also used by reversing batches).",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "cell": cell_address_schema(),
+                                            "value": cell_input_schema(),
+                                            "kept": { "type": "string", "description": "Kept formula restored by a reversing batch; omit for normal edits." }
+                                        },
+                                        "required": ["cell", "value"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["op", "sheet", "cells"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Clear cells in one Sheet, removing their stored contents. Short form: cells as [\"A1\",\"B2\"].",
+                    "properties": {
+                        "op": { "const": "clear_cells" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "cells": {
+                            "description": "Cell addresses or targets to clear.",
+                            "oneOf": [
+                                {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "items": cell_address_schema(),
+                                    "description": "Cell addresses to clear, for example [\"A1\",\"B2\"]."
+                                },
+                                {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "description": "Explicit clear targets (also used by reversing batches).",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "cell": cell_address_schema(),
+                                            "kept": { "type": "string", "description": "Kept formula restored by a reversing batch." }
+                                        },
+                                        "required": ["cell"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["op", "sheet", "cells"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Insert rows into one Sheet before 1-based row; formulas follow the move.",
+                    "properties": {
+                        "op": { "const": "insert_rows" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "row": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "1-based first row of the inserted range." },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "Number of rows to insert." }
+                    },
+                    "required": ["op", "sheet", "row", "count"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Delete rows from one Sheet starting at 1-based row; formulas follow the move.",
+                    "properties": {
+                        "op": { "const": "delete_rows" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "row": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "1-based first row to delete." },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "Number of rows to delete." }
+                    },
+                    "required": ["op", "sheet", "row", "count"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Insert columns into one Sheet before 1-based column; formulas follow the move.",
+                    "properties": {
+                        "op": { "const": "insert_columns" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "column": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "1-based first column of the inserted range." },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "Number of columns to insert." }
+                    },
+                    "required": ["op", "sheet", "column", "count"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Delete columns from one Sheet starting at 1-based column; formulas follow the move.",
+                    "properties": {
+                        "op": { "const": "delete_columns" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "column": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "1-based first column to delete." },
+                        "count": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "Number of columns to delete." }
+                    },
+                    "required": ["op", "sheet", "column", "count"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Add an empty Sheet, optionally at 0-based index (defaults to the end).",
+                    "properties": {
+                        "op": { "const": "add_sheet" },
+                        "name": { "type": "string", "minLength": 1, "description": "New Sheet name (unique, no control characters)." },
+                        "index": { "type": "integer", "minimum": 0, "description": "0-based tab position; omitted appends." }
+                    },
+                    "required": ["op", "name"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Rename a Sheet and update references to it everywhere.",
+                    "properties": {
+                        "op": { "const": "rename_sheet" },
+                        "sheet": { "type": "string", "description": "Existing Sheet name." },
+                        "name": { "type": "string", "minLength": 1, "description": "New Sheet name." }
+                    },
+                    "required": ["op", "sheet", "name"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Move a Sheet to 0-based position index in tab order.",
+                    "properties": {
+                        "op": { "const": "move_sheet" },
+                        "sheet": { "type": "string", "description": "Existing Sheet name." },
+                        "index": { "type": "integer", "minimum": 0, "description": "New 0-based position." }
+                    },
+                    "required": ["op", "sheet", "index"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Delete a Sheet; references to it elsewhere become #REF!.",
+                    "properties": {
+                        "op": { "const": "delete_sheet" },
+                        "sheet": { "type": "string", "description": "Existing Sheet name." }
+                    },
+                    "required": ["op", "sheet"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Format cells, whole rows, whole columns, or the whole Sheet. Short forms: range \"B2:C5\", \"A:C\", \"2:4\", \"*\"; colours \"blue\", \"none\", \"auto\"; format {\"bold\":true,\"fill\":\"blue\",\"align\":\"right\"}.",
+                    "properties": {
+                        "op": { "const": "format" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "range": format_range_schema(),
+                        "format": cell_format_schema()
+                    },
+                    "required": ["op", "sheet", "range", "format"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Set or clear column widths without touching cell contents. Short form: widths as {\"B\":90,\"D\":null}; widths are 24..2048, null restores the default.",
+                    "properties": {
+                        "op": { "const": "set_column_widths" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "widths": {
+                            "description": "Column widths to set or clear, keyed by column letters or as explicit changes.",
+                            "oneOf": [
+                                {
+                                    "type": "object",
+                                    "minProperties": 1,
+                                    "description": "Widths keyed by column letters (A..XFD), for example {\"B\":90,\"D\":null}.",
+                                    "additionalProperties": {
+                                        "oneOf": [
+                                            { "type": "integer", "minimum": 24, "maximum": 2048 },
+                                            { "type": "null" }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "description": "Explicit column width changes (also used by reversing batches).",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "column": { "type": "integer", "minimum": 1, "maximum": 16384 },
+                                            "width": {
+                                                "oneOf": [
+                                                    { "type": "integer", "minimum": 24, "maximum": 2048 },
+                                                    { "type": "null" }
+                                                ]
+                                            }
+                                        },
+                                        "required": ["column", "width"],
+                                        "additionalProperties": false
+                                    }
+                                }
+                            ]
+                        }
+                    },
+                    "required": ["op", "sheet", "widths"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Freeze rows and columns at the top-left of one Sheet; zero unfreezes an axis.",
+                    "properties": {
+                        "op": { "const": "set_frozen" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "frozen": {
+                            "type": "object",
+                            "description": "Frozen row and column counts; 0 unfreezes an axis.",
+                            "properties": {
+                                "rows": { "type": "integer", "minimum": 0, "maximum": 1048576, "description": "Frozen rows from the top." },
+                                "columns": { "type": "integer", "minimum": 0, "maximum": 16384, "description": "Frozen columns from the left." }
+                            },
+                            "required": ["rows", "columns"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "required": ["op", "sheet", "frozen"],
+                    "additionalProperties": false
+                }
+            ]
+        }
+    })
+}
+
+/// Returns the static MCP tool definitions for all Rain vault tools.
 #[must_use]
 pub fn tool_specs() -> Vec<Value> {
     vec![
@@ -260,12 +841,12 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "search_pages",
-            "description": "Full-text search across the vault using SQLite FTS5.",
+            "description": "Full-text search across Pages and Spreadsheets. Every hit has kind \"page\" or \"spreadsheet\"; page hits keep path/title/snippet/score; spreadsheet hits add sheet, cell and row, and can be passed straight to read_cells with path, sheet and range set to cell. Example arguments: {\"query\":\"Rent\",\"limit\":20}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "limit": { "type": "integer" }
+                    "limit": { "type": "integer", "minimum": 1 }
                 },
                 "required": ["query"]
             }
@@ -408,7 +989,800 @@ pub fn tool_specs() -> Vec<Value> {
                 "required": ["event_uid"]
             }
         }),
+        json!({
+            "name": "list_spreadsheets",
+            "description": "List Spreadsheets in the vault with paths, revisions, Sheet names and any damage problem, optionally in a folder. Example arguments: {\"folder\":\"Work\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "description": "Optional vault-relative folder prefix." }
+                },
+                "additionalProperties": false,
+                "examples": [{ "folder": "Work" }, {}]
+            }
+        }),
+        json!({
+            "name": "read_spreadsheet",
+            "description": "Read a Spreadsheet overview before reading cells: every Sheet's used range, cell count, first rows, first few formula errors, Kept Values and the current revision needed by edit_spreadsheet. Never returns every cell; call read_cells for a range. Example arguments: {\"path\":\"Work/Budget.sheet\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Vault-relative Spreadsheet path; .sheet is appended if omitted." }
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+                "examples": [{ "path": "Work/Budget.sheet" }]
+            }
+        }),
+        json!({
+            "name": "read_cells",
+            "description": "Read non-empty cells from one Sheet as contents (formulas as text), displayed value and type or error; Kept Values are marked kept:true. Returns at most 2,000 cells, omits empty cells, gives next as a cursor to pass back as from unchanged, and cuts long cell text at max_chars with a hint. Example arguments: {\"path\":\"Work/Budget.sheet\",\"sheet\":\"Budget\",\"range\":\"A1:C10\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Vault-relative Spreadsheet path; .sheet is appended if omitted." },
+                    "sheet": { "type": "string", "description": "Sheet name; defaults to the first Sheet. An unknown name is refused with available_sheets." },
+                    "range": { "type": "string", "description": "A1 range such as A1:C10 or a single cell; defaults to the Sheet's used range." },
+                    "from": { "type": "string", "description": "Continuation cursor: pass the next value from the previous reply unchanged." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "default": 200, "description": "Maximum non-empty cells to return (default 200, maximum 2,000)." },
+                    "max_chars": { "type": "integer", "minimum": 1, "maximum": 32767, "default": 200, "description": "Maximum characters for each contents and displayed string before truncating (default 200, maximum 32,767)." }
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+                "examples": [{ "path": "Work/Budget.sheet", "sheet": "Budget", "range": "A1:C10" }]
+            }
+        }),
+        json!({
+            "name": "create_spreadsheet",
+            "description": "Create a new Spreadsheet with one empty Sheet; refuses an existing path. Example arguments: {\"path\":\"Work/NewBudget\",\"sheet\":\"Budget\"}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Vault-relative path for the new Spreadsheet; .sheet is appended if omitted." },
+                    "sheet": { "type": "string", "description": "Name for the initial Sheet (default Sheet1)." }
+                },
+                "required": ["path"],
+                "additionalProperties": false,
+                "examples": [{ "path": "Work/NewBudget", "sheet": "Budget" }]
+            }
+        }),
+        json!({
+            "name": "edit_spreadsheet",
+            "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet and delete_sheet. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Vault-relative Spreadsheet path; .sheet is appended if omitted." },
+                    "base_rev": { "type": "integer", "minimum": 1, "description": "Revision you last read (from read_spreadsheet, read_cells or the previous edit_spreadsheet reply). Required so a stale edit is refused with current_rev and changed cells instead of overwriting newer changes." },
+                    "ops": edit_ops_schema(),
+                    "allow_changed_results": { "type": "boolean", "default": false, "description": "Accept positional-formula (INDEX, OFFSET) result changes after a refusal that lists old and new results; false refuses the batch by default." },
+                    "include_reverse": { "type": "boolean", "default": false, "description": "Include the reverse Edit Batch in the reply (default false: it can be huge, such as every cell in deleted rows or cleared ranges)." }
+                },
+                "required": ["path", "base_rev", "ops"],
+                "additionalProperties": false,
+                "examples": [{
+                    "path": "Work/Budget.sheet",
+                    "base_rev": 1,
+                    "ops": [
+                        { "op": "set_cells", "sheet": "Budget", "cells": { "A1": "Rent", "B1": 1200, "C1": "=B1*12" } },
+                        { "op": "format", "sheet": "Budget", "range": "A1:C1", "format": { "bold": true, "fill": "blue" } }
+                    ]
+                }]
+            }
+        }),
     ]
+}
+
+fn bounded_arg(
+    args: &Value,
+    field: &str,
+    default: usize,
+    max: usize,
+    next: &str,
+) -> Result<usize, String> {
+    let Some(value) = args.get(field) else {
+        return Ok(default);
+    };
+    let limit_refusal = |message: String, value: Option<u64>| {
+        let mut fields = Map::new();
+        fields.insert("argument".to_owned(), Value::String(field.to_owned()));
+        fields.insert("max".to_owned(), json!(max));
+        if let Some(value) = value {
+            fields.insert("value".to_owned(), json!(value));
+        }
+        refusal("limit", message, next, Value::Object(fields))
+    };
+    let Some(number) = value.as_u64() else {
+        return Err(limit_refusal(
+            format!("{field} must be an integer between 1 and {max}"),
+            None,
+        ));
+    };
+    if number == 0 || number > max as u64 {
+        return Err(limit_refusal(
+            format!("{field} {number} is outside 1..={max}"),
+            Some(number),
+        ));
+    }
+    usize::try_from(number).map_err(|_| {
+        limit_refusal(
+            format!("{field} {number} is outside 1..={max}"),
+            Some(number),
+        )
+    })
+}
+
+fn map_read_error(vault: &Vault, path: &SpreadsheetPath, error: VaultError) -> String {
+    match error {
+        VaultError::NotFound(_) => refusal(
+            "not_found",
+            format!("Spreadsheet not found: {path}"),
+            "Call list_spreadsheets to see existing Spreadsheet paths.",
+            json!({ "path": path.as_str() }),
+        ),
+        VaultError::SpreadsheetDamaged { message, .. } => damaged_refusal(vault, path, &message),
+        other => refusal(
+            "invalid",
+            other.to_string(),
+            "Call list_spreadsheets to check the Spreadsheet path, then retry.",
+            json!({ "path": path.as_str() }),
+        ),
+    }
+}
+
+fn list_spreadsheets_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
+    let folder = args.get("folder").and_then(Value::as_str);
+    let spreadsheets = vault
+        .list_spreadsheets_in(folder)
+        .map_err(|error| error.to_string())?;
+    Ok(json!({ "spreadsheets": spreadsheets }))
+}
+
+fn create_spreadsheet_tool(
+    vault: &mut Vault,
+    args: &Value,
+) -> Result<(Value, Vec<VaultEvent>), String> {
+    let path = parse_spreadsheet_path(args)?;
+    let sheet = args
+        .get("sheet")
+        .or_else(|| args.get("sheet_name"))
+        .and_then(Value::as_str);
+    match vault.create_spreadsheet(&path, sheet) {
+        Ok(created) => {
+            let event = VaultEvent::SpreadsheetCreated {
+                path: created.path.clone(),
+                rev: created.rev,
+            };
+            Ok((
+                json!({ "path": created.path, "rev": created.rev }),
+                vec![event],
+            ))
+        }
+        Err(VaultError::SpreadsheetAlreadyExists(existing)) => Err(refusal(
+            "already_exists",
+            format!("spreadsheet already exists: {existing}"),
+            "Choose another path with create_spreadsheet, or read the existing Spreadsheet with read_spreadsheet.",
+            json!({ "path": existing.as_str() }),
+        )),
+        Err(VaultError::InvalidEdit(message)) => Err(refusal(
+            "invalid",
+            message,
+            "Fix the path or Sheet name and retry create_spreadsheet.",
+            json!({ "path": path.as_str() }),
+        )),
+        Err(other) => Err(refusal(
+            "invalid",
+            other.to_string(),
+            "Fix the path and retry create_spreadsheet.",
+            json!({ "path": path.as_str() }),
+        )),
+    }
+}
+
+fn read_spreadsheet_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
+    let path = parse_spreadsheet_path(args)?;
+    let overview = vault
+        .read_spreadsheet_overview(&path)
+        .map_err(|error| map_read_error(vault, &path, error))?;
+    if let Some(problem) = &overview.problem {
+        return Ok(json!({
+            "path": overview.path,
+            "rev": overview.rev,
+            "sheets": [],
+            "problem": problem,
+            "text": overview.text,
+            "hint": "This Spreadsheet is damaged or from a newer Rain version and opens read-only; read_cells and edit_spreadsheet will refuse it. Fix the problem line outside Rain with a text editor, or create a new Spreadsheet."
+        }));
+    }
+    let mut sheets = Vec::new();
+    let mut any_kept = false;
+    let mut any_preview_truncated = false;
+    let mut any_text_truncated = false;
+    let mut any_calculation_problem = false;
+    for sheet in overview.sheets {
+        let sheet_name = sheet.name.clone();
+        let mut first_rows = Vec::new();
+        let mut preview_truncated = false;
+        let mut preview_text_truncated = false;
+        let mut preview_calculation_problem = None;
+        if let Some(used) = sheet.used_range {
+            let end_row = used
+                .end
+                .row
+                .min(used.start.row.saturating_add(AGENT_PREVIEW_ROWS - 1));
+            let end_column = used
+                .end
+                .column
+                .min(used.start.column.saturating_add(AGENT_PREVIEW_COLUMNS - 1));
+            preview_truncated = end_row < used.end.row || end_column < used.end.column;
+            let preview_range = CellRange {
+                start: used.start,
+                end: CellRef::new(end_row, end_column),
+            };
+            if let Ok(cells) = vault.read_spreadsheet_cells(
+                &path,
+                Some(&sheet_name),
+                Some(preview_range),
+                None,
+                usize::try_from(AGENT_PREVIEW_ROWS * AGENT_PREVIEW_COLUMNS).unwrap_or(60),
+            ) {
+                preview_calculation_problem = cells.calculation_problem.clone();
+                let calc_failed = cells.calculation_problem.is_some();
+                let mut rows: BTreeMap<u32, Vec<Value>> = BTreeMap::new();
+                for cell in &cells.cells {
+                    let kept = is_kept_cell(cell, calc_failed);
+                    let (value, cut) = agent_cell(cell, AGENT_PREVIEW_TEXT_LIMIT, kept, None);
+                    preview_text_truncated |= cut;
+                    rows.entry(cell.cell.row).or_default().push(value);
+                }
+                first_rows = rows
+                    .into_iter()
+                    .map(|(row, cells)| json!({ "row": row, "cells": cells }))
+                    .collect();
+            }
+        }
+        let mut errors = Vec::new();
+        let mut errors_truncated = false;
+        if let Ok(found) =
+            vault.read_spreadsheet_errors(&path, Some(&sheet_name), AGENT_ERROR_LIMIT + 1)
+        {
+            if found.calculation_problem.is_some() && preview_calculation_problem.is_none() {
+                preview_calculation_problem = found.calculation_problem.clone();
+            }
+            errors_truncated = found.cells.len() > AGENT_ERROR_LIMIT;
+            for cell in found.cells.into_iter().take(AGENT_ERROR_LIMIT) {
+                let kept = is_kept_cell(&cell, false);
+                let (value, cut) = agent_cell(&cell, AGENT_PREVIEW_TEXT_LIMIT, kept, None);
+                preview_text_truncated |= cut;
+                errors.push(value);
+            }
+        }
+        any_preview_truncated |= preview_truncated;
+        any_text_truncated |= preview_text_truncated;
+        any_calculation_problem |= preview_calculation_problem.is_some();
+        if sheet.kept_values > 0 {
+            any_kept = true;
+        }
+        let column_widths: Map<String, Value> = sheet
+            .column_widths
+            .iter()
+            .map(|(column, width)| (column_letter(*column), json!(width)))
+            .collect();
+        let kept_cells: Vec<String> = sheet
+            .kept_cells
+            .iter()
+            .take(10)
+            .map(|cell| cell.to_a1())
+            .collect();
+        let mut out = Map::new();
+        out.insert("name".to_owned(), Value::String(sheet.name));
+        out.insert("cells".to_owned(), json!(sheet.cells));
+        out.insert(
+            "used_range".to_owned(),
+            match sheet.used_range {
+                Some(range) => Value::String(range.to_string()),
+                None => Value::Null,
+            },
+        );
+        out.insert("frozen".to_owned(), json!(sheet.frozen));
+        out.insert("column_widths".to_owned(), Value::Object(column_widths));
+        out.insert("formats".to_owned(), json!(sheet.formats));
+        out.insert("first_rows".to_owned(), json!(first_rows));
+        if preview_truncated {
+            out.insert("first_rows_truncated".to_owned(), Value::Bool(true));
+        }
+        out.insert("errors".to_owned(), json!(errors));
+        if errors_truncated {
+            out.insert("errors_truncated".to_owned(), Value::Bool(true));
+        }
+        out.insert("kept_values".to_owned(), json!(sheet.kept_values));
+        if !kept_cells.is_empty() {
+            out.insert("kept_cells".to_owned(), json!(kept_cells));
+            if sheet.kept_cells.len() > kept_cells.len() {
+                out.insert("kept_cells_truncated".to_owned(), Value::Bool(true));
+            }
+        }
+        if let Some(problem) = &preview_calculation_problem {
+            out.insert("calculation_problem".to_owned(), json!(problem));
+        }
+        sheets.push(Value::Object(out));
+    }
+    let mut result = Map::new();
+    result.insert("path".to_owned(), json!(overview.path));
+    result.insert("rev".to_owned(), json!(overview.rev));
+    result.insert("sheets".to_owned(), json!(sheets));
+    if any_kept {
+        result.insert("kept_values_note".to_owned(), json!(KEPT_VALUES_NOTE));
+    }
+    let mut hint = None;
+    if any_preview_truncated {
+        append_hint(
+            &mut hint,
+            format!(
+                "first_rows shows only the first {AGENT_PREVIEW_ROWS} rows and {AGENT_PREVIEW_COLUMNS} columns; call read_cells with path and sheet to read more."
+            ),
+        );
+    }
+    if any_text_truncated {
+        append_hint(
+            &mut hint,
+            format!(
+                "Some preview cell text was cut to {AGENT_PREVIEW_TEXT_LIMIT} characters; call read_cells with max_chars up to {CELL_TEXT_LIMIT} to read it in full."
+            ),
+        );
+    }
+    if any_calculation_problem {
+        append_hint(
+            &mut hint,
+            "A Sheet could not be calculated in time; first_rows and errors show stored contents.",
+        );
+    }
+    if let Some(hint) = hint {
+        result.insert("hint".to_owned(), json!(hint));
+    }
+    Ok(Value::Object(result))
+}
+
+fn read_cells_tool(vault: &mut Vault, args: &Value) -> Result<Value, String> {
+    let path = parse_spreadsheet_path(args)?;
+    let overview = vault
+        .read_spreadsheet_overview(&path)
+        .map_err(|error| map_read_error(vault, &path, error))?;
+    if let Some(problem) = overview.problem {
+        return Err(refusal(
+            "damaged",
+            format!(
+                "spreadsheet {path} is damaged or newer than Rain supports (line {}: {}); cells cannot be read",
+                problem.line, problem.message
+            ),
+            "Call read_spreadsheet to read the raw file text. Rain never edits a damaged or newer file; fix the problem line outside Rain or create a new Spreadsheet.",
+            json!({
+                "path": path.as_str(),
+                "current_rev": overview.rev.value(),
+                "problem": problem,
+            }),
+        ));
+    }
+    let sheet = match args.get("sheet").and_then(Value::as_str) {
+        Some(requested) => {
+            if !overview.sheets.iter().any(|sheet| sheet.name == requested) {
+                return Err(unknown_sheet_refusal(vault, &path, requested, None));
+            }
+            requested.to_owned()
+        }
+        None => match overview.sheets.first() {
+            Some(sheet) => sheet.name.clone(),
+            None => {
+                return Err(unknown_sheet_refusal(
+                    vault,
+                    &path,
+                    "",
+                    Some("the Spreadsheet has no Sheets".to_owned()),
+                ));
+            }
+        },
+    };
+    let range = match args.get("range").and_then(Value::as_str) {
+        Some(raw) => Some(CellRange::parse_a1(raw).map_err(|reason| {
+            refusal(
+                "bad_range",
+                format!("invalid range '{raw}': {reason}"),
+                "Use an A1 range such as A1, B2, or A1:C10; omit range to read the Sheet's used range.",
+                json!({ "range": raw }),
+            )
+        })?),
+        None => None,
+    };
+    let from = match args.get("from").and_then(Value::as_str) {
+        Some(raw) => Some(CellRef::parse_a1(raw).map_err(|reason| {
+            refusal(
+                "bad_range",
+                format!("invalid from cursor '{raw}': {reason}"),
+                "Pass the next value from a previous read_cells reply unchanged.",
+                json!({ "from": raw }),
+            )
+        })?),
+        None => None,
+    };
+    let limit = bounded_arg(
+        args,
+        "limit",
+        READ_CELLS_DEFAULT_LIMIT,
+        MAX_READ_CELLS,
+        "Retry read_cells with limit between 1 and 2000, and pass next as from to continue.",
+    )?;
+    let max_chars = bounded_arg(
+        args,
+        "max_chars",
+        AGENT_CELL_TEXT_DEFAULT,
+        CELL_TEXT_LIMIT,
+        "Retry read_cells with max_chars between 1 and 32767.",
+    )?;
+    let cells = vault
+        .read_spreadsheet_cells(&path, Some(&sheet), range, from, limit)
+        .map_err(|error| match error {
+            VaultError::NotFound(message) if message.contains("sheet '") => {
+                unknown_sheet_refusal(vault, &path, &sheet, Some(message))
+            }
+            other => map_read_error(vault, &path, other),
+        })?;
+    if let Some(problem) = &cells.problem {
+        return Err(refusal(
+            "damaged",
+            format!(
+                "spreadsheet {path} is damaged or newer than Rain supports (line {}: {}); cells cannot be read",
+                problem.line, problem.message
+            ),
+            "Call read_spreadsheet to read the raw file text. Rain never edits a damaged or newer file; fix the problem line outside Rain or create a new Spreadsheet.",
+            json!({
+                "path": path.as_str(),
+                "current_rev": overview.rev.value(),
+                "problem": problem,
+            }),
+        ));
+    }
+    let calc_failed = cells.calculation_problem.is_some();
+    let mut returned = Vec::new();
+    let mut any_kept = false;
+    let mut any_truncated = false;
+    for cell in &cells.cells {
+        let kept = is_kept_cell(cell, calc_failed);
+        any_kept |= kept;
+        let (value, cut) = agent_cell(cell, max_chars, kept, None);
+        any_truncated |= cut;
+        returned.push(value);
+    }
+    let mut result = Map::new();
+    result.insert("path".to_owned(), json!(cells.path));
+    result.insert("rev".to_owned(), json!(overview.rev));
+    result.insert("sheet".to_owned(), json!(cells.sheet));
+    result.insert("range".to_owned(), json!(cells.range.to_string()));
+    result.insert("cells".to_owned(), json!(returned));
+    if let Some(next) = cells.next {
+        result.insert("next".to_owned(), json!(next.to_a1()));
+    }
+    if any_kept {
+        result.insert("kept_values_note".to_owned(), json!(KEPT_VALUES_NOTE));
+    }
+    if let Some(problem) = &cells.calculation_problem {
+        result.insert("calculation_problem".to_owned(), json!(problem));
+    }
+    let mut hint = None;
+    if any_truncated {
+        append_hint(
+            &mut hint,
+            format!(
+                "Cell text was cut to {max_chars} characters; call read_cells again with max_chars up to {CELL_TEXT_LIMIT} (and range=<cell> if needed) to read the full text."
+            ),
+        );
+    }
+    if let Some(problem) = &cells.calculation_problem {
+        append_hint(
+            &mut hint,
+            format!("Calculation failed ({problem}); showing stored contents."),
+        );
+    }
+    if let Some(hint) = hint {
+        result.insert("hint".to_owned(), json!(hint));
+    }
+    Ok(Value::Object(result))
+}
+
+fn sheet_not_found_name(message: &str) -> Option<&str> {
+    message
+        .strip_prefix("sheet '")
+        .and_then(|rest| rest.strip_suffix("' not found"))
+}
+
+fn edit_error_refusal(
+    vault: &Vault,
+    path: &SpreadsheetPath,
+    base_rev: u64,
+    error: VaultError,
+) -> String {
+    match error {
+        VaultError::SpreadsheetConflict {
+            current_rev,
+            cells,
+            reason,
+            ..
+        } => {
+            let total = cells.len();
+            let shown: Vec<String> = cells
+                .iter()
+                .take(50)
+                .map(|item| format!("{}!{}", item.sheet, item.cell.to_a1()))
+                .collect();
+            let detail = if shown.is_empty() {
+                format!("Reason: {reason}.")
+            } else {
+                format!(
+                    "Reason: {reason}. Cells in the batch affected: {}{}.",
+                    shown.join(", "),
+                    if total > shown.len() {
+                        format!(" (first {} of {total})", shown.len())
+                    } else {
+                        String::new()
+                    }
+                )
+            };
+            refusal(
+                "conflict",
+                format!(
+                    "Edit refused: the Spreadsheet changed since base_rev {base_rev} (current revision is {}). {detail}",
+                    current_rev.value()
+                ),
+                format!(
+                    "Call read_spreadsheet or read_cells to see the current values, then retry edit_spreadsheet with base_rev: {}.",
+                    current_rev.value()
+                ),
+                json!({
+                    "current_rev": current_rev.value(),
+                    "base_rev": base_rev,
+                    "cells": shown,
+                    "cells_total": total,
+                    "reason": reason,
+                }),
+            )
+        }
+        VaultError::SpreadsheetResultChange {
+            message,
+            changes,
+            total,
+            ..
+        } => {
+            let current_rev = vault
+                .read_spreadsheet_overview(path)
+                .ok()
+                .map(|overview| overview.rev.value());
+            let mut fields = Map::new();
+            if let Some(rev) = current_rev {
+                fields.insert("current_rev".to_owned(), json!(rev));
+            }
+            fields.insert(
+                "changes".to_owned(),
+                serde_json::to_value(changes).unwrap_or_else(|_| json!([])),
+            );
+            fields.insert("total".to_owned(), json!(total));
+            refusal(
+                "result_change",
+                message,
+                "If these new results are intended, retry the same edit with allow_changed_results: true; otherwise change the operations so those results stay the same. Nothing was changed.",
+                Value::Object(fields),
+            )
+        }
+        VaultError::SpreadsheetDamaged { message, .. } => damaged_refusal(vault, path, &message),
+        VaultError::InvalidEdit(message) => {
+            if let Some(sheet) = sheet_not_found_name(&message) {
+                unknown_sheet_refusal(vault, path, sheet, None)
+            } else if message.contains("maximum") || message.contains("exceeds") {
+                refusal(
+                    "limit",
+                    message,
+                    "Split the change into smaller operations (at most 10,000 cells per batch) and retry with the same base_rev; nothing was changed.",
+                    json!({ "max_cells": rain_core::MAX_EDIT_CELLS }),
+                )
+            } else if message.contains("range") {
+                refusal(
+                    "bad_range",
+                    message,
+                    "Use an A1 range like B2:C5, whole columns A:C, whole rows 2:4, or * for the whole Sheet; nothing was changed.",
+                    json!({ "path": path.as_str() }),
+                )
+            } else {
+                refusal(
+                    "invalid_edit",
+                    message,
+                    "Fix the operations to match the edit_spreadsheet schema and retry with the same base_rev; nothing was changed.",
+                    json!({ "path": path.as_str() }),
+                )
+            }
+        }
+        VaultError::NotFound(_) => refusal(
+            "not_found",
+            format!("Spreadsheet not found: {path}"),
+            "Call list_spreadsheets to see existing Spreadsheet paths.",
+            json!({ "path": path.as_str() }),
+        ),
+        other => refusal(
+            "invalid_edit",
+            other.to_string(),
+            "Check the arguments and retry edit_spreadsheet; nothing was changed.",
+            json!({ "path": path.as_str() }),
+        ),
+    }
+}
+
+fn edit_spreadsheet_tool(
+    vault: &mut Vault,
+    args: &Value,
+) -> Result<(Value, Vec<VaultEvent>), String> {
+    let path = parse_spreadsheet_path(args)?;
+    let base_rev = match args.get("base_rev").and_then(Value::as_u64) {
+        Some(rev) if rev > 0 => rev,
+        Some(rev) => {
+            return Err(refusal(
+                "missing_argument",
+                format!("base_rev must be a positive revision; got {rev}"),
+                "Call read_spreadsheet or read_cells to get the current revision, then retry edit_spreadsheet with it.",
+                json!({ "argument": "base_rev" }),
+            ));
+        }
+        None => {
+            return Err(missing_arg(
+                "base_rev",
+                "base_rev is required so an edit from an old view is refused instead of overwriting newer changes. Call read_spreadsheet or read_cells for the current revision, then pass it as base_rev.",
+            ));
+        }
+    };
+    let Some(ops_value) = args.get("ops") else {
+        return Err(missing_arg(
+            "ops",
+            "Pass an ordered list of operations, for example [{\"op\":\"set_cells\",\"sheet\":\"Sheet1\",\"cells\":{\"A1\":5}}].",
+        ));
+    };
+    let ops: Vec<EditOp> = serde_json::from_value(ops_value.clone()).map_err(|error| {
+        let message = format!("invalid Edit Batch operations: {error}");
+        if message.contains("range") {
+            refusal(
+                "bad_range",
+                message,
+                "Use an A1 range like B2:C5, whole columns A:C, whole rows 2:4, or * for the whole Sheet; nothing was changed.",
+                json!({}),
+            )
+        } else {
+            refusal(
+                "invalid_edit",
+                message,
+                "Fix the operations to match the edit_spreadsheet schema and retry with the same base_rev; nothing was changed.",
+                json!({}),
+            )
+        }
+    })?;
+    let allow_changed_results = args
+        .get("allow_changed_results")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_reverse = args
+        .get("include_reverse")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let batch = EditBatch {
+        base_rev: SpreadsheetRevision::new(base_rev),
+        ops,
+        allow_changed_results,
+        own_revs: Vec::new(),
+    };
+    let report = vault
+        .edit_spreadsheet_report(&path, &batch)
+        .map_err(|error| edit_error_refusal(vault, &path, base_rev, error))?;
+    let rain_core::SpreadsheetEditReport {
+        response,
+        touched_ranges,
+        structure,
+    } = report;
+    let rev = response.rev;
+    let changed_ranges = response.changed_ranges.clone();
+    let mut changed = Vec::new();
+    let mut any_truncated = false;
+    let mut any_kept = false;
+    for cell in &response.changed {
+        let (value, cut, kept) = agent_changed_cell(cell, AGENT_CELL_TEXT_DEFAULT);
+        any_truncated |= cut;
+        any_kept |= kept;
+        changed.push(value);
+    }
+    let mut out = Map::new();
+    out.insert("path".to_owned(), json!(response.path));
+    out.insert("rev".to_owned(), json!(rev));
+    out.insert("calculated".to_owned(), json!(response.calculated));
+    out.insert(
+        "changed_results_known".to_owned(),
+        json!(response.changed_results_known),
+    );
+    out.insert("changed".to_owned(), json!(changed));
+    out.insert("changed_total".to_owned(), json!(response.changed_total));
+    out.insert("new_errors".to_owned(), json!(response.new_errors));
+    out.insert("changed_ranges".to_owned(), json!(changed_ranges));
+    out.insert(
+        "results_compared".to_owned(),
+        json!(response.results_compared),
+    );
+    if let Some(problem) = &response.calculation_problem {
+        out.insert("calculation_problem".to_owned(), json!(problem));
+    }
+    if let Some(problem) = &response.comparison_problem {
+        out.insert("comparison_problem".to_owned(), json!(problem));
+    }
+    if let Some(structure) = &response.structure {
+        out.insert("structure".to_owned(), json!(structure));
+    }
+    if include_reverse {
+        out.insert("reverse".to_owned(), json!(response.reverse));
+    }
+    if any_kept {
+        out.insert("kept_values_note".to_owned(), json!(KEPT_VALUES_NOTE));
+    }
+    let mut hint = None;
+    if response.changed_total > changed.len() {
+        append_hint(
+            &mut hint,
+            format!(
+                "Showing {} of {} changed results; read the rest with read_cells using the ranges in changed_ranges.",
+                changed.len(),
+                response.changed_total
+            ),
+        );
+    }
+    if !response.changed_results_known {
+        append_hint(
+            &mut hint,
+            "changed may be incomplete; read the ranges in changed_ranges to see every result that may have changed.",
+        );
+    }
+    if any_truncated {
+        append_hint(
+            &mut hint,
+            format!(
+                "Cell text in changed was cut to {AGENT_CELL_TEXT_DEFAULT} characters; call read_cells with max_chars up to {CELL_TEXT_LIMIT} to read the full text."
+            ),
+        );
+    }
+    if let Some(hint) = hint {
+        out.insert("hint".to_owned(), json!(hint));
+    }
+    let events = vec![
+        VaultEvent::SpreadsheetUpdated {
+            path: path.clone(),
+            rev,
+            changed_ranges: touched_ranges,
+            structure: structure.clone(),
+        },
+        VaultEvent::SpreadsheetUpdated {
+            path,
+            rev,
+            changed_ranges,
+            structure,
+        },
+    ];
+    Ok((Value::Object(out), events))
+}
+
+fn agent_search_hits(hits: Vec<rain_core::SearchHit>) -> Vec<Value> {
+    hits.into_iter()
+        .map(|hit| match hit {
+            rain_core::SearchHit::Page(page) => {
+                let mut value = serde_json::to_value(page).unwrap_or_else(|_| json!({}));
+                if let Value::Object(map) = &mut value {
+                    map.insert("kind".to_owned(), Value::String("page".to_owned()));
+                }
+                value
+            }
+            rain_core::SearchHit::Spreadsheet(sheet) => {
+                serde_json::to_value(sheet).unwrap_or_else(|_| json!({}))
+            }
+        })
+        .collect()
 }
 
 fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEvent>) {
@@ -501,7 +1875,7 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
                 .ok_or("missing 'query'")?;
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
             let hits = vault.search(query, limit).map_err(|e| e.to_string())?;
-            Ok(json!({ "hits": hits }))
+            Ok(json!({ "hits": agent_search_hits(hits) }))
         }
         "list_todos" => {
             let filter = match args.get("filter").and_then(Value::as_str) {
@@ -678,6 +2052,19 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
             });
             events.push(VaultEvent::CalendarChanged);
             serde_json::to_value(page).map_err(|e| e.to_string())
+        }
+        "list_spreadsheets" => list_spreadsheets_tool(vault, args),
+        "read_spreadsheet" => read_spreadsheet_tool(vault, args),
+        "read_cells" => read_cells_tool(vault, args),
+        "create_spreadsheet" => {
+            let (value, more) = create_spreadsheet_tool(vault, args)?;
+            events.extend(more);
+            Ok(value)
+        }
+        "edit_spreadsheet" => {
+            let (value, more) = edit_spreadsheet_tool(vault, args)?;
+            events.extend(more);
+            Ok(value)
         }
         other => Err(format!("unknown tool: {other}")),
     })();
