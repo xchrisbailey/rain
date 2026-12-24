@@ -46,7 +46,8 @@ pub use spreadsheet::{
     ResolvedCellFormat, ResultChange, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
     SpreadsheetCells, SpreadsheetDate, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
     SpreadsheetOverview, SpreadsheetParseError, SpreadsheetStats, SpreadsheetSummary,
-    StructureChange, encode_typed_cell, parse_typed_cell, resolve_format, typed_cell_text,
+    StructureChange, StructureMove, encode_typed_cell, parse_typed_cell, resolve_format,
+    typed_cell_text,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

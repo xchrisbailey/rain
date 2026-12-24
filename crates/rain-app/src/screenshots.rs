@@ -16,6 +16,9 @@ use tokio::runtime::Builder;
 
 use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
 use crate::spreadsheet::{HEADING_HEIGHT, ROW_HEIGHT, SHEET_GRID_KEY};
+use crate::spreadsheet_edit::{
+    CellConflict, EditOrigin, EditPurpose, OptimisticCell, OverlayKind, PendingCell, PendingEdit,
+};
 use crate::ui::grid::{GridCellPos, GridSelection, viewport_key};
 
 const SIZE: (f32, f32) = (1280.0, 820.0);
@@ -24,6 +27,9 @@ const SIZE: (f32, f32) = (1280.0, 820.0);
 enum Shot {
     BudgetKept,
     Range,
+    Typing,
+    Conflict,
+    FailedSave,
     Bottom,
     Damaged,
     SidebarFolders,
@@ -40,6 +46,9 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
         for (shot, file, name) in [
             (Shot::BudgetKept, Some("Budget.sheet"), "budget"),
             (Shot::Range, Some("Budget.sheet"), "range"),
+            (Shot::Typing, Some("Budget.sheet"), "typing"),
+            (Shot::Conflict, Some("Budget.sheet"), "conflict"),
+            (Shot::FailedSave, Some("Budget.sheet"), "failed-save"),
             (Shot::Bottom, Some("Bottom.sheet"), "last-rows"),
             (Shot::Damaged, Some("Damaged.sheet"), "damaged"),
             (Shot::SidebarFolders, None, "sidebar-folders"),
@@ -85,6 +94,9 @@ fn capture(
         shot,
         Shot::BudgetKept
             | Shot::Range
+            | Shot::Typing
+            | Shot::Conflict
+            | Shot::FailedSave
             | Shot::Bottom
             | Shot::Damaged
             | Shot::Palette
@@ -260,7 +272,7 @@ fn capture(
                     .contains_key(&CellRef::parse_a1("A1048576").unwrap())
             })?;
         }
-        Shot::BudgetKept | Shot::Range => {
+        Shot::BudgetKept | Shot::Range | Shot::Typing | Shot::Conflict | Shot::FailedSave => {
             wait_for(&mut stepper, "budget loaded", |app| {
                 app.spreadsheet.active_sheet_name() == Some("Budget")
                     && app
@@ -268,18 +280,130 @@ fn capture(
                         .cells
                         .contains_key(&CellRef::parse_a1("A1").unwrap())
             })?;
-            let selection = match shot {
-                Shot::BudgetKept => GridSelection::single(1, 4),
-                _ => GridSelection::cells(GridCellPos::new(1, 1), GridCellPos::new(4, 2)),
-            };
-            stepper.update(move |app, _tx| app.spreadsheet.set_selection(selection));
-            let stats_deadline = Instant::now() + Duration::from_secs(4);
-            loop {
-                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
-                if stepper.state().spreadsheet.stats.is_some() || Instant::now() >= stats_deadline {
-                    break;
+            match shot {
+                Shot::Typing => {
+                    stepper.update(|app, _tx| {
+                        app.spreadsheet.set_selection(GridSelection::single(1, 1));
+                        app.spreadsheet.edit.set_both_buffers("1250", false);
+                        app.spreadsheet.edit.buffer.replace_text("1250".to_owned());
+                        app.spreadsheet
+                            .edit
+                            .formula_buffer
+                            .replace_text("1250".to_owned());
+                        app.handle_sheet_editor_changed_from(EditOrigin::Cell);
+                    });
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                Shot::Conflict => {
+                    stepper.update(|app, _tx| {
+                        let path = app.spreadsheet.path.clone().unwrap();
+                        let cell = CellRef::parse_a1("B2").unwrap();
+                        app.spreadsheet.set_selection(GridSelection::single(1, 1));
+                        if let Some(cell_state) = app.spreadsheet.cells.get_mut(&cell) {
+                            cell_state.displayed = "2000".to_owned();
+                        }
+                        let id = app.spreadsheet.edit.next_id();
+                        app.spreadsheet
+                            .edit
+                            .overlays
+                            .entry(path.clone())
+                            .or_default()
+                            .entry("Budget".to_owned())
+                            .or_default()
+                            .insert(
+                                cell,
+                                OptimisticCell {
+                                    owner: id,
+                                    raw: "1250".to_owned(),
+                                    typed: "1250".to_owned(),
+                                    kind: OverlayKind::Conflict,
+                                },
+                            );
+                        let base_rev = app.spreadsheet.rev.unwrap_or_default();
+                        app.spreadsheet.edit.conflicts.push(CellConflict {
+                            id,
+                            path,
+                            sheet: "Budget".to_owned(),
+                            cell,
+                            raw: "1250".to_owned(),
+                            typed: "1250".to_owned(),
+                            base_rev,
+                            deleted: false,
+                        });
+                        app.spreadsheet.edit.buffer.replace_text("1250".to_owned());
+                        app.spreadsheet
+                            .edit
+                            .formula_buffer
+                            .replace_text("1250".to_owned());
+                        app.spreadsheet.edit.buffer.set_selection(0, 4);
+                        app.spreadsheet.edit.formula_buffer.set_selection(0, 4);
+                    });
+                }
+                Shot::FailedSave => {
+                    stepper.update(|app, _tx| {
+                        let path = app.spreadsheet.path.clone().unwrap();
+                        let cell = CellRef::parse_a1("B2").unwrap();
+                        app.spreadsheet.set_selection(GridSelection::single(1, 1));
+                        let id = app.spreadsheet.edit.next_id();
+                        app.spreadsheet
+                            .edit
+                            .overlays
+                            .entry(path.clone())
+                            .or_default()
+                            .entry("Budget".to_owned())
+                            .or_default()
+                            .insert(
+                                cell,
+                                OptimisticCell {
+                                    owner: id,
+                                    raw: "1250".to_owned(),
+                                    typed: "1250".to_owned(),
+                                    kind: OverlayKind::Unsaved,
+                                },
+                            );
+                        let base_rev = app.spreadsheet.rev.unwrap_or_default();
+                        app.spreadsheet.edit.add_failed_edit(
+                            path.clone(),
+                            "Could not save: connection refused".to_owned(),
+                            PendingEdit {
+                                id,
+                                path,
+                                purpose: EditPurpose::User,
+                                cells: vec![PendingCell {
+                                    sheet: "Budget".to_owned(),
+                                    cell,
+                                    raw: "1250".to_owned(),
+                                    typed: "1250".to_owned(),
+                                }],
+                                batch: None,
+                                base_rev: Some(base_rev),
+                            },
+                        );
+                        app.spreadsheet.edit.buffer.replace_text("1250".to_owned());
+                        app.spreadsheet
+                            .edit
+                            .formula_buffer
+                            .replace_text("1250".to_owned());
+                        app.spreadsheet.edit.buffer.set_selection(0, 4);
+                        app.spreadsheet.edit.formula_buffer.set_selection(0, 4);
+                    });
+                }
+                _ => {
+                    let selection = match shot {
+                        Shot::BudgetKept => GridSelection::single(1, 4),
+                        _ => GridSelection::cells(GridCellPos::new(1, 1), GridCellPos::new(4, 2)),
+                    };
+                    stepper.update(move |app, _tx| app.spreadsheet.set_selection(selection));
+                    let stats_deadline = Instant::now() + Duration::from_secs(4);
+                    loop {
+                        stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+                        if stepper.state().spreadsheet.stats.is_some()
+                            || Instant::now() >= stats_deadline
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                }
             }
         }
     }

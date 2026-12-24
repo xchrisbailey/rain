@@ -98,6 +98,7 @@ impl RevisionRecord {
         &self,
         base_rev: SpreadsheetRevision,
         cells: &[SheetCellRef],
+        own_revs: &[SpreadsheetRevision],
     ) -> Result<(), ConflictInfo> {
         let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
             return Err(ConflictInfo {
@@ -107,7 +108,12 @@ impl RevisionRecord {
         };
         let wanted: BTreeSet<&SheetCellRef> = cells.iter().collect();
         let mut conflicts = BTreeSet::new();
-        for (_, touched) in self.history.iter().skip(index + 1) {
+        for (changed_rev, touched) in self.history.iter().skip(index + 1) {
+            // Own cell edits from this window may be stepped over; outside edits and any
+            // structural change always conflict.
+            if matches!(touched, Touched::Cells(_)) && own_revs.contains(changed_rev) {
+                continue;
+            }
             match touched {
                 Touched::All => {
                     return Err(ConflictInfo {
@@ -1406,7 +1412,9 @@ impl Vault {
             let Some(record) = store.revisions.get(path) else {
                 return Err(VaultError::NotFound(path.to_string()));
             };
-            if let Err(conflict) = record.check_conflict(batch.base_rev, &touched_raw) {
+            if let Err(conflict) =
+                record.check_conflict(batch.base_rev, &touched_raw, &batch.own_revs)
+            {
                 return Err(VaultError::SpreadsheetConflict {
                     path: path.clone(),
                     current_rev: outcome.rev,
@@ -2026,6 +2034,7 @@ impl Vault {
                             structure: Some(StructureChange {
                                 rows_or_columns_moved: moved,
                                 sheets_changed: true,
+                                moves: Vec::new(),
                             }),
                         });
                     }

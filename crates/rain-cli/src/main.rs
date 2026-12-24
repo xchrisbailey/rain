@@ -820,6 +820,7 @@ async fn handle_sheet_cmd(
                 base_rev,
                 ops,
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             };
             emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
         }
