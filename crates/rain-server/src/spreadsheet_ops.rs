@@ -170,7 +170,8 @@ pub(crate) async fn read_spreadsheet_cells(
             PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
             PreparedSpreadsheetReadOutcome::Stats(_)
             | PreparedSpreadsheetReadOutcome::Edge(_)
-            | PreparedSpreadsheetReadOutcome::Errors(_) => {
+            | PreparedSpreadsheetReadOutcome::Errors(_)
+            | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
                 return Err(ReadError::TaskFailed("unexpected reply for cell read"));
             }
             PreparedSpreadsheetReadOutcome::FileChanged => {}
@@ -203,7 +204,8 @@ pub(crate) async fn read_spreadsheet_errors(
             PreparedSpreadsheetReadOutcome::Errors(errors) => return Ok(errors),
             PreparedSpreadsheetReadOutcome::Cells(_)
             | PreparedSpreadsheetReadOutcome::Stats(_)
-            | PreparedSpreadsheetReadOutcome::Edge(_) => {
+            | PreparedSpreadsheetReadOutcome::Edge(_)
+            | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
                 return Err(ReadError::TaskFailed("unexpected reply for error read"));
             }
             PreparedSpreadsheetReadOutcome::FileChanged => {}

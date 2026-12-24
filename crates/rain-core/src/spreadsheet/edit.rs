@@ -26,8 +26,8 @@ use super::structure::{
     verify_structural_checks_sync,
 };
 use super::{
-    CELL_TEXT_LIMIT, CellFormat, CellRef, CellValue, ChangedRange, ColumnsRestore, FormatRange,
-    FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
+    CELL_TEXT_LIMIT, CellFormat, CellRange, CellRef, CellValue, ChangedRange, ColumnsRestore,
+    FormatRange, FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
     MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet,
     SpreadsheetDate, StructureChange, apply_format_rule, apply_structural, format_number,
     is_structural, parse_column_letters, parse_number, validate_structural,
@@ -518,6 +518,39 @@ pub enum EditOp {
         /// Frozen panes.
         frozen: FrozenPanes,
     },
+    /// Paste a clipboard block at `at`, optionally tiling it across a selection.
+    Paste {
+        /// Target Sheet name.
+        sheet: String,
+        /// Top-left destination cell.
+        at: CellRef,
+        /// Snapshot of the copied or cut range.
+        block: super::ClipboardBlock,
+        /// Horizontal block repetitions (1 when not tiling).
+        #[serde(default = "one_tile")]
+        tiles_rows: u32,
+        /// Vertical block repetitions (1 when not tiling).
+        #[serde(default = "one_tile")]
+        tiles_cols: u32,
+    },
+    /// Fill a range from an adjacent source range, continuing series and formulas.
+    Fill {
+        /// Sheet name.
+        sheet: String,
+        /// Source range holding the pattern or series.
+        source: CellRange,
+        /// Target range adjacent to the source.
+        target: CellRange,
+    },
+    /// Restore cells and formatting from a captured snapshot (undo/redo of paste/fill).
+    RestoreCells {
+        /// Snapshot to restore.
+        restore: Box<super::CellEditRestore>,
+    },
+}
+
+fn one_tile() -> u32 {
+    1
 }
 
 impl EditOp {
@@ -527,6 +560,9 @@ impl EditOp {
         match self {
             Self::SetCells { cells, .. } => cells.0.len(),
             Self::ClearCells { cells, .. } => cells.0.len(),
+            // Pasted, filled and restored cells have their own limits so a
+            // large paste still fits one Edit Batch.
+            Self::Paste { .. } | Self::Fill { .. } | Self::RestoreCells { .. } => 0,
             _ => 0,
         }
     }
@@ -535,6 +571,35 @@ impl EditOp {
     pub fn validate(&self, spreadsheet: &Spreadsheet) -> Result<(), EditError> {
         if is_structural(self) {
             return validate_structural(self, spreadsheet);
+        }
+        match self {
+            Self::Paste {
+                sheet,
+                at,
+                block,
+                tiles_rows,
+                tiles_cols,
+            } => {
+                return super::clipboard::validate_paste(
+                    spreadsheet,
+                    sheet,
+                    *at,
+                    block,
+                    *tiles_rows,
+                    *tiles_cols,
+                );
+            }
+            Self::Fill {
+                sheet,
+                source,
+                target,
+            } => {
+                return super::fill::validate_fill(spreadsheet, sheet, *source, *target);
+            }
+            Self::RestoreCells { restore } => {
+                return super::clipboard::validate_restore(spreadsheet, restore);
+            }
+            _ => {}
         }
         let sheet_name = match self {
             Self::SetCells { sheet, .. }
@@ -643,6 +708,35 @@ impl EditOp {
     }
 
     fn apply_cells_only(&self, spreadsheet: &mut Spreadsheet) -> Result<Vec<EditOp>, EditError> {
+        match self {
+            Self::Paste {
+                sheet,
+                at,
+                block,
+                tiles_rows,
+                tiles_cols,
+            } => {
+                return super::clipboard::apply_paste(
+                    spreadsheet,
+                    sheet,
+                    *at,
+                    block,
+                    *tiles_rows,
+                    *tiles_cols,
+                );
+            }
+            Self::Fill {
+                sheet,
+                source,
+                target,
+            } => {
+                return super::fill::apply_fill(spreadsheet, sheet, *source, *target);
+            }
+            Self::RestoreCells { restore } => {
+                return super::clipboard::apply_restore(spreadsheet, restore);
+            }
+            _ => {}
+        }
         let sheet_name = match self {
             Self::SetCells { sheet, .. }
             | Self::ClearCells { sheet, .. }
@@ -755,9 +849,110 @@ impl EditOp {
         Ok(reverse_for_sheet(&sheet.name, before))
     }
 
+    /// Cells counted against the clipboard batch limit for this operation.
+    #[must_use]
+    pub fn clipboard_cell_count(&self) -> usize {
+        match self {
+            Self::Paste {
+                block,
+                tiles_rows,
+                tiles_cols,
+                ..
+            } => block
+                .cell_count()
+                .saturating_mul(*tiles_rows as usize)
+                .saturating_mul(*tiles_cols as usize),
+            Self::Fill { target, .. } => {
+                let rows = (target.end.row - target.start.row + 1) as usize;
+                let cols = (target.end.column - target.start.column + 1) as usize;
+                rows.saturating_mul(cols)
+            }
+            // Undo snapshots can cover the old and new sides of a move; they are
+            // bounded by the edit body limit rather than the clipboard cell limit.
+            Self::RestoreCells { .. } => 0,
+            _ => 0,
+        }
+    }
+
     /// Cells this operation touches (deduplicated within the operation).
     #[must_use]
     pub fn touched_cells(&self) -> Vec<SheetCellRef> {
+        match self {
+            Self::Paste {
+                sheet,
+                at,
+                block,
+                tiles_rows,
+                tiles_cols,
+            } => {
+                let mut out = Vec::new();
+                let tiles = [(tiles_rows, tiles_cols)];
+                for (tr, tc) in tiles {
+                    for tile_row in 0..*tr {
+                        for tile_col in 0..*tc {
+                            if block.cells.is_empty() {
+                                out.push(SheetCellRef {
+                                    sheet: sheet.clone(),
+                                    cell: *at,
+                                });
+                            }
+                            for cell in &block.cells {
+                                out.push(SheetCellRef {
+                                    sheet: sheet.clone(),
+                                    cell: CellRef::new(
+                                        at.row + tile_row * block.rows + cell.row,
+                                        at.column + tile_col * block.columns + cell.column,
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(source) = &block.source
+                    && source.cut
+                {
+                    for cell in &block.cells {
+                        out.push(SheetCellRef {
+                            sheet: source.sheet.clone(),
+                            cell: CellRef::new(
+                                source.range.start.row + cell.row,
+                                source.range.start.column + cell.column,
+                            ),
+                        });
+                    }
+                }
+                out.sort();
+                out.dedup();
+                return out;
+            }
+            Self::Fill { sheet, target, .. } => {
+                let mut out = Vec::new();
+                for row in target.start.row..=target.end.row {
+                    for col in target.start.column..=target.end.column {
+                        out.push(SheetCellRef {
+                            sheet: sheet.clone(),
+                            cell: CellRef::new(row, col),
+                        });
+                    }
+                }
+                return out;
+            }
+            Self::RestoreCells { restore } => {
+                let mut out = Vec::new();
+                for entry in &restore.sheets {
+                    for cell in &entry.cells {
+                        out.push(SheetCellRef {
+                            sheet: entry.sheet.clone(),
+                            cell: cell.cell,
+                        });
+                    }
+                }
+                out.sort();
+                out.dedup();
+                return out;
+            }
+            _ => {}
+        }
         let sheet = match self {
             Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet.clone(),
             _ => return Vec::new(),
@@ -1133,6 +1328,13 @@ fn validate_batch(ops: &[EditOp]) -> Result<(), EditError> {
     if total_cells > MAX_EDIT_CELLS {
         return Err(EditError(format!(
             "edit batch has {total_cells} cells; maximum is {MAX_EDIT_CELLS}"
+        )));
+    }
+    let clipboard_cells: usize = ops.iter().map(EditOp::clipboard_cell_count).sum();
+    if clipboard_cells > super::MAX_CLIPBOARD_CELLS {
+        return Err(EditError(format!(
+            "edit batch has {clipboard_cells} pasted, filled or restored cells; maximum is {}",
+            super::MAX_CLIPBOARD_CELLS
         )));
     }
     Ok(())

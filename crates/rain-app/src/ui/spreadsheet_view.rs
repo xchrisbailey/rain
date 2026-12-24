@@ -725,6 +725,106 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     shell
 }
 
+/// Builds copy/fill outlines, the fill handle and the inline cell editor.
+pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Option<El> {
+    let mut overlay = el()
+        .key("sheet-grid-overlays")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full();
+    let active_path = state.spreadsheet.path.clone();
+    let active_sheet = state.spreadsheet.active_sheet_name().map(str::to_owned);
+    if let Some(active) = &state.spreadsheet.clipboard.active
+        && active_path.as_ref() == Some(&active.path)
+        && active_sheet.as_deref() == Some(active.sheet.as_str())
+    {
+        let (x, y, w, h) = state.spreadsheet.grid_range_rect(active.range);
+        overlay = overlay.child(
+            el().key("sheet-copy-outline")
+                .role("presentation")
+                .label(if active.cut {
+                    format!("Cut range {}", active.range)
+                } else {
+                    format!("Copied range {}", active.range)
+                })
+                .absolute(x - 1.0, y - 1.0)
+                .w(w + 2.0)
+                .h(h + 2.0)
+                .border(1.5, palette.accent)
+                .border_dash(4.0, 3.0),
+        );
+    }
+    if let Some(preview) = &state.spreadsheet.clipboard.fill_preview
+        && active_path.as_ref() == Some(&preview.path)
+        && active_sheet.as_deref() == Some(preview.sheet.as_str())
+    {
+        let (x, y, w, h) = state.spreadsheet.grid_range_rect(preview.target);
+        overlay = overlay.child(
+            el().key("sheet-fill-preview")
+                .role("presentation")
+                .label(format!("Fill preview {}", preview.target))
+                .absolute(x - 1.0, y - 1.0)
+                .w(w + 2.0)
+                .h(h + 2.0)
+                .border(1.5, palette.accent)
+                .border_dash(3.0, 2.0),
+        );
+        if !preview.label.is_empty() {
+            let _ = (x, y, w, h);
+            let (vp_w, vp_h) = state.spreadsheet.grid.viewport_size();
+            let label_x = (x + w + 6.0).min((vp_w - 80.0).max(0.0)).max(0.0);
+            let label_y = (y + h - 22.0).clamp(0.0, (vp_h - 28.0).max(0.0));
+            overlay = overlay.child(
+                el().key("sheet-fill-label")
+                    .role("status")
+                    .label(format!("Last value {}", preview.label))
+                    .absolute(label_x, label_y)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(5.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.accent)
+                    .child(
+                        text(preview.label.clone())
+                            .key("sheet-fill-label-text")
+                            .font(palette.ui_font(11.0, 600.0))
+                            .color(palette.fg),
+                    ),
+            );
+        }
+    }
+    if state.spreadsheet.edit.mode == EditMode::Select && state.sheet_can_edit() {
+        let (_, bottom, _, right) = state.spreadsheet.selection.bounds(
+            crate::spreadsheet::MAX_ROWS_USIZE,
+            crate::spreadsheet::MAX_COLS_USIZE,
+        );
+        let cell = rain_core::CellRef::new(bottom as u32 + 1, right as u32 + 1);
+        let (gx, gy, gw, gh) = state.spreadsheet.grid_cell_rect(cell);
+        let (vp_w, vp_h) = state.spreadsheet.grid.viewport_size();
+        let handle_left = gx + gw - 3.5;
+        let handle_top = gy + gh - 3.5;
+        if handle_left >= 0.0 && handle_top >= 0.0 && handle_left <= vp_w && handle_top <= vp_h {
+            overlay = overlay.child(
+                el().key("sheet-fill-handle")
+                    .role("button")
+                    .label("Fill handle")
+                    .absolute(handle_left, handle_top)
+                    .w(7.0)
+                    .h(7.0)
+                    .fill(palette.accent)
+                    .border(1.0, palette.surface)
+                    .on_drag(move |app: &mut RainApp, d: &mut rune::Drag, tx: &mut Tx| {
+                        app.handle_fill_handle_drag(d, handle_left, handle_top, tx);
+                    }),
+            );
+        }
+    }
+    if let Some(editor) = build_cell_editor(state, palette) {
+        overlay = overlay.child(editor);
+    }
+    Some(overlay)
+}
+
 /// Builds the inline cell editor overlay positioned over the active cell.
 pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Option<El> {
     let rect = state.spreadsheet.editor_rect()?;

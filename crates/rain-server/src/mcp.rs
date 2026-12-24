@@ -785,6 +785,18 @@ fn edit_ops_schema() -> Value {
                     },
                     "required": ["op", "sheet", "frozen"],
                     "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "description": "Fill an adjacent range from a source range, continuing number, date, quarter, month, weekday and text-number series or extending formulas and formatting. Short form: source \"B2\", target \"B3:B500\". Up to 100,000 target cells; several fills in one batch share that limit.",
+                    "properties": {
+                        "op": { "const": "fill" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "source": { "type": "string", "description": "Source range or cell, such as B2 or B2:B9." },
+                        "target": { "type": "string", "description": "Adjacent target range, such as B3:B500 (below or right) or A1:A2 (above or left of the source)." }
+                    },
+                    "required": ["op", "sheet", "source", "target"],
+                    "additionalProperties": false
                 }
             ]
         }
@@ -1104,7 +1116,7 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "edit_spreadsheet",
-            "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total; spilled cells show their own number format, or the formula's cell format when they have none) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet and delete_sheet. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
+            "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total; spilled cells show their own number format, or the formula's cell format when they have none) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet, delete_sheet and fill. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1116,14 +1128,23 @@ pub fn tool_specs() -> Vec<Value> {
                 },
                 "required": ["path", "base_rev", "ops"],
                 "additionalProperties": false,
-                "examples": [{
-                    "path": "Work/Budget.sheet",
-                    "base_rev": 1,
-                    "ops": [
-                        { "op": "set_cells", "sheet": "Budget", "cells": { "A1": "Rent", "B1": 1200, "C1": "=B1*12" } },
-                        { "op": "format", "sheet": "Budget", "range": "A1:C1", "format": { "bold": true, "fill": "blue" } }
-                    ]
-                }]
+                "examples": [
+                    {
+                        "path": "Work/Budget.sheet",
+                        "base_rev": 1,
+                        "ops": [
+                            { "op": "set_cells", "sheet": "Budget", "cells": { "A1": "Rent", "B1": 1200, "C1": "=B1*12" } },
+                            { "op": "format", "sheet": "Budget", "range": "A1:C1", "format": { "bold": true, "fill": "blue" } }
+                        ]
+                    },
+                    {
+                        "path": "Work/Budget.sheet",
+                        "base_rev": 1,
+                        "ops": [
+                            { "op": "fill", "sheet": "Budget", "source": "B1", "target": "B2:B5" }
+                        ]
+                    }
+                ]
             }
         }),
     ]
@@ -1901,6 +1922,56 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
             "Pass an ordered list of operations, for example [{\"op\":\"set_cells\",\"sheet\":\"Sheet1\",\"cells\":{\"A1\":5}}].",
         ));
     };
+    let agent_ops = [
+        "set_cells",
+        "clear_cells",
+        "format",
+        "set_column_widths",
+        "set_frozen",
+        "insert_rows",
+        "delete_rows",
+        "insert_columns",
+        "delete_columns",
+        "add_sheet",
+        "rename_sheet",
+        "move_sheet",
+        "delete_sheet",
+        "fill",
+    ];
+    if let Some(list) = ops_value.as_array() {
+        for item in list {
+            let Some(name) = item.get("op").and_then(Value::as_str) else {
+                continue;
+            };
+            if name == "paste" {
+                return Err(refusal(
+                    "unsupported_operation",
+                    "paste is only for the Rain app's clipboard; use set_cells or fill instead.",
+                    "Use set_cells for values and fill for formulas or series; nothing was changed.",
+                    json!({}),
+                ));
+            }
+            if name == "restore_cells" {
+                return Err(refusal(
+                    "unsupported_operation",
+                    "restore_cells is only for the app's undo history; use set_cells or fill instead.",
+                    "Write the desired cells with set_cells, or fill formulas and series with fill; nothing was changed.",
+                    json!({}),
+                ));
+            }
+            if !agent_ops.contains(&name) {
+                return Err(refusal(
+                    "invalid_edit",
+                    format!(
+                        "unknown operation '{name}'; supported operations are: {}",
+                        agent_ops.join(", ")
+                    ),
+                    "Fix the operations to match the edit_spreadsheet schema and retry with the same base_rev; nothing was changed.",
+                    json!({}),
+                ));
+            }
+        }
+    }
     let ops: Vec<EditOp> = serde_json::from_value(ops_value.clone()).map_err(|error| {
         let message = format!("invalid Edit Batch operations: {error}");
         if message.contains("range") {
