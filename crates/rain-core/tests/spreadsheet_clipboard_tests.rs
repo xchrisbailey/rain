@@ -261,6 +261,7 @@ fn fill_series_dates_text_names_formulas_and_formatting() {
             sheet: "S".into(),
             source: range(&format!("{col}1:{col}1")),
             target: range(&format!("{col}2:{col}4")),
+            skip_rows: Vec::new(),
         })
         .collect();
     ops.push(EditOp::Fill {

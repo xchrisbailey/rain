@@ -941,6 +941,8 @@ fn collect_edit_outcome(
                 displayed: sheet_cell.displayed,
                 value_type: sheet_cell.value_type,
                 error: sheet_cell.error,
+                error_origin: sheet_cell.error_origin,
+                error_detail: sheet_cell.error_detail,
                 live: sheet_cell.live,
                 calculated: sheet_cell.calculated,
                 spilled: sheet_cell.spilled,

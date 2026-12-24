@@ -191,13 +191,15 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         return shell;
     }
 
-    let address = state.spreadsheet.selection_address();
+    let address = state.spreadsheet.name_box_address();
     let reason = state.spreadsheet.formula_reason();
     let mono = TextStyle::new(12.5, 450.0).family(Family::Mono);
     let mono_small = TextStyle::new(11.5, 500.0).family(Family::Mono);
     let address_width = (address.chars().count() as f32 * 7.0 + 24.0).max(70.0);
+    let formula_highlights = crate::ui::formula_outline::formula_text_highlights(state, palette);
     let formula_input = text_input(&state.spreadsheet.edit.formula_buffer, mono)
         .key(SHEET_FORMULA_INPUT_KEY)
+        .text_highlights(formula_highlights)
         .label(state.spreadsheet.formula_a11y_label())
         .single_line()
         .w_full()
@@ -212,6 +214,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .on_focus_change(|app: &mut RainApp, focused: bool, tx: &mut Tx| {
             app.handle_sheet_editor_focus(focused, EditOrigin::FormulaBar, tx)
         });
+    let (grid_width, _) = state.spreadsheet.grid.viewport_size();
+    let narrow = grid_width > 0.0 && grid_width < 900.0;
     let mut formula_row = row()
         .key("sheet-formula-bar")
         .w_full()
@@ -253,7 +257,18 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .clip_x()
                 .child(formula_input),
         );
-    if let Some(reason) = reason {
+    let reason_color = if state
+        .spreadsheet
+        .selected_cell()
+        .is_some_and(|cell| cell.error.is_some())
+    {
+        palette.danger
+    } else {
+        palette.fg_muted
+    };
+    if let Some(reason) = reason.as_ref()
+        && !narrow
+    {
         formula_row = formula_row.child(
             el().key("sheet-reason-wrap")
                 .shrink()
@@ -261,35 +276,51 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .center_y()
                 .clip_x()
                 .child(
-                    text(reason)
+                    text(reason.clone())
                         .key("sheet-formula-reason")
                         .font(palette.ui_font(12.0, 500.0))
-                        .color(
-                            if state
-                                .spreadsheet
-                                .selected_cell()
-                                .is_some_and(|cell| cell.error.is_some())
-                            {
-                                palette.danger
-                            } else {
-                                palette.fg_muted
-                            },
-                        )
+                        .color(reason_color)
                         .truncate()
                         .shrink()
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .help(reason.clone()),
                 ),
         );
     }
+    let reason_row = if narrow {
+        reason.map(|reason| {
+            el().key("sheet-formula-reason-row")
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .radius(6.0)
+                .child(
+                    text(reason.clone())
+                        .key("sheet-formula-reason")
+                        .w_full()
+                        .font(palette.ui_font(12.0, 500.0))
+                        .color(reason_color)
+                        .wrap()
+                        .help(reason),
+                )
+        })
+    } else {
+        None
+    };
     // Keep the formula bar full width on its own row under the title.
-    shell = shell.child(
-        el().key("sheet-formula-area")
-            .w_full()
-            .px(16.0)
-            .pb(10.0)
-            .pt(2.0)
-            .child(formula_row),
-    );
+    let mut formula_area = col()
+        .key("sheet-formula-area")
+        .w_full()
+        .px(16.0)
+        .pb(10.0)
+        .pt(2.0)
+        .child(formula_row);
+    if let Some(row) = reason_row {
+        formula_area = formula_area.child(row);
+    }
+    shell = shell.child(formula_area);
 
     let active_path = state.spreadsheet.path.clone();
     if let Some(notice) = state.spreadsheet.edit.notice.clone() {
@@ -943,8 +974,10 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
     } else {
         rune::Color::TRANSPARENT
     };
+    let cell_highlights = crate::ui::formula_outline::formula_text_highlights(state, palette);
     let input = text_input(&state.spreadsheet.edit.buffer, style)
         .key(SHEET_CELL_EDITOR_KEY)
+        .text_highlights(cell_highlights)
         .label(label)
         .description(description)
         .single_line()
@@ -996,6 +1029,22 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         .border(2.0, palette.accent)
         .center_y()
         .child(input);
+    if state.formula_pick_fits() {
+        let cell_width = state
+            .spreadsheet
+            .column_width(cell_ref.column.saturating_sub(1) as usize)
+            .max(1.0);
+        wrapper = wrapper.child(
+            el().key("sheet-cell-self-pick")
+                .absolute(0.0, 0.0)
+                .w(cell_width)
+                .h_full()
+                .fill(rune::Color::TRANSPARENT)
+                .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                    app.handle_self_cell_pick(tx);
+                }),
+        );
+    }
     if let Some((glyph, color)) = mark {
         wrapper = wrapper.child(
             text(glyph)

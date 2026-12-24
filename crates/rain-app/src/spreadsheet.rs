@@ -915,6 +915,29 @@ impl SpreadsheetState {
         .ok()
     }
 
+    /// True while a formula is being edited from another Sheet's view.
+    #[must_use]
+    pub fn editing_on_other_sheet(&self) -> bool {
+        self.edit.mode != EditMode::Select
+            && self
+                .edit
+                .edit_sheet
+                .as_deref()
+                .is_some_and(|sheet| Some(sheet) != self.active_sheet_name())
+    }
+
+    /// Name box address: the edited cell with its Sheet while picking elsewhere.
+    #[must_use]
+    pub fn name_box_address(&self) -> String {
+        if self.editing_on_other_sheet()
+            && let (Some(sheet), Some(cell)) =
+                (self.edit.edit_sheet.as_deref(), self.edit.edit_cell)
+        {
+            return format!("{}!{}", rain_core::quote_sheet_name(sheet), cell.to_a1());
+        }
+        self.selection_address()
+    }
+
     #[must_use]
     pub fn selection_address(&self) -> String {
         let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
@@ -965,10 +988,13 @@ impl SpreadsheetState {
                 .map(|reason| format!("Not calculated: {reason}"));
         };
         if let Some(error) = &cell.error {
-            return Some(error_explanation(error));
+            return Some(formula_error_explanation(
+                error,
+                cell.error_origin.as_deref(),
+            ));
         }
         if self.is_kept(cell.cell) {
-            return Some("Kept Value: Rain cannot calculate this formula".to_owned());
+            return Some(KEPT_VALUE_EXPLANATION.to_owned());
         }
         if is_not_calculated(cell) {
             return Some(match &self.calculation_problem {
@@ -1014,8 +1040,13 @@ impl SpreadsheetState {
             fill: resolved.fill.map(|c| named_fill(palette, c)),
             mark: None,
         };
-        if self.edit.mode != EditMode::Select && self.selection.anchor == GridCellPos::new(row, col)
-        {
+        let editing_cell = self.edit.mode != EditMode::Select
+            && self.edit.edit_sheet.as_deref() == self.active_sheet_name()
+            && self
+                .edit
+                .edit_cell
+                .is_some_and(|cell| cell.row == row as u32 + 1 && cell.column == col as u32 + 1);
+        if editing_cell {
             if style.align == GridAlign::Left && matches!(resolved.align, Alignment::Auto) {
                 let normalized = crate::spreadsheet_edit::normalize_cell_text(
                     &self.edit.buffer.text,
@@ -1574,6 +1605,8 @@ impl SpreadsheetState {
                             displayed: changed.displayed.clone(),
                             value_type: changed.value_type,
                             error: changed.error.clone(),
+                            error_origin: changed.error_origin.clone(),
+                            error_detail: changed.error_detail.clone(),
                             live: changed.live,
                             calculated: changed.calculated,
                             spilled: changed.spilled,
@@ -1960,8 +1993,7 @@ impl SpreadsheetState {
                 let editing_sheet = (self.edit.mode != EditMode::Select)
                     .then(|| self.edit.edit_sheet.clone())
                     .flatten();
-                let previous_sheet =
-                    editing_sheet.or_else(|| self.active_sheet_name().map(str::to_owned));
+                let previous_sheet = self.active_sheet_name().map(str::to_owned);
                 let previous_rules = self.format_rules().to_vec();
                 let new_rev = overview.rev;
                 let sheet_missing = previous_sheet
@@ -1972,7 +2004,14 @@ impl SpreadsheetState {
                     .as_deref()
                     .and_then(|name| overview.sheets.iter().position(|sheet| sheet.name == name))
                     .unwrap_or_else(|| {
-                        old_active_index.min(overview.sheets.len().saturating_sub(1))
+                        editing_sheet
+                            .as_deref()
+                            .and_then(|name| {
+                                overview.sheets.iter().position(|sheet| sheet.name == name)
+                            })
+                            .unwrap_or_else(|| {
+                                old_active_index.min(overview.sheets.len().saturating_sub(1))
+                            })
                     });
                 let mut reset_active = previous_sheet.is_none() || sheet_missing;
                 if let Some(pending) = self.chrome.pending_open_sheet.clone() {
@@ -2101,20 +2140,62 @@ pub fn is_not_calculated(cell: &SheetCell) -> bool {
     matches!(cell.contents, CellValue::Formula(_)) && !cell.live && !cell.calculated
 }
 
+/// Plain explanation for a Kept Value in the formula bar.
+pub const KEPT_VALUE_EXPLANATION: &str = "Kept Value: Rain cannot calculate this formula. The saved value is shown; edit the cell to replace it, or export to Excel to keep it.";
+
+/// Plain explanation of a formula error code, with what to do about it.
 pub fn error_explanation(error: &str) -> String {
     let code = error.trim();
     let reason = match code {
-        "#DIV/0!" => "divides by zero or an empty cell",
-        "#REF!" => "points at a cell that no longer exists",
-        "#NAME?" => "unknown function or name",
-        "#VALUE!" => "needs a number but found text",
-        "#CIRC!" => "this formula depends on itself",
-        "#ERROR!" => "this formula is not finished",
-        "#N/A" => "value not available",
-        "#NUM!" => "number is not valid",
-        _ => "calculation error",
+        "#NULL!" => {
+            "This formula refers to two ranges that do not overlap. Use a comma to join ranges, or check the cell addresses."
+        }
+        "#DIV/0!" => {
+            "This formula divides by zero or by an empty cell. Check the divisor, or use IFERROR to show something else."
+        }
+        "#VALUE!" => {
+            "This formula needs a number but found text. Check the cell types, and enclose text in quotes."
+        }
+        "#REF!" => {
+            "This formula refers to a cell or Sheet that no longer exists. Choose a new cell, or undo the change."
+        }
+        "#NAME?" => {
+            "This formula uses a function or name that Rain does not recognise. Check the spelling and use English function names."
+        }
+        "#NUM!" => {
+            "This calculation produced an invalid number. Check the values passed to the function."
+        }
+        "#N/A" => {
+            "A lookup could not find the value. Check the lookup value and the range it searches."
+        }
+        "#ERROR!" => {
+            "This formula is incomplete or cannot be read. Check the brackets, quotes and operators."
+        }
+        "#N/IMPL" | "#N/IMPL!" => {
+            "Rain cannot calculate this function yet. Simplify the formula or use a supported function."
+        }
+        "#SPILL!" => {
+            "This result would spill into cells that are not empty. Clear the cells in the way, or move the formula."
+        }
+        "#CALC!" => {
+            "This calculation could not produce a result. Check the function arguments for an empty or unsupported value."
+        }
+        "#CIRC!" => {
+            "This formula refers back to its own cell, so it is circular. Change or remove the reference to break the loop."
+        }
+        _ => "The calculation failed. Check the formula and its inputs.",
     };
-    format!("{code}: {reason}")
+    reason.to_owned()
+}
+
+/// Error explanation with the cell where the error started, when known.
+#[must_use]
+pub fn formula_error_explanation(error: &str, origin: Option<&str>) -> String {
+    let mut text = error_explanation(error);
+    if let Some(origin) = origin.map(str::trim).filter(|origin| !origin.is_empty()) {
+        text.push_str(&format!(" The error starts in {origin}."));
+    }
+    text
 }
 
 /// Spreadsheet screen actions, background fetching and event handling on the app.
@@ -2146,8 +2227,13 @@ impl RainApp {
         }
     }
 
-    /// Switches to another Sheet after committing any edit in progress.
+    /// Switches to another Sheet, keeping a formula edit open when a reference fits.
     pub fn switch_sheet(&mut self, index: usize) {
+        if self.spreadsheet.edit.mode != EditMode::Select && self.formula_pick_fits() {
+            self.spreadsheet.set_active_sheet(index);
+            self.spreadsheet.focus_pending = false;
+            return;
+        }
         if self.spreadsheet.edit.mode != EditMode::Select {
             self.commit_sheet_edit_no_sync();
         }
@@ -2465,11 +2551,7 @@ impl RainApp {
             changed = true;
         }
         if self.spreadsheet.focus_pending && self.spreadsheet.active_sheet_overview().is_some() {
-            let key = if self.spreadsheet.edit.mode == EditMode::Select {
-                SHEET_GRID_KEY
-            } else {
-                crate::spreadsheet_edit::SHEET_CELL_EDITOR_KEY
-            };
+            let key = self.editor_focus_key();
             tx.focus_when_shown(key, false);
             self.spreadsheet.focus_pending = false;
             changed = true;
@@ -2716,6 +2798,11 @@ impl RainApp {
             .keyboard_when(|app: &RainApp| {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
             })
+            .on_pointer_pick(|app: &mut RainApp, pick, tx| app.handle_grid_pointer_pick(pick, tx))
+            .hide_selection(|app: &RainApp| app.spreadsheet.editing_on_other_sheet())
+            .reference_layer(move |app: &RainApp| {
+                crate::ui::formula_outline::reference_layer(app, &palette_copy)
+            })
             .overlay(move |app: &RainApp| {
                 crate::ui::spreadsheet_view::build_grid_overlays(app, &palette_copy)
             })
@@ -2816,6 +2903,8 @@ mod tests {
             displayed: displayed.to_owned(),
             value_type,
             error: None,
+            error_origin: None,
+            error_detail: None,
             live: true,
             calculated: true,
             spilled: false,
@@ -2998,6 +3087,8 @@ mod tests {
                     displayed: "1".to_owned(),
                     value_type: CellValueType::Number,
                     error: None,
+                    error_origin: None,
+                    error_detail: None,
                     live: true,
                     calculated: true,
                     spilled: false,
@@ -3023,6 +3114,8 @@ mod tests {
                 displayed: "42".into(),
                 value_type: CellValueType::Number,
                 error: None,
+                error_origin: None,
+                error_detail: None,
                 live: false,
                 calculated: false,
                 spilled: false,
@@ -3036,6 +3129,8 @@ mod tests {
                 displayed: "#DIV/0!".into(),
                 value_type: CellValueType::Error,
                 error: Some("#DIV/0!".into()),
+                error_origin: None,
+                error_detail: None,
                 live: true,
                 calculated: true,
                 spilled: false,
@@ -3049,6 +3144,8 @@ mod tests {
                 displayed: String::new(),
                 value_type: CellValueType::Empty,
                 error: None,
+                error_origin: None,
+                error_detail: None,
                 live: false,
                 calculated: false,
                 spilled: false,
@@ -3311,6 +3408,8 @@ mod tests {
                     displayed: "1".to_owned(),
                     value_type: CellValueType::Number,
                     error: None,
+                    error_origin: None,
+                    error_detail: None,
                     live: true,
                     calculated: true,
                     spilled: false,
@@ -3475,5 +3574,48 @@ mod tests {
             state.plan_overview().is_none(),
             "only one overview refresh in flight at a time"
         );
+    }
+
+    #[test]
+    fn every_formula_error_code_and_kept_values_have_plain_explanations() {
+        for required in [
+            "#SPILL!", "#CIRC!", "#N/IMPL", "#ERROR!", "#REF!", "#DIV/0!", "#NAME?", "#VALUE!",
+            "#NUM!", "#N/A", "#NULL!", "#CALC!",
+        ] {
+            assert!(
+                rain_core::FORMULA_ERROR_CODES.contains(&required),
+                "missing {required}"
+            );
+        }
+        let fallback = error_explanation("#UNKNOWN!");
+        assert!(!fallback.is_empty());
+        for code in rain_core::FORMULA_ERROR_CODES {
+            let text = error_explanation(code);
+            assert!(
+                text.chars().next().is_some_and(char::is_uppercase),
+                "{code}: {text}"
+            );
+            assert!(text.ends_with('.'), "{code}: {text}");
+            assert!(!text.starts_with('#'), "{code} repeats its code: {text}");
+            assert!(!text.contains(code), "{code} repeats its code: {text}");
+            assert_ne!(text, fallback, "generic fallback for {code}");
+            let with_origin = formula_error_explanation(code, Some("Data!B2"));
+            assert_eq!(
+                with_origin,
+                format!("{text} The error starts in Data!B2."),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            error_explanation("#DIV/0!"),
+            "This formula divides by zero or by an empty cell. Check the divisor, or use IFERROR to show something else."
+        );
+        assert_ne!(
+            error_explanation("#N/IMPL!"),
+            error_explanation("#UNKNOWN!")
+        );
+        assert!(KEPT_VALUE_EXPLANATION.starts_with("Kept Value:"));
+        assert!(KEPT_VALUE_EXPLANATION.ends_with('.'));
+        assert!(KEPT_VALUE_EXPLANATION.contains("edit the cell"));
     }
 }

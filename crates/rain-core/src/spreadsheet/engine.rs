@@ -19,7 +19,7 @@ use ironcalc_base::formatter::dates::{date_to_serial, serial_to_ymd};
 use ironcalc_base::language::get_default_language;
 use ironcalc_base::number_format::format_number as iron_format_number;
 use ironcalc_base::types::{
-    Cell as IronCell, CellType as IronCellType, DateSystem, Style as IronStyle,
+    Cell as IronCell, CellType as IronCellType, DateSystem, FormulaValue, Style as IronStyle,
 };
 
 use super::formula::formula_result_may_change;
@@ -113,7 +113,7 @@ impl EngineError {
 }
 
 /// One cell's calculated result, free of engine types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct EngineResult {
     /// Value as displayed under the cell's number format.
     pub(crate) displayed: String,
@@ -121,10 +121,24 @@ pub(crate) struct EngineResult {
     pub(crate) value_type: CellValueType,
     /// Error code, when the result is an error.
     pub(crate) error: Option<String>,
+    /// Cell where the error started, when the engine knows it.
+    pub(crate) error_origin: Option<String>,
+    /// Engine-provided detail for the error, when there is one.
+    pub(crate) error_detail: Option<String>,
     /// Calculated value used for spilled cells, which have no stored contents.
     pub(crate) value: CellValue,
     /// True when the engine placed a spilled result at this cell.
     pub(crate) spilled: bool,
+}
+
+impl PartialEq for EngineResult {
+    fn eq(&self, other: &Self) -> bool {
+        self.displayed == other.displayed
+            && self.value_type == other.value_type
+            && self.error == other.error
+            && self.value == other.value
+            && self.spilled == other.spilled
+    }
 }
 
 impl EngineResult {
@@ -133,6 +147,8 @@ impl EngineResult {
             displayed: String::new(),
             value_type: CellValueType::Empty,
             error: None,
+            error_origin: None,
+            error_detail: None,
             value: CellValue::Text(String::new()),
             spilled: false,
         }
@@ -814,6 +830,17 @@ fn read_engine_cell(
     let value = model.get_cell_value_by_index(sheet_index, row, column)?;
     let formatted = model.get_formatted_cell_value(sheet_index, row, column)?;
     let is_error = matches!(cell_type, IronCellType::ErrorValue);
+    let (error_origin, error_detail) = match &*cell {
+        IronCell::CellFormula {
+            v: FormulaValue::Error { d, .. },
+            ..
+        }
+        | IronCell::ArrayFormula {
+            v: FormulaValue::Error { d, .. },
+            ..
+        } => (Some(d.o.clone()), Some(d.m.clone())),
+        _ => (None, None),
+    };
     let (value_type, error, stored_value) = match value {
         IronValue::None => (CellValueType::Empty, None, CellValue::Text(String::new())),
         IronValue::Number(number) => (CellValueType::Number, None, CellValue::Number(number)),
@@ -834,6 +861,8 @@ fn read_engine_cell(
         displayed: formatted,
         value_type,
         error,
+        error_origin,
+        error_detail,
         value: stored_value,
         spilled,
     }))
