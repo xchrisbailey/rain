@@ -210,7 +210,6 @@ pub fn copy_block(
 
 /// Copies a range using calculated results, turning spilled cells whose anchor
 /// is outside the range into their current values and shown formatting.
-#[allow(dead_code)]
 pub(crate) fn copy_block_with_engine(
     spreadsheet: &Spreadsheet,
     sheet: &Sheet,

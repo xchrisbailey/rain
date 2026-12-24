@@ -199,7 +199,6 @@ impl Engine {
     }
 
     /// Changes one cell in the calculation without recalculating yet.
-    #[allow(dead_code)] // Edit batches use this in #27; the wrapper is shaped now.
     pub(crate) fn set_cell(
         &mut self,
         sheet: &str,
@@ -240,7 +239,6 @@ impl Engine {
     }
 
     /// Clears one cell in the calculation without recalculating yet.
-    #[allow(dead_code)] // Edit batches use this in #27; the wrapper is shaped now.
     pub(crate) fn clear_cell(&mut self, sheet: &str, cell: CellRef) -> Result<(), EngineError> {
         guarded(|| {
             let index = self.sheet_index(sheet)?;
@@ -297,7 +295,6 @@ impl Engine {
         })
     }
 
-    #[allow(dead_code)] // Used by the cell-edit methods above.
     fn sheet_index(&self, sheet: &str) -> Result<u32, String> {
         self.sheet_names
             .iter()
