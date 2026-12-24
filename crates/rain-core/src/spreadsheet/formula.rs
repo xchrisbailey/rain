@@ -1,33 +1,35 @@
-//! Formula reference rewriting and result-comparison rules for structural edits.
+//! Formula rewriting and the two structural-edit checks.
 //!
-//! Rain stores formulas as typed. A structural edit (inserting or deleting rows
-//! or columns, or renaming or deleting a Sheet) rewrites only the reference
-//! tokens whose targets moved. Everything else in the formula text—spacing,
-//! function and Sheet name letter case, `$` markers, extra apostrophes around
-//! Sheet names, and text inside string literals—is left exactly as written.
-//! `INDIRECT("A5")` is text inside a string literal, so it never follows a
-//! structural edit, matching Excel.
+//! Rain stores formulas as typed. A structural edit rewrites only the
+//! reference tokens whose targets moved. Spacing, letter case, `$` markers,
+//! quoted Sheet spellings and string literals are left as written.
+//! `INDIRECT("A5")` never follows a structural edit, matching Excel. The
+//! scanner handles left-hand cells before non-cell range operators such as
+//! `A2:INDEX(...)` and `A2:OFFSET(...)`, both ends of
+//! `Data!A1:Data!A4`, never looks inside quoted Sheet names, and treats
+//! non-ASCII letters directly around a cell as part of a name.
 //!
-//! Result-comparison rule: after a structural rewrite, each live formula whose
-//! text changed has its old result (before the edit, at the old cell on the old
-//! Sheet) compared with its new result (after the edit, at the new cell on the
-//! new Sheet). A difference refuses the whole batch and names the cell. The
-//! comparison is skipped when a difference is legitimate:
+//! **Reference check (a).** Every formula in the Spreadsheet, including ones
+//! the rewriter left alone, is parsed on both sides with IronCalc's parser and
+//! its two trees are walked together. Each reference in the new tree must be
+//! exactly where the edit moves the old reference (or `#REF!` when deleted,
+//! or the independently shrunk or grown range; a range ending at the last row
+//! or column stays at that edge while a single cell pushed off becomes
+//! `#REF!`). Everything else in the tree must be equal. A formula the parser
+//! cannot read must keep its exact text. This check catches any missed or
+//! wrong reference rewrite and names the cell.
 //!
-//! - the formula uses a volatile or position/metadata-dependent function:
-//!   `NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `ROW`,
-//!   `COLUMN`, `ROWS`, `COLUMNS`, `CELL`, `SHEET`, `SHEETS`, `INFO`,
-//!   `INDIRECT` or `FORMULATEXT`;
-//! - the rewrite introduced `#REF!` because a referenced cell or Sheet was
-//!   deleted;
-//! - the edit expanded or shrank a range in the formula (a range that lost a
-//!   row with a value in it, or gained a blank row, is supposed to change the
-//!   result);
-//! - the cell is a Kept Value (it has no live result).
-//!
-//! These exemptions never excuse a misplaced reference: inserting or deleting
-//! rows or columns in an everyday Spreadsheet leaves ordinary formulas with
-//! the same result, and the comparison checks every rewritten one.
+//! **Result check (b).** Old and new results are compared for surviving live
+//! formulas after a structural edit. A changed result is accepted only with a
+//! legitimate cause: the formula uses a volatile or position/metadata function
+//! (`NOW`, `TODAY`, `RAND`, `RANDBETWEEN`, `RANDARRAY`, `ROW`,
+//! `COLUMN`, `ROWS`, `COLUMNS`, `CELL`, `SHEET`, `SHEETS`, `INFO`,
+//! `INDIRECT`, `FORMULATEXT`); a reference in it was deleted or its range
+//! was shrunk or grown; or it refers, directly or through a range, to a cell
+//! whose result also changed or was deleted. A change with no cause refuses
+//! the batch and names the cell. Check (b) runs in the calculation worker with
+//! its time limit and large stack; if it cannot finish, check (a) still saves
+//! the edit and the reply says results were not compared.
 
 use super::{MAX_COLUMNS, MAX_ROWS};
 
@@ -116,7 +118,7 @@ enum RefKind {
 
 #[derive(Clone, Debug)]
 struct RefToken {
-    prefix: Option<Prefix>,
+    prefixes: Vec<Prefix>,
     kind: RefKind,
     span_start: usize,
     span_end: usize,
@@ -164,9 +166,9 @@ pub(crate) fn formula_result_may_change(text: &str) -> bool {
         if ch == '\'' {
             if let Some(prefix) = parse_quoted_prefix(&chars, index) {
                 index = prefix.bang_end;
-                continue;
+            } else {
+                index = skip_quoted_end(&chars, index);
             }
-            index += 1;
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -216,149 +218,53 @@ pub(crate) fn rewrite_formula(
             index = skip_double_quoted(&chars, index);
             continue;
         }
+        if ch == '\'' {
+            let quoted_end = skip_quoted_end(&chars, index);
+            if !is_boundary_before(&chars, index) {
+                index = quoted_end;
+                continue;
+            }
+            match parse_token_with_quoted_prefix(&chars, index) {
+                Some(token) => {
+                    let token_end = token.span_end.max(quoted_end);
+                    handle_token(
+                        &chars,
+                        &token,
+                        context_sheet,
+                        edit,
+                        &mut replacements,
+                        &mut introduced_ref_error,
+                        &mut range_extent_changed,
+                        &mut out_of_bounds,
+                        &mut noncanonical,
+                    );
+                    index = token_end;
+                }
+                None => index = quoted_end,
+            }
+            continue;
+        }
         if !is_boundary_before(&chars, index) {
             index += 1;
             continue;
         }
-        let token = if ch == '\'' {
-            parse_token_with_quoted_prefix(&chars, index)
-        } else {
-            parse_token_with_unquoted_prefix(&chars, index)
-        };
+        let token = parse_token_with_unquoted_prefix(&chars, index);
         let Some(token) = token else {
             index += 1;
             continue;
         };
-        let token_end = token.span_end;
-        match edit {
-            ReferenceEdit::InsertRows { sheet, at, count } => {
-                let target = token
-                    .prefix
-                    .as_ref()
-                    .map_or(context_sheet, |prefix| prefix.name.as_str());
-                if sheet_names_equal(target, sheet) {
-                    if !token.is_canonical() {
-                        noncanonical = true;
-                    }
-                    transform_token(
-                        &chars,
-                        &token,
-                        AxisEdit::Insert {
-                            axis: Axis::Rows,
-                            at: *at,
-                            count: *count,
-                        },
-                        &mut replacements,
-                        &mut introduced_ref_error,
-                        &mut range_extent_changed,
-                        &mut out_of_bounds,
-                    );
-                }
-            }
-            ReferenceEdit::DeleteRows { sheet, at, count } => {
-                let target = token
-                    .prefix
-                    .as_ref()
-                    .map_or(context_sheet, |prefix| prefix.name.as_str());
-                if sheet_names_equal(target, sheet) {
-                    if !token.is_canonical() {
-                        noncanonical = true;
-                    }
-                    transform_token(
-                        &chars,
-                        &token,
-                        AxisEdit::Delete {
-                            axis: Axis::Rows,
-                            at: *at,
-                            count: *count,
-                        },
-                        &mut replacements,
-                        &mut introduced_ref_error,
-                        &mut range_extent_changed,
-                        &mut out_of_bounds,
-                    );
-                }
-            }
-            ReferenceEdit::InsertColumns { sheet, at, count } => {
-                let target = token
-                    .prefix
-                    .as_ref()
-                    .map_or(context_sheet, |prefix| prefix.name.as_str());
-                if sheet_names_equal(target, sheet) {
-                    if !token.is_canonical() {
-                        noncanonical = true;
-                    }
-                    transform_token(
-                        &chars,
-                        &token,
-                        AxisEdit::Insert {
-                            axis: Axis::Columns,
-                            at: *at,
-                            count: *count,
-                        },
-                        &mut replacements,
-                        &mut introduced_ref_error,
-                        &mut range_extent_changed,
-                        &mut out_of_bounds,
-                    );
-                }
-            }
-            ReferenceEdit::DeleteColumns { sheet, at, count } => {
-                let target = token
-                    .prefix
-                    .as_ref()
-                    .map_or(context_sheet, |prefix| prefix.name.as_str());
-                if sheet_names_equal(target, sheet) {
-                    if !token.is_canonical() {
-                        noncanonical = true;
-                    }
-                    transform_token(
-                        &chars,
-                        &token,
-                        AxisEdit::Delete {
-                            axis: Axis::Columns,
-                            at: *at,
-                            count: *count,
-                        },
-                        &mut replacements,
-                        &mut introduced_ref_error,
-                        &mut range_extent_changed,
-                        &mut out_of_bounds,
-                    );
-                }
-            }
-            ReferenceEdit::RenameSheet { old_name, new_name } => {
-                if let Some(prefix) = &token.prefix
-                    && sheet_names_equal(&prefix.name, old_name)
-                {
-                    let rendered = quote_sheet_name(new_name);
-                    if chars[prefix.start..prefix.name_end]
-                        .iter()
-                        .collect::<String>()
-                        != rendered
-                    {
-                        replacements.push(Replacement {
-                            start: prefix.start,
-                            end: prefix.name_end,
-                            text: rendered,
-                        });
-                    }
-                }
-            }
-            ReferenceEdit::DeleteSheet { name } => {
-                if let Some(prefix) = &token.prefix
-                    && sheet_names_equal(&prefix.name, name)
-                {
-                    replacements.push(Replacement {
-                        start: token.span_start,
-                        end: token.span_end,
-                        text: "#REF!".to_owned(),
-                    });
-                    introduced_ref_error = true;
-                }
-            }
-        }
-        index = token_end;
+        handle_token(
+            &chars,
+            &token,
+            context_sheet,
+            edit,
+            &mut replacements,
+            &mut introduced_ref_error,
+            &mut range_extent_changed,
+            &mut out_of_bounds,
+            &mut noncanonical,
+        );
+        index = token.span_end;
     }
     if out_of_bounds {
         return RewriteOutcome {
@@ -413,11 +319,158 @@ pub(crate) fn rewrite_formula(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_token(
+    chars: &[char],
+    token: &RefToken,
+    context_sheet: &str,
+    edit: &ReferenceEdit,
+    replacements: &mut Vec<Replacement>,
+    introduced_ref_error: &mut bool,
+    range_extent_changed: &mut bool,
+    out_of_bounds: &mut bool,
+    noncanonical: &mut bool,
+) {
+    let target = token
+        .prefixes
+        .first()
+        .map_or(context_sheet, |prefix| prefix.name.as_str());
+    match edit {
+        ReferenceEdit::InsertRows { sheet, at, count } => {
+            if sheet_names_equal(target, sheet) {
+                if !token.is_canonical() {
+                    *noncanonical = true;
+                }
+                transform_token(
+                    chars,
+                    token,
+                    AxisEdit::Insert {
+                        axis: Axis::Rows,
+                        at: *at,
+                        count: *count,
+                    },
+                    replacements,
+                    introduced_ref_error,
+                    range_extent_changed,
+                    out_of_bounds,
+                );
+            }
+        }
+        ReferenceEdit::DeleteRows { sheet, at, count } => {
+            if sheet_names_equal(target, sheet) {
+                if !token.is_canonical() {
+                    *noncanonical = true;
+                }
+                transform_token(
+                    chars,
+                    token,
+                    AxisEdit::Delete {
+                        axis: Axis::Rows,
+                        at: *at,
+                        count: *count,
+                    },
+                    replacements,
+                    introduced_ref_error,
+                    range_extent_changed,
+                    out_of_bounds,
+                );
+            }
+        }
+        ReferenceEdit::InsertColumns { sheet, at, count } => {
+            if sheet_names_equal(target, sheet) {
+                if !token.is_canonical() {
+                    *noncanonical = true;
+                }
+                transform_token(
+                    chars,
+                    token,
+                    AxisEdit::Insert {
+                        axis: Axis::Columns,
+                        at: *at,
+                        count: *count,
+                    },
+                    replacements,
+                    introduced_ref_error,
+                    range_extent_changed,
+                    out_of_bounds,
+                );
+            }
+        }
+        ReferenceEdit::DeleteColumns { sheet, at, count } => {
+            if sheet_names_equal(target, sheet) {
+                if !token.is_canonical() {
+                    *noncanonical = true;
+                }
+                transform_token(
+                    chars,
+                    token,
+                    AxisEdit::Delete {
+                        axis: Axis::Columns,
+                        at: *at,
+                        count: *count,
+                    },
+                    replacements,
+                    introduced_ref_error,
+                    range_extent_changed,
+                    out_of_bounds,
+                );
+            }
+        }
+        ReferenceEdit::RenameSheet { old_name, new_name } => {
+            for prefix in &token.prefixes {
+                if sheet_names_equal(&prefix.name, old_name) {
+                    let rendered = quote_sheet_name(new_name);
+                    if chars[prefix.start..prefix.name_end]
+                        .iter()
+                        .collect::<String>()
+                        != rendered
+                    {
+                        replacements.push(Replacement {
+                            start: prefix.start,
+                            end: prefix.name_end,
+                            text: rendered,
+                        });
+                    }
+                }
+            }
+        }
+        ReferenceEdit::DeleteSheet { name } => {
+            if token
+                .prefixes
+                .iter()
+                .any(|prefix| sheet_names_equal(&prefix.name, name))
+            {
+                replacements.push(Replacement {
+                    start: token.span_start,
+                    end: token.span_end,
+                    text: "#REF!".to_owned(),
+                });
+                *introduced_ref_error = true;
+            }
+        }
+    }
+}
+
 fn skip_double_quoted(chars: &[char], start: usize) -> usize {
     let mut index = start + 1;
     while index < chars.len() {
         if chars[index] == '"' {
             if index + 1 < chars.len() && chars[index + 1] == '"' {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn skip_quoted_end(chars: &[char], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == '\'' {
+            if index + 1 < chars.len() && chars[index + 1] == '\'' {
                 index += 2;
                 continue;
             }
@@ -441,14 +494,14 @@ fn is_boundary_before(chars: &[char], index: usize) -> bool {
         return true;
     }
     let previous = chars[index - 1];
-    !(previous.is_ascii_alphanumeric() || previous == '_' || previous == '.' || previous == '$')
+    !(previous.is_alphanumeric() || previous == '_' || previous == '.' || previous == '$')
 }
 
 fn is_ref_boundary_after(chars: &[char], index: usize) -> bool {
     let Some(&next) = chars.get(index) else {
         return true;
     };
-    !(next.is_ascii_alphanumeric() || next == '_' || next == '.' || next == '$' || next == '(')
+    !(next.is_alphanumeric() || next == '_' || next == '.' || next == '$' || next == '(')
 }
 
 fn is_sheet_name_char(ch: char) -> bool {
@@ -545,9 +598,14 @@ fn parse_token_after_prefix(chars: &[char], start: usize, prefix: Prefix) -> Opt
 }
 
 fn parse_bare_token(chars: &[char], start: usize, prefix: Option<Prefix>) -> Option<RefToken> {
-    if let Some((kind, end)) = parse_cell_or_range(chars, start) {
+    let mut prefixes = Vec::new();
+    if let Some(prefix) = prefix {
+        prefixes.push(prefix);
+    }
+    if let Some((kind, extra, end)) = parse_cell_or_range(chars, start) {
+        prefixes.extend(extra);
         return Some(RefToken {
-            prefix,
+            prefixes,
             kind,
             span_start: start,
             span_end: end,
@@ -555,7 +613,7 @@ fn parse_bare_token(chars: &[char], start: usize, prefix: Option<Prefix>) -> Opt
     }
     if let Some((kind, end)) = parse_whole_columns(chars, start) {
         return Some(RefToken {
-            prefix,
+            prefixes,
             kind,
             span_start: start,
             span_end: end,
@@ -563,7 +621,7 @@ fn parse_bare_token(chars: &[char], start: usize, prefix: Option<Prefix>) -> Opt
     }
     if let Some((kind, end)) = parse_whole_rows(chars, start) {
         return Some(RefToken {
-            prefix,
+            prefixes,
             kind,
             span_start: start,
             span_end: end,
@@ -664,29 +722,48 @@ fn parse_cell_endpoint(chars: &[char], start: usize) -> Option<CellEndpoint> {
     })
 }
 
-fn parse_cell_or_range(chars: &[char], start: usize) -> Option<(RefKind, usize)> {
-    let first = parse_cell_endpoint(chars, start)?;
-    if !is_ref_boundary_after(chars, first.end) {
-        let after = skip_spaces(chars, first.end);
-        if chars.get(after) != Some(&':') {
-            return None;
-        }
+fn parse_prefixed_cell_endpoint(
+    chars: &[char],
+    start: usize,
+) -> Option<(Option<Prefix>, CellEndpoint)> {
+    let mut index = start;
+    let mut prefix = None;
+    if chars.get(index) == Some(&'\'') {
+        let quoted = parse_quoted_prefix(chars, index)?;
+        index = quoted.bang_end;
+        prefix = Some(quoted);
+    } else if let Some(unquoted) = parse_unquoted_prefix(chars, index) {
+        index = unquoted.bang_end;
+        prefix = Some(unquoted);
     }
-    let mut cursor = skip_spaces(chars, first.end);
-    if chars.get(cursor) == Some(&':') {
-        cursor = skip_spaces(chars, cursor + 1);
-        if let Some(second) = parse_cell_endpoint(chars, cursor)
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    parse_cell_endpoint(chars, index).map(|endpoint| (prefix, endpoint))
+}
+
+fn parse_cell_or_range(chars: &[char], start: usize) -> Option<(RefKind, Vec<Prefix>, usize)> {
+    let first = parse_cell_endpoint(chars, start)?;
+    let after_first = skip_spaces(chars, first.end);
+    if chars.get(after_first) == Some(&':') {
+        let second_start = skip_spaces(chars, after_first + 1);
+        if let Some((second_prefix, second)) = parse_prefixed_cell_endpoint(chars, second_start)
             && is_ref_boundary_after(chars, second.end)
         {
+            let mut extra = Vec::new();
+            if let Some(prefix) = second_prefix {
+                extra.push(prefix);
+            }
             let end = second.end;
-            return Some((RefKind::CellRange(first, second), end));
+            return Some((RefKind::CellRange(first, second), extra, end));
         }
-        return None;
+        return Some((RefKind::Cell(first.clone()), Vec::new(), first.end));
     }
     if !is_ref_boundary_after(chars, first.end) {
         return None;
     }
-    Some((RefKind::Cell(first.clone()), first.end))
+    let end = first.end;
+    Some((RefKind::Cell(first), Vec::new(), end))
 }
 
 fn parse_col_endpoint(chars: &[char], start: usize) -> Option<ColEndpoint> {
@@ -837,20 +914,16 @@ fn move_range(low: u32, high: u32, edit: AxisEdit) -> RangeMove {
     };
     match edit {
         AxisEdit::Insert { at, count, .. } => {
-            let shift = |value: u32| -> Option<u32> {
+            let shift = |value: u32| -> u32 {
                 if value >= at {
-                    value.checked_add(count).filter(|new| *new <= limit)
+                    value.checked_add(count).unwrap_or(limit).min(limit)
                 } else {
-                    Some(value)
+                    value
                 }
             };
-            let Some(new_low) = shift(low) else {
-                return RangeMove::OutOfBounds;
-            };
-            let Some(new_high) = shift(high) else {
-                return RangeMove::OutOfBounds;
-            };
-            RangeMove::At(new_low, new_high)
+            let new_low = shift(low);
+            let new_high = shift(high);
+            RangeMove::At(new_low.min(new_high), new_low.max(new_high))
         }
         AxisEdit::Delete { at, count, .. } => {
             let end = at + count - 1;
@@ -880,7 +953,6 @@ fn move_range(low: u32, high: u32, edit: AxisEdit) -> RangeMove {
 enum RangeMove {
     At(u32, u32),
     Gone,
-    OutOfBounds,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,7 +963,7 @@ fn transform_token(
     replacements: &mut Vec<Replacement>,
     introduced_ref_error: &mut bool,
     range_extent_changed: &mut bool,
-    out_of_bounds: &mut bool,
+    _out_of_bounds: &mut bool,
 ) {
     match &token.kind {
         RefKind::Cell(ep) => match edit.axis() {
@@ -913,7 +985,14 @@ fn transform_token(
                     });
                     *introduced_ref_error = true;
                 }
-                SingleMove::OutOfBounds => *out_of_bounds = true,
+                SingleMove::OutOfBounds => {
+                    replacements.push(Replacement {
+                        start: token.span_start,
+                        end: token.span_end,
+                        text: "#REF!".to_owned(),
+                    });
+                    *introduced_ref_error = true;
+                }
             },
             Axis::Columns => match move_single_axis(ep.col, edit) {
                 SingleMove::At(new_col) => {
@@ -933,14 +1012,20 @@ fn transform_token(
                     });
                     *introduced_ref_error = true;
                 }
-                SingleMove::OutOfBounds => *out_of_bounds = true,
+                SingleMove::OutOfBounds => {
+                    replacements.push(Replacement {
+                        start: token.span_start,
+                        end: token.span_end,
+                        text: "#REF!".to_owned(),
+                    });
+                    *introduced_ref_error = true;
+                }
             },
         },
         RefKind::CellRange(first, second) => match edit.axis() {
             Axis::Rows => {
                 let moved = move_range(first.row.min(second.row), first.row.max(second.row), edit);
                 match moved {
-                    RangeMove::OutOfBounds => *out_of_bounds = true,
                     RangeMove::Gone => {
                         replacements.push(Replacement {
                             start: token.span_start,
@@ -980,7 +1065,6 @@ fn transform_token(
             Axis::Columns => {
                 let moved = move_range(first.col.min(second.col), first.col.max(second.col), edit);
                 match moved {
-                    RangeMove::OutOfBounds => *out_of_bounds = true,
                     RangeMove::Gone => {
                         replacements.push(Replacement {
                             start: token.span_start,
@@ -1024,7 +1108,6 @@ fn transform_token(
             }
             let moved = move_range(first.col.min(second.col), first.col.max(second.col), edit);
             match moved {
-                RangeMove::OutOfBounds => *out_of_bounds = true,
                 RangeMove::Gone => {
                     replacements.push(Replacement {
                         start: token.span_start,
@@ -1067,7 +1150,6 @@ fn transform_token(
             }
             let moved = move_range(first.row.min(second.row), first.row.max(second.row), edit);
             match moved {
-                RangeMove::OutOfBounds => *out_of_bounds = true,
                 RangeMove::Gone => {
                     replacements.push(Replacement {
                         start: token.span_start,
@@ -1369,5 +1451,71 @@ mod tests {
         assert!(formula_result_may_change(r#"=INDIRECT("A5")"#));
         assert!(formula_result_may_change("=NOW()"));
         assert!(!formula_result_may_change(r#"="ROW()""#));
+    }
+
+    #[test]
+    fn rewrites_left_cells_before_non_cell_range_operators_and_never_inside_quotes() {
+        let insert_rows = |text: &str, sheet: &str| {
+            rewrite_formula(
+                text,
+                "Calc",
+                &ReferenceEdit::InsertRows {
+                    sheet: sheet.to_owned(),
+                    at: 1,
+                    count: 1,
+                },
+            )
+            .text
+        };
+        assert_eq!(
+            insert_rows("=SUM(A2:INDEX(A:A,5))", "Calc"),
+            "=SUM(A3:INDEX(A:A,5))"
+        );
+        assert_eq!(
+            insert_rows("=SUM(A2:OFFSET(A2,2,0))", "Calc"),
+            "=SUM(A3:OFFSET(A3,2,0))"
+        );
+        assert_eq!(
+            insert_rows("=SUM(Data!A1:Data!A4)", "Data"),
+            "=SUM(Data!A2:Data!A5)"
+        );
+        assert_eq!(
+            insert_rows("=SUM('Q1 2024'!A2:INDEX(A:A,5))", "Q1 2024"),
+            "=SUM('Q1 2024'!A3:INDEX(A:A,5))"
+        );
+        assert_eq!(
+            insert_rows("=SUM('Q1 2024'!A1:A2)", "Q1 2024"),
+            "=SUM('Q1 2024'!A2:A3)"
+        );
+    }
+
+    #[test]
+    fn leaves_letters_outside_ascii_and_clamps_ranges_at_the_sheet_edge() {
+        assert_eq!(insert_rows("=éA1+A1é+A1", "Sheet1", 1, 1), "=éA1+A1é+A2");
+        assert_eq!(
+            insert_rows("=COUNTA(A2:A1048576)", "Sheet1", 1, 1),
+            "=COUNTA(A3:A1048576)"
+        );
+        let outcome = rewrite_formula(
+            "=A1048576",
+            "Sheet1",
+            &ReferenceEdit::InsertRows {
+                sheet: "Sheet1".to_owned(),
+                at: 1,
+                count: 1,
+            },
+        );
+        assert_eq!(outcome.text, "=#REF!");
+        assert!(outcome.introduced_ref_error);
+        let cols = rewrite_formula(
+            "=SUM(A1:XFD1)",
+            "Sheet1",
+            &ReferenceEdit::InsertColumns {
+                sheet: "Sheet1".to_owned(),
+                at: 1,
+                count: 1,
+            },
+        );
+        assert_eq!(cols.text, "=SUM(B1:XFD1)");
     }
 }

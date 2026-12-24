@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::edit::{
     EditError, EditOp, validate_cell_ref, validate_cell_text, validate_kept, validate_sheet_name,
 };
-use super::formula::{ReferenceEdit, formula_result_may_change, rewrite_formula};
+use super::engine::{ReferenceMove, check_structural_results, verify_formula_references};
+use super::formula::{ReferenceEdit, rewrite_formula};
 use super::{
     CellRef, CellValue, Engine, ExtraAnchor, FormatRange, FormatRule, FrozenPanes, MAX_COLUMNS,
     MAX_ROWS, PreservedLine, Sheet, SheetCellRef, Spreadsheet,
@@ -25,24 +26,26 @@ mod formula_map_serde {
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    use super::SheetCellRef;
+    use super::{FormulaOverride, SheetCellRef};
 
     pub fn serialize<S>(
-        map: &BTreeMap<SheetCellRef, String>,
+        map: &BTreeMap<SheetCellRef, FormulaOverride>,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        let entries: Vec<(&SheetCellRef, &String)> = map.iter().collect();
+        let entries: Vec<(&SheetCellRef, &FormulaOverride)> = map.iter().collect();
         entries.serialize(serializer)
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<BTreeMap<SheetCellRef, String>, D::Error>
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<SheetCellRef, FormulaOverride>, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let entries: Vec<(SheetCellRef, String)> = Vec::deserialize(deserializer)?;
+        let entries: Vec<(SheetCellRef, FormulaOverride)> = Vec::deserialize(deserializer)?;
         Ok(entries.into_iter().collect())
     }
 }
@@ -118,6 +121,15 @@ impl StructureChange {
     }
 }
 
+/// One formula text override, remembering whether it targets a cell formula or a Kept Value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormulaOverride {
+    /// True when restoring a Kept Value instead of a cell's formula.
+    pub kept: bool,
+    /// Exact earlier formula text.
+    pub formula: String,
+}
+
 /// Formula text overrides used by a reversing operation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FormulaRestore {
@@ -127,7 +139,7 @@ pub struct FormulaRestore {
         with = "formula_map_serde",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub formulas: BTreeMap<SheetCellRef, String>,
+    pub formulas: BTreeMap<SheetCellRef, FormulaOverride>,
 }
 
 /// State restored by the reversal of a row insert or delete.
@@ -154,7 +166,7 @@ pub struct RowsRestore {
         with = "formula_map_serde",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub formulas: BTreeMap<SheetCellRef, String>,
+    pub formulas: BTreeMap<SheetCellRef, FormulaOverride>,
 }
 
 /// State restored by the reversal of a column insert or delete.
@@ -188,7 +200,7 @@ pub struct ColumnsRestore {
         with = "formula_map_serde",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub formulas: BTreeMap<SheetCellRef, String>,
+    pub formulas: BTreeMap<SheetCellRef, FormulaOverride>,
 }
 
 /// A complete Sheet snapshot used to undo deleting a Sheet.
@@ -221,11 +233,11 @@ pub struct SheetRestore {
         with = "formula_map_serde",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub formulas: BTreeMap<SheetCellRef, String>,
+    pub formulas: BTreeMap<SheetCellRef, FormulaOverride>,
 }
 
 /// One formula text change made by a structural operation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RewriteRecord {
     pub(crate) old_sheet: String,
     pub(crate) old_cell: CellRef,
@@ -238,6 +250,66 @@ pub(crate) struct RewriteRecord {
     pub(crate) range_extent_changed: bool,
     pub(crate) out_of_bounds: bool,
     pub(crate) noncanonical: bool,
+}
+
+/// Checks owed for one structural operation, run after the batch is applied.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StructuralCheck {
+    pub(crate) movement: ReferenceMove,
+    pub(crate) before: Spreadsheet,
+    pub(crate) after: Spreadsheet,
+    pub(crate) rewrites: Vec<RewriteRecord>,
+    pub(crate) reuse_loaded_engine: bool,
+    pub(crate) is_final: bool,
+}
+
+/// Independent movement description for one structural edit operation.
+pub(crate) fn reference_move_for_op(op: &EditOp) -> ReferenceMove {
+    match op {
+        EditOp::InsertRows {
+            sheet, row, count, ..
+        } => ReferenceMove::InsertRows {
+            sheet: sheet.clone(),
+            at: *row,
+            count: *count,
+        },
+        EditOp::DeleteRows {
+            sheet, row, count, ..
+        } => ReferenceMove::DeleteRows {
+            sheet: sheet.clone(),
+            at: *row,
+            count: *count,
+        },
+        EditOp::InsertColumns {
+            sheet,
+            column,
+            count,
+            ..
+        } => ReferenceMove::InsertColumns {
+            sheet: sheet.clone(),
+            at: *column,
+            count: *count,
+        },
+        EditOp::DeleteColumns {
+            sheet,
+            column,
+            count,
+            ..
+        } => ReferenceMove::DeleteColumns {
+            sheet: sheet.clone(),
+            at: *column,
+            count: *count,
+        },
+        EditOp::RenameSheet { sheet, name, .. } => ReferenceMove::RenameSheet {
+            old_name: sheet.clone(),
+            new_name: name.trim().to_owned(),
+        },
+        EditOp::DeleteSheet { sheet, .. } => ReferenceMove::DeleteSheet {
+            name: sheet.clone(),
+        },
+        EditOp::AddSheet { .. } | EditOp::MoveSheet { .. } => ReferenceMove::None,
+        _ => ReferenceMove::None,
+    }
 }
 
 /// Result of applying one structural operation.
@@ -381,10 +453,10 @@ pub(crate) fn validate_structural(op: &EditOp, spreadsheet: &Spreadsheet) -> Res
 }
 
 fn validate_formula_restore(restore: &FormulaRestore) -> Result<(), EditError> {
-    for (key, text) in &restore.formulas {
+    for (key, entry) in &restore.formulas {
         validate_cell_ref(key.cell)?;
         validate_sheet_name(&key.sheet)?;
-        validate_kept(text)?;
+        validate_kept(&entry.formula)?;
     }
     Ok(())
 }
@@ -613,40 +685,6 @@ fn validate_axis(
                     "inserting {noun}s at {noun} {at} would push filled cells past the {place}"
                 )));
             }
-        }
-        if axis == Axis::Columns {
-            for column in sheet.column_widths.keys() {
-                if *column >= at && column.checked_add(count).is_none_or(|new| new > limit) {
-                    return Err(EditError(format!(
-                        "inserting columns at column {at} would push column widths past the last column"
-                    )));
-                }
-            }
-        } else {
-            for line in &sheet.preserved {
-                if let ExtraAnchor::BeforeRow(row) = line.anchor
-                    && row >= at
-                    && row.checked_add(count).is_none_or(|new| new > MAX_ROWS)
-                {
-                    return Err(EditError(format!(
-                        "inserting rows at row {at} would push filled cells past the last row"
-                    )));
-                }
-            }
-        }
-        let frozen_value = match axis {
-            Axis::Rows => sheet.frozen.rows,
-            Axis::Columns => sheet.frozen.columns,
-        };
-        if frozen_value > 0
-            && at <= frozen_value
-            && frozen_value
-                .checked_add(count)
-                .is_none_or(|new| new > limit)
-        {
-            return Err(EditError(format!(
-                "inserting {noun}s at {noun} {at} would push the frozen panes past the {place}"
-            )));
         }
     }
     Ok(())
@@ -926,7 +964,7 @@ impl<'a> AxisRestore<'a> {
         }
     }
 
-    fn formulas(&self) -> &BTreeMap<SheetCellRef, String> {
+    fn formulas(&self) -> &BTreeMap<SheetCellRef, FormulaOverride> {
         match self {
             Self::Rows(r) => &r.formulas,
             Self::Columns(r) => &r.formulas,
@@ -1054,7 +1092,9 @@ fn apply_axis(
             let widths = std::mem::take(&mut sheet.column_widths);
             let mut new_widths = BTreeMap::new();
             for (column, width) in widths {
-                if let Some(new_column) = movement.move_value(column) {
+                if let Some(new_column) = movement.move_value(column)
+                    && new_column <= MAX_COLUMNS
+                {
                     new_widths.insert(new_column, width);
                 }
             }
@@ -1160,7 +1200,11 @@ fn apply_axis(
     let reverse_edit = movement.reverse().reference_edit(&target_name);
     let mut formula_restore = BTreeMap::new();
     for record in &rewrites {
-        if movement.insert && !record.noncanonical {
+        if movement.insert
+            && !record.noncanonical
+            && !record.introduced_ref_error
+            && !record.range_extent_changed
+        {
             continue;
         }
         let predicted = rewrite_formula(&record.new_text, &record.new_sheet, &reverse_edit);
@@ -1170,7 +1214,10 @@ fn apply_axis(
                     sheet: record.old_sheet.clone(),
                     cell: record.old_cell,
                 },
-                record.old_text.clone(),
+                FormulaOverride {
+                    kept: record.kept,
+                    formula: record.old_text.clone(),
+                },
             );
         }
     }
@@ -1400,9 +1447,9 @@ fn transform_formats_and_preserved(sheet: &mut Sheet, movement: AxisMove) {
 
 fn apply_formula_restore(
     spreadsheet: &mut Spreadsheet,
-    formulas: &BTreeMap<SheetCellRef, String>,
+    formulas: &BTreeMap<SheetCellRef, FormulaOverride>,
 ) -> Result<(), EditError> {
-    for (key, text) in formulas {
+    for (key, entry) in formulas {
         let Some(sheet) = spreadsheet
             .sheets
             .iter_mut()
@@ -1413,12 +1460,20 @@ fn apply_formula_restore(
                 key.sheet
             )));
         };
-        if let Some(slot) = sheet.kept_values.get_mut(&key.cell) {
-            *slot = text.clone();
+        if entry.kept {
+            if let Some(slot) = sheet.kept_values.get_mut(&key.cell) {
+                *slot = entry.formula.clone();
+            } else {
+                return Err(EditError(format!(
+                    "restore references missing kept formula cell {}!{}",
+                    key.sheet,
+                    key.cell.to_a1()
+                )));
+            }
         } else if matches!(sheet.cells.get(&key.cell), Some(CellValue::Formula(_))) {
             sheet
                 .cells
-                .insert(key.cell, CellValue::Formula(text.clone()));
+                .insert(key.cell, CellValue::Formula(entry.formula.clone()));
         } else {
             return Err(EditError(format!(
                 "restore references missing formula cell {}!{}",
@@ -1452,7 +1507,10 @@ fn apply_add_sheet(
                             sheet: sheet.name.clone(),
                             cell: *cell,
                         },
-                        text.clone(),
+                        FormulaOverride {
+                            kept: false,
+                            formula: text.clone(),
+                        },
                     );
                 }
             }
@@ -1469,7 +1527,10 @@ fn apply_add_sheet(
                         sheet: sheet.name.clone(),
                         cell: *cell,
                     },
-                    text.clone(),
+                    FormulaOverride {
+                        kept: true,
+                        formula: text.clone(),
+                    },
                 );
             }
         }
@@ -1621,7 +1682,10 @@ fn apply_rename_sheet(
                     sheet: record.old_sheet.clone(),
                     cell: record.old_cell,
                 },
-                record.old_text.clone(),
+                FormulaOverride {
+                    kept: record.kept,
+                    formula: record.old_text.clone(),
+                },
             );
         }
     }
@@ -1770,7 +1834,7 @@ fn apply_delete_sheet(
             restore: None,
         }]
     } else {
-        let formulas: BTreeMap<SheetCellRef, String> = rewrites
+        let formulas: BTreeMap<SheetCellRef, FormulaOverride> = rewrites
             .iter()
             .map(|record| {
                 (
@@ -1778,7 +1842,10 @@ fn apply_delete_sheet(
                         sheet: record.old_sheet.clone(),
                         cell: record.old_cell,
                     },
-                    record.old_text.clone(),
+                    FormulaOverride {
+                        kept: record.kept,
+                        formula: record.old_text.clone(),
+                    },
                 )
             })
             .collect();
@@ -1803,70 +1870,24 @@ fn apply_delete_sheet(
     })
 }
 
-/// Compares the old and new results of every rewritten live formula that the
-/// documented rule requires to stay the same.
-pub(crate) fn verify_rewrites(
-    before: &Spreadsheet,
-    after: &Spreadsheet,
-    rewrites: &[RewriteRecord],
-) -> Result<(), EditError> {
-    let checks: Vec<&RewriteRecord> = rewrites
-        .iter()
-        .filter(|record| {
-            !record.kept
-                && !record.out_of_bounds
-                && !record.introduced_ref_error
-                && !record.range_extent_changed
-                && record.old_text != record.new_text
-                && !formula_result_may_change(&record.old_text)
-        })
-        .collect();
-    if checks.is_empty() {
-        return Ok(());
-    }
-    let old_engine = Engine::new(Arc::new(before.clone()), "UTC").map_err(|error| {
-        EditError(format!(
-            "could not check rewritten formulas: {}",
-            error.message()
-        ))
-    })?;
-    let new_engine = Engine::new(Arc::new(after.clone()), "UTC").map_err(|error| {
-        EditError(format!(
-            "could not check rewritten formulas: {}",
-            error.message()
-        ))
-    })?;
-    for record in checks {
-        let Some(old_index) = before
-            .sheets
-            .iter()
-            .position(|sheet| sheet.name == record.old_sheet)
-        else {
-            continue;
-        };
-        let Some(new_index) = after
-            .sheets
-            .iter()
-            .position(|sheet| sheet.name == record.new_sheet)
-        else {
-            return Err(EditError(format!(
-                "rewriting formula in {}!{} removed its Sheet",
-                record.new_sheet, record.new_cell
-            )));
-        };
-        let old_result = old_engine
-            .result_at(old_index as u32, record.old_cell)
-            .map_err(|error| EditError(format!("could not check rewritten formulas: {error}")))?;
-        let new_result = new_engine
-            .result_at(new_index as u32, record.new_cell)
-            .map_err(|error| EditError(format!("could not check rewritten formulas: {error}")))?;
-        if old_result != new_result {
-            return Err(EditError(format!(
-                "rewriting formula in {}!{} would change its result; edit refused to avoid silently changing numbers",
-                record.new_sheet,
-                record.new_cell.to_a1()
-            )));
-        }
+/// Runs both checks synchronously for in-memory callers such as tests.
+pub(crate) fn verify_structural_checks_sync(checks: &[StructuralCheck]) -> Result<(), EditError> {
+    for check in checks {
+        verify_formula_references(&check.before, &check.after, &check.movement)
+            .map_err(EditError)?;
+        let old_engine = Engine::new(Arc::new(check.before.clone()), "UTC")
+            .map_err(|error| EditError(format!("could not check results: {}", error.message())))?;
+        let new_engine = Engine::new(Arc::new(check.after.clone()), "UTC")
+            .map_err(|error| EditError(format!("could not check results: {}", error.message())))?;
+        check_structural_results(
+            &old_engine,
+            &new_engine,
+            &check.before,
+            &check.after,
+            &check.movement,
+            &check.rewrites,
+        )
+        .map_err(EditError)?;
     }
     Ok(())
 }
@@ -1874,10 +1895,10 @@ pub(crate) fn verify_rewrites(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spreadsheet::{CellValue, Sheet};
+    use crate::spreadsheet::{CellValue, EditOp, Sheet};
 
     #[test]
-    fn result_comparison_refusal_names_the_cell() {
+    fn reference_check_refuses_a_misplaced_reference_and_names_the_cell() {
         let mut before = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
         before.sheets[0]
             .cells
@@ -1889,26 +1910,75 @@ mod tests {
             .cells
             .insert(CellRef::new(1, 2), CellValue::Formula("=A1".into()));
         let mut after = before.clone();
-        // Simulate a broken rewrite pointing at A2 instead of A1.
         after.sheets[0]
             .cells
             .insert(CellRef::new(1, 2), CellValue::Formula("=A2".into()));
+        let movement = reference_move_for_op(&EditOp::AddSheet {
+            name: "Other".into(),
+            index: None,
+            restore: None,
+        });
+        let error = verify_formula_references(&before, &after, &movement).unwrap_err();
+        assert!(error.contains("Sheet1!B1"), "{error}");
+        assert!(error.contains("instead of"), "{error}");
+    }
+
+    #[test]
+    fn result_check_refuses_unexplained_change_and_allows_dependency_change() {
+        let mut before = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+        before.sheets[0]
+            .cells
+            .insert(CellRef::new(1, 1), CellValue::Number(1.0));
+        before.sheets[0]
+            .cells
+            .insert(CellRef::new(2, 1), CellValue::Number(2.0));
+        before.sheets[0]
+            .cells
+            .insert(CellRef::new(1, 2), CellValue::Formula("=A1".into()));
+        let mut after = before.clone();
+        after.sheets[0]
+            .cells
+            .insert(CellRef::new(1, 1), CellValue::Number(5.0));
+        let movement = ReferenceMove::RenameSheet {
+            old_name: "Sheet1".into(),
+            new_name: "Sheet1".into(),
+        };
         let record = RewriteRecord {
             old_sheet: "Sheet1".into(),
             old_cell: CellRef::new(1, 2),
             new_sheet: "Sheet1".into(),
             new_cell: CellRef::new(1, 2),
             old_text: "=A1".into(),
-            new_text: "=A2".into(),
+            new_text: "=A1".into(),
             kept: false,
             introduced_ref_error: false,
             range_extent_changed: false,
             out_of_bounds: false,
             noncanonical: false,
         };
-        let error = verify_rewrites(&before, &after, &[record]).unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("Sheet1!B1"), "{message}");
-        assert!(message.contains("change its result"), "{message}");
+        let old_engine = Engine::new(Arc::new(before.clone()), "UTC").unwrap();
+        let new_engine = Engine::new(Arc::new(after.clone()), "UTC").unwrap();
+        check_structural_results(
+            &old_engine,
+            &new_engine,
+            &before,
+            &after,
+            &movement,
+            &[record],
+        )
+        .unwrap();
+        before.sheets[0]
+            .cells
+            .insert(CellRef::new(1, 4), CellValue::Formula("=1+1".into()));
+        let mut after = before.clone();
+        after.sheets[0]
+            .cells
+            .insert(CellRef::new(1, 4), CellValue::Formula("=3".into()));
+        let old_engine = Engine::new(Arc::new(before.clone()), "UTC").unwrap();
+        let new_engine = Engine::new(Arc::new(after.clone()), "UTC").unwrap();
+        let error =
+            check_structural_results(&old_engine, &new_engine, &before, &after, &movement, &[])
+                .unwrap_err();
+        assert!(error.contains("Sheet1!D1"), "{error}");
     }
 }

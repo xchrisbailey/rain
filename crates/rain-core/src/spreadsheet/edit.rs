@@ -21,11 +21,11 @@ use thiserror::Error;
 
 use crate::domain::SpreadsheetRevision;
 
+use super::structure::{StructuralCheck, reference_move_for_op, verify_structural_checks_sync};
 use super::{
     CELL_TEXT_LIMIT, CellRef, CellValue, ColumnsRestore, FormulaRestore, MAX_COLUMNS, MAX_ROWS,
     RowsRestore, Sheet, SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange,
     apply_structural, format_number, is_structural, parse_number, validate_structural,
-    verify_rewrites,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
@@ -517,9 +517,18 @@ impl EditOp {
         if is_structural(self) {
             let before = spreadsheet.clone();
             let mut working = spreadsheet.clone();
+            let movement = reference_move_for_op(self);
             let outcome = apply_structural(self, &mut working)?;
             if !outcome.skip_verification {
-                verify_rewrites(&before, &working, &outcome.rewrites)?;
+                let check = StructuralCheck {
+                    movement,
+                    before,
+                    after: working.clone(),
+                    rewrites: outcome.rewrites,
+                    reuse_loaded_engine: false,
+                    is_final: true,
+                };
+                verify_structural_checks_sync(&[check])?;
             }
             *spreadsheet = working;
             return Ok(outcome.reverse);
@@ -665,6 +674,8 @@ pub struct AppliedEdit {
     pub structure: Option<StructureChange>,
     /// Cells whose formula text changed during structural rewrites.
     pub(crate) structure_cells: Vec<SheetCellRef>,
+    /// Checks owed for structural operations (run outside the vault lock on the server).
+    pub(crate) structural_checks: Vec<StructuralCheck>,
 }
 
 impl AppliedEdit {
@@ -698,6 +709,7 @@ impl Spreadsheet {
         validate_batch(ops)?;
         let mut working = self.clone();
         let applied = working.apply_edit_in_place(ops)?;
+        verify_structural_checks_sync(&applied.structural_checks)?;
         *self = working;
         Ok(applied)
     }
@@ -709,14 +721,39 @@ impl Spreadsheet {
         let mut reversals: Vec<Vec<EditOp>> = Vec::with_capacity(ops.len());
         let mut structure: Option<StructureChange> = None;
         let mut structure_cells = Vec::new();
-        for op in ops {
+        let mut structural_checks = Vec::new();
+        for (op_index, op) in ops.iter().enumerate() {
             op.validate(self)?;
             let touched_here = op.touched_cells();
             if is_structural(op) {
-                let before = self.clone();
+                let has_restore = match op {
+                    EditOp::InsertRows { restore, .. } => restore.is_some(),
+                    EditOp::DeleteRows { restore, .. } => restore.is_some(),
+                    EditOp::InsertColumns { restore, .. } => restore.is_some(),
+                    EditOp::DeleteColumns { restore, .. } => restore.is_some(),
+                    EditOp::AddSheet { restore, .. } => restore.is_some(),
+                    EditOp::RenameSheet { restore, .. } => restore.is_some(),
+                    EditOp::DeleteSheet { restore, .. } => restore.is_some(),
+                    _ => false,
+                };
+                let before = if has_restore {
+                    None
+                } else {
+                    Some(self.clone())
+                };
+                let movement = reference_move_for_op(op);
                 let outcome = apply_structural(op, self)?;
                 if !outcome.skip_verification {
-                    verify_rewrites(&before, self, &outcome.rewrites)?;
+                    let before = before.expect("check snapshot present");
+                    let check = StructuralCheck {
+                        movement,
+                        before,
+                        after: self.clone(),
+                        rewrites: outcome.rewrites,
+                        reuse_loaded_engine: op_index == 0,
+                        is_final: op_index == ops.len() - 1,
+                    };
+                    structural_checks.push(check);
                 }
                 if let Some(current) = &mut structure {
                     match op {
@@ -751,6 +788,7 @@ impl Spreadsheet {
             touched: touched.into_iter().collect(),
             structure,
             structure_cells,
+            structural_checks,
         })
     }
 }

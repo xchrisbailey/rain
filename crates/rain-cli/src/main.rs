@@ -714,6 +714,9 @@ async fn emit_sheet_edit(
         if let Some(reason) = &response.calculation_problem {
             println!("Results not calculated: {reason}");
         }
+        if let Some(reason) = &response.comparison_problem {
+            println!("{reason}");
+        }
     }
     Ok(())
 }

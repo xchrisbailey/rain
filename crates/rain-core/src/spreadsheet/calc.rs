@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use crate::domain::SpreadsheetPath;
 
-use super::engine::{ChangedCell, diff_engines};
+use super::engine::{ChangedCell, ReferenceMove, check_structural_results, diff_engines};
+use super::structure::RewriteRecord;
 use super::{
     CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, EditBatch,
     EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS, NewCellError, Sheet,
@@ -503,6 +504,8 @@ pub struct CommittedSpreadsheetEdit {
     pub(crate) reverse: EditBatch,
     structure: Option<StructureChange>,
     structure_ranges: Vec<ChangedRange>,
+    results_compared: bool,
+    comparison_problem: Option<String>,
     touched: Vec<SheetCellRef>,
     formula_ranges: Vec<ChangedRange>,
     calculations: Arc<SpreadsheetCalculations>,
@@ -510,12 +513,15 @@ pub struct CommittedSpreadsheetEdit {
 }
 
 impl CommittedSpreadsheetEdit {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         path: SpreadsheetPath,
         rev: SpreadsheetRevision,
         reverse: EditBatch,
         structure: Option<StructureChange>,
         structure_ranges: Vec<ChangedRange>,
+        results_compared: bool,
+        comparison_problem: Option<String>,
         calculations: Arc<SpreadsheetCalculations>,
         request: EditCalculationRequest,
     ) -> Self {
@@ -527,6 +533,8 @@ impl CommittedSpreadsheetEdit {
             reverse,
             structure,
             structure_ranges,
+            results_compared,
+            comparison_problem,
             touched,
             formula_ranges,
             calculations,
@@ -583,6 +591,8 @@ impl CommittedSpreadsheetEdit {
             reverse: self.reverse,
             changed_ranges,
             structure: self.structure,
+            results_compared: self.results_compared,
+            comparison_problem: self.comparison_problem,
         }
     }
 }
@@ -592,6 +602,12 @@ pub(crate) struct EditCellChange {
     pub(crate) sheet: String,
     pub(crate) cell: CellRef,
     pub(crate) value: Option<CellValue>,
+}
+
+/// An after engine produced by the structural result check, handed to the reply.
+pub(crate) struct PrecomputedStructural {
+    pub(crate) after_engine: Box<Engine>,
+    pub(crate) changed: Vec<ChangedCell>,
 }
 
 /// Input for calculating an edit and listing changed results.
@@ -604,6 +620,37 @@ pub(crate) struct EditCalculationRequest {
     pub(crate) changes: Vec<EditCellChange>,
     pub(crate) validator: Validator,
     pub(crate) structural: bool,
+    pub(crate) precomputed: Option<PrecomputedStructural>,
+    pub(crate) skip_calculation_reason: Option<String>,
+}
+
+/// Outcome of the structural result comparison check.
+pub(crate) struct StructuralCheckOutcome {
+    pub(crate) compared: bool,
+    pub(crate) problem: Option<String>,
+    pub(crate) refusal: Option<String>,
+    pub(crate) after_engine: Option<Box<Engine>>,
+    pub(crate) changed: Option<Vec<ChangedCell>>,
+}
+
+enum CheckWorkerError {
+    Engine(EngineError),
+    Refuse(String),
+}
+
+impl From<EngineError> for CheckWorkerError {
+    fn from(error: EngineError) -> Self {
+        Self::Engine(error)
+    }
+}
+
+fn finish_check_worker(inner: &Arc<Inner>) {
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.running_workers = state.running_workers.saturating_sub(1);
+    inner.ready.notify_all();
 }
 
 /// Calculated outcome of an edit (or why results are unavailable).
@@ -718,6 +765,138 @@ fn collect_edit_outcome(
 }
 
 impl SpreadsheetCalculations {
+    /// Builds the after engine and compares results for a structural edit in
+    /// the calculation worker with its time limit and large stack. It reuses the
+    /// loaded old engine when available and returns the after engine for the reply.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_structural_edit(
+        &self,
+        old_digest: Option<Digest>,
+        old_spreadsheet: Arc<Spreadsheet>,
+        new_spreadsheet: Arc<Spreadsheet>,
+        movement: ReferenceMove,
+        rewrites: Vec<RewriteRecord>,
+    ) -> StructuralCheckOutcome {
+        let (old_engine, timezone, timeout) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.running_workers >= MAX_CALC_WORKERS {
+                return StructuralCheckOutcome {
+                    compared: false,
+                    problem: Some(BUSY_REASON.to_owned()),
+                    refusal: None,
+                    after_engine: None,
+                    changed: None,
+                };
+            }
+            let old_engine = old_digest.and_then(|digest| {
+                let ready = state
+                    .entries
+                    .get(&digest)
+                    .is_some_and(|entry| matches!(entry.state, CalcState::Ready(_)));
+                if ready {
+                    match state.entries.remove(&digest).map(|entry| entry.state) {
+                        Some(CalcState::Ready(engine)) => Some(engine),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            state.running_workers += 1;
+            #[cfg(test)]
+            {
+                state.spawned_workers += 1;
+            }
+            (old_engine, state.timezone.clone(), state.timeout)
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = Arc::clone(&self.inner);
+        let spawned = std::thread::Builder::new()
+            .name("rain-sheet-calc".to_owned())
+            .stack_size(CALC_STACK_BYTES)
+            .spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    let new_engine =
+                        Box::new(Engine::new(Arc::clone(&new_spreadsheet), &timezone)?);
+                    let old_engine = match old_engine {
+                        Some(engine) => engine,
+                        None => Box::new(Engine::new(Arc::clone(&old_spreadsheet), &timezone)?),
+                    };
+                    let changed =
+                        diff_engines(&old_engine, &new_engine).map_err(EngineError::Failed)?;
+                    match check_structural_results(
+                        &old_engine,
+                        &new_engine,
+                        &old_spreadsheet,
+                        &new_spreadsheet,
+                        &movement,
+                        &rewrites,
+                    ) {
+                        Ok(()) => Ok((new_engine, changed)),
+                        Err(message) => Err(CheckWorkerError::Refuse(message)),
+                    }
+                }))
+                .unwrap_or_else(|payload| {
+                    Err(CheckWorkerError::Engine(EngineError::Panicked(
+                        panic_message(&*payload),
+                    )))
+                });
+                finish_check_worker(&inner);
+                let _ = tx.send(outcome);
+            });
+        if spawned.is_err() {
+            finish_check_worker(&self.inner);
+            return StructuralCheckOutcome {
+                compared: false,
+                problem: Some("Could not start Spreadsheet calculation worker".to_owned()),
+                refusal: None,
+                after_engine: None,
+                changed: None,
+            };
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(Ok((after_engine, changed))) => StructuralCheckOutcome {
+                compared: true,
+                problem: None,
+                refusal: None,
+                after_engine: Some(after_engine),
+                changed: Some(changed),
+            },
+            Ok(Err(CheckWorkerError::Refuse(message))) => StructuralCheckOutcome {
+                compared: true,
+                problem: None,
+                refusal: Some(message),
+                after_engine: None,
+                changed: None,
+            },
+            Ok(Err(CheckWorkerError::Engine(error))) => StructuralCheckOutcome {
+                compared: false,
+                problem: Some(error.message()),
+                refusal: None,
+                after_engine: None,
+                changed: None,
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => StructuralCheckOutcome {
+                compared: false,
+                problem: Some(TIMEOUT_REASON.to_owned()),
+                refusal: None,
+                after_engine: None,
+                changed: None,
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => StructuralCheckOutcome {
+                compared: false,
+                problem: Some("Spreadsheet calculation worker stopped".to_owned()),
+                refusal: None,
+                after_engine: None,
+                changed: None,
+            },
+        }
+    }
+
     /// Applies resolved cell changes to the cached engine (or builds one when
     /// none is loaded) and recalculates off the caller's lock with a time limit.
     pub(crate) fn calculate_edit(&self, request: EditCalculationRequest) -> EditCalculationOutcome {
@@ -730,12 +909,45 @@ impl SpreadsheetCalculations {
             changes,
             validator,
             structural,
+            precomputed,
+            skip_calculation_reason,
         } = request;
         if validator().as_ref() != Some(&new_digest) {
             return edit_failure(
                 touched,
                 "Spreadsheet changed before it could be calculated".to_owned(),
             );
+        }
+        if let Some(reason) = skip_calculation_reason {
+            return edit_failure(touched, reason);
+        }
+        if let Some(precomputed) = precomputed {
+            let PrecomputedStructural {
+                after_engine,
+                changed,
+            } = precomputed;
+            let outcome =
+                collect_edit_outcome(&new_spreadsheet, &after_engine, &touched, &changed, true);
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if old_digest != new_digest {
+                state.entries.remove(&old_digest);
+            }
+            let tick = state.tick.wrapping_add(1);
+            state.tick = tick;
+            state.entries.insert(
+                new_digest,
+                CachedEntry {
+                    last_used: tick,
+                    state: CalcState::Ready(after_engine),
+                    edit_changes: Vec::new(),
+                    edit_results_known: true,
+                },
+            );
+            return outcome;
         }
         let timeout = self
             .inner

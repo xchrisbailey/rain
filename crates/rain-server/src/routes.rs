@@ -342,24 +342,58 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
             ),
         );
     }
-    let batch: EditBatch = match serde_json::from_slice(&body) {
-        Ok(batch) => batch,
+    let batch = match serde_json::from_slice::<EditBatch>(&body) {
+        Ok(batch) => Arc::new(batch),
         Err(e) => return json_error(StatusCode::BAD_REQUEST, format!("invalid edit batch: {e}")),
     };
-    let committed = {
-        let mut vault = state.vault.lock().await;
-        let committed = match vault.commit_spreadsheet_edit(&path, &batch) {
-            Ok(committed) => committed,
-            Err(e) => return map_vault_error(e),
+    const MAX_ATTEMPTS: usize = 5;
+    let mut attempts = 0;
+    let committed = loop {
+        let snapshot = {
+            let mut vault = state.vault.lock().await;
+            match vault.begin_spreadsheet_edit(&path, &batch) {
+                Ok(snapshot) => snapshot,
+                Err(e) => return map_vault_error(e),
+            }
         };
-        // Publish the edited cells immediately, under the lock, in commit order.
-        let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
-            path: committed.path().clone(),
-            rev: committed.rev(),
-            changed_ranges: committed.touched_ranges(),
-            structure: committed.structure().cloned(),
-        });
-        committed
+        let batch_for_check = Arc::clone(&batch);
+        let checked =
+            match tokio::task::spawn_blocking(move || snapshot.prepare_and_check(&batch_for_check))
+                .await
+            {
+                Ok(Ok(checked)) => checked,
+                Ok(Err(e)) => return map_vault_error(e),
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Spreadsheet check task failed",
+                    );
+                }
+            };
+        let mut vault = state.vault.lock().await;
+        match vault.commit_prepared_spreadsheet_edit(checked) {
+            Ok(Some(committed)) => {
+                // Publish the edited cells immediately, under the lock, in commit order.
+                let _ = state.events_tx.send(VaultEvent::SpreadsheetUpdated {
+                    path: committed.path().clone(),
+                    rev: committed.rev(),
+                    changed_ranges: committed.touched_ranges(),
+                    structure: committed.structure().cloned(),
+                });
+                break committed;
+            }
+            Ok(None) => {
+                attempts += 1;
+                if attempts >= MAX_ATTEMPTS {
+                    return map_vault_error(VaultError::InvalidEdit(
+                        "Spreadsheet changed repeatedly while checking the edit; try again"
+                            .to_owned(),
+                    ));
+                }
+                drop(vault);
+            }
+            Err(e) => return map_vault_error(e),
+        }
     };
     let state_for_task = Arc::clone(&state);
     let task = tokio::spawn(async move {

@@ -59,6 +59,7 @@ mod engine;
 mod formula;
 mod structure;
 
+pub(crate) use calc::PrecomputedStructural;
 pub use calc::{CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome};
 pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, SpreadsheetCalculations,
@@ -68,11 +69,12 @@ pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, EditBatch,
     EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
 };
-pub(crate) use engine::{Engine, EngineError, EngineResult};
+pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use structure::{
-    ColumnsRestore, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot, StructureChange,
+    ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
+    StructureChange,
 };
-pub(crate) use structure::{apply_structural, is_structural, validate_structural, verify_rewrites};
+pub(crate) use structure::{apply_structural, is_structural, validate_structural};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -91,8 +93,8 @@ pub const MAX_ROWS: u32 = 1_048_576;
 pub const MAX_COLUMNS: u32 = 16_384;
 /// Maximum cells returned by one range read.
 pub const MAX_READ_CELLS: usize = 2_000;
-/// Maximum JSON body size accepted for one Edit Batch.
-pub const MAX_EDIT_BODY_BYTES: usize = 1_000_000;
+/// Maximum JSON body size accepted for one Edit Batch (64 MiB).
+pub const MAX_EDIT_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Current on-disk format version.
 pub const FILE_VERSION: u32 = 1;
 /// Maximum characters allowed in one cell value.
@@ -1123,6 +1125,16 @@ pub struct EditSpreadsheetResponse {
     /// Structural changes made by this edit, when rows, columns or Sheets changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure: Option<StructureChange>,
+    /// False when the structural result comparison was skipped (timeout or calculation failure).
+    #[serde(default = "default_true")]
+    pub results_compared: bool,
+    /// Why results were not compared, when results_compared is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_problem: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Reply to creating a Spreadsheet.

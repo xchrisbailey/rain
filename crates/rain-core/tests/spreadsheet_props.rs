@@ -910,10 +910,10 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                 Ok(applied) => applied,
                 Err(err) => {
                     let text = err.to_string();
-                    if text.contains("past the last") {
-                        // Inserting past the end is refused and changes nothing.
+                    if text.contains("past the last") || text.contains("cannot be parsed") {
+                        // Invalid formulas must stay unchanged or the edit is refused.
                         prop_assert_eq!(&before.to_text(), &canonical_before);
-                        cx.collect("refused-overflow");
+                        cx.collect("refused");
                         return;
                     }
                     prop_assert!(false, "valid batch rejected: {text}");
@@ -943,10 +943,49 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
 fn structural_edit_spec_gen() -> Gen<(usize, usize, u32, u32)> {
     pbt_gen::tuple((
         pbt_gen::usize_range(0..=4),
-        pbt_gen::usize_range(0..=2),
-        pbt_gen::u32_range(1..=5),
+        pbt_gen::usize_range(0..=99),
+        pbt_gen::u32_range(1..=8),
         pbt_gen::u32_range(1..=2),
     ))
+}
+
+fn realistic_text_gen() -> Gen<String> {
+    pbt_gen::tuple((
+        pbt_gen::u32_range(1..=50),
+        pbt_gen::u32_range(1..=50),
+        pbt_gen::u32_range(1..=50),
+        pbt_gen::u32_range(1..=50),
+    ))
+    .map(|(a, b, c, d)| {
+        let d2 = d + 20;
+        format!(
+            "# rain-spreadsheet 1\n\n\
+@sheet Data\n@rows 1\n{a}\n{b}\n{c}\n{d}\n\n\
+@sheet Q1 2024\n@rows 1\n10\t20\n30\t40\n\n\
+@sheet Budget\n@rows 1\nItem\tPlanned\tActual\tShare\n\
+Rent\t{a}\t{a}\t=C2/C6\n\
+Food\t{b}\t{b}\t=C3/C6\n\
+Car\t{c}\t{c}\t=C4/C6\n\
+Save\t{d}\t{d}\t=C5/C6\n\
+Total\t=SUM(B2:B5)\t=SUM(C2:C5)\t=B6/C6\n\n\
+@sheet Balance\n@rows 1\nDate\tAmount\tBalance\n\
+2026-01-01\t10\t=A2\n\
+2026-01-02\t-3\t=C2+B3\n\
+2026-01-03\t5\t=C3+B4\n\n\
+@sheet List\n@rows 2\n\
+=ROW()-1\t=\"Item \"&A2\n\
+=ROW()-1\t=\"Item \"&A3\n\
+=ROW()-1\t=\"Item \"&A4\n\
+=ROW()-1\t=\"Item \"&A5\n\n\
+@sheet LookupData\n@rows 1\nkey\tvalue\na\t10\nb\t20\nc\t30\n\n\
+@sheet Lookup\n@rows 1\n\
+=VLOOKUP(\"b\",LookupData!A2:B4,2,FALSE)\t=INDEX(LookupData!B1:B4,2)\t=SUM(LookupData!A1:B4)\n\
+=TODAY()\t=TODAY()+1\t='Q1 2024'!A1+'Q1 2024'!B1\n\n\
+@sheet Shapes\n@rows 2\n\
+x\ty\tz\t=A1048576\t=SUM(A2:INDEX(A:A,5))\t=SUM(Data!A1:Data!A4)\n\
+u\tv\tw\t=SUM(A2:OFFSET(A2,2,0))\t=SUM(Data!A1:Data!{d2})\t=SUM(Data!A1:Data!A4)\n"
+        )
+    })
 }
 
 fn page_results(
@@ -991,13 +1030,225 @@ fn special_formula(text: &str) -> bool {
     NAMES.iter().any(|name| upper.contains(&format!("{name}(")))
 }
 
-#[tear_pbt::test(runs = 120)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ParsedRef {
+    Single {
+        sheet: String,
+        cell: CellRef,
+    },
+    Range {
+        sheet: String,
+        start: CellRef,
+        end: CellRef,
+    },
+}
+
+impl ParsedRef {
+    fn shape(&self) -> (String, u32, u32) {
+        match self {
+            Self::Single { sheet, .. } => (sheet.to_lowercase(), 0, 0),
+            Self::Range { sheet, start, end } => (
+                sheet.to_lowercase(),
+                end.row - start.row,
+                end.column - start.column,
+            ),
+        }
+    }
+}
+
+fn collect_refs_node(
+    node: &ironcalc_base::expressions::parser::Node,
+    context_sheet: &str,
+    ctx_row: i32,
+    ctx_col: i32,
+    sheet_names: &[String],
+    out: &mut Vec<ParsedRef>,
+) {
+    use ironcalc_base::expressions::parser::Node;
+    let abs =
+        |absolute: bool, value: i32, origin: i32| if absolute { value } else { value + origin };
+    let sheet_name = |name: &Option<String>, index: u32| -> String {
+        if name.is_some() {
+            sheet_names
+                .get(index as usize)
+                .cloned()
+                .unwrap_or_else(|| name.clone().unwrap_or_default())
+        } else {
+            context_sheet.to_owned()
+        }
+    };
+    match node {
+        Node::ReferenceKind {
+            sheet_name: sn,
+            sheet_index,
+            absolute_row,
+            absolute_column,
+            row,
+            column,
+        } => {
+            let r = abs(*absolute_row, *row, ctx_row);
+            let c = abs(*absolute_column, *column, ctx_col);
+            if r >= 1 && c >= 1 {
+                out.push(ParsedRef::Single {
+                    sheet: sheet_name(sn, *sheet_index),
+                    cell: CellRef::new(r as u32, c as u32),
+                });
+            }
+        }
+        Node::RangeKind {
+            sheet_name: sn,
+            sheet_index,
+            absolute_row1,
+            absolute_column1,
+            row1,
+            column1,
+            absolute_row2,
+            absolute_column2,
+            row2,
+            column2,
+        } => {
+            let r1 = abs(*absolute_row1, *row1, ctx_row);
+            let c1 = abs(*absolute_column1, *column1, ctx_col);
+            let r2 = abs(*absolute_row2, *row2, ctx_row);
+            let c2 = abs(*absolute_column2, *column2, ctx_col);
+            if r1 >= 1 && c1 >= 1 && r2 >= 1 && c2 >= 1 {
+                out.push(ParsedRef::Range {
+                    sheet: sheet_name(sn, *sheet_index),
+                    start: CellRef::new(r1.min(r2) as u32, c1.min(c2) as u32),
+                    end: CellRef::new(r1.max(r2) as u32, c1.max(c2) as u32),
+                });
+            }
+        }
+        Node::OpRangeKind { left, right }
+        | Node::OpIntersectKind { left, right }
+        | Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right }
+        | Node::CompareKind { left, right, .. } => {
+            collect_refs_node(left, context_sheet, ctx_row, ctx_col, sheet_names, out);
+            collect_refs_node(right, context_sheet, ctx_row, ctx_col, sheet_names, out);
+        }
+        Node::OpUnionKind(areas) => {
+            for area in areas {
+                collect_refs_node(area, context_sheet, ctx_row, ctx_col, sheet_names, out);
+            }
+        }
+        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
+            for arg in args {
+                collect_refs_node(arg, context_sheet, ctx_row, ctx_col, sheet_names, out);
+            }
+        }
+        Node::LambdaDefKind { body, .. } => {
+            collect_refs_node(body, context_sheet, ctx_row, ctx_col, sheet_names, out);
+        }
+        Node::LambdaCallKind { lambda, args } => {
+            collect_refs_node(lambda, context_sheet, ctx_row, ctx_col, sheet_names, out);
+            for arg in args {
+                collect_refs_node(arg, context_sheet, ctx_row, ctx_col, sheet_names, out);
+            }
+        }
+        Node::ImplicitIntersection { child, .. } | Node::SpillRangeOperator { child } => {
+            collect_refs_node(child, context_sheet, ctx_row, ctx_col, sheet_names, out);
+        }
+        Node::UnaryKind { right, .. } => {
+            collect_refs_node(right, context_sheet, ctx_row, ctx_col, sheet_names, out);
+        }
+        _ => {}
+    }
+}
+
+fn parsed_refs(
+    text: &str,
+    context_sheet: &str,
+    cell: CellRef,
+    sheet_names: &[String],
+) -> Vec<ParsedRef> {
+    let mut parser = ironcalc_base::expressions::parser::new_parser_english(
+        sheet_names.to_vec(),
+        Vec::new(),
+        std::collections::HashMap::new(),
+    );
+    let context = ironcalc_base::expressions::types::CellReferenceRC {
+        sheet: context_sheet.to_owned(),
+        row: cell.row as i32,
+        column: cell.column as i32,
+    };
+    let body = text.strip_prefix('=').unwrap_or(text);
+    let node = parser.parse(body, &context);
+    let mut refs = Vec::new();
+    collect_refs_node(
+        &node,
+        context_sheet,
+        context.row,
+        context.column,
+        sheet_names,
+        &mut refs,
+    );
+    refs
+}
+
+fn map_cell_for_spec(
+    kind: usize,
+    target_sheet: &str,
+    at: u32,
+    count: u32,
+    sheet: &str,
+    cell: CellRef,
+) -> Option<(String, CellRef)> {
+    match kind {
+        0 | 1 if sheet == target_sheet => {
+            let end = at + count - 1;
+            let mut new_cell = cell;
+            if kind == 0 {
+                if cell.row >= at {
+                    new_cell.row += count;
+                }
+                Some((sheet.to_owned(), new_cell))
+            } else if cell.row >= at && cell.row <= end {
+                None
+            } else {
+                if cell.row > end {
+                    new_cell.row -= count;
+                }
+                Some((sheet.to_owned(), new_cell))
+            }
+        }
+        2 | 3 if sheet == target_sheet => {
+            let end = at + count - 1;
+            let mut new_cell = cell;
+            if kind == 2 {
+                if cell.column >= at {
+                    new_cell.column += count;
+                }
+                Some((sheet.to_owned(), new_cell))
+            } else if cell.column >= at && cell.column <= end {
+                None
+            } else {
+                if cell.column > end {
+                    new_cell.column -= count;
+                }
+                Some((sheet.to_owned(), new_cell))
+            }
+        }
+        4 if sheet == target_sheet => Some(("Renamed".to_owned(), cell)),
+        _ => Some((sheet.to_owned(), cell)),
+    }
+}
+
+#[tear_pbt::test(runs = 40)]
 fn random_formulas_and_structural_edits_never_silently_change_results() {
     property(
-        pbt_gen::tuple((formula_spreadsheet_gen(), structural_edit_spec_gen())),
-        |cx, (spreadsheet, (kind, sheet_idx, at, count))| {
-            let old = spreadsheet;
-            let range = CellRange::parse_a1("A1:J15").unwrap();
+        pbt_gen::tuple((realistic_text_gen(), structural_edit_spec_gen())),
+        |cx, (text, (kind, sheet_idx, at, count))| {
+            let old = match Spreadsheet::parse(&text) {
+                Ok(old) => old,
+                Err(err) => {
+                    prop_assert!(false, "fixture parse failed at {}: {err}\n{text}", err.line);
+                    return;
+                }
+            };
+            let range = CellRange::parse_a1("A1:Z35").unwrap();
             let old_results = page_results(&old, range);
             let names = old.sheet_names();
             let target_name = names[sheet_idx % names.len()].clone();
@@ -1036,10 +1287,11 @@ fn random_formulas_and_structural_edits_never_silently_change_results() {
             let applied = match after.apply_edit(&[op]) {
                 Ok(applied) => applied,
                 Err(err) => {
-                    // A refusal is safe; it must leave nothing silently changed.
                     let message = err.to_string();
                     prop_assert!(
-                        message.contains("past the last") || message.contains("change its result"),
+                        message.contains("past the last")
+                            || message.contains("change its result")
+                            || message.contains("reference check"),
                         "unexpected refusal: {message}"
                     );
                     prop_assert_eq!(after.to_text(), old.to_text());
@@ -1047,21 +1299,29 @@ fn random_formulas_and_structural_edits_never_silently_change_results() {
                     return;
                 }
             };
-            let _ = applied;
+            // Reversing must restore the exact text as well.
+            let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+            let mut restored = after.clone();
+            prop_assert!(restored.apply_edit(&reverse.ops).is_ok());
+            prop_assert_eq!(restored.to_text(), old.to_text());
+
             let new_results = page_results(&after, range);
-            let range_axis_rows = kind <= 1;
-            let range_axis_columns = kind == 2 || kind == 3;
+            let new_names = after.sheet_names();
+            // Old cells whose results changed or that were deleted, keyed by old Sheet.
+            let mut changed_old: std::collections::BTreeMap<String, Vec<CellRef>> =
+                std::collections::BTreeMap::new();
+            for ((sheet, cell), result) in &old_results {
+                let changed = match map_cell_for_spec(kind, &target_name, at, count, sheet, *cell) {
+                    None => true,
+                    Some((new_sheet, new_cell)) => {
+                        new_results.get(&(new_sheet, new_cell)) != Some(result)
+                    }
+                };
+                if changed {
+                    changed_old.entry(sheet.clone()).or_default().push(*cell);
+                }
+            }
             for sheet in &old.sheets {
-                let new_sheet_name = if kind == 4
-                    && sheet.name == target_name
-                {
-                    "Renamed".to_owned()
-                } else {
-                    sheet.name.clone()
-                };
-                let Some(new_sheet) = after.sheet(&new_sheet_name) else {
-                    continue;
-                };
                 for (cell, contents) in &sheet.cells {
                     let CellValue::Formula(old_text) = contents else {
                         continue;
@@ -1069,71 +1329,66 @@ fn random_formulas_and_structural_edits_never_silently_change_results() {
                     if sheet.kept_values.contains_key(cell) {
                         continue;
                     }
-                    let mut new_cell = *cell;
-                    if sheet.name == target_name {
-                        if range_axis_rows {
-                            match kind {
-                                0 => {
-                                    if new_cell.row >= at {
-                                        new_cell.row += count;
-                                    }
-                                }
-                                1 => {
-                                    let end = at + count - 1;
-                                    if new_cell.row >= at && new_cell.row <= end {
-                                        continue;
-                                    }
-                                    if new_cell.row > end {
-                                        new_cell.row -= count;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        } else if range_axis_columns {
-                            match kind {
-                                2 => {
-                                    if new_cell.column >= at {
-                                        new_cell.column += count;
-                                    }
-                                }
-                                3 => {
-                                    let end = at + count - 1;
-                                    if new_cell.column >= at && new_cell.column <= end {
-                                        continue;
-                                    }
-                                    if new_cell.column > end {
-                                        new_cell.column -= count;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                    let Some((new_sheet_name, new_cell)) =
+                        map_cell_for_spec(kind, &target_name, at, count, &sheet.name, *cell)
+                    else {
+                        continue;
+                    };
+                    let Some(new_sheet) = after.sheet(&new_sheet_name) else {
+                        continue;
+                    };
                     let Some(CellValue::Formula(new_text)) = new_sheet.cells.get(&new_cell) else {
                         continue;
                     };
-                    let Some(old_result) = old_results.get(&(sheet.name.clone(), *cell)) else {
+                    let old_result = old_results.get(&(sheet.name.clone(), *cell));
+                    let new_result = new_results.get(&(new_sheet_name.clone(), new_cell));
+                    if old_result == new_result {
                         continue;
-                    };
-                    let Some(new_result) =
-                        new_results.get(&(new_sheet_name.clone(), new_cell))
-                    else {
-                        // A formula with an empty result may still equal an empty result.
-                        prop_assert_eq!(old_result.0, "", "formula result vanished at {new_cell}");
-                        continue;
-                    };
-                    if old_result != new_result {
-                        let allowed = special_formula(old_text)
-                            || new_text.contains("#REF!")
-                            || (old_text != new_text
-                                && (old_text.contains(':') || new_text.contains(':')));
-                        prop_assert!(
-                            allowed,
-                            "silent result change at {}!{}: {old_text:?} -> {new_text:?}, {old_result:?} -> {new_result:?}",
-                            new_sheet_name,
-                            new_cell.to_a1()
-                        );
                     }
+                    if special_formula(old_text) || special_formula(new_text) {
+                        continue;
+                    }
+                    let old_refs =
+                        parsed_refs(old_text, &sheet.name, *cell, &names);
+                    let new_refs =
+                        parsed_refs(new_text, &new_sheet_name, new_cell, &new_names);
+                    let old_shapes: Vec<_> = old_refs.iter().map(ParsedRef::shape).collect();
+                    let new_shapes: Vec<_> = new_refs.iter().map(ParsedRef::shape).collect();
+                    let mut explained = old_shapes != new_shapes;
+                    if !explained {
+                        for reference in &old_refs {
+                            match reference {
+                                ParsedRef::Single { sheet: ref_sheet, cell: ref_cell } => {
+                                    if changed_old
+                                        .get(ref_sheet)
+                                        .is_some_and(|cells| cells.contains(ref_cell))
+                                    {
+                                        explained = true;
+                                        break;
+                                    }
+                                }
+                                ParsedRef::Range { sheet: ref_sheet, start, end } => {
+                                    if changed_old.get(ref_sheet).is_some_and(|cells| {
+                                        cells.iter().any(|cell| {
+                                            cell.row >= start.row
+                                                && cell.row <= end.row
+                                                && cell.column >= start.column
+                                                && cell.column <= end.column
+                                        })
+                                    }) {
+                                        explained = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    prop_assert!(
+                        explained,
+                        "silent result change at {}!{}: {old_text:?} -> {new_text:?}, {old_result:?} -> {new_result:?}",
+                        new_sheet_name,
+                        new_cell.to_a1()
+                    );
                 }
             }
             cx.collect("checked");

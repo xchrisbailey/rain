@@ -1999,3 +1999,140 @@ async fn benchmarks_structural_edits_through_server() {
     eprintln!("server insert one row above 100,000 formulas: {insert_elapsed:?}");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sheet() {
+    use rain_core::{EditBatch, EditOp, SpreadsheetPath};
+    use std::fmt::Write as _;
+    let tmp = TempDir::new().unwrap();
+    let mut text = String::from("# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n");
+    for row in 1..=50_000 {
+        let _ = writeln!(text, "{row}\tvalue-{row}\t=1+{row}");
+    }
+    std::fs::write(tmp.path().join("Large.sheet"), &text).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Large.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let deleted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::DeleteRows {
+                    sheet: "Sheet1".into(),
+                    row: 1,
+                    count: 50_000,
+                    restore: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(deleted.calculated, "{:?}", deleted.calculation_problem);
+    assert!(deleted.results_compared, "{:?}", deleted.comparison_problem);
+    let reversed = client
+        .edit_spreadsheet(&path, &deleted.reverse)
+        .await
+        .unwrap();
+    assert!(reversed.calculated, "{:?}", reversed.calculation_problem);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Large.sheet")).unwrap(),
+        text
+    );
+    handle.shutdown().await;
+
+    // A slow Spreadsheet still saves a structural edit; results are not compared.
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Slow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let inserted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "Sheet1".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!inserted.results_compared);
+    assert!(
+        inserted
+            .comparison_problem
+            .as_deref()
+            .is_some_and(|reason| reason.contains("not compared")),
+        "{:?}",
+        inserted.comparison_problem
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Slow.sheet")).unwrap(),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 2\n=SUMPRODUCT(A101:A900001,B101:B900001)\n"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_structural_check_does_not_block_page_reads() {
+    use rain_core::{EditBatch, EditOp, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Slow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+    )
+    .unwrap();
+    std::fs::write(tmp.path().join("Note.md"), "# Note\n\nhello\n").unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    let editor = client.clone();
+    let path_for_edit = path.clone();
+    let edit_task = tokio::spawn(async move {
+        editor
+            .edit_spreadsheet(
+                &path_for_edit,
+                &EditBatch {
+                    base_rev: overview.rev,
+                    ops: vec![EditOp::InsertRows {
+                        sheet: "Sheet1".into(),
+                        row: 1,
+                        count: 1,
+                        restore: None,
+                    }],
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = std::time::Instant::now();
+    let page = tokio::time::timeout(Duration::from_millis(200), client.read_page("Note.md"))
+        .await
+        .expect("page read blocked by slow Spreadsheet check")
+        .unwrap();
+    assert_eq!(page.title, "Note");
+    assert!(started.elapsed() < Duration::from_millis(200));
+    let response = tokio::time::timeout(Duration::from_secs(3), edit_task)
+        .await
+        .expect("edit timed out")
+        .unwrap()
+        .unwrap();
+    assert!(!response.results_compared);
+    handle.shutdown().await;
+}

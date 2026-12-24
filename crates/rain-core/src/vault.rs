@@ -18,11 +18,11 @@ use crate::domain::{
     SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent,
 };
 use crate::spreadsheet::{
-    CalcDigest, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit, EditBatch,
-    EditCalculationRequest, EditCellChange, PreparedSpreadsheetRead,
-    PreparedSpreadsheetReadOutcome, Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary, StructureChange, file_validator,
-    structural_changed_ranges,
+    AppliedEdit, CalcDigest, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit, EditBatch,
+    EditCalculationRequest, EditCellChange, EditOp, MAX_EDIT_BODY_BYTES, PrecomputedStructural,
+    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, Sheet, SheetCellRef, Spreadsheet,
+    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary,
+    StructureChange, file_validator, structural_changed_ranges, verify_formula_references,
 };
 
 enum LoadedSpreadsheet {
@@ -573,6 +573,136 @@ impl SelfWriteCache {
     }
 }
 
+/// Snapshot taken under the vault lock for an edit checked outside it.
+pub struct PreparedEditSnapshot {
+    path: SpreadsheetPath,
+    old_rev: SpreadsheetRevision,
+    old_digest: CalcDigest,
+    old_spreadsheet: Arc<Spreadsheet>,
+    calculations: Arc<SpreadsheetCalculations>,
+}
+
+/// An edit whose reference and result checks have run and that is ready to commit.
+pub struct CheckedSpreadsheetEdit {
+    path: SpreadsheetPath,
+    old_rev: SpreadsheetRevision,
+    old_digest: CalcDigest,
+    old_spreadsheet: Arc<Spreadsheet>,
+    updated: Spreadsheet,
+    applied: AppliedEdit,
+    new_bytes: Vec<u8>,
+    new_digest: CalcDigest,
+    structure_ranges: Vec<ChangedRange>,
+    precomputed: Option<PrecomputedStructural>,
+    skip_calculation_reason: Option<String>,
+    results_compared: bool,
+    comparison_problem: Option<String>,
+}
+
+impl PreparedEditSnapshot {
+    /// Applies the batch to a copy and runs both checks outside the vault lock.
+    pub fn prepare_and_check(
+        self,
+        batch: &EditBatch,
+    ) -> Result<CheckedSpreadsheetEdit, VaultError> {
+        let mut updated = (*self.old_spreadsheet).clone();
+        let mut applied = updated
+            .apply_edit_in_place(&batch.ops)
+            .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
+        #[derive(serde::Serialize)]
+        struct ReversePreview<'a> {
+            base_rev: SpreadsheetRevision,
+            ops: &'a [EditOp],
+        }
+        let reverse_size = serde_json::to_vec(&ReversePreview {
+            base_rev: SpreadsheetRevision::new(9_007_199_254_740_991),
+            ops: &applied.reverse_ops,
+        })?
+        .len();
+        if reverse_size > MAX_EDIT_BODY_BYTES {
+            return Err(VaultError::InvalidEdit(format!(
+                "this edit cannot be undone in one batch: its reversal is about {reverse_size} bytes, larger than the {} MB limit; it should be done in parts",
+                MAX_EDIT_BODY_BYTES / (1024 * 1024)
+            )));
+        }
+        for check in &applied.structural_checks {
+            verify_formula_references(&check.before, &check.after, &check.movement)
+                .map_err(VaultError::InvalidEdit)?;
+        }
+        let checks = std::mem::take(&mut applied.structural_checks);
+        let mut results_compared = true;
+        let mut comparison_problem = None;
+        let mut precomputed = None;
+        let mut skip_calculation_reason = None;
+        for check in checks {
+            let is_final = check.is_final;
+            let old_digest = if check.reuse_loaded_engine {
+                Some(self.old_digest)
+            } else {
+                None
+            };
+            let outcome = self.calculations.check_structural_edit(
+                old_digest,
+                Arc::new(check.before),
+                Arc::new(check.after),
+                check.movement,
+                check.rewrites,
+            );
+            if let Some(refusal) = outcome.refusal {
+                return Err(VaultError::InvalidEdit(refusal));
+            }
+            if !outcome.compared {
+                results_compared = false;
+                let reason = outcome
+                    .problem
+                    .unwrap_or_else(|| "calculation unavailable".to_owned());
+                if comparison_problem.is_none() {
+                    comparison_problem = Some(format!("results were not compared: {reason}"));
+                }
+                if is_final {
+                    skip_calculation_reason = Some(format!("Results were not compared: {reason}"));
+                }
+            } else if is_final
+                && let (Some(after_engine), Some(changed)) = (outcome.after_engine, outcome.changed)
+            {
+                precomputed = Some(PrecomputedStructural {
+                    after_engine,
+                    changed,
+                });
+            }
+        }
+        let structure_ranges = applied
+            .structure
+            .as_ref()
+            .map(|structure| {
+                structural_changed_ranges(
+                    &self.old_spreadsheet,
+                    &updated,
+                    structure,
+                    &applied.structure_cells,
+                )
+            })
+            .unwrap_or_default();
+        let new_bytes = updated.to_text().into_bytes();
+        let new_digest: CalcDigest = Sha256::digest(&new_bytes).into();
+        Ok(CheckedSpreadsheetEdit {
+            path: self.path,
+            old_rev: self.old_rev,
+            old_digest: self.old_digest,
+            old_spreadsheet: self.old_spreadsheet,
+            updated,
+            applied,
+            new_bytes,
+            new_digest,
+            structure_ranges,
+            precomputed,
+            skip_calculation_reason,
+            results_compared,
+            comparison_problem,
+        })
+    }
+}
+
 struct VaultLockGuard {
     file: File,
 }
@@ -969,20 +1099,18 @@ impl Vault {
         })
     }
 
-    /// Checks, applies to a copy, writes atomically, then publishes the new state.
-    ///
-    /// The returned edit has not been calculated yet; call
-    /// [`CommittedSpreadsheetEdit::calculate`] outside the vault lock.
-    pub fn commit_spreadsheet_edit(
+    /// Takes a snapshot of the Spreadsheet and checks `base_rev` under the
+    /// lock. Checks and rewriting happen afterwards outside the lock.
+    pub fn begin_spreadsheet_edit(
         &mut self,
         path: &SpreadsheetPath,
         batch: &EditBatch,
-    ) -> Result<CommittedSpreadsheetEdit, VaultError> {
+    ) -> Result<PreparedEditSnapshot, VaultError> {
         let _lock = self.acquire_lock()?;
         self.prepare_revisions(true, true)?;
         let bytes = self.read_spreadsheet_bytes(path)?;
         let touched_raw = batch.touched_cells();
-        let (old_spreadsheet, old_digest) = {
+        let (old_spreadsheet, old_digest, old_rev) = {
             let mut store = self
                 .spreadsheets
                 .lock()
@@ -1004,7 +1132,7 @@ impl Vault {
             }
             match &content.state {
                 CachedSpreadsheetState::Valid { spreadsheet } => {
-                    (Arc::clone(spreadsheet), outcome.digest)
+                    (Arc::clone(spreadsheet), outcome.digest, outcome.rev)
                 }
                 CachedSpreadsheetState::Invalid { error, .. } => {
                     return Err(VaultError::SpreadsheetDamaged {
@@ -1014,25 +1142,89 @@ impl Vault {
                 }
             }
         };
-        let mut updated = (*old_spreadsheet).clone();
-        let applied = updated
-            .apply_edit_in_place(&batch.ops)
-            .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
-        let structure_ranges = applied
-            .structure
-            .as_ref()
-            .map(|structure| {
-                structural_changed_ranges(
-                    &old_spreadsheet,
-                    &updated,
-                    structure,
-                    &applied.structure_cells,
-                )
-            })
-            .unwrap_or_default();
-        let new_bytes = updated.to_text().into_bytes();
-        let new_digest: CalcDigest = Sha256::digest(&new_bytes).into();
-        let changes: Vec<EditCellChange> = applied
+        Ok(PreparedEditSnapshot {
+            path: path.clone(),
+            old_rev,
+            old_digest,
+            old_spreadsheet,
+            calculations: Arc::clone(&self.calculations),
+        })
+    }
+
+    /// Commits a checked edit only if the revision and file digest are still
+    /// the ones the snapshot was taken from; returns None to retry otherwise.
+    pub fn commit_prepared_spreadsheet_edit(
+        &mut self,
+        checked: CheckedSpreadsheetEdit,
+    ) -> Result<Option<CommittedSpreadsheetEdit>, VaultError> {
+        let _lock = self.acquire_lock()?;
+        self.prepare_revisions(true, true)?;
+        let bytes = match fs::read(self.root.join(checked.path.to_relative_path())) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if digest != checked.old_digest {
+            return Ok(None);
+        }
+        {
+            let store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(record) = store.revisions.get(&checked.path) else {
+                return Ok(None);
+            };
+            if record.rev != checked.old_rev {
+                return Ok(None);
+            }
+        }
+        self.write_spreadsheet_atomic(&checked.path, &checked.new_bytes)?;
+        let updated = Arc::new(checked.updated);
+        let new_rev = {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rev = store.allocate_rev()?;
+            let tick = store.next_tick();
+            let history_entry = match &checked.applied.structure {
+                Some(structure) => Touched::Structure(structure_reason(structure)),
+                None => Touched::Cells(checked.applied.touched.clone()),
+            };
+            if let Some(record) = store.revisions.get_mut(&checked.path) {
+                record.digest = checked.new_digest;
+                record.rev = rev;
+                record.push_history(rev, history_entry);
+            } else {
+                let mut history = VecDeque::new();
+                history.push_back((rev, history_entry));
+                store.revisions.insert(
+                    checked.path.clone(),
+                    RevisionRecord {
+                        digest: checked.new_digest,
+                        rev,
+                        history,
+                    },
+                );
+            }
+            store.contents.insert(
+                checked.path.clone(),
+                CachedContent {
+                    digest: checked.new_digest,
+                    last_used: tick,
+                    state: CachedSpreadsheetState::Valid {
+                        spreadsheet: Arc::clone(&updated),
+                    },
+                },
+            );
+            store.known_paths.insert(checked.path.clone());
+            store.evict_contents();
+            rev
+        };
+        let changes: Vec<EditCellChange> = checked
+            .applied
             .touched
             .iter()
             .map(|item| EditCellChange {
@@ -1046,54 +1238,12 @@ impl Vault {
                     .cloned(),
             })
             .collect();
-        self.write_spreadsheet_atomic(path, &new_bytes)?;
-        let updated = Arc::new(updated);
-        let new_rev = {
-            let mut store = self
-                .spreadsheets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let rev = store.allocate_rev()?;
-            let tick = store.next_tick();
-            let history_entry = match &applied.structure {
-                Some(structure) => Touched::Structure(structure_reason(structure)),
-                None => Touched::Cells(applied.touched.clone()),
-            };
-            if let Some(record) = store.revisions.get_mut(path) {
-                record.digest = new_digest;
-                record.rev = rev;
-                record.push_history(rev, history_entry);
-            } else {
-                let mut history = VecDeque::new();
-                history.push_back((rev, history_entry));
-                store.revisions.insert(
-                    path.clone(),
-                    RevisionRecord {
-                        digest: new_digest,
-                        rev,
-                        history,
-                    },
-                );
-            }
-            store.contents.insert(
-                path.clone(),
-                CachedContent {
-                    digest: new_digest,
-                    last_used: tick,
-                    state: CachedSpreadsheetState::Valid {
-                        spreadsheet: Arc::clone(&updated),
-                    },
-                },
-            );
-            store.known_paths.insert(path.clone());
-            store.evict_contents();
-            rev
-        };
-        let reverse = applied.reverse_batch(new_rev);
-        let validator = file_validator(self.root.join(path.to_relative_path()));
-        let mut calculation_touched = applied.touched.clone();
-        for item in &applied.structure_cells {
-            let covered_by_structure_range = applied
+        let reverse = checked.applied.reverse_batch(new_rev);
+        let validator = file_validator(self.root.join(checked.path.to_relative_path()));
+        let mut calculation_touched = checked.applied.touched.clone();
+        for item in &checked.applied.structure_cells {
+            let covered_by_structure_range = checked
+                .applied
                 .structure
                 .as_ref()
                 .is_some_and(|structure| structure.rows_or_columns_moved.contains(&item.sheet));
@@ -1104,24 +1254,54 @@ impl Vault {
         calculation_touched.sort();
         calculation_touched.dedup();
         let request = EditCalculationRequest {
-            old_digest,
-            new_digest,
-            old_spreadsheet,
+            old_digest: checked.old_digest,
+            new_digest: checked.new_digest,
+            old_spreadsheet: checked.old_spreadsheet,
             new_spreadsheet: updated,
             touched: calculation_touched,
             changes,
             validator,
-            structural: applied.structure.is_some(),
+            structural: checked.applied.structure.is_some(),
+            precomputed: checked.precomputed,
+            skip_calculation_reason: checked.skip_calculation_reason,
         };
-        Ok(CommittedSpreadsheetEdit::new(
-            path.clone(),
+        Ok(Some(CommittedSpreadsheetEdit::new(
+            checked.path,
             new_rev,
             reverse,
-            applied.structure.clone(),
-            structure_ranges,
+            checked.applied.structure,
+            checked.structure_ranges,
+            checked.results_compared,
+            checked.comparison_problem,
             Arc::clone(&self.calculations),
             request,
-        ))
+        )))
+    }
+
+    /// Checks, applies to a copy, writes atomically, then publishes the new state.
+    ///
+    /// The returned edit has not been calculated yet; call
+    /// [`CommittedSpreadsheetEdit::calculate`] outside the vault lock.
+    pub fn commit_spreadsheet_edit(
+        &mut self,
+        path: &SpreadsheetPath,
+        batch: &EditBatch,
+    ) -> Result<CommittedSpreadsheetEdit, VaultError> {
+        const MAX_ATTEMPTS: usize = 5;
+        let mut attempts = 0;
+        loop {
+            let snapshot = self.begin_spreadsheet_edit(path, batch)?;
+            let checked = snapshot.prepare_and_check(batch)?;
+            if let Some(committed) = self.commit_prepared_spreadsheet_edit(checked)? {
+                return Ok(committed);
+            }
+            attempts += 1;
+            if attempts >= MAX_ATTEMPTS {
+                return Err(VaultError::InvalidEdit(
+                    "Spreadsheet changed repeatedly while checking the edit; try again".to_owned(),
+                ));
+            }
+        }
     }
 
     /// Applies an Edit Batch to an existing Spreadsheet and calculates results.
