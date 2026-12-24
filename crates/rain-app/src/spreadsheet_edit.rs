@@ -3396,6 +3396,59 @@ mod tests {
                 }
             }
         }
+        // Random values keep the same round trip property across every region.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let pieces = [
+            "", "1", "12", "123", "TRUE", "'", "=", "/", ".", ",", "-", "a", " ",
+        ];
+        for _ in 0..300 {
+            let value = match next() % 5 {
+                0 => {
+                    let sign = if next() % 3 == 0 { -1.0 } else { 1.0 };
+                    let whole = (next() % 100_000) as f64;
+                    let frac = (next() % 10_000) as f64 / 10_000.0;
+                    CellValue::Number(sign * (whole + frac))
+                }
+                1 => {
+                    let mut text = String::new();
+                    for _ in 0..(next() % 5) {
+                        text.push_str(pieces[(next() as usize) % pieces.len()]);
+                    }
+                    CellValue::Text(text)
+                }
+                2 => {
+                    let year = 1900 + (next() % 200) as i32;
+                    let month = 1 + (next() % 12) as u32;
+                    let day = 1 + (next() % 28) as u32;
+                    CellValue::Date(
+                        rain_core::SpreadsheetDate::parse(&format!(
+                            "{year:04}-{month:02}-{day:02}"
+                        ))
+                        .expect("generated date"),
+                    )
+                }
+                3 => CellValue::Bool(next() % 2 == 0),
+                _ => CellValue::Formula(format!("=SUM(A{}:B{})", 1 + next() % 99, 1 + next() % 99)),
+            };
+            for order in orders {
+                for mark in marks {
+                    let region = SheetRegion::fixed(order, mark);
+                    let shown = display_cell_text(&value, &region);
+                    let normalized = normalize_cell_text(&shown, &region);
+                    assert_eq!(
+                        parse_typed_cell(&normalized).as_ref(),
+                        Some(&value),
+                        "value={value:?} region={region:?} shown={shown:?} normalized={normalized:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

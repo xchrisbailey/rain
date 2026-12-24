@@ -1092,3 +1092,285 @@ fn typing_after_switching_sheet_and_bad_client_still_commits() {
     rt.update(|app, _tx| app.client = real);
     stop(rt, &tokio_rt);
 }
+
+fn attach_second_app(
+    tmp: &TempDir,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+    server_url: &str,
+    _token: &str,
+) -> Runtime<RainApp> {
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Remote,
+        server_url: server_url.to_owned(),
+        ws_connected: false,
+        embedded_server: None,
+    };
+    let app_state = RainApp::from_existing_client(
+        Arc::clone(tokio_rt),
+        client.clone(),
+        conn,
+        AppSettings::default(),
+        tmp.path().join(".rain/second-settings.json"),
+    )
+    .unwrap();
+    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn settle_app(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath, label: &str) {
+    pump_until(rt, label, Duration::from_secs(6), |app| {
+        let edit = &app.spreadsheet.edit;
+        edit.queue.is_empty()
+            && edit.in_flight.is_none()
+            && edit.pending_conflict_check.is_none()
+            && edit.failed_edits.is_empty()
+    });
+    loop {
+        let ids: Vec<u64> = rt
+            .state
+            .spreadsheet
+            .edit
+            .conflicts
+            .iter()
+            .filter(|conflict| &conflict.path == path)
+            .map(|conflict| conflict.id)
+            .collect();
+        if ids.is_empty() {
+            break;
+        }
+        rt.update(|app, tx| {
+            for id in ids {
+                app.resolve_sheet_conflict_theirs(id, tx);
+            }
+        });
+        pump_until(rt, "conflicts resolved", Duration::from_secs(4), |app| {
+            app.spreadsheet.edit.conflicts.is_empty()
+        });
+    }
+}
+
+fn read_grid_state(
+    client: &RainClient,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    path: &SpreadsheetPath,
+) -> (
+    [Option<rain_core::CellValue>; 9],
+    rain_core::SpreadsheetRevision,
+) {
+    let overview = tokio_rt.block_on(client.read_spreadsheet(path)).unwrap();
+    let range = rain_core::CellRange {
+        start: CellRef::parse_a1("A1").unwrap(),
+        end: CellRef::parse_a1("C3").unwrap(),
+    };
+    let cells = tokio_rt
+        .block_on(client.read_spreadsheet_cells(path, Some("Data"), Some(range), None, Some(2000)))
+        .unwrap();
+    let mut state: [Option<rain_core::CellValue>; 9] = std::array::from_fn(|_| None);
+    for cell in cells.cells {
+        let row = cell.cell.row.saturating_sub(1) as usize;
+        let col = cell.cell.column.saturating_sub(1) as usize;
+        if row < 3 && col < 3 {
+            state[row * 3 + col] = Some(cell.contents);
+        }
+    }
+    (state, overview.rev)
+}
+
+#[test]
+fn property_two_clients_random_edits_clears_undos_and_redos_never_overwrite_newer_values() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na1\tb1\tc1\na2\tb2\tc2\na3\tb3\tc3\n";
+    for seed in 0..4u64 {
+        let (tmp, tokio_rt, client, mut rt_a) = start_app(&[("Prop.sheet", initial)]);
+        let path = SpreadsheetPath::new("Prop.sheet").unwrap();
+        open_sheet(&mut rt_a, &path);
+        let server_url = rt_a.state.connection.server_url.clone();
+        let token = fs::read_to_string(tmp.path().join(".rain/local.token"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let mut rt_b = attach_second_app(&tmp, &tokio_rt, &client, &server_url, &token);
+        open_sheet(&mut rt_b, &path);
+        let mut last_writer: std::collections::HashMap<(usize, usize), usize> =
+            std::collections::HashMap::new();
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(17);
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as usize
+        };
+        // Disturbed phase: both clients act on the same cells, including undos/redos.
+        for step in 0..14 {
+            let actor = next() % 2;
+            let (rt, other) = if actor == 0 {
+                (&mut rt_a, 1usize)
+            } else {
+                (&mut rt_b, 0usize)
+            };
+            let action = next() % 6;
+            let (before, _) = read_grid_state(&client, &tokio_rt, &path);
+            if action <= 1 {
+                // Single-cell edit.
+                let row = next() % 3;
+                let col = next() % 3;
+                select(rt, row, col);
+                let value = format!("s{seed}t{step}a{actor}");
+                type_and_commit(rt, &value);
+                settle_app(rt, &path, "random edit settled");
+                let (after, rev) = read_grid_state(&client, &tokio_rt, &path);
+                for row in 0..3 {
+                    for col in 0..3 {
+                        if after[row * 3 + col] != before[row * 3 + col] {
+                            last_writer.insert((row, col), actor);
+                        }
+                    }
+                }
+                let _ = rev;
+            } else if action == 2 {
+                // Multi-cell selection clear.
+                let r1 = next() % 2;
+                let c1 = next() % 2;
+                let r2 = (r1 + 1 + next() % 2).min(2);
+                let c2 = (c1 + 1 + next() % 2).min(2);
+                select_range(rt, r1, c1, r2, c2);
+                rt.update(|app, _tx| app.clear_sheet_selection());
+                settle_app(rt, &path, "random clear settled");
+                let (after, _) = read_grid_state(&client, &tokio_rt, &path);
+                for row in 0..3 {
+                    for col in 0..3 {
+                        if after[row * 3 + col] != before[row * 3 + col] {
+                            last_writer.insert((row, col), actor);
+                        }
+                    }
+                }
+            } else if action == 3 || action == 4 {
+                // Undo; never overwrite a cell whose newest value came from the other client.
+                let undo_top = rt
+                    .state
+                    .spreadsheet
+                    .edit
+                    .histories
+                    .get(&path)
+                    .and_then(|history| history.undo.last())
+                    .cloned();
+                let Some(top) = undo_top else {
+                    continue;
+                };
+                let protected: Vec<(String, CellRef)> = top
+                    .touched_cells()
+                    .into_iter()
+                    .filter(|cell| {
+                        last_writer
+                            .get(&(cell.cell.row as usize - 1, cell.cell.column as usize - 1))
+                            == Some(&other)
+                    })
+                    .map(|cell| (cell.sheet, cell.cell))
+                    .collect();
+                rt.update(|app, _tx| app.request_sheet_history(false));
+                settle_app(rt, &path, "random undo settled");
+                let (after, _) = read_grid_state(&client, &tokio_rt, &path);
+                for (sheet, cell) in protected {
+                    assert_eq!(sheet, "Data");
+                    let row = cell.row as usize - 1;
+                    let col = cell.column as usize - 1;
+                    if row < 3 && col < 3 {
+                        assert_eq!(
+                            after[row * 3 + col],
+                            before[row * 3 + col],
+                            "seed {seed} step {step}: undo overwrote newer value at {}",
+                            cell.to_a1()
+                        );
+                    }
+                }
+                for row in 0..3 {
+                    for col in 0..3 {
+                        if after[row * 3 + col] != before[row * 3 + col] {
+                            last_writer.insert((row, col), actor);
+                        }
+                    }
+                }
+            } else {
+                rt.update(|app, _tx| app.request_sheet_history(true));
+                settle_app(rt, &path, "random redo settled");
+                let (after, _) = read_grid_state(&client, &tokio_rt, &path);
+                for row in 0..3 {
+                    for col in 0..3 {
+                        if after[row * 3 + col] != before[row * 3 + col] {
+                            last_writer.insert((row, col), actor);
+                        }
+                    }
+                }
+            }
+            pump_until(&mut rt_a, "A idle", Duration::from_secs(4), |app| {
+                app.spreadsheet.edit.in_flight.is_none() && app.spreadsheet.edit.queue.is_empty()
+            });
+            pump_until(&mut rt_b, "B idle", Duration::from_secs(4), |app| {
+                app.spreadsheet.edit.in_flight.is_none() && app.spreadsheet.edit.queue.is_empty()
+            });
+        }
+        stop(rt_b, &tokio_rt);
+        stop(rt_a, &tokio_rt);
+    }
+
+    // Undisturbed phase: random edits/clears/undos/redos, then undo everything restores the file.
+    for seed in 0..3u64 {
+        let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Prop.sheet", initial)]);
+        let path = SpreadsheetPath::new("Prop.sheet").unwrap();
+        open_sheet(&mut rt, &path);
+        let mut rng = seed.wrapping_mul(0xD1B5_4A32_D192_ED03).wrapping_add(31);
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as usize
+        };
+        for step in 0..12 {
+            match next() % 5 {
+                0 | 1 => {
+                    select(&mut rt, next() % 3, next() % 3);
+                    type_and_commit(&mut rt, &format!("v{seed}-{step}"));
+                    wait_idle(&mut rt, "undisturbed edit");
+                }
+                2 => {
+                    select_range(&mut rt, 0, 0, next() % 3, next() % 3);
+                    rt.update(|app, _tx| app.clear_sheet_selection());
+                    wait_idle(&mut rt, "undisturbed clear");
+                }
+                3 => {
+                    rt.update(|app, _tx| app.request_sheet_history(false));
+                    wait_idle(&mut rt, "undisturbed undo");
+                }
+                _ => {
+                    rt.update(|app, _tx| app.request_sheet_history(true));
+                    wait_idle(&mut rt, "undisturbed redo");
+                }
+            }
+        }
+        loop {
+            let has_undo = rt
+                .state
+                .spreadsheet
+                .edit
+                .histories
+                .get(&path)
+                .is_some_and(|history| !history.undo.is_empty());
+            if !has_undo {
+                break;
+            }
+            rt.update(|app, _tx| app.request_sheet_history(false));
+            wait_idle(&mut rt, "final undo");
+        }
+        let restored = fs::read_to_string(_tmp.path().join("Prop.sheet")).unwrap();
+        assert_eq!(
+            restored, initial,
+            "seed {seed}: full undo did not restore the file"
+        );
+        stop(rt, &tokio_rt);
+    }
+}
