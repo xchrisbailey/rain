@@ -189,7 +189,7 @@ pub fn formula_references(text: &str) -> Vec<FormulaReference> {
             }
             match parse_token_with_quoted_prefix(&chars, index) {
                 Some(token) => {
-                    let (end, spill) = spill_end(&chars, token.span_end);
+                    let (end, spill) = reference_end_and_spill(&chars, &token);
                     out.push(convert_reference(&token, end, spill, &byte_offsets));
                     index = end.max(quoted_end);
                 }
@@ -202,7 +202,7 @@ pub fn formula_references(text: &str) -> Vec<FormulaReference> {
             continue;
         }
         if let Some(token) = parse_token_with_unquoted_prefix(&chars, index) {
-            let (end, spill) = spill_end(&chars, token.span_end);
+            let (end, spill) = reference_end_and_spill(&chars, &token);
             out.push(convert_reference(&token, end, spill, &byte_offsets));
             index = end;
         } else {
@@ -210,6 +210,14 @@ pub fn formula_references(text: &str) -> Vec<FormulaReference> {
         }
     }
     out
+}
+
+fn reference_end_and_spill(chars: &[char], token: &RefToken) -> (usize, bool) {
+    if token.span_end > token.span_start && chars.get(token.span_end - 1) == Some(&'#') {
+        (token.span_end, true)
+    } else {
+        spill_end(chars, token.span_end)
+    }
 }
 
 fn spill_end(chars: &[char], end: usize) -> (usize, bool) {
