@@ -3276,7 +3276,7 @@ fn random_menu_typing_undo_redo_restores_bytes_and_matches_server() {
     }
 }
 
-fn settle_second_writer(rt: &mut Runtime<RainApp>, label: &str) -> bool {
+fn settle_second_writer(rt: &mut Runtime<RainApp>, label: &str, target_rev: Option<u64>) -> bool {
     record_random_step(format!("second-writer settle {label}"));
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut reported = false;
@@ -3347,13 +3347,10 @@ fn settle_second_writer(rt: &mut Runtime<RainApp>, label: &str) -> bool {
                 && spread.edit.notice.is_none()
                 && spread.chrome.result_refusal.is_none()
                 && spread.filters.pending_hidden.is_none()
-                && !spread.loading_overview
-                && spread
-                    .overview
-                    .as_ref()
-                    .is_some_and(|overview| spread.rev == Some(overview.rev))
+                && target_rev.is_none_or(|target| spread.rev.is_some_and(|rev| rev.0 >= target))
         };
         if idle {
+            rt.frame(1.0 / 60.0);
             for _ in 0..2 {
                 rt.update(|state, _tx| {
                     state.drain_messages();
@@ -3597,6 +3594,8 @@ fn run_second_writer_round(seed: u64) {
         let mut app_overwrites = false;
         let mut app_token: Option<String> = None;
         let reported: bool;
+        let mut external_target_rev: Option<u64> = None;
+        let mut ran_external_concurrently = false;
         let action_label = if choice < 6 {
             "typing"
         } else if choice < 8 {
@@ -3652,6 +3651,7 @@ fn run_second_writer_round(seed: u64) {
                     Some((sheet.clone(), cell)),
                 );
                 record_random_step(&outcome);
+                ran_external_concurrently = true;
                 if outcome.starts_with("other rename") {
                     let deadline = Instant::now() + Duration::from_secs(4);
                     loop {
@@ -3674,7 +3674,17 @@ fn run_second_writer_round(seed: u64) {
                     }
                 }
             }
-            reported = settle_second_writer(&mut rt, &format!("app typing step {step}"));
+            if ran_external_concurrently {
+                external_target_rev = tokio_rt
+                    .block_on(client.read_spreadsheet(&path))
+                    .ok()
+                    .map(|overview| overview.rev.0);
+            }
+            reported = settle_second_writer(
+                &mut rt,
+                &format!("app typing step {step}"),
+                external_target_rev,
+            );
         } else if choice < 8 {
             let op = if choice == 6 {
                 rain_core::EditOp::Format {
@@ -3709,10 +3719,10 @@ fn run_second_writer_round(seed: u64) {
                 None,
             );
             record_random_step(outcome);
-            reported = settle_second_writer(&mut rt, &format!("app op step {step}"));
+            reported = settle_second_writer(&mut rt, &format!("app op step {step}"), None);
         } else if choice == 8 {
             rt.update(|app, _tx| app.request_sheet_history(false));
-            reported = settle_second_writer(&mut rt, &format!("app undo step {step}"));
+            reported = settle_second_writer(&mut rt, &format!("app undo step {step}"), None);
         } else {
             let op = rain_core::EditOp::SetColumnWidths {
                 sheet: "Data".into(),
@@ -3724,7 +3734,7 @@ fn run_second_writer_round(seed: u64) {
             };
             let path_for_op = path.clone();
             rt.update(move |app, _tx| app.enqueue_sheet_ops(path_for_op, vec![op]));
-            reported = settle_second_writer(&mut rt, &format!("app width step {step}"));
+            reported = settle_second_writer(&mut rt, &format!("app width step {step}"), None);
         }
 
         let text = file_text(&path);
@@ -3804,10 +3814,14 @@ fn run_second_writer_round(seed: u64) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            settle_second_writer(&mut rt, &format!("other action step {step}"));
+            let target = tokio_rt
+                .block_on(client.read_spreadsheet(&path))
+                .ok()
+                .map(|overview| overview.rev.0);
+            settle_second_writer(&mut rt, &format!("other action step {step}"), target);
             let text = file_text(&path);
-            // External DeleteRows may remove this same writer's earlier tokens intentionally.
-            if outcome.contains("delete row") {
+            // The other writer may overwrite or delete its own earlier tokens intentionally.
+            if outcome.contains("delete row") || outcome.starts_with("other set") {
                 other_tokens.retain(|item| text.contains(item.value.as_str()));
             } else {
                 let missing: Vec<&OtherToken> = other_tokens
@@ -3826,7 +3840,7 @@ fn run_second_writer_round(seed: u64) {
                 } else {
                     assert!(
                         missing.is_empty(),
-                        "seed={seed} step={step}: other writer changes {:?} disappeared after {}; steps={:?}",
+                        "seed={seed} step={step}: other writer changes {:?} disappeared after {}; file={text:?}; steps={:?}",
                         missing
                             .iter()
                             .map(|item| item.value.clone())
@@ -3852,7 +3866,7 @@ fn run_second_writer_round(seed: u64) {
         }
     }
 
-    settle_second_writer(&mut rt, "final settle");
+    settle_second_writer(&mut rt, "final settle", None);
     assert!(rt.state.spreadsheet.edit.queue.is_empty());
     assert!(rt.state.spreadsheet.edit.in_flight.is_none());
     assert!(rt.state.spreadsheet.edit.failed_edits.is_empty());
