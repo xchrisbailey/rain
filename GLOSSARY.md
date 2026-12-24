@@ -81,7 +81,7 @@ An incoming reference in the **Derived Index** pointing from a source **Page** b
 _Avoid_: Reference, citation
 
 **Derived Index**:
-The disposable SQLite WAL + FTS5 database at `.rain/index.db` storing `pages`, `pages_fts`, `todos`, and `links`. Deleting it loses zero user data; Rain rebuilds it cleanly from the `.md` files.
+The disposable SQLite WAL + FTS5 database at `.rain/index.db` storing `pages`, `pages_fts`, `todos`, `links`, and Spreadsheet names and rows. Deleting it loses zero user data; Rain rebuilds it cleanly from the `.md` and `.sheet` files.
 _Avoid_: Primary store, database
 
 **Trash**:

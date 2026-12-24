@@ -192,7 +192,9 @@ impl VaultSyncApp {
                             .search(marker, 10)
                             .await
                             .map_err(|e| e.to_string())?;
-                        hits.iter().any(|h| h.path == *path)
+                        hits.iter().any(
+                            |h| matches!(h, rain_core::SearchHit::Page(hit) if hit.path == *path),
+                        )
                     } else {
                         true
                     }
@@ -467,7 +469,9 @@ async fn exec_action(
                     let body = serialize_markdown(&Frontmatter::default(), &page.blocks);
                     if body.contains(marker) {
                         if let Ok(hits) = client.search(marker, 5).await
-                            && hits.iter().any(|h| h.path == path)
+                            && hits.iter().any(
+                                |h| matches!(h, rain_core::SearchHit::Page(hit) if hit.path == path),
+                            )
                         {
                             return OpOutcome::Ok {
                                 new_rev: Some(page.rev.value()),

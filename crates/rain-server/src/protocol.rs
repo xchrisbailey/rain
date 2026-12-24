@@ -264,6 +264,10 @@ pub struct ToggleTodoRequest {
 pub struct SearchResponse {
     /// Ranked full-text search hits.
     pub hits: Vec<SearchHit>,
+    /// True while one or more Spreadsheets are still being indexed or calculated;
+    /// clients can ask again until this is false.
+    #[serde(default)]
+    pub indexing: bool,
 }
 
 /// Response for `GET /v1/backlinks/{*path}`.

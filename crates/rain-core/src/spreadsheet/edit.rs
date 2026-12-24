@@ -528,6 +528,15 @@ pub struct EditBatch {
 }
 
 impl EditBatch {
+    /// True when the batch contains any operation this indexer does not know how
+    /// to apply incrementally; such edits trigger a full background re-index.
+    #[must_use]
+    pub fn requires_full_reindex(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| !matches!(op, EditOp::SetCells { .. } | EditOp::ClearCells { .. }))
+    }
+
     /// Unique cells this batch touches, sorted by Sheet name and cell address.
     #[must_use]
     pub fn touched_cells(&self) -> Vec<SheetCellRef> {

@@ -16,6 +16,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{delete, get, post, put};
+use rain_core::sheet_index::SpreadsheetIndexer;
 use rain_core::{Vault, VaultError, VaultEvent, VaultWatchEvent, VaultWatcher};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -130,6 +131,7 @@ pub enum ServerError {
 pub(crate) struct AppState {
     pub(crate) vault: Mutex<Vault>,
     pub(crate) events_tx: broadcast::Sender<VaultEvent>,
+    pub(crate) spreadsheet_indexer: Arc<SpreadsheetIndexer>,
     pub(crate) local_token_sha256: String,
     pub(crate) devices: Mutex<DeviceStore>,
     pub(crate) pairing: Mutex<PairingStore>,
@@ -233,14 +235,15 @@ impl RainServer {
     /// Starts the server on `config.bind_addr` and returns a [`ServerHandle`].
     pub async fn start(config: ServerConfig) -> Result<ServerHandle, ServerError> {
         let vault = if config.seed_if_empty {
-            Vault::open_or_seed(&config.vault_path)?
+            Vault::open_or_seed_deferred_spreadsheets(&config.vault_path)?
         } else {
-            Vault::open(&config.vault_path)?
+            Vault::open_deferred_spreadsheets(&config.vault_path)?
         };
         vault.set_spreadsheet_calculation_timeout(config.spreadsheet_calculation_timeout);
         if let Some(timezone) = &config.spreadsheet_timezone {
             vault.set_spreadsheet_timezone(timezone);
         }
+        let spreadsheet_indexer = Arc::new(vault.start_spreadsheet_indexer()?);
         let vault_path = vault.root().to_path_buf();
         let self_writes = vault.self_write_cache();
 
@@ -271,6 +274,7 @@ impl RainServer {
         let state = Arc::new(AppState {
             vault: Mutex::new(vault),
             events_tx: events_tx.clone(),
+            spreadsheet_indexer,
             local_token_sha256,
             devices: Mutex::new(devices),
             pairing: Mutex::new(PairingStore::new(config.claim_rate_limit_per_min)),
@@ -337,8 +341,15 @@ impl RainServer {
                             }
                         }
                     };
-                    for vault_ev in emitted {
-                        let _ = st.events_tx.send(vault_ev);
+                    for vault_ev in &emitted {
+                        match vault_ev {
+                            VaultEvent::SpreadsheetCreated { path, .. }
+                            | VaultEvent::SpreadsheetUpdated { path, .. } => {
+                                st.spreadsheet_indexer.schedule_full(path.clone());
+                            }
+                            _ => {}
+                        }
+                        let _ = st.events_tx.send(vault_ev.clone());
                     }
                 }
             });

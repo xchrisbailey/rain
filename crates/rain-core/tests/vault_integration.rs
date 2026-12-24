@@ -255,9 +255,12 @@ fn index_rebuilds_identically_after_delete_corrupt_or_version_mismatch() {
             .search("quantum", 10)
             .unwrap()
             .iter()
-            .map(|h| &h.path)
+            .map(rain_core::SearchHit::path_str)
             .collect::<Vec<_>>(),
-        search_before.iter().map(|h| &h.path).collect::<Vec<_>>()
+        search_before
+            .iter()
+            .map(rain_core::SearchHit::path_str)
+            .collect::<Vec<_>>()
     );
     drop(reopened);
 

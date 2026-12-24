@@ -287,6 +287,19 @@ impl Engine {
         Ok(cells)
     }
 
+    /// All cells with stored values, formulas, or spilled results in one Sheet.
+    pub(super) fn all_occupied_cells(&self, sheet_index: u32) -> Result<Vec<CellRef>, String> {
+        let worksheet = self.model.workbook.worksheet(sheet_index)?;
+        let mut cells = Vec::new();
+        for (row, column, cell) in worksheet.sheet_data.cells() {
+            if matches!(&*cell, IronCell::EmptyCell { .. }) || row < 1 || column < 1 {
+                continue;
+            }
+            cells.push(CellRef::new(row as u32, column as u32));
+        }
+        Ok(cells)
+    }
+
     /// Bounding range of every cell the engine holds, including spilled results.
     pub(super) fn used_range(&self, sheet_index: u32) -> Result<Option<CellRange>, String> {
         let worksheet = self.model.workbook.worksheet(sheet_index)?;
