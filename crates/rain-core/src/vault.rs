@@ -2083,6 +2083,7 @@ impl Vault {
                             sum: 0.0,
                             average: None,
                             count: 0,
+                            numeric_count: 0,
                             problem: Some(error.clone()),
                             text: Some(text.clone()),
                             calculation_problem: None,

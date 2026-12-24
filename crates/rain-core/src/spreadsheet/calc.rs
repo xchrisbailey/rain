@@ -425,7 +425,7 @@ impl SpreadsheetCalculations {
                         }
                         CalcQuery::Stats { range } => {
                             read_stats_with_engine(sheet, engine, sheet_index, range).map(
-                                |(sum, average, count)| {
+                                |(sum, average, count, numeric_count)| {
                                     CalcReadOutcome::Stats(Box::new(SpreadsheetStats {
                                         path: path.clone(),
                                         sheet: sheet.name.clone(),
@@ -433,6 +433,7 @@ impl SpreadsheetCalculations {
                                         sum,
                                         average,
                                         count,
+                                        numeric_count,
                                         problem: None,
                                         text: None,
                                         calculation_problem: None,
@@ -1924,6 +1925,7 @@ fn failure(
                 sum: 0.0,
                 average: None,
                 count: 0,
+                numeric_count: 0,
                 problem: None,
                 text: None,
                 calculation_problem: Some(reason),

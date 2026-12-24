@@ -559,6 +559,9 @@ pub enum EditOp {
         source: CellRange,
         /// Target range adjacent to the source.
         target: CellRange,
+        /// 1-based rows hidden by a window filter whose cells must stay untouched.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skip_rows: Vec<u32>,
     },
     /// Restore cells and formatting from a captured snapshot (undo/redo of paste/fill).
     RestoreCells {
@@ -611,7 +614,15 @@ impl EditOp {
                 sheet,
                 source,
                 target,
+                skip_rows,
             } => {
+                for row in skip_rows {
+                    if *row == 0 || *row > MAX_ROWS {
+                        return Err(EditError(format!(
+                            "fill skipped row {row} is outside spreadsheet limits"
+                        )));
+                    }
+                }
                 return super::fill::validate_fill(spreadsheet, sheet, *source, *target);
             }
             Self::RestoreCells { restore } => {
@@ -787,8 +798,15 @@ impl EditOp {
                 sheet,
                 source,
                 target,
+                skip_rows,
             } => {
-                return super::fill::apply_fill(spreadsheet, sheet, *source, *target);
+                return super::fill::apply_fill_with_skipped_rows(
+                    spreadsheet,
+                    sheet,
+                    *source,
+                    *target,
+                    skip_rows,
+                );
             }
             Self::RestoreCells { restore } => {
                 return super::clipboard::apply_restore(spreadsheet, restore);
@@ -983,9 +1001,17 @@ impl EditOp {
                 out.dedup();
                 return out;
             }
-            Self::Fill { sheet, target, .. } => {
+            Self::Fill {
+                sheet,
+                target,
+                skip_rows,
+                ..
+            } => {
                 let mut out = Vec::new();
                 for row in target.start.row..=target.end.row {
+                    if skip_rows.contains(&row) {
+                        continue;
+                    }
                     for col in target.start.column..=target.end.column {
                         out.push(SheetCellRef {
                             sheet: sheet.clone(),

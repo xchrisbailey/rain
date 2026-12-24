@@ -182,6 +182,14 @@ pub enum AppMsg {
         request: StatsRequest,
         result: Result<SpreadsheetStats, ClientError>,
     },
+    SpreadsheetFilterValues {
+        request: crate::sheet_filter::FilterValuesRequest,
+        result: Result<crate::sheet_filter::FilterValueTable, String>,
+    },
+    SpreadsheetFilteredStats {
+        request: crate::sheet_filter::FilteredStatsRequest,
+        result: Result<SpreadsheetStats, ClientError>,
+    },
     SpreadsheetEdge {
         request: crate::spreadsheet::EdgeRequest,
         result: Result<rain_core::SpreadsheetEdge, ClientError>,
@@ -1877,6 +1885,12 @@ impl RainApp {
                 }
                 AppMsg::SpreadsheetStats { request, result } => {
                     self.apply_spreadsheet_stats(request, result);
+                }
+                AppMsg::SpreadsheetFilterValues { request, result } => {
+                    changed |= self.spreadsheet.apply_filter_values(&request, result);
+                }
+                AppMsg::SpreadsheetFilteredStats { request, result } => {
+                    changed |= self.spreadsheet.apply_filtered_stats(&request, result);
                 }
                 AppMsg::ImportPlanned {
                     task,

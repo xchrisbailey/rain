@@ -227,11 +227,13 @@ fn fill_series_dates_text_names_formulas_and_formatting() {
             sheet: "S".into(),
             source: range("F1:F1"),
             target: range("F2:F4"),
+            skip_rows: Vec::new(),
         },
         EditOp::Fill {
             sheet: "S".into(),
             source: range("G1:G1"),
             target: range("G2:G4"),
+            skip_rows: Vec::new(),
         },
     ];
     let applied = s.apply_edit(&ops).unwrap();
@@ -265,6 +267,7 @@ fn fill_series_dates_text_names_formulas_and_formatting() {
         sheet: "S".into(),
         source: range("B1:B2"),
         target: range("B3:B4"),
+        skip_rows: Vec::new(),
     });
     s.apply_edit(&ops).unwrap();
     let out = s.sheet("S").unwrap();
@@ -311,6 +314,7 @@ fn fill_copies_formatting_and_fills_up_left_and_repeats_non_series() {
         sheet: "S".into(),
         source: range("C1:D1"),
         target: range("E1:F1"),
+        skip_rows: Vec::new(),
     }])
     .unwrap();
     assert_eq!(
@@ -322,6 +326,7 @@ fn fill_copies_formatting_and_fills_up_left_and_repeats_non_series() {
         sheet: "S".into(),
         source: range("A2:A3"),
         target: range("A1:A1"),
+        skip_rows: Vec::new(),
     }])
     .unwrap();
     assert_eq!(
@@ -334,6 +339,7 @@ fn fill_copies_formatting_and_fills_up_left_and_repeats_non_series() {
         sheet: "S".into(),
         source: range("A1:A1"),
         target: range("A2:A3"),
+        skip_rows: Vec::new(),
     }])
     .unwrap();
     assert!(t.sheet("S").unwrap().cell_format(cell("A3")).bold);
@@ -343,6 +349,7 @@ fn fill_copies_formatting_and_fills_up_left_and_repeats_non_series() {
         sheet: "S".into(),
         source: range("A1:A3"),
         target: range("A4:A6"),
+        skip_rows: Vec::new(),
     }])
     .unwrap();
     assert_eq!(
@@ -362,6 +369,7 @@ fn number_fills_round_to_fifteen_significant_digits() {
             sheet: "S".into(),
             source: range(source),
             target: range(target),
+            skip_rows: Vec::new(),
         }])
         .unwrap();
     };
@@ -426,6 +434,7 @@ fn quarter_fills_continue_and_wrap_with_years() {
             sheet: "S".into(),
             source: range(source),
             target: range(target),
+            skip_rows: Vec::new(),
         }])
         .unwrap();
     };
@@ -487,11 +496,13 @@ fn combined_batch_clipboard_ops_share_the_100000_cell_limit() {
             sheet: "S".into(),
             source: range("A1"),
             target: range("A2:A50002"),
+            skip_rows: Vec::new(),
         },
         EditOp::Fill {
             sheet: "S".into(),
             source: range("C1"),
             target: range("C2:C50002"),
+            skip_rows: Vec::new(),
         },
     ];
     let before = s.to_text();

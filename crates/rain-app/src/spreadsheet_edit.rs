@@ -1148,7 +1148,8 @@ impl SpreadsheetState {
         if self.edit.mode == EditMode::Select && self.path.is_none() {
             return None;
         }
-        let row = self.selection.anchor.row;
+        let sheet_row = self.selection.anchor.row;
+        let row = self.sheet_to_display_row(sheet_row).unwrap_or(sheet_row);
         let col = self.selection.anchor.col;
         let frozen = self.frozen();
         let frozen_rows = frozen.rows as usize;
@@ -2488,7 +2489,14 @@ impl RainApp {
         }
         let anchor = self.spreadsheet.selection.anchor;
         self.commit_sheet_edit_no_sync();
-        let row = (anchor.row as isize + dr).clamp(0, MAX_ROWS as isize - 1) as usize;
+        let display_anchor = self
+            .spreadsheet
+            .display_selection(GridSelection::single(anchor.row, anchor.col))
+            .anchor;
+        let display_rows = self.spreadsheet.display_row_count().max(1);
+        let display_row = (display_anchor.row as isize + dr)
+            .clamp(0, display_rows as isize - 1) as usize;
+        let row = self.spreadsheet.display_to_sheet_row(display_row);
         let col = (anchor.col as isize + dc).clamp(0, MAX_COLUMNS as isize - 1) as usize;
         let next = GridSelection::single(row, col);
         self.spreadsheet.set_selection(next);
@@ -2508,6 +2516,10 @@ impl RainApp {
     }
 
     pub fn clear_sheet_selection(&mut self) {
+        self.clear_sheet_selection_inner(false);
+    }
+
+    pub(crate) fn clear_sheet_selection_inner(&mut self, allow_hidden: bool) {
         self.sync_sheet_region();
         if !self.sheet_can_edit() {
             return;
@@ -2523,6 +2535,26 @@ impl RainApp {
             .spreadsheet
             .selection
             .bounds(MAX_ROWS as usize, MAX_COLUMNS as usize);
+        if !allow_hidden {
+            let hidden_rows = self.hidden_rows_in_span(&sheet, top as u32, bottom as u32);
+            if !hidden_rows.is_empty() {
+                let count = hidden_rows.len();
+                let noun = if count == 1 { "row" } else { "rows" };
+                self.spreadsheet.filters.pending_hidden = Some(
+                    crate::sheet_filter::PendingHiddenEdit {
+                        path,
+                        sheet,
+                        hidden_rows,
+                        message: format!(
+                            "This selection includes {count} hidden {noun}. Clearing will also clear {}.",
+                            if count == 1 { "it" } else { "them" }
+                        ),
+                        action: crate::sheet_filter::HiddenEditAction::ClearSelection,
+                    },
+                );
+                return;
+            }
+        }
         let rows = bottom.saturating_sub(top).saturating_add(1);
         let cols = right.saturating_sub(left).saturating_add(1);
         if rows.saturating_mul(cols) > rain_core::MAX_EDIT_CELLS {
@@ -2632,8 +2664,73 @@ impl RainApp {
 
     /// Queues formatting, width or freeze operations through the same ordered save queue.
     pub fn enqueue_sheet_ops(&mut self, path: SpreadsheetPath, ops: Vec<EditOp>) {
+        self.enqueue_sheet_ops_path_checked(path, ops, false);
+    }
+
+    pub(crate) fn enqueue_sheet_ops_path_checked(
+        &mut self,
+        path: SpreadsheetPath,
+        ops: Vec<EditOp>,
+        allow_hidden: bool,
+    ) {
         if ops.is_empty() || !self.sheet_can_edit() {
             return;
+        }
+        if !allow_hidden && self.spreadsheet.path.as_ref() == Some(&path) {
+            let selection = self.spreadsheet.selection;
+            if let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) {
+                let mut hidden_rows = Vec::new();
+                let mut verb: Option<&str> = None;
+                for op in &ops {
+                    match op {
+                        EditOp::Format {
+                            sheet: target,
+                            range,
+                            ..
+                        } if *target == sheet => {
+                            let (top, bottom) = crate::sheet_filter::format_row_span(
+                                range,
+                                selection.anchor.row as u32,
+                                selection.anchor.col as u32,
+                            );
+                            hidden_rows.extend(self.hidden_rows_in_span(&sheet, top, bottom));
+                            verb = Some("formatted");
+                        }
+                        EditOp::DeleteRows {
+                            sheet: target,
+                            row,
+                            count,
+                            ..
+                        } if *target == sheet && *row > 0 && *count > 0 => {
+                            let top = row.saturating_sub(1);
+                            let bottom = row.saturating_add(*count).saturating_sub(2);
+                            hidden_rows.extend(self.hidden_rows_in_span(&sheet, top, bottom));
+                            verb = Some("deleted");
+                        }
+                        _ => {}
+                    }
+                }
+                hidden_rows.sort_unstable();
+                hidden_rows.dedup();
+                if !hidden_rows.is_empty() {
+                    let count = hidden_rows.len();
+                    let noun = if count == 1 { "row" } else { "rows" };
+                    let verb = verb.unwrap_or("changed");
+                    self.spreadsheet.filters.pending_hidden = Some(
+                        crate::sheet_filter::PendingHiddenEdit {
+                            path,
+                            sheet,
+                            hidden_rows,
+                            message: format!(
+                                "This selection includes {count} hidden {noun}. Continuing will also have {} {verb}.",
+                                if count == 1 { "it" } else { "them" }
+                            ),
+                            action: crate::sheet_filter::HiddenEditAction::EnqueueOps(ops),
+                        },
+                    );
+                    return;
+                }
+            }
         }
         let Some(base_rev) = self.sheet_base_rev(&path) else {
             return;
@@ -2884,6 +2981,20 @@ impl RainApp {
     pub fn handle_sheet_key_preview(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.active_view != ActiveView::Spreadsheet {
             return false;
+        }
+        if self.spreadsheet.sort_dialog.is_some() {
+            return self.handle_sort_dialog_key(ev, tx);
+        }
+        if self.spreadsheet.filters.panel.is_some() {
+            if ev.key == Key::Escape {
+                self.close_filter_panel(tx);
+                return true;
+            }
+            return false;
+        }
+        if self.spreadsheet.filters.pending_hidden.is_some() && ev.key == Key::Escape {
+            self.cancel_hidden_edit(tx);
+            return true;
         }
         if self.handle_sheet_menu_key(ev, tx) {
             return true;
@@ -3945,6 +4056,7 @@ fn is_structural_entry(entry: &PendingEdit, batch: &EditBatch) -> bool {
                     | EditOp::RenameSheet { .. }
                     | EditOp::MoveSheet { .. }
                     | EditOp::DeleteSheet { .. }
+                    | EditOp::Sort { .. }
             )
         })
 }

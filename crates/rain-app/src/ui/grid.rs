@@ -429,6 +429,36 @@ fn row_key(prefix: &str, row: usize) -> String {
     format!("{prefix}-row-{row}")
 }
 
+fn emit_row_key(prefix: &str, row: usize, emit: &mut dyn FnMut(&str)) {
+    let mut buf = [0u8; 64];
+    let prefix = prefix.as_bytes();
+    let mut digits = [0u8; 20];
+    let mut value = row;
+    let mut digits_len = 0usize;
+    loop {
+        digits[digits_len] = b'0' + (value % 10) as u8;
+        digits_len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let total = prefix.len() + 5 + digits_len;
+    if total <= buf.len() {
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..prefix.len() + 5].copy_from_slice(b"-row-");
+        for index in 0..digits_len {
+            buf[prefix.len() + 5 + index] = digits[digits_len - 1 - index];
+        }
+        if let Ok(text) = std::str::from_utf8(&buf[..total]) {
+            emit(text);
+            return;
+        }
+    }
+    let key = row_key(&String::from_utf8_lossy(prefix), row);
+    emit(&key);
+}
+
 fn spacer_el(key: String, width: f32) -> El {
     el().key(key).w(width).min_w(width).h(0.0).a11y_hidden()
 }
@@ -1520,8 +1550,7 @@ impl<S: 'static> Grid<S> {
         let row_prefix = key.clone();
         let body_render = Rc::clone(&render);
         let key_fn = move |_: &S, i: usize, emit: &mut dyn FnMut(&str)| {
-            let r = frozen_rows + i;
-            emit(&row_key(&row_prefix, r));
+            emit_row_key(&row_prefix, frozen_rows + i, emit);
         };
         let build_row = move |s: &S, i: usize| -> El { body_render.row(s, frozen_rows + i, None) };
         let rows_stack = col()

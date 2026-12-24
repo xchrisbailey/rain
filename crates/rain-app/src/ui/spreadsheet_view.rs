@@ -613,6 +613,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     if let Some(banner) = crate::ui::sheet_chrome::result_refusal_banner(state, palette) {
         shell = shell.child(banner);
     }
+    if let Some(banner) = crate::ui::sheet_tools::hidden_warning(state, palette) {
+        shell = shell.child(banner);
+    }
 
     let grid = state.build_spreadsheet_grid(palette);
     shell = shell.child(
@@ -657,7 +660,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         None => "Count —".to_owned(),
     };
     let stat_style = palette.ui_font(12.0, 450.0).features("'tnum' 1");
-    let stats_row = row()
+    let mut stats_row = row()
         .key("sheet-stats")
         .label(format!("{sum_text}, {average_text}, {count_text}"))
         .gap(14.0)
@@ -680,6 +683,42 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .font(stat_style)
                 .color(palette.fg_muted),
         );
+    if let Some((status, _)) = crate::ui::sheet_tools::filter_status(state) {
+        stats_row = stats_row
+            .child(
+                text("Shown rows only")
+                    .key("sheet-stats-filtered-note")
+                    .font(palette.ui_font(11.0, 450.0))
+                    .color(palette.fg_subtle),
+            )
+            .child(
+                text(status)
+                    .key(crate::sheet_filter::FILTER_STATUS_KEY)
+                    .font(palette.ui_font(12.0, 600.0))
+                    .color(palette.accent),
+            )
+            .child(
+                el()
+                    .key(crate::sheet_filter::FILTER_CLEAR_ALL_KEY)
+                    .role("button")
+                    .label("Clear all filters")
+                    .press_on_return()
+                    .focusable(true)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.border)
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.clear_filter_all();
+                    })
+                    .child(
+                        text("Clear filters")
+                            .font(palette.ui_font(11.5, 550.0))
+                            .color(palette.accent),
+                    ),
+            );
+    }
 
     let footer = row()
         .key("sheet-footer")
@@ -720,6 +759,15 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     }),
             )
             .child(panel);
+    }
+    for backdrop in crate::ui::sheet_tools::sort_filter_backdrops(state, palette) {
+        shell = shell.child(backdrop);
+    }
+    if let Some(panel) = crate::ui::sheet_tools::sort_dialog(state, palette) {
+        shell = shell.child(panel);
+    }
+    if let Some(panel) = crate::ui::sheet_tools::filter_panel(state, palette) {
+        shell = shell.child(panel);
     }
 
     shell
@@ -818,6 +866,9 @@ pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Op
                     }),
             );
         }
+    }
+    if let Some(outline) = crate::ui::sheet_tools::sort_outline(state, palette) {
+        overlay = overlay.child(outline);
     }
     if let Some(editor) = build_cell_editor(state, palette) {
         overlay = overlay.child(editor);

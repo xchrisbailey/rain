@@ -145,6 +145,36 @@ impl RainApp {
         let Some(range) = range_from_selection(self) else {
             return;
         };
+        let top0 = range.start.row - 1;
+        let bottom0 = range.end.row - 1;
+        let hidden_rows = self.spreadsheet.filters.active_filter(&sheet).map(|filter| {
+            filter.hidden_rows_in_span(top0, bottom0)
+        }).unwrap_or_default();
+        if cut && !hidden_rows.is_empty() {
+            self.spreadsheet.edit.notice = Some(
+                "Cannot cut while rows are hidden by a filter. Copy the shown rows instead."
+                    .to_owned(),
+            );
+            return;
+        }
+        let filtered_offsets = if hidden_rows.is_empty() {
+            None
+        } else {
+            let filter = self.spreadsheet.filters.active_filter(&sheet);
+            let offsets: Vec<u32> = filter
+                .map(|filter| {
+                    let mut offsets = Vec::new();
+                    for (start, end) in filter.visible_runs(top0, bottom0) {
+                        for row in start..=end {
+                            offsets.push(row.saturating_sub(top0));
+                        }
+                    }
+                    offsets
+                })
+                .unwrap_or_default();
+            Some(offsets)
+        };
+        let sel_cols = (range.end.column - range.start.column + 1) as usize;
         let request_id = self.spreadsheet.clipboard.next_id();
         self.spreadsheet.clipboard.copy_request = Some((request_id, cut));
         self.spreadsheet.clipboard.clear_gestures();
@@ -157,7 +187,13 @@ impl RainApp {
                     .read_spreadsheet_clipboard(&path, &sheet, range)
                     .await?;
                 let tsv = copy_displayed_tsv(&client, &path, &sheet, range).await?;
-                Ok((block, tsv))
+                if let Some(offsets) = filtered_offsets {
+                    let block = filter_clipboard_block(block, &offsets);
+                    let tsv = filter_tsv_rows(&tsv, &offsets, sel_cols);
+                    Ok((block, tsv))
+                } else {
+                    Ok((block, tsv))
+                }
             }
             .await;
             let _ = tx_msg.send(AppMsg::SheetClipboardCopied {
@@ -438,8 +474,60 @@ impl RainApp {
     }
 
     pub(crate) fn enqueue_clipboard_ops(&mut self, path: SpreadsheetPath, ops: Vec<EditOp>) {
+        self.enqueue_clipboard_ops_checked(path, ops, false);
+    }
+
+    pub(crate) fn enqueue_clipboard_ops_checked(
+        &mut self,
+        path: SpreadsheetPath,
+        ops: Vec<EditOp>,
+        allow_hidden: bool,
+    ) {
         if ops.is_empty() {
             return;
+        }
+        if !allow_hidden && self.spreadsheet.path.as_ref() == Some(&path) {
+            let mut hidden_rows = Vec::new();
+            let mut sheet_name = None;
+            for op in &ops {
+                if let EditOp::Paste {
+                    sheet,
+                    at,
+                    block,
+                    tiles_rows,
+                    tiles_cols: _,
+                } = op
+                {
+                    let end_row = at.row
+                        + tiles_rows.saturating_mul(block.rows.max(1)).saturating_sub(1);
+                    hidden_rows.extend(self.hidden_rows_in_span(
+                        sheet,
+                        at.row.saturating_sub(1),
+                        end_row.saturating_sub(1),
+                    ));
+                    sheet_name = Some(sheet.clone());
+                }
+            }
+            hidden_rows.sort_unstable();
+            hidden_rows.dedup();
+            if let Some(sheet) = sheet_name
+                && !hidden_rows.is_empty()
+            {
+                let count = hidden_rows.len();
+                let noun = if count == 1 { "row" } else { "rows" };
+                self.spreadsheet.filters.pending_hidden =
+                    Some(crate::sheet_filter::PendingHiddenEdit {
+                        path,
+                        sheet,
+                        hidden_rows,
+                        message: format!(
+                            "This paste covers {count} hidden {noun}. Pasting will overwrite {}.",
+                            if count == 1 { "it" } else { "them" }
+                        ),
+                        action: crate::sheet_filter::HiddenEditAction::PasteOps(ops),
+                    });
+                return;
+            }
         }
         let Some(base_rev) = self.sheet_base_rev(&path) else {
             return;
@@ -683,12 +771,28 @@ impl RainApp {
             ));
             return;
         }
+        let skip_rows = self
+            .spreadsheet
+            .filters
+            .active_filter(&sheet)
+            .map(|filter| {
+                filter
+                    .hidden_rows_in_span(
+                        target.start.row.saturating_sub(1),
+                        target.end.row.saturating_sub(1),
+                    )
+                    .into_iter()
+                    .map(|row| row + 1)
+                    .collect()
+            })
+            .unwrap_or_default();
         self.enqueue_clipboard_ops(
             path,
             vec![EditOp::Fill {
                 sheet,
                 source,
                 target,
+                skip_rows,
             }],
         );
     }
@@ -910,6 +1014,85 @@ impl RainApp {
     pub(crate) fn clear_sheet_clipboard(&mut self) {
         self.spreadsheet.clipboard.cancel_all();
     }
+}
+
+fn filter_clipboard_block(block: ClipboardBlock, offsets: &[u32]) -> ClipboardBlock {
+    let mut row_map: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    for (new_row, old_row) in offsets.iter().enumerate() {
+        row_map.insert(*old_row, new_row as u32);
+    }
+    let mut cells: Vec<ClipboardCell> = block
+        .cells
+        .into_iter()
+        .filter_map(|mut cell| {
+            let new_row = *row_map.get(&cell.row)?;
+            cell.row = new_row;
+            Some(cell)
+        })
+        .collect();
+    cells.sort_by_key(|cell| (cell.row, cell.column));
+    let mut formats = Vec::new();
+    for rule in block.formats {
+        let mut mapped_rows: Vec<u32> = (rule.start_row..=rule.end_row)
+            .filter_map(|old_row| row_map.get(&old_row).copied())
+            .collect();
+        mapped_rows.sort_unstable();
+        mapped_rows.dedup();
+        let mut iter = mapped_rows.into_iter();
+        let Some(mut start) = iter.next() else {
+            continue;
+        };
+        let mut last = start;
+        for row in iter {
+            if row == last.saturating_add(1) {
+                last = row;
+            } else {
+                formats.push(rain_core::ClipboardFormatRule {
+                    start_row: start,
+                    end_row: last,
+                    start_column: rule.start_column,
+                    end_column: rule.end_column,
+                    format: rule.format.clone(),
+                });
+                start = row;
+                last = row;
+            }
+        }
+        formats.push(rain_core::ClipboardFormatRule {
+            start_row: start,
+            end_row: last,
+            start_column: rule.start_column,
+            end_column: rule.end_column,
+            format: rule.format.clone(),
+        });
+    }
+    ClipboardBlock {
+        rows: offsets.len().max(1) as u32,
+        columns: block.columns,
+        cells,
+        formats,
+        source: block.source,
+        carries_formats: block.carries_formats,
+        partial_spill: block.partial_spill,
+    }
+}
+
+fn filter_tsv_rows(tsv: &str, offsets: &[u32], columns: usize) -> String {
+    let rows = decode_tsv(tsv);
+    let mut out: Vec<Vec<String>> = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        let row = rows.get(*offset as usize);
+        let mut mapped = Vec::with_capacity(columns);
+        for col in 0..columns {
+            mapped.push(
+                row.and_then(|row| row.get(col))
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+        }
+        out.push(mapped);
+    }
+    encode_tsv(&out)
 }
 
 async fn copy_displayed_tsv(

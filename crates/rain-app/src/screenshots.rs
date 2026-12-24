@@ -683,6 +683,7 @@ fn capture(
                                 sheet: "Data".to_owned(),
                                 source: rain_core::CellRange::parse_a1("A1:A2").unwrap(),
                                 target: rain_core::CellRange::parse_a1("A3:A5").unwrap(),
+                                skip_rows: Vec::new(),
                             }],
                         );
                     });

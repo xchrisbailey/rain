@@ -63,6 +63,11 @@ pub enum SheetMenuAction {
     MoveSheetLeft,
     MoveSheetRight,
     DeleteSheet,
+    SortAscending,
+    SortDescending,
+    SortMultiple,
+    FilterColumn,
+    ClearFilterColumn,
 }
 
 #[derive(Clone, Debug)]
@@ -247,18 +252,85 @@ fn cols_entries(left: u32, right: u32, entries: &mut Vec<SheetMenuEntry>) {
 }
 
 impl RainApp {
+    fn column_tool_entries(&self, left: u32, entries: &mut Vec<SheetMenuEntry>) {
+        let col0 = left.saturating_sub(1) as usize;
+        let table = crate::sheet_sort::sort_table_around(&self.spreadsheet, col0);
+        let kind = table
+            .map(|table| crate::sheet_filter::column_kind(&self.spreadsheet, table, col0 as u32))
+            .unwrap_or(crate::sheet_filter::ColumnKind::Text);
+        let has_table = table.is_some();
+        let reason = (!has_table)
+            .then(|| "Select a cell or column in a table to sort or filter.".to_owned());
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-sort-asc",
+            label: crate::sheet_sort::sort_action_label(
+                kind,
+                rain_core::SortDirection::Asc,
+            )
+            .to_owned(),
+            action: SheetMenuAction::SortAscending,
+            disabled: !has_table,
+            reason: reason.clone(),
+        });
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-sort-desc",
+            label: crate::sheet_sort::sort_action_label(
+                kind,
+                rain_core::SortDirection::Desc,
+            )
+            .to_owned(),
+            action: SheetMenuAction::SortDescending,
+            disabled: !has_table,
+            reason: reason.clone(),
+        });
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-sort-multi",
+            label: "Sort...".to_owned(),
+            action: SheetMenuAction::SortMultiple,
+            disabled: !has_table,
+            reason: reason.clone(),
+        });
+        let filtered = self
+            .spreadsheet
+            .active_sheet_name()
+            .and_then(|sheet| self.spreadsheet.filters.active_filter(sheet))
+            .is_some_and(|filter| filter.columns.contains_key(&(left - 1)));
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-filter",
+            label: if filtered {
+                "Edit filter...".to_owned()
+            } else {
+                "Filter...".to_owned()
+            },
+            action: SheetMenuAction::FilterColumn,
+            disabled: !has_table,
+            reason,
+        });
+        if filtered {
+            entries.push(SheetMenuEntry {
+                key: "sheet-menu-col-clear-filter",
+                label: "Clear filter".to_owned(),
+                action: SheetMenuAction::ClearFilterColumn,
+                disabled: false,
+                reason: None,
+            });
+        }
+    }
+
     #[must_use]
     pub fn sheet_menu_entries(&self) -> Vec<SheetMenuEntry> {
         let Some(menu) = &self.spreadsheet.chrome.menu else {
             return Vec::new();
         };
+        let target = menu.target.clone();
         let mut entries = Vec::new();
-        match &menu.target {
+        match &target {
             SheetMenuTarget::Rows { top, bottom, .. } => {
                 rows_entries(*top, *bottom, &mut entries);
             }
             SheetMenuTarget::Columns { left, right, .. } => {
                 cols_entries(*left, *right, &mut entries);
+                self.column_tool_entries(*left, &mut entries);
             }
             SheetMenuTarget::Selection {
                 top,
@@ -269,6 +341,7 @@ impl RainApp {
             } => {
                 rows_entries(*top, *bottom, &mut entries);
                 cols_entries(*left, *right, &mut entries);
+                self.column_tool_entries(*left, &mut entries);
             }
             SheetMenuTarget::Sheet { index, name } => {
                 let count = self
@@ -786,6 +859,42 @@ impl RainApp {
                             restore: None,
                         });
                     }
+                }
+            }
+            SheetMenuAction::SortAscending
+            | SheetMenuAction::SortDescending
+            | SheetMenuAction::SortMultiple
+            | SheetMenuAction::FilterColumn
+            | SheetMenuAction::ClearFilterColumn => {
+                let Some(left) = (match target {
+                    SheetMenuTarget::Columns { left, .. }
+                    | SheetMenuTarget::Selection { left, .. } => Some(*left),
+                    _ => None,
+                }) else {
+                    return true;
+                };
+                let col0 = left.saturating_sub(1) as usize;
+                match action {
+                    SheetMenuAction::SortAscending => {
+                        self.open_sort_dialog(col0, rain_core::SortDirection::Asc, false, tx);
+                        return false;
+                    }
+                    SheetMenuAction::SortDescending => {
+                        self.open_sort_dialog(col0, rain_core::SortDirection::Desc, false, tx);
+                        return false;
+                    }
+                    SheetMenuAction::SortMultiple => {
+                        self.open_sort_dialog(col0, rain_core::SortDirection::Asc, true, tx);
+                        return false;
+                    }
+                    SheetMenuAction::FilterColumn => {
+                        self.open_filter_panel(col0, tx);
+                        return false;
+                    }
+                    SheetMenuAction::ClearFilterColumn => {
+                        self.clear_filter_column(col0 as u32);
+                    }
+                    _ => {}
                 }
             }
         }

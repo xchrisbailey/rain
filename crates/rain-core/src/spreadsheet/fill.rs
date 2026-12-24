@@ -753,14 +753,55 @@ fn shift_text(text: &str, rows: i64, cols: i64) -> String {
     rewrite_formula(text, "", &ReferenceEdit::Shift { rows, cols }).text
 }
 
+fn visible_fill_offset(source_start: u32, row: u32, skipped: &std::collections::BTreeSet<u32>) -> i64 {
+    if row == source_start {
+        return 0;
+    }
+    let low = row.min(source_start) + 1;
+    let high = row.max(source_start);
+    let hidden_between = skipped.range(low..high).count() as i64;
+    let base = i64::from(row) - i64::from(source_start);
+    if row > source_start {
+        base - hidden_between
+    } else {
+        base + hidden_between
+    }
+}
+
+fn visible_runs_in_target(
+    start: u32,
+    end: u32,
+    skipped: &std::collections::BTreeSet<u32>,
+) -> Vec<(u32, u32)> {
+    let mut runs = Vec::new();
+    let mut run_start: Option<u32> = None;
+    for row in start..=end {
+        let visible = !skipped.contains(&row);
+        match (visible, run_start) {
+            (true, None) => run_start = Some(row),
+            (false, Some(first)) => {
+                runs.push((first, row - 1));
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(first) = run_start {
+        runs.push((first, end));
+    }
+    runs
+}
+
 /// Applies a validated fill operation and returns the reversing operations.
-pub(crate) fn apply_fill(
+pub(crate) fn apply_fill_with_skipped_rows(
     spreadsheet: &mut Spreadsheet,
     sheet_name: &str,
     source: CellRange,
     target: CellRange,
+    skip_rows: &[u32],
 ) -> Result<Vec<super::EditOp>, EditError> {
     let axis = fill_layout(source, target)?;
+    let skipped: std::collections::BTreeSet<u32> = skip_rows.iter().copied().collect();
     let sheet_idx = spreadsheet
         .sheets
         .iter()
@@ -777,6 +818,227 @@ pub(crate) fn apply_fill(
 
     let mut final_values: Vec<(CellRef, Option<CellValue>, Option<String>)> = Vec::new();
     let mut before_cells: BTreeMap<CellRef, (Option<CellValue>, Option<String>)> = BTreeMap::new();
+    if !skipped.is_empty() {
+        let original_formats = spreadsheet.sheets[sheet_idx].formats.clone();
+        let original_preserved = spreadsheet.sheets[sheet_idx].preserved.clone();
+        let sheet = &spreadsheet.sheets[sheet_idx];
+        let mut new_rules = original_formats.clone();
+        let target_rows: Vec<u32> = (target.start.row..=target.end.row)
+            .filter(|row| !skipped.contains(row))
+            .collect();
+        let vertical_src_len = (source.end.row - source.start.row + 1) as i64;
+        let _ = vertical_src_len;
+        match axis {
+            Axis::Vertical => {
+                for col in source.start.column..=source.end.column {
+                    let src_len = (source.end.row - source.start.row + 1) as i64;
+                    let mut values = Vec::new();
+                    let mut kepts = Vec::new();
+                    for row in source.start.row..=source.end.row {
+                        let cell = CellRef::new(row, col);
+                        values.push(
+                            sheet
+                                .cells
+                                .get(&cell)
+                                .cloned()
+                                .or_else(|| spill_values.get(&cell).cloned()),
+                        );
+                        kepts.push(sheet.kept_values.get(&cell).cloned());
+                    }
+                    let series = if kepts.iter().all(Option::is_none) {
+                        detect_series(&values)
+                    } else {
+                        None
+                    };
+                    for &row in &target_rows {
+                        let cell = CellRef::new(row, col);
+                        before_cells.insert(
+                            cell,
+                            (
+                                sheet.cells.get(&cell).cloned(),
+                                sheet.kept_values.get(&cell).cloned(),
+                            ),
+                        );
+                        let offset = visible_fill_offset(source.start.row, row, &skipped);
+                        let (value, kept) = if let Some(series) = &series {
+                            (series.value_at(offset), None)
+                        } else {
+                            let idx = offset.rem_euclid(src_len) as usize;
+                            let src_row = source.start.row + idx as u32;
+                            let delta = i64::from(row) - i64::from(src_row);
+                            let value = values[idx].as_ref().map(|value| match value {
+                                CellValue::Formula(text) => {
+                                    CellValue::Formula(shift_text(text, delta, 0))
+                                }
+                                other => other.clone(),
+                            });
+                            let kept = kepts[idx].as_ref().map(|text| shift_text(text, delta, 0));
+                            (value, kept)
+                        };
+                        final_values.push((cell, value, kept));
+                    }
+                }
+                // Clear and repeat formatting only on visible target rows.
+                for run in visible_runs_in_target(target.start.row, target.end.row, &skipped) {
+                    new_rules.push(FormatRule {
+                        target: rect_format(CellRange {
+                            start: CellRef::new(run.0, target.start.column),
+                            end: CellRef::new(run.1, target.end.column),
+                        }),
+                        format: clear_format(),
+                    });
+                }
+                for &row in &target_rows {
+                    let offset = visible_fill_offset(source.start.row, row, &skipped);
+                    let position = offset.rem_euclid(vertical_src_len);
+                    for clip in &clipped {
+                        let covers = (clip.start_row as i64..=clip.end_row as i64).contains(&position);
+                        if !covers {
+                            continue;
+                        }
+                        let target_c1 = source.start.column + clip.start_column;
+                        let target_c2 = source.start.column + clip.end_column;
+                        new_rules.push(FormatRule {
+                            target: rect_format(CellRange {
+                                start: CellRef::new(row, target_c1),
+                                end: CellRef::new(row, target_c2),
+                            }),
+                            format: clip.format.clone(),
+                        });
+                    }
+                }
+            }
+            Axis::Horizontal => {
+                let src_len = (source.end.column - source.start.column + 1) as i64;
+                for &row in &target_rows {
+                    let mut values = Vec::new();
+                    let mut kepts = Vec::new();
+                    for col in source.start.column..=source.end.column {
+                        let cell = CellRef::new(row, col);
+                        values.push(
+                            sheet
+                                .cells
+                                .get(&cell)
+                                .cloned()
+                                .or_else(|| spill_values.get(&cell).cloned()),
+                        );
+                        kepts.push(sheet.kept_values.get(&cell).cloned());
+                    }
+                    let series = if kepts.iter().all(Option::is_none) {
+                        detect_series(&values)
+                    } else {
+                        None
+                    };
+                    for col in target.start.column..=target.end.column {
+                        let cell = CellRef::new(row, col);
+                        before_cells.insert(
+                            cell,
+                            (
+                                sheet.cells.get(&cell).cloned(),
+                                sheet.kept_values.get(&cell).cloned(),
+                            ),
+                        );
+                        let offset = i64::from(col) - i64::from(source.start.column);
+                        let (value, kept) = if let Some(series) = &series {
+                            (series.value_at(offset), None)
+                        } else {
+                            let idx = offset.rem_euclid(src_len) as usize;
+                            let src_col = source.start.column + idx as u32;
+                            let delta = i64::from(col) - i64::from(src_col);
+                            let value = values[idx].as_ref().map(|value| match value {
+                                CellValue::Formula(text) => {
+                                    CellValue::Formula(shift_text(text, 0, delta))
+                                }
+                                other => other.clone(),
+                            });
+                            let kept = kepts[idx].as_ref().map(|text| shift_text(text, 0, delta));
+                            (value, kept)
+                        };
+                        final_values.push((cell, value, kept));
+                    }
+                    new_rules.push(FormatRule {
+                        target: rect_format(CellRange {
+                            start: CellRef::new(row, target.start.column),
+                            end: CellRef::new(row, target.end.column),
+                        }),
+                        format: clear_format(),
+                    });
+                    for clip in &clipped {
+                        let c0 = clip.start_column as i64;
+                        let c1 = clip.end_column as i64;
+                        let off_start = i64::from(target.start.column) - i64::from(source.start.column);
+                        let off_end = i64::from(target.end.column) - i64::from(source.start.column);
+                        if c0 == 0 && c1 + 1 == src_len {
+                            new_rules.push(FormatRule {
+                                target: rect_format(CellRange {
+                                    start: CellRef::new(row, target.start.column),
+                                    end: CellRef::new(row, target.end.column),
+                                }),
+                                format: clip.format.clone(),
+                            });
+                            continue;
+                        }
+                        let first_cycle = off_start.div_euclid(src_len);
+                        let last_cycle = off_end.div_euclid(src_len);
+                        for cycle in first_cycle..=last_cycle {
+                            let base = cycle * src_len;
+                            let lo = (base + c0).max(off_start);
+                            let hi = (base + c1).min(off_end);
+                            if lo > hi {
+                                continue;
+                            }
+                            let col1 = (source.start.column as i64 + lo) as u32;
+                            let col2 = (source.start.column as i64 + hi) as u32;
+                            new_rules.push(FormatRule {
+                                target: rect_format(CellRange {
+                                    start: CellRef::new(row, col1),
+                                    end: CellRef::new(row, col2),
+                                }),
+                                format: clip.format.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        spreadsheet.sheets[sheet_idx].formats = super::simplify_format_rules(&new_rules);
+        for (cell, value, kept) in final_values {
+            let sheet = &mut spreadsheet.sheets[sheet_idx];
+            match value {
+                Some(value) => {
+                    sheet.cells.insert(cell, value);
+                }
+                None => {
+                    sheet.cells.remove(&cell);
+                }
+            }
+            match kept {
+                Some(kept) => {
+                    sheet.kept_values.insert(cell, kept);
+                }
+                None => {
+                    sheet.kept_values.remove(&cell);
+                }
+            }
+        }
+        let cells: Vec<CellRestoreEntry> = before_cells
+            .into_iter()
+            .map(|(cell, (value, kept))| CellRestoreEntry { cell, value, kept })
+            .collect();
+        let restore = CellEditRestore {
+            sheets: vec![SheetCellRestore {
+                sheet: sheet_name.to_owned(),
+                cells,
+                formats: Some(FormatsRestore {
+                    formats: original_formats,
+                    preserved: Some(original_preserved),
+                }),
+            }],
+        };
+        return Ok(vec![super::EditOp::RestoreCells {
+            restore: Box::new(restore),
+        }]);
+    }
 
     {
         let sheet = &spreadsheet.sheets[sheet_idx];
