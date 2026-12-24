@@ -57,6 +57,7 @@ mod codec;
 mod edit;
 mod engine;
 
+pub(crate) use calc::CalcQuery;
 pub use calc::{
     CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
     SpreadsheetDisplaySnapshot,
@@ -68,6 +69,7 @@ pub(crate) use calc::{
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, EditBatch,
     EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
+    typed_cell_text,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult};
 
@@ -557,7 +559,7 @@ pub struct ResolvedCellFormat {
 
 /// Target of a format rule: a cell/range, whole columns, or whole rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(into = "FormatRangeRepr", from = "FormatRangeRepr")]
 pub enum FormatRange {
     /// Cell or rectangular range.
     Cells(CellRange),
@@ -577,6 +579,35 @@ pub enum FormatRange {
     },
 }
 
+/// JSON shape for FormatRange; serde's tagged newtype cannot hold a string-valued range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum FormatRangeRepr {
+    Cells { range: CellRange },
+    Columns { from: u32, to: u32 },
+    Rows { from: u32, to: u32 },
+}
+
+impl From<FormatRange> for FormatRangeRepr {
+    fn from(value: FormatRange) -> Self {
+        match value {
+            FormatRange::Cells(range) => Self::Cells { range },
+            FormatRange::Columns { from, to } => Self::Columns { from, to },
+            FormatRange::Rows { from, to } => Self::Rows { from, to },
+        }
+    }
+}
+
+impl From<FormatRangeRepr> for FormatRange {
+    fn from(value: FormatRangeRepr) -> Self {
+        match value {
+            FormatRangeRepr::Cells { range } => Self::Cells(range),
+            FormatRangeRepr::Columns { from, to } => Self::Columns { from, to },
+            FormatRangeRepr::Rows { from, to } => Self::Rows { from, to },
+        }
+    }
+}
+
 impl fmt::Display for FormatRange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -587,6 +618,52 @@ impl fmt::Display for FormatRange {
             Self::Rows { from, to } => write!(f, "{from}:{to}"),
         }
     }
+}
+
+/// Resolves the formatting that applies to `cell` after all matching rules.
+#[must_use]
+pub fn resolve_format(rules: &[FormatRule], cell: CellRef) -> ResolvedCellFormat {
+    let mut resolved = ResolvedCellFormat::default();
+    for rule in rules {
+        if !format_range_contains(&rule.target, cell) {
+            continue;
+        }
+        if let Some(value) = rule.format.bold {
+            resolved.bold = value;
+        }
+        if let Some(value) = rule.format.italic {
+            resolved.italic = value;
+        }
+        if let Some(value) = rule.format.underline {
+            resolved.underline = value;
+        }
+        if let Some(value) = rule.format.strike {
+            resolved.strike = value;
+        }
+        if let Some(value) = rule.format.align {
+            resolved.align = value;
+        }
+        if let Some(choice) = rule.format.text {
+            resolved.text = match choice {
+                ColorChoice::Auto => None,
+                ColorChoice::Named(color) => Some(color),
+            };
+        }
+        if let Some(choice) = rule.format.fill {
+            resolved.fill = match choice {
+                ColorChoice::Auto => None,
+                ColorChoice::Named(color) => Some(color),
+            };
+        }
+        if let Some(number_format) = &rule.format.number_format {
+            resolved.number_format = if number_format.is_empty() {
+                None
+            } else {
+                Some(number_format.clone())
+            };
+        }
+    }
+    resolved
 }
 
 fn format_range_contains(target: &FormatRange, cell: CellRef) -> bool {
@@ -685,47 +762,7 @@ impl Sheet {
     /// replaces the earlier value, including clearing it.
     #[must_use]
     pub fn cell_format(&self, cell: CellRef) -> ResolvedCellFormat {
-        let mut resolved = ResolvedCellFormat::default();
-        for rule in &self.formats {
-            if !format_range_contains(&rule.target, cell) {
-                continue;
-            }
-            if let Some(value) = rule.format.bold {
-                resolved.bold = value;
-            }
-            if let Some(value) = rule.format.italic {
-                resolved.italic = value;
-            }
-            if let Some(value) = rule.format.underline {
-                resolved.underline = value;
-            }
-            if let Some(value) = rule.format.strike {
-                resolved.strike = value;
-            }
-            if let Some(value) = rule.format.align {
-                resolved.align = value;
-            }
-            if let Some(choice) = rule.format.text {
-                resolved.text = match choice {
-                    ColorChoice::Auto => None,
-                    ColorChoice::Named(color) => Some(color),
-                };
-            }
-            if let Some(choice) = rule.format.fill {
-                resolved.fill = match choice {
-                    ColorChoice::Auto => None,
-                    ColorChoice::Named(color) => Some(color),
-                };
-            }
-            if let Some(number_format) = &rule.format.number_format {
-                resolved.number_format = if number_format.is_empty() {
-                    None
-                } else {
-                    Some(number_format.clone())
-                };
-            }
-        }
-        resolved
+        resolve_format(&self.formats, cell)
     }
 
     fn overview(&self) -> SheetOverview {
@@ -737,6 +774,8 @@ impl Sheet {
             column_widths: self.column_widths.clone(),
             formats: self.formats.len(),
             kept_values: self.kept_values.len(),
+            format_rules: self.formats.clone(),
+            kept_cells: self.kept_values.keys().copied().collect(),
         }
     }
 }
@@ -796,6 +835,66 @@ pub struct CellPage {
     /// Next cell to pass as `from` when more cells remain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<CellRef>,
+}
+
+/// Sum, average and filled-cell count for one range of a Sheet.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpreadsheetStats {
+    /// Vault-relative path ending in `.sheet`.
+    pub path: SpreadsheetPath,
+    /// Sheet name.
+    pub sheet: String,
+    /// Requested range.
+    pub range: CellRange,
+    /// Sum of numeric results in the range.
+    pub sum: f64,
+    /// Average of numeric results, or `None` when there are none.
+    pub average: Option<f64>,
+    /// Number of filled cells in the range.
+    pub count: usize,
+    /// First parse problem when the file is malformed or newer.
+    #[serde(default)]
+    pub problem: Option<SpreadsheetParseError>,
+    /// Raw file text when the file is malformed or newer.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Reason calculation failed (timeout, panic, or capacity).
+    #[serde(default)]
+    pub calculation_problem: Option<String>,
+}
+
+/// Direction for keyboard data-edge jumps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Target of a keyboard data-edge jump from one cell.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpreadsheetEdge {
+    /// Vault-relative path ending in `.sheet`.
+    pub path: SpreadsheetPath,
+    /// Sheet name.
+    pub sheet: String,
+    /// Starting cell.
+    pub from: CellRef,
+    /// Jump direction.
+    pub direction: EdgeDirection,
+    /// Destination cell.
+    pub target: CellRef,
+    /// First parse problem when the file is malformed or newer.
+    #[serde(default)]
+    pub problem: Option<SpreadsheetParseError>,
+    /// Raw file text when the file is malformed or newer.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Reason calculation failed (timeout, panic, or capacity).
+    #[serde(default)]
+    pub calculation_problem: Option<String>,
 }
 
 /// First problem found while parsing a Spreadsheet file.
@@ -967,8 +1066,14 @@ pub struct SheetOverview {
     pub column_widths: BTreeMap<u32, u32>,
     /// Number of format rules.
     pub formats: usize,
+    /// Ordered format rules for the whole Sheet.
+    #[serde(default)]
+    pub format_rules: Vec<FormatRule>,
     /// Number of kept values.
     pub kept_values: usize,
+    /// Cells that hold a Kept Value.
+    #[serde(default)]
+    pub kept_cells: Vec<CellRef>,
 }
 
 /// Overview of one Spreadsheet file, or its plain text when malformed/newer.
@@ -1265,6 +1370,145 @@ fn merge_ranges(first: Option<CellRange>, second: Option<CellRange>) -> Option<C
             ),
         }),
     }
+}
+
+/// Sums numeric results and counts filled cells in `range` using a prepared Engine.
+pub(crate) fn read_stats_with_engine(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    range: CellRange,
+) -> Result<(f64, Option<f64>, usize), EngineError> {
+    engine::guarded(|| read_stats_inner(sheet, engine, sheet_index, range))
+}
+
+fn read_stats_inner(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    range: CellRange,
+) -> Result<(f64, Option<f64>, usize), String> {
+    let mut coords: BTreeSet<CellRef> = BTreeSet::new();
+    for cell in sheet.cells.keys().chain(sheet.kept_values.keys()) {
+        if range.contains(*cell) {
+            coords.insert(*cell);
+        }
+    }
+    for cell in engine.occupied_cells(sheet_index, range)? {
+        coords.insert(cell);
+    }
+    let mut sum = 0.0f64;
+    let mut numeric_count = 0usize;
+    let mut count = 0usize;
+    for cell in coords {
+        let built = build_sheet_cell(sheet, engine, sheet_index, cell)?;
+        count += 1;
+        if built.value_type != CellValueType::Number {
+            continue;
+        }
+        let value = match engine.result_at(sheet_index, cell)? {
+            Some(result) => match result.value {
+                CellValue::Number(number) => Some(number),
+                _ => None,
+            },
+            None => match sheet.cells.get(&cell) {
+                Some(CellValue::Number(number)) => Some(*number),
+                _ => None,
+            },
+        };
+        if let Some(number) = value
+            && number.is_finite()
+        {
+            sum += number;
+            numeric_count += 1;
+        }
+    }
+    let average = (numeric_count > 0).then(|| sum / numeric_count as f64);
+    Ok((sum, average, count))
+}
+
+/// Finds the data-edge destination from `from` in `direction`.
+pub(crate) fn read_edge_with_engine(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    from: CellRef,
+    direction: EdgeDirection,
+) -> Result<CellRef, EngineError> {
+    engine::guarded(|| read_edge_inner(sheet, engine, sheet_index, from, direction))
+}
+
+fn read_edge_inner(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    from: CellRef,
+    direction: EdgeDirection,
+) -> Result<CellRef, String> {
+    let vertical = matches!(direction, EdgeDirection::Up | EdgeDirection::Down);
+    let positive = matches!(direction, EdgeDirection::Down | EdgeDirection::Right);
+    let mut filled: BTreeSet<u32> = BTreeSet::new();
+    let (line_start, line_end) = if vertical {
+        (
+            CellRef::new(1, from.column),
+            CellRef::new(MAX_ROWS, from.column),
+        )
+    } else {
+        (
+            CellRef::new(from.row, 1),
+            CellRef::new(from.row, MAX_COLUMNS),
+        )
+    };
+    for cell in sheet.cells.keys().chain(sheet.kept_values.keys()) {
+        if vertical {
+            if cell.column == from.column && cell.row >= line_start.row && cell.row <= line_end.row
+            {
+                filled.insert(cell.row);
+            }
+        } else if cell.row == from.row
+            && cell.column >= line_start.column
+            && cell.column <= line_end.column
+        {
+            filled.insert(cell.column);
+        }
+    }
+    let range = CellRange::new(line_start, line_end).map_err(|error| error.to_string())?;
+    for cell in engine.occupied_cells(sheet_index, range)? {
+        if vertical {
+            if cell.column == from.column {
+                filled.insert(cell.row);
+            }
+        } else if cell.row == from.row {
+            filled.insert(cell.column);
+        }
+    }
+    let current = if vertical { from.row } else { from.column };
+    let maximum = if vertical { MAX_ROWS } else { MAX_COLUMNS };
+    let target = if positive {
+        let next = current.saturating_add(1);
+        if next <= maximum && filled.contains(&next) {
+            let mut end = next;
+            while end < maximum && filled.contains(&(end + 1)) {
+                end += 1;
+            }
+            end
+        } else {
+            filled.range(next..).next().copied().unwrap_or(maximum)
+        }
+    } else if current > 1 && filled.contains(&(current - 1)) {
+        let mut start = current - 1;
+        while start > 1 && filled.contains(&(start - 1)) {
+            start -= 1;
+        }
+        start
+    } else {
+        filled.range(..current).next_back().copied().unwrap_or(1)
+    };
+    Ok(if vertical {
+        CellRef::new(target, from.column)
+    } else {
+        CellRef::new(from.row, target)
+    })
 }
 
 /// Reads a calculated range from one Sheet using a prepared Engine.

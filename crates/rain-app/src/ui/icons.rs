@@ -54,6 +54,13 @@ pub static FILE_TEXT: Icon = Icon {
     body: r#"<path d="M4.2 2.25H9.3L12.5 5.45V12.5C12.5 13.2 11.95 13.75 11.25 13.75H4.2C3.5 13.75 2.95 13.2 2.95 12.5V3.5C2.95 2.8 3.5 2.25 4.2 2.25Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M9 2.4V5.6H12.2M5.4 8.5H10M5.4 11H8.4" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// Spreadsheet grid icon.
+pub static SHEET: Icon = Icon {
+    name: "rain-sheet",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.25" width="12" height="11.5" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M2 6H14M2 9.75H14M6.4 2.25V13.75M10 2.25V13.75" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" fill="none"/>"#,
+};
+
 /// Closed folder icon.
 pub static FOLDER: Icon = Icon {
     name: "rain-folder",

@@ -668,17 +668,35 @@ pub fn parse_typed_cell(raw: &str) -> Option<CellValue> {
     Some(CellValue::Text(raw.to_owned()))
 }
 
-/// Encodes a value as literal typed text that reads back as the same value.
+/// Returns the shortest text that parses back to `value` through [`parse_typed_cell`].
 #[must_use]
-pub fn encode_typed_cell(value: &CellValue) -> String {
+pub fn typed_cell_text(value: &CellValue) -> String {
     match value {
-        CellValue::Text(text) => format!("'{text}"),
-        CellValue::Number(number) => format_number(*number),
+        CellValue::Text(text) => {
+            if parse_typed_cell(text) == Some(value.clone()) {
+                text.clone()
+            } else {
+                format!("'{text}")
+            }
+        }
+        CellValue::Number(number) => {
+            let candidate = format_number(*number);
+            match parse_typed_cell(&candidate) {
+                Some(CellValue::Number(parsed)) if parsed == *number => candidate,
+                _ => format!("{number}"),
+            }
+        }
         CellValue::Bool(true) => "TRUE".to_owned(),
         CellValue::Bool(false) => "FALSE".to_owned(),
         CellValue::Date(date) => date.to_iso(),
         CellValue::Formula(formula) => formula.clone(),
     }
+}
+
+/// Encodes a value as literal typed text that reads back as the same value.
+#[must_use]
+pub fn encode_typed_cell(value: &CellValue) -> String {
+    typed_cell_text(value)
 }
 
 fn validate_sheet_name(name: &str) -> Result<(), EditError> {

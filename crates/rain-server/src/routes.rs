@@ -10,7 +10,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, EditBatch, FolderPath, Frontmatter, MAX_CHANGED_RESULTS,
+    CellRange, CellRef, EdgeDirection, EditBatch, FolderPath, Frontmatter, MAX_CHANGED_RESULTS,
     MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision, PreparedSpreadsheetReadOutcome,
     SpreadsheetPath, TodoFilter, VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
@@ -235,6 +235,8 @@ pub(crate) struct SpreadsheetReadQuery {
     range: Option<String>,
     from: Option<String>,
     limit: Option<usize>,
+    cell: Option<String>,
+    direction: Option<String>,
 }
 
 pub(crate) async fn get_spreadsheet(
@@ -242,6 +244,112 @@ pub(crate) async fn get_spreadsheet(
     Path(raw_path): Path<String>,
     Query(query): Query<SpreadsheetReadQuery>,
 ) -> Response {
+    if let Some(raw) = raw_path.strip_suffix("/edge") {
+        let path = match SpreadsheetPath::new(raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let Some(cell) = query.cell.as_deref() else {
+            return json_error(StatusCode::BAD_REQUEST, "missing cell");
+        };
+        let from = match CellRef::parse_a1(cell) {
+            Ok(cell) => cell,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        };
+        let direction = match query.direction.as_deref() {
+            Some("up") => EdgeDirection::Up,
+            Some("down") => EdgeDirection::Down,
+            Some("left") => EdgeDirection::Left,
+            Some("right") => EdgeDirection::Right,
+            _ => return json_error(StatusCode::BAD_REQUEST, "invalid direction"),
+        };
+        for _ in 0..4 {
+            let prepared = {
+                let vault = state.vault.lock().await;
+                match vault.prepare_spreadsheet_edge(&path, query.sheet.as_deref(), from, direction)
+                {
+                    Ok(prepared) => prepared,
+                    Err(e) => return map_vault_error(e),
+                }
+            };
+            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Spreadsheet calculation task failed",
+                    );
+                }
+            };
+            match outcome {
+                PreparedSpreadsheetReadOutcome::Edge(edge) => {
+                    return Json(edge).into_response();
+                }
+                PreparedSpreadsheetReadOutcome::Cells(_)
+                | PreparedSpreadsheetReadOutcome::Stats(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "unexpected reply for edge read",
+                    );
+                }
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        return json_error(
+            StatusCode::CONFLICT,
+            "Spreadsheet kept changing while calculating",
+        );
+    }
+
+    if let Some(raw) = raw_path.strip_suffix("/stats") {
+        let path = match SpreadsheetPath::new(raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let Some(range) = query.range.as_deref() else {
+            return json_error(StatusCode::BAD_REQUEST, "missing range");
+        };
+        let range = match CellRange::parse_a1(range) {
+            Ok(r) => r,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        };
+        for _ in 0..4 {
+            let prepared = {
+                let vault = state.vault.lock().await;
+                match vault.prepare_spreadsheet_stats(&path, query.sheet.as_deref(), range) {
+                    Ok(prepared) => prepared,
+                    Err(e) => return map_vault_error(e),
+                }
+            };
+            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Spreadsheet calculation task failed",
+                    );
+                }
+            };
+            match outcome {
+                PreparedSpreadsheetReadOutcome::Stats(stats) => {
+                    return Json(stats).into_response();
+                }
+                PreparedSpreadsheetReadOutcome::Cells(_)
+                | PreparedSpreadsheetReadOutcome::Edge(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "unexpected cell reply for stats",
+                    );
+                }
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        return json_error(
+            StatusCode::CONFLICT,
+            "Spreadsheet kept changing while calculating",
+        );
+    }
+
     if let Some(raw) = raw_path.strip_suffix("/read") {
         let path = match SpreadsheetPath::new(raw) {
             Ok(p) => p,
@@ -288,6 +396,13 @@ pub(crate) async fn get_spreadsheet(
             match outcome {
                 PreparedSpreadsheetReadOutcome::Cells(cells) => {
                     return Json(cells).into_response();
+                }
+                PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Edge(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "unexpected stats reply for cell read",
+                    );
                 }
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }

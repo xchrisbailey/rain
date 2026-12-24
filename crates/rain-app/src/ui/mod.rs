@@ -11,5 +11,6 @@ pub mod icons;
 pub mod pair_modal;
 pub mod palette;
 pub mod sidebar;
+pub mod spreadsheet_view;
 pub mod theme;
 pub mod todos_view;

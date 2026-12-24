@@ -5,7 +5,7 @@
 
 use std::f32::consts::FRAC_PI_4;
 
-use rain_core::{ThemeMode, ThemePreset};
+use rain_core::{NamedColor, ThemeMode, ThemePreset};
 use rune::{
     BackdropBlur, Color, ColorScheme, El, Family, RichStyle, Shadow, TextStyle, el, oklch, oklcha,
 };
@@ -1355,6 +1355,60 @@ impl ThemePalette {
     }
 }
 
+impl ThemePalette {
+    fn spreadsheet_hue(color: NamedColor) -> (f32, f32, f32) {
+        match color {
+            NamedColor::Rose => (18.0, 0.055, 0.91),
+            NamedColor::Amber => (85.0, 0.075, 0.92),
+            NamedColor::Green => (150.0, 0.06, 0.91),
+            NamedColor::Blue => (245.0, 0.05, 0.91),
+            NamedColor::Violet => (300.0, 0.05, 0.91),
+            NamedColor::Grey => (260.0, 0.012, 0.91),
+        }
+    }
+
+    fn spreadsheet_theme_adjust(&self) -> (f32, f32, f32) {
+        match self.preset {
+            ThemePreset::Atelier => (0.0, 0.0, 1.0),
+            ThemePreset::Sunshower => (5.0, 0.02, 1.12),
+            ThemePreset::Cloudberry => (-6.0, -0.01, 1.02),
+            ThemePreset::Greenhouse => (-10.0, 0.0, 0.92),
+        }
+    }
+
+    /// Theme-chosen named fill colour for a Spreadsheet cell.
+    #[must_use]
+    pub fn spreadsheet_fill(&self, color: NamedColor) -> Color {
+        let (hue, chroma, light_l) = Self::spreadsheet_hue(color);
+        let (hue_shift, light_shift, chroma_scale) = self.spreadsheet_theme_adjust();
+        if self.is_dark {
+            oklch(
+                (0.34 + light_shift * 0.5).clamp(0.22, 0.46),
+                chroma * chroma_scale * 1.05,
+                hue + hue_shift,
+            )
+        } else {
+            oklch(
+                (light_l + light_shift).clamp(0.82, 0.96),
+                chroma * chroma_scale,
+                hue + hue_shift,
+            )
+        }
+    }
+
+    /// Theme-chosen named text colour readable on Spreadsheet cell backgrounds.
+    #[must_use]
+    pub fn spreadsheet_text(&self, color: NamedColor) -> Color {
+        let (hue, chroma, _) = Self::spreadsheet_hue(color);
+        let (hue_shift, _, chroma_scale) = self.spreadsheet_theme_adjust();
+        if self.is_dark {
+            oklch(0.80, chroma * chroma_scale * 0.85, hue + hue_shift)
+        } else {
+            oklch(0.46, chroma * chroma_scale, hue + hue_shift)
+        }
+    }
+}
+
 /// Curated OKLCH folder color swatches: `(slug, label)`.
 pub const FOLDER_COLORS: &[(&str, &str)] = &[
     ("default", "Neutral"),
@@ -1393,4 +1447,78 @@ pub fn parse_hex_color(raw: &str) -> Option<Color> {
         b: f32::from(b) / 255.0,
         a: 1.0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Color;
+
+    fn luminance(color: Color) -> f32 {
+        0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+    }
+
+    fn contrast(a: Color, b: Color) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn named_spreadsheet_colors_are_readable_in_every_theme() {
+        let presets = [
+            ThemePreset::Atelier,
+            ThemePreset::Sunshower,
+            ThemePreset::Cloudberry,
+            ThemePreset::Greenhouse,
+        ];
+        let colors = [
+            NamedColor::Rose,
+            NamedColor::Amber,
+            NamedColor::Green,
+            NamedColor::Blue,
+            NamedColor::Violet,
+            NamedColor::Grey,
+        ];
+        for preset in presets {
+            for dark in [false, true] {
+                let palette = ThemePalette::for_theme(
+                    preset,
+                    if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    false,
+                );
+                for color in colors {
+                    let fill = palette.spreadsheet_fill(color);
+                    assert_eq!(fill.a, 1.0);
+                    let ratio = contrast(palette.fg, fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{preset:?} dark={dark} {color:?} fill text contrast {ratio:.2}"
+                    );
+                    let named_text = palette.spreadsheet_text(color);
+                    let surface_ratio = contrast(named_text, palette.surface);
+                    assert!(
+                        surface_ratio >= 4.5,
+                        "{preset:?} dark={dark} {color:?} text contrast {surface_ratio:.2}"
+                    );
+                    for other in colors {
+                        let cross = contrast(named_text, palette.spreadsheet_fill(other));
+                        assert!(
+                            cross >= 4.5,
+                            "{preset:?} dark={dark} {color:?} on {other:?} contrast {cross:.2}"
+                        );
+                    }
+                }
+            }
+        }
+        // Named colours must be chosen per theme rather than fixed values.
+        let atelier = ThemePalette::atelier_light().spreadsheet_fill(NamedColor::Blue);
+        let cloudberry = ThemePalette::cloudberry_light().spreadsheet_fill(NamedColor::Blue);
+        assert_ne!(atelier, cloudberry);
+        let dark = ThemePalette::atelier_dark().spreadsheet_fill(NamedColor::Blue);
+        assert_ne!(atelier, dark);
+    }
 }
