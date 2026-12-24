@@ -2,8 +2,8 @@
 
 use rain_core::{
     Block, CalendarSource, CellRange, CellRef, CreateSpreadsheetResponse, EditBatch,
-    EditSpreadsheetResponse, ExportFormat, ExportReport, ExportedSpreadsheet, FolderPath,
-    FolderSummary, Frontmatter, Page, PagePath, PageRevision, PageSummary, SearchHit,
+    EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet,
+    FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision, PageSummary, SearchHit,
     SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary,
     TodoFilter, TodoItem,
 };
@@ -261,6 +261,18 @@ impl RainClient {
         format: ExportFormat,
         sheet: Option<&str>,
     ) -> Result<ExportedSpreadsheet, ClientError> {
+        self.export_spreadsheet_with_options(path, format, sheet, &ExportOptions::default())
+            .await
+    }
+
+    /// GET /v1/spreadsheets/{*path}/export with explicit export options.
+    pub async fn export_spreadsheet_with_options(
+        &self,
+        path: &SpreadsheetPath,
+        format: ExportFormat,
+        sheet: Option<&str>,
+        options: &ExportOptions,
+    ) -> Result<ExportedSpreadsheet, ClientError> {
         let mut url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("export"))?;
         {
             let mut q = url.query_pairs_mut();
@@ -273,6 +285,9 @@ impl RainClient {
             );
             if let Some(sheet) = sheet {
                 q.append_pair("sheet", sheet);
+            }
+            if options.csv_escape_formulas {
+                q.append_pair("escape_formulas", "true");
             }
         }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;

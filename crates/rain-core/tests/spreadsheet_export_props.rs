@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use rain_core::spreadsheet::export::{ExportResults, export_xlsx};
 use rain_core::spreadsheet::import::plan_import_bytes;
 use rain_core::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
-    FrozenPanes, NamedColor, Sheet, Spreadsheet, SpreadsheetDate,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FrozenPanes,
+    MAX_COLUMNS, MAX_ROWS, NamedColor, Sheet, Spreadsheet, SpreadsheetDate, apply_format_rule,
+    simplify_format_rules, whole_sheet_target,
 };
 use tear_pbt::r#gen as pbt_gen;
 use tear_pbt::prelude::*;
@@ -132,8 +133,9 @@ fn cell_format_gen() -> Gen<CellFormat> {
         ColorChoice::Named(NamedColor::Grey),
     ]);
     let align = pbt_gen::constant_from([Alignment::Left, Alignment::Center, Alignment::Right]);
-    let number_format =
-        pbt_gen::constant_from(["$#,##0.00", "0.0%", "0.00", "@", "#,##0"].map(str::to_owned));
+    let number_format = pbt_gen::constant_from(
+        ["$#,##0.00", "0%", "0.0%", "0.00%", "0.00", "@", "#,##0"].map(str::to_owned),
+    );
     pbt_gen::tuple((
         pbt_gen::bool(),
         pbt_gen::bool(),
@@ -164,15 +166,26 @@ fn cell_format_gen() -> Gen<CellFormat> {
     )
 }
 
-fn fixed_targets() -> Vec<FormatRange> {
-    vec![
-        FormatRange::Cells(CellRange::parse_a1("A4").unwrap()),
+fn format_target_gen() -> Gen<FormatRange> {
+    pbt_gen::constant_from(vec![
+        whole_sheet_target(),
+        FormatRange::Rows { from: 1, to: 1 },
+        FormatRange::Rows { from: 2, to: 4 },
+        FormatRange::Rows {
+            from: 1,
+            to: MAX_ROWS,
+        },
+        FormatRange::Columns { from: 1, to: 1 },
+        FormatRange::Columns { from: 2, to: 3 },
+        FormatRange::Columns {
+            from: 1,
+            to: MAX_COLUMNS,
+        },
         FormatRange::Cells(CellRange::parse_a1("A1:B2").unwrap()),
-        FormatRange::Cells(CellRange::parse_a1("B5").unwrap()),
-        FormatRange::Cells(CellRange::parse_a1("C2:C4").unwrap()),
-        FormatRange::Cells(CellRange::parse_a1("D1").unwrap()),
-        FormatRange::Cells(CellRange::parse_a1("E3:F4").unwrap()),
-    ]
+        FormatRange::Cells(CellRange::parse_a1("C3").unwrap()),
+        FormatRange::Cells(CellRange::parse_a1("D4:E5").unwrap()),
+        FormatRange::Cells(CellRange::parse_a1("A10").unwrap()),
+    ])
 }
 
 fn sheet_gen() -> Gen<Sheet> {
@@ -184,18 +197,12 @@ fn sheet_gen() -> Gen<Sheet> {
         ),
         pbt_gen::tuple((pbt_gen::u32_range(0..=3), pbt_gen::u32_range(0..=3))),
         pbt_gen::vec(
-            pbt_gen::tuple((
-                pbt_gen::u32_range(0..=5),
-                pbt_gen::vec(
-                    pbt_gen::tuple((pbt_gen::u32_range(0..=5), cell_format_gen())),
-                    0..=3,
-                ),
-            )),
-            0..=1,
+            pbt_gen::tuple((format_target_gen(), cell_format_gen())),
+            0..=6,
         ),
     ))
     .map(
-        |(cells, widths, (frozen_rows, frozen_columns), format_groups)| {
+        |(cells, widths, (frozen_rows, frozen_columns), format_ops)| {
             let mut column_widths = BTreeMap::new();
             for (column, width) in widths {
                 column_widths.insert(column, width);
@@ -207,46 +214,27 @@ fn sheet_gen() -> Gen<Sheet> {
                 rows: frozen_rows,
                 columns: frozen_columns,
             };
-            let has_dates = sheet
-                .cells
-                .values()
-                .any(|value| matches!(value, CellValue::Date(_)));
-            if has_dates {
-                // Give every date cell the date format it exports with, in the
-                // column-major order the importer builds cell rules in.
-                let mut date_cells: Vec<CellRef> = sheet
-                    .cells
-                    .iter()
-                    .filter_map(|(cell, value)| {
-                        matches!(value, CellValue::Date(_)).then_some(*cell)
-                    })
-                    .collect();
-                date_cells.sort_by_key(|cell| (cell.column, cell.row));
-                for cell in date_cells {
-                    sheet.formats.push(FormatRule {
-                        target: FormatRange::Cells(CellRange::single(cell)),
-                        format: CellFormat {
-                            number_format: Some("yyyy-mm-dd".into()),
-                            ..Default::default()
-                        },
-                    });
-                }
-            } else {
-                for (count, rules) in format_groups {
-                    let targets = fixed_targets();
-                    let mut chosen: Vec<usize> = Vec::new();
-                    for (index, rule) in rules.into_iter().enumerate() {
-                        if index < count as usize {
-                            chosen.push(index);
-                            let target = targets[index % targets.len()].clone();
-                            sheet.formats.push(FormatRule {
-                                target,
-                                format: rule.1,
-                            });
-                        }
-                    }
-                }
+            let mut formats = Vec::new();
+            for (target, format) in format_ops {
+                formats = apply_format_rule(&formats, &target, &format);
             }
+            let mut date_cells: Vec<CellRef> = sheet
+                .cells
+                .iter()
+                .filter_map(|(cell, value)| matches!(value, CellValue::Date(_)).then_some(*cell))
+                .collect();
+            date_cells.sort_by_key(|cell| (cell.column, cell.row));
+            for cell in date_cells {
+                formats = apply_format_rule(
+                    &formats,
+                    &FormatRange::Cells(CellRange::single(cell)),
+                    &CellFormat {
+                        number_format: Some("yyyy-mm-dd".into()),
+                        ..Default::default()
+                    },
+                );
+            }
+            sheet.formats = formats;
             // A kept value with its last value.
             let kept_cell = CellRef::new(8, 8);
             sheet.kept_values.insert(
@@ -289,7 +277,24 @@ fn xlsx_export_import_round_trips_random_spreadsheets() {
                 return;
             }
         };
-        prop_assert_eq!(&plan.spreadsheet, &spreadsheet);
+        prop_assert_eq!(plan.spreadsheet.sheets.len(), spreadsheet.sheets.len());
+        for (expected, actual) in spreadsheet
+            .sheets
+            .iter()
+            .zip(plan.spreadsheet.sheets.iter())
+        {
+            prop_assert_eq!(&actual.name, &expected.name);
+            prop_assert_eq!(&actual.cells, &expected.cells);
+            prop_assert_eq!(&actual.kept_values, &expected.kept_values);
+            prop_assert_eq!(&actual.column_widths, &expected.column_widths);
+            prop_assert_eq!(&actual.frozen, &expected.frozen);
+            prop_assert_eq!(
+                &simplify_format_rules(&actual.formats),
+                &simplify_format_rules(&expected.formats),
+                "formats for {}",
+                expected.name
+            );
+        }
     })
     .check();
 }

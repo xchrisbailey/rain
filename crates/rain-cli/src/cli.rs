@@ -322,6 +322,12 @@ Colours: rose, amber, green, blue, violet, grey, none, auto. Align: auto, left, 
         /// Overwrite the output file if it already exists.
         #[arg(long, short = 'f', visible_alias = "overwrite")]
         force: bool,
+        /// Prefix CSV text cells that could be run as formulas with an apostrophe.
+        #[arg(
+            long,
+            visible_aliases = ["protect-formulas", "excel-safe", "apostrophe"]
+        )]
+        escape_formulas: bool,
     },
     /// Rename or move a Spreadsheet.
     Rename {

@@ -31,8 +31,8 @@ pub use paths::{
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::export::{
-    ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportReport, ExportResults,
-    ExportedSpreadsheet, export_csv, export_xlsx,
+    ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
+    ExportResults, ExportedSpreadsheet, export_csv, export_csv_with_options, export_xlsx,
 };
 pub use spreadsheet::import::{
     ImportError, ImportFormat, ImportNotice, ImportOptions, ImportPlan, ImportReport,

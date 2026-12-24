@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
-    EditOp, EditSpreadsheetResponse, ExportFormat, ExportReport, FolderPath, ImportFormat,
-    ImportNotice, ImportOptions, ImportReport, MAX_READ_CELLS, NoticeKind, PagePath,
+    EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, FolderPath,
+    ImportFormat, ImportNotice, ImportOptions, ImportReport, MAX_READ_CELLS, NoticeKind, PagePath,
     SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError, free_import_target,
     plan_import_file_with_options, serialize_page,
 };
@@ -65,7 +65,11 @@ fn main() -> ExitCode {
             } else {
                 eprintln!("error: {msg}");
             }
-            ExitCode::FAILURE
+            if msg.starts_with("export interrupted") {
+                ExitCode::from(130)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
@@ -262,6 +266,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 to,
                 sheet,
                 force,
+                escape_formulas,
             } => {
                 let output = match (output, to) {
                     (Some(path), None) | (None, Some(path)) => path,
@@ -281,6 +286,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                     &output,
                     sheet.as_deref(),
                     force,
+                    escape_formulas,
                     json_out,
                 )
                 .await
@@ -818,6 +824,50 @@ fn output_is_inside_vault(path: &Path, vault_root: &Path) -> bool {
 }
 
 static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+struct InterruptWatcher(tokio::task::JoinHandle<()>);
+
+impl Drop for InterruptWatcher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn watch_interrupts() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut stream) = signal(SignalKind::interrupt()) {
+            while stream.recv().await.is_some() {
+                INTERRUPTED.store(true, Ordering::SeqCst);
+                INTERRUPT_NOTIFY.notify_waiters();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+            INTERRUPT_NOTIFY.notify_waiters();
+        }
+    }
+}
+
+async fn interrupted() {
+    loop {
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return;
+        }
+        let notified = INTERRUPT_NOTIFY.notified();
+        tokio::pin!(notified);
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_sheet_export(
@@ -828,8 +878,12 @@ async fn handle_sheet_export(
     output: &Path,
     sheet: Option<&str>,
     force: bool,
+    escape_formulas: bool,
     json_out: bool,
 ) -> Result<(), String> {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    let _watcher = InterruptWatcher(tokio::spawn(watch_interrupts()));
+    tokio::task::yield_now().await;
     let extension = output
         .extension()
         .and_then(|ext| ext.to_str())
@@ -850,6 +904,9 @@ async fn handle_sheet_export(
     if format == ExportFormat::Xlsx && sheet.is_some() {
         return Err("--sheet chooses a CSV Sheet; use a .csv output".to_owned());
     }
+    if format == ExportFormat::Xlsx && escape_formulas {
+        return Err("--escape-formulas only applies to CSV export".to_owned());
+    }
     if let Some(parent) = dest.parent()
         && !parent.is_dir()
     {
@@ -865,15 +922,55 @@ async fn handle_sheet_export(
         ));
     }
     let path = SpreadsheetPath::normalize_with_extension(target).map_err(|e| e.to_string())?;
-    let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
-    let exported = match &mut backend {
-        Backend::Remote(client) => client
-            .export_spreadsheet(&path, format, sheet)
-            .await
-            .map_err(|e| e.to_string())?,
-        Backend::Local(vault) => vault
-            .export_spreadsheet(&path, format, sheet)
-            .map_err(|e| e.to_string())?,
+    let options = ExportOptions {
+        csv_escape_formulas: escape_formulas,
+    };
+    let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+    let exported = match backend {
+        Backend::Remote(client) => {
+            let request = client.export_spreadsheet_with_options(&path, format, sheet, &options);
+            tokio::select! {
+                result = request => result.map_err(|e| e.to_string())?,
+                _ = interrupted() => {
+                    return Err("export interrupted; no file was written".to_owned());
+                }
+            }
+        }
+        Backend::Local(vault) => {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_task = Arc::clone(&cancel);
+            let path_task = path.clone();
+            let sheet_task = sheet.map(str::to_owned);
+            let mut handle = tokio::task::spawn_blocking(move || {
+                vault.export_spreadsheet_cancellable(
+                    &path_task,
+                    format,
+                    sheet_task.as_deref(),
+                    &options,
+                    Some(cancel_task),
+                )
+            });
+            tokio::select! {
+                result = &mut handle => {
+                    match result {
+                        Ok(Ok(output)) => output,
+                        Ok(Err(error)) => {
+                            let message = error.to_string();
+                            if message.starts_with("export interrupted") {
+                                return Err("export interrupted; no file was written".to_owned());
+                            }
+                            return Err(message);
+                        }
+                        Err(error) => return Err(format!("export task failed: {error}")),
+                    }
+                }
+                _ = interrupted() => {
+                    cancel.store(true, Ordering::SeqCst);
+                    let _ = handle.await;
+                    return Err("export interrupted; no file was written".to_owned());
+                }
+            }
+        }
     };
     let byte_count = exported.bytes.len();
     write_export_file(&dest, exported.bytes, force).await?;
@@ -919,10 +1016,10 @@ async fn write_export_file(dest: &Path, bytes: Vec<u8>, force: bool) -> Result<(
         result = &mut handle => result
             .map_err(|error| format!("export write task failed: {error}"))
             .and_then(|inner| inner),
-        _ = tokio::signal::ctrl_c() => {
+        _ = interrupted() => {
             cancel.store(true, Ordering::SeqCst);
             let _ = handle.await;
-            Err("Export cancelled; no file was written".to_owned())
+            Err("export interrupted; no file was written".to_owned())
         }
     }
 }
@@ -979,7 +1076,7 @@ fn write_temp_and_commit(
         if cancel.load(Ordering::SeqCst) {
             drop(file);
             cleanup();
-            return Err("Export cancelled; no file was written".to_owned());
+            return Err("export interrupted; no file was written".to_owned());
         }
         if let Err(error) = file.write_all(chunk) {
             drop(file);
@@ -995,7 +1092,7 @@ fn write_temp_and_commit(
     drop(file);
     if cancel.load(Ordering::SeqCst) {
         cleanup();
-        return Err("Export cancelled; no file was written".to_owned());
+        return Err("export interrupted; no file was written".to_owned());
     }
     if force {
         if let Err(error) = fs::rename(&temp, dest) {

@@ -1,12 +1,16 @@
 use std::io::Read as _;
 
 use rain_core::spreadsheet::export::{
-    ExportFormat, ExportNoticeKind, ExportResults, export_csv, export_xlsx,
+    ExportFormat, ExportNoticeKind, ExportOptions, ExportResults, export_csv,
+    export_csv_with_options, export_xlsx,
 };
-use rain_core::spreadsheet::import::plan_import_bytes;
+use rain_core::spreadsheet::import::{
+    ImportOptions, plan_import_bytes, plan_import_bytes_with_options,
+};
 use rain_core::spreadsheet::{
     Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
-    FrozenPanes, NamedColor, Sheet, Spreadsheet, SpreadsheetDate,
+    FrozenPanes, MAX_ROWS, NamedColor, Sheet, Spreadsheet, SpreadsheetDate, apply_format_rule,
+    simplify_format_rules, whole_sheet_target,
 };
 
 fn cell(a1: &str) -> CellRef {
@@ -262,7 +266,7 @@ fn xlsx_limits_are_reported_not_cut_silently() {
 }
 
 #[test]
-fn csv_displayed_values_quoting_and_formula_text_prefix() {
+fn csv_displayed_values_quoting_and_formula_text_count() {
     let mut sheet = Sheet::new("Data");
     sheet
         .cells
@@ -277,10 +281,19 @@ fn csv_displayed_values_quoting_and_formula_text_prefix() {
     sheet
         .cells
         .insert(cell("A3"), CellValue::Text("=1+1".into()));
-    sheet.cells.insert(cell("B3"), CellValue::Text("+1".into()));
+    sheet
+        .cells
+        .insert(cell("B3"), CellValue::Text("+1 555 0100".into()));
     sheet
         .cells
         .insert(cell("C3"), CellValue::Text("@cmd".into()));
+    sheet.cells.insert(cell("D3"), CellValue::Text("-".into()));
+    sheet
+        .cells
+        .insert(cell("E3"), CellValue::Text("-abc".into()));
+    sheet
+        .cells
+        .insert(cell("F3"), CellValue::Text("+1-555-0100".into()));
     sheet
         .cells
         .insert(cell("A4"), CellValue::Text("line\nbreak".into()));
@@ -296,12 +309,16 @@ fn csv_displayed_values_quoting_and_formula_text_prefix() {
     });
     let spreadsheet = Spreadsheet::new(vec![sheet]);
     let results = ExportResults::calculate(&spreadsheet).unwrap();
+
+    // By default the displayed values are written exactly.
     let exported = export_csv(&spreadsheet, &results, None).unwrap();
     let text = String::from_utf8(exported.bytes.clone()).unwrap();
     assert_eq!(
         text,
-        "Name,Value\r\n\"a,b\",-$5.00\r\n'=1+1,'+1,'@cmd\r\n\"line\nbreak\",-$10.00\r\n"
+        "Name,Value\r\n\"a,b\",-$5.00\r\n=1+1,+1 555 0100,@cmd,-,-abc,+1-555-0100\r\n\"line\nbreak\",-$10.00\r\n"
     );
+    assert_eq!(exported.report.formula_like_text_cells, Some(3));
+    assert!(exported.report.notes.join("\n").contains("3 text cells"));
     assert!(
         exported
             .report
@@ -309,9 +326,83 @@ fn csv_displayed_values_quoting_and_formula_text_prefix() {
             .iter()
             .any(|n| n.kind == ExportNoticeKind::CsvFormulaPrefix)
     );
+
+    // The flag prefixes only the three cells that could run as formulas.
+    let escaped = export_csv_with_options(
+        &spreadsheet,
+        &results,
+        None,
+        &ExportOptions {
+            csv_escape_formulas: true,
+        },
+    )
+    .unwrap();
+    let text = String::from_utf8(escaped.bytes.clone()).unwrap();
+    assert_eq!(
+        text,
+        "Name,Value\r\n\"a,b\",-$5.00\r\n'=1+1,+1 555 0100,'@cmd,-,'-abc,+1-555-0100\r\n\"line\nbreak\",-$10.00\r\n"
+    );
+    assert_eq!(escaped.report.formula_like_text_cells, Some(3));
+    assert!(escaped.report.notes.join("\n").contains("prefixed with '"));
     assert!(exported.report.notes.join("\n").contains("CRLF"));
 }
 
+#[test]
+fn csv_export_and_import_gives_the_same_text_back() {
+    let mut sheet = Sheet::new("Data");
+    let values = [
+        "+1 555 0100",
+        "-",
+        "=1+1",
+        "@cmd",
+        "-abc",
+        "+1-555-0100",
+        "-5",
+        "hello, world",
+        "line\nbreak",
+    ];
+    for (index, value) in values.iter().enumerate() {
+        sheet.cells.insert(
+            CellRef::new(1, (index + 1) as u32),
+            CellValue::Text((*value).into()),
+        );
+    }
+    let spreadsheet = Spreadsheet::new(vec![sheet]);
+    let results = ExportResults::calculate(&spreadsheet).unwrap();
+    let exported = export_csv(&spreadsheet, &results, None).unwrap();
+    assert_eq!(exported.report.formula_like_text_cells, Some(3));
+    let plan = plan_import_bytes_with_options(
+        "out.csv",
+        &exported.bytes,
+        &ImportOptions { csv_all_text: true },
+    )
+    .unwrap();
+    let imported = &plan.spreadsheet.sheets[0];
+    for (index, value) in values.iter().enumerate() {
+        assert_eq!(
+            imported.cells.get(&CellRef::new(1, (index + 1) as u32)),
+            Some(&CellValue::Text((*value).into())),
+            "{value:?}"
+        );
+    }
+    // Default CSV import also keeps the phone number and lone sign as text.
+    let plan = plan_import_bytes("out.csv", &exported.bytes).unwrap();
+    let imported = &plan.spreadsheet.sheets[0];
+    for (index, expected) in [
+        (0usize, CellValue::Text("+1 555 0100".into())),
+        (1, CellValue::Text("-".into())),
+        (2, CellValue::Text("=1+1".into())),
+        (3, CellValue::Text("@cmd".into())),
+        (4, CellValue::Text("-abc".into())),
+        (5, CellValue::Text("+1-555-0100".into())),
+        (7, CellValue::Text("hello, world".into())),
+    ] {
+        assert_eq!(
+            imported.cells.get(&CellRef::new(1, (index + 1) as u32)),
+            Some(&expected)
+        );
+    }
+}
 #[test]
 fn csv_requires_sheet_when_several() {
     let mut a = Sheet::new("One");
@@ -475,4 +566,98 @@ fn xlsx_spill_range_operator_uses_anchorarray() {
     let xml = zip_text(&exported.bytes, "xl/worksheets/sheet1.xml");
     assert!(xml.contains("_xlfn.ANCHORARRAY(A2)"), "{xml}");
     assert!(!xml.contains("A2#"), "{xml}");
+}
+
+#[test]
+fn xlsx_keeps_whole_sheet_row_column_and_percent_formats() {
+    let mut formats = Vec::new();
+    let sheet_target = whole_sheet_target();
+    formats = apply_format_rule(
+        &formats,
+        &sheet_target,
+        &CellFormat {
+            fill: Some(ColorChoice::Named(NamedColor::Blue)),
+            number_format: Some("0.0%".into()),
+            ..Default::default()
+        },
+    );
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Rows { from: 1, to: 1 },
+        &CellFormat {
+            bold: Some(true),
+            ..Default::default()
+        },
+    );
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Columns { from: 2, to: 2 },
+        &CellFormat {
+            number_format: Some("$#,##0.00".into()),
+            ..Default::default()
+        },
+    );
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Cells(CellRange::parse_a1("A2:B2").unwrap()),
+        &CellFormat {
+            italic: Some(true),
+            ..Default::default()
+        },
+    );
+    formats = apply_format_rule(
+        &formats,
+        &FormatRange::Rows {
+            from: 2,
+            to: MAX_ROWS,
+        },
+        &CellFormat {
+            fill: Some(ColorChoice::Named(NamedColor::Green)),
+            ..Default::default()
+        },
+    );
+    let mut sheet = Sheet::new("Tidy");
+    sheet.cells.insert(cell("A1"), CellValue::Number(0.5));
+    sheet.cells.insert(cell("B2"), CellValue::Number(12.0));
+    sheet.cells.insert(cell("C2"), CellValue::Number(0.25));
+    sheet.column_widths.insert(1, 130);
+    sheet.column_widths.insert(2, 96);
+    sheet.frozen = FrozenPanes {
+        rows: 1,
+        columns: 1,
+    };
+    sheet.formats = formats;
+    let spreadsheet = Spreadsheet::new(vec![sheet]);
+    let results = ExportResults::calculate(&spreadsheet).unwrap();
+    let exported = export_xlsx(&spreadsheet, &results).unwrap();
+    let plan = plan_import_bytes("tidy.xlsx", &exported.bytes).unwrap();
+    let imported = &plan.spreadsheet.sheets[0];
+    assert_eq!(
+        simplify_format_rules(&imported.formats),
+        simplify_format_rules(&spreadsheet.sheets[0].formats)
+    );
+    for a1 in ["A1", "B1", "A2", "B2", "C2", "Z9"] {
+        assert_eq!(
+            imported.cell_format(cell(a1)),
+            spreadsheet.sheets[0].cell_format(cell(a1)),
+            "{a1}"
+        );
+    }
+    assert_eq!(
+        imported.cell_format(cell("A1")).number_format.as_deref(),
+        Some("0.0%")
+    );
+    assert_eq!(
+        imported.cell_format(cell("B2")).number_format.as_deref(),
+        Some("$#,##0.00")
+    );
+    assert!(imported.cell_format(cell("A2")).italic);
+    assert_eq!(imported.column_widths.get(&1), Some(&130));
+    assert_eq!(
+        imported.frozen,
+        FrozenPanes {
+            rows: 1,
+            columns: 1
+        }
+    );
 }

@@ -61,8 +61,8 @@ mod format;
 mod formula;
 pub mod import;
 pub use export::{
-    ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportReport, ExportResults,
-    ExportedSpreadsheet, export_csv, export_xlsx,
+    ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
+    ExportResults, ExportedSpreadsheet, export_csv, export_csv_with_options, export_xlsx,
 };
 mod structure;
 

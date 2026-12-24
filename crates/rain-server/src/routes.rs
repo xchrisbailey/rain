@@ -11,8 +11,8 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, FolderPath, Frontmatter,
-    MAX_CHANGED_RESULTS, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
+    CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, ExportOptions, FolderPath,
+    Frontmatter, MAX_CHANGED_RESULTS, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
     PreparedSpreadsheetExportOutcome, PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter,
     VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
@@ -269,6 +269,7 @@ pub(crate) struct SpreadsheetReadQuery {
     cell: Option<String>,
     direction: Option<String>,
     format: Option<String>,
+    escape_formulas: Option<String>,
 }
 
 pub(crate) async fn get_spreadsheet(
@@ -286,6 +287,12 @@ pub(crate) async fn get_spreadsheet(
             Some("csv") => ExportFormat::Csv,
             _ => return json_error(StatusCode::BAD_REQUEST, "format must be xlsx or csv"),
         };
+        let options = ExportOptions {
+            csv_escape_formulas: query
+                .escape_formulas
+                .as_deref()
+                .is_some_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "True")),
+        };
         for _ in 0..8 {
             let prepared = {
                 let vault = state.vault.lock().await;
@@ -296,7 +303,7 @@ pub(crate) async fn get_spreadsheet(
             };
             let sheet = query.sheet.clone();
             let outcome = match tokio::task::spawn_blocking(move || {
-                prepared.export(format, sheet.as_deref())
+                prepared.export_with_options(format, sheet.as_deref(), &options, None)
             })
             .await
             {

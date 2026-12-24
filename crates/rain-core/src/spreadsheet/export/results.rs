@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use super::super::engine::Engine;
 use super::super::{CellRange, CellRef, CellValue, CellValueType, Spreadsheet, build_sheet_cell};
@@ -133,13 +134,20 @@ pub(crate) fn calculate_arc(
 /// Runs the export calculation on a large-stack worker with a time limit,
 /// checking the file digest before and after so contents and results always
 /// come from the same revision.
-pub(crate) fn calculate_in_worker(
+pub(crate) fn calculate_in_worker_cancellable(
     spreadsheet: Arc<Spreadsheet>,
     timezone: String,
     timeout: Duration,
     validator: super::super::calc::Validator,
     digest: super::super::calc::Digest,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Option<ExportResults>, String> {
+    if cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    {
+        return Err(super::EXPORT_INTERRUPTED.to_owned());
+    }
     if validator().as_ref() != Some(&digest) {
         return Ok(None);
     }
@@ -175,15 +183,34 @@ pub(crate) fn calculate_in_worker(
             let _ = tx.send(outcome);
         })
         .map_err(|error| format!("could not start calculation worker: {error}"))?;
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(Some(results))) => Ok(Some(results)),
-        Ok(Ok(None)) => Ok(None),
-        Ok(Err(message)) => Err(message),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err("Spreadsheet took too long to calculate".to_owned())
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(super::EXPORT_INTERRUPTED.to_owned());
         }
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            Err("calculation worker stopped unexpectedly".to_owned())
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Spreadsheet took too long to calculate".to_owned());
+        }
+        let wait = match &cancel {
+            Some(_) => remaining.min(Duration::from_millis(20)),
+            None => remaining,
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Ok(Some(results))) => return Ok(Some(results)),
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Err(message)) => return Err(message),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_none() {
+                    return Err("Spreadsheet took too long to calculate".to_owned());
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("calculation worker stopped unexpectedly".to_owned());
+            }
         }
     }
 }

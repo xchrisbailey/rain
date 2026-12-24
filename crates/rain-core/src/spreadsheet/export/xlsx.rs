@@ -771,6 +771,7 @@ fn canonical_layout_possible(rules: &[FormatRule]) -> bool {
     let mut last_row = 0u32;
     let mut row_total = 0u64;
     let mut cell_total = 0u64;
+    let mut cell_rects: Vec<CellRange> = Vec::new();
     for rule in rules {
         if !positive_format(&rule.format) {
             return false;
@@ -809,6 +810,16 @@ fn canonical_layout_possible(rules: &[FormatRule]) -> bool {
                 if area > MAX_CELL_STYLE_CELLS || cell_total > MAX_TOTAL_CELL_STYLE_CELLS {
                     return false;
                 }
+                let overlaps = cell_rects.iter().any(|existing| {
+                    existing.start.row <= range.end.row
+                        && existing.end.row >= range.start.row
+                        && existing.start.column <= range.end.column
+                        && existing.end.column >= range.start.column
+                });
+                if overlaps {
+                    return false;
+                }
+                cell_rects.push(*range);
             }
         }
     }
@@ -878,40 +889,91 @@ fn build_layout(sheet: &Sheet, styles: &mut StyleBook, report: &mut ExportReport
     layout
 }
 
-fn apply_format_to_resolved(resolved: &mut ResolvedCellFormat, format: &CellFormat) {
-    if let Some(value) = format.bold {
-        resolved.bold = value;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attr {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Align,
+    Text,
+    Fill,
+    NumberFormat,
+}
+
+const ATTRS: [Attr; 8] = [
+    Attr::Bold,
+    Attr::Italic,
+    Attr::Underline,
+    Attr::Strike,
+    Attr::Align,
+    Attr::Text,
+    Attr::Fill,
+    Attr::NumberFormat,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AttrValue {
+    Bool(bool),
+    Align(Alignment),
+    Color(Option<NamedColor>),
+    NumberFormat(Option<String>),
+}
+
+impl AttrValue {
+    fn default_for(attr: Attr) -> Self {
+        match attr {
+            Attr::Bold | Attr::Italic | Attr::Underline | Attr::Strike => Self::Bool(false),
+            Attr::Align => Self::Align(Alignment::Auto),
+            Attr::Text | Attr::Fill => Self::Color(None),
+            Attr::NumberFormat => Self::NumberFormat(None),
+        }
     }
-    if let Some(value) = format.italic {
-        resolved.italic = value;
+
+    fn is_default(&self, attr: Attr) -> bool {
+        *self == Self::default_for(attr)
     }
-    if let Some(value) = format.underline {
-        resolved.underline = value;
+}
+
+fn get_attr(format: &ResolvedCellFormat, attr: Attr) -> AttrValue {
+    match attr {
+        Attr::Bold => AttrValue::Bool(format.bold),
+        Attr::Italic => AttrValue::Bool(format.italic),
+        Attr::Underline => AttrValue::Bool(format.underline),
+        Attr::Strike => AttrValue::Bool(format.strike),
+        Attr::Align => AttrValue::Align(format.align),
+        Attr::Text => AttrValue::Color(format.text),
+        Attr::Fill => AttrValue::Color(format.fill),
+        Attr::NumberFormat => AttrValue::NumberFormat(format.number_format.clone()),
     }
-    if let Some(value) = format.strike {
-        resolved.strike = value;
+}
+
+fn set_attr(format: &mut ResolvedCellFormat, attr: Attr, value: AttrValue) {
+    match (attr, value) {
+        (Attr::Bold, AttrValue::Bool(value)) => format.bold = value,
+        (Attr::Italic, AttrValue::Bool(value)) => format.italic = value,
+        (Attr::Underline, AttrValue::Bool(value)) => format.underline = value,
+        (Attr::Strike, AttrValue::Bool(value)) => format.strike = value,
+        (Attr::Align, AttrValue::Align(value)) => format.align = value,
+        (Attr::Text, AttrValue::Color(value)) => format.text = value,
+        (Attr::Fill, AttrValue::Color(value)) => format.fill = value,
+        (Attr::NumberFormat, AttrValue::NumberFormat(value)) => {
+            format.number_format = value;
+        }
+        _ => {}
     }
-    if let Some(value) = format.align {
-        resolved.align = value;
-    }
-    if let Some(choice) = format.text {
-        resolved.text = match choice {
-            ColorChoice::Auto => None,
-            ColorChoice::Named(color) => Some(color),
-        };
-    }
-    if let Some(choice) = format.fill {
-        resolved.fill = match choice {
-            ColorChoice::Auto => None,
-            ColorChoice::Named(color) => Some(color),
-        };
-    }
-    if let Some(code) = &format.number_format {
-        resolved.number_format = if code.is_empty() || code.eq_ignore_ascii_case("general") {
-            None
-        } else {
-            Some(code.clone())
-        };
+}
+
+fn rule_rect(target: &FormatRange) -> (u32, u32, u32, u32) {
+    match target {
+        FormatRange::Cells(range) => (
+            range.start.row,
+            range.end.row,
+            range.start.column,
+            range.end.column,
+        ),
+        FormatRange::Columns { from, to } => (1, MAX_ROWS, *from, *to),
+        FormatRange::Rows { from, to } => (*from, *to, 1, MAX_COLUMNS),
     }
 }
 
@@ -921,131 +983,197 @@ fn build_fallback_layout(
     report: &mut ExportReport,
     layout: &mut SheetLayout,
 ) {
-    enum Target<'a> {
-        Columns(u32, u32, &'a CellFormat),
-        Rows(u32, u32, &'a CellFormat),
-        Cells(CellRange, &'a CellFormat),
-    }
-    let mut column_like: Vec<(u32, u32, &CellFormat)> = Vec::new();
-    let mut row_like: Vec<(u32, u32, &CellFormat)> = Vec::new();
-    let mut bounded: Vec<(CellRange, &CellFormat)> = Vec::new();
-    let mut targets: Vec<Target> = Vec::new();
+    let mut row_edges = vec![1, MAX_ROWS + 1];
+    let mut col_edges = vec![1, MAX_COLUMNS + 1];
     for rule in &sheet.formats {
-        match &rule.target {
-            FormatRange::Columns { from, to } => {
-                targets.push(Target::Columns(*from, *to, &rule.format));
-            }
-            FormatRange::Rows { from, to } => {
-                if *from == 1 && *to >= MAX_ROWS {
-                    targets.push(Target::Columns(1, MAX_COLUMNS, &rule.format));
+        let (r1, r2, c1, c2) = rule_rect(&rule.target);
+        row_edges.push(r1);
+        row_edges.push(r2.saturating_add(1).min(MAX_ROWS + 1));
+        col_edges.push(c1);
+        col_edges.push(c2.saturating_add(1).min(MAX_COLUMNS + 1));
+    }
+    row_edges.sort_unstable();
+    row_edges.dedup();
+    col_edges.sort_unstable();
+    col_edges.dedup();
+    let row_count = row_edges.len().saturating_sub(1);
+    let col_count = col_edges.len().saturating_sub(1);
+    if row_count == 0 || col_count == 0 {
+        return;
+    }
+    let mut grid: Vec<Vec<ResolvedCellFormat>> = Vec::with_capacity(row_count);
+    for &row in &row_edges[..row_count] {
+        let mut cells = Vec::with_capacity(col_count);
+        for &column in &col_edges[..col_count] {
+            cells.push(resolve_format(&sheet.formats, CellRef::new(row, column)));
+        }
+        grid.push(cells);
+    }
+
+    // Per column segment, put attributes that are non-default for every row
+    // in the column base. This absorbs whole-Sheet rules and huge complement
+    // rectangles into one column style without writing a cell per row.
+    let mut col_base: Vec<ResolvedCellFormat> = vec![ResolvedCellFormat::default(); col_count];
+    for (c, base) in col_base.iter_mut().enumerate() {
+        for attr in ATTRS {
+            let mut all_non_default = true;
+            let mut candidates: Vec<(AttrValue, u64)> = Vec::new();
+            for (r, row_segments) in grid.iter().enumerate() {
+                let value = get_attr(&row_segments[c], attr);
+                if value.is_default(attr) {
+                    all_non_default = false;
+                    break;
+                }
+                let weight = u64::from(row_edges[r + 1] - row_edges[r]);
+                if let Some((_, count)) = candidates
+                    .iter_mut()
+                    .find(|(candidate, _)| *candidate == value)
+                {
+                    *count = count.saturating_add(weight);
                 } else {
-                    targets.push(Target::Rows(*from, *to, &rule.format));
+                    candidates.push((value, weight));
                 }
             }
-            FormatRange::Cells(range) => {
-                let full_height = range.start.row == 1 && range.end.row >= MAX_ROWS;
-                let full_width = range.start.column == 1 && range.end.column >= MAX_COLUMNS;
-                if full_height && full_width {
-                    targets.push(Target::Columns(1, MAX_COLUMNS, &rule.format));
-                } else if full_height {
-                    targets.push(Target::Columns(
-                        range.start.column,
-                        range.end.column,
-                        &rule.format,
-                    ));
-                } else if full_width {
-                    targets.push(Target::Rows(range.start.row, range.end.row, &rule.format));
-                } else {
-                    targets.push(Target::Cells(*range, &rule.format));
-                }
+            if all_non_default
+                && let Some((value, _)) = candidates.into_iter().max_by_key(|(_, count)| *count)
+            {
+                set_attr(base, attr, value);
             }
         }
     }
-    for target in targets {
-        match target {
-            Target::Columns(from, to, format) => {
-                column_like.push((from.min(to), from.max(to), format));
+
+    // Per row segment, put attributes that are the same non-default value in
+    // every column into a row override.
+    let mut row_override: Vec<ResolvedCellFormat> = vec![ResolvedCellFormat::default(); row_count];
+    for (r, row_segments) in grid.iter().enumerate() {
+        for attr in ATTRS {
+            let value = get_attr(&row_segments[0], attr);
+            if value.is_default(attr) {
+                continue;
             }
-            Target::Rows(from, to, format) => {
-                row_like.push((from.min(to), from.max(to), format));
-            }
-            Target::Cells(range, format) => {
-                bounded.push((range, format));
+            if row_segments
+                .iter()
+                .all(|cell| get_attr(cell, attr) == value)
+            {
+                set_attr(&mut row_override[r], attr, value);
             }
         }
     }
-    for column in 1..=MAX_COLUMNS {
-        let mut resolved = ResolvedCellFormat::default();
-        for (from, to, format) in &column_like {
-            if column >= *from && column <= *to {
-                apply_format_to_resolved(&mut resolved, format);
-            }
+
+    // Column styles.
+    for (c, base) in col_base.iter().enumerate() {
+        let spec = StyleSpec::from_resolved(base);
+        if !spec.is_visible() {
+            continue;
         }
-        let spec = StyleSpec::from_resolved(&resolved);
-        if spec.is_visible() {
-            let location = format!(
-                "{}!{}:{}",
-                sheet.name,
-                column_letter(column),
-                column_letter(column)
-            );
-            let id = intern_spec(styles, report, &location, spec);
+        let from = col_edges[c];
+        let to = col_edges[c + 1] - 1;
+        let location = format!(
+            "{}!{}:{}",
+            sheet.name,
+            column_letter(from),
+            column_letter(to)
+        );
+        let id = intern_spec(styles, report, &location, spec);
+        for column in from..=to {
             layout.col_styles.insert(column, id);
         }
     }
-    let mut row_rules: BTreeMap<u32, Vec<&CellFormat>> = BTreeMap::new();
-    let mut row_total = 0u64;
-    for (from, to, format) in &row_like {
-        row_total = row_total.saturating_add(u64::from(*to - *from + 1));
-        if row_total > MAX_ROW_STYLE_ROWS {
+
+    // Row override styles.
+    for (r, overrides) in row_override.iter().enumerate() {
+        let spec = StyleSpec::from_resolved(overrides);
+        if !spec.is_visible() {
+            continue;
+        }
+        let from = row_edges[r];
+        let to = row_edges[r + 1] - 1;
+        let span = u64::from(to - from + 1);
+        if span > MAX_ROW_STYLE_ROWS {
             report.notice(
                 ExportNoticeKind::StyleRangeTooLarge,
-                format!("{}!{}:{}", sheet.name, from, to),
+                format!("{}!{from}:{to}", sheet.name),
                 "row formatting spans too many rows to write compactly; it was not written",
             );
             continue;
         }
-        for row in *from..=*to {
-            row_rules.entry(row).or_default().push(*format);
-        }
-    }
-    for (row, formats) in row_rules {
-        let mut resolved = ResolvedCellFormat::default();
-        for format in formats {
-            apply_format_to_resolved(&mut resolved, format);
-        }
-        let spec = StyleSpec::from_resolved(&resolved);
-        if spec.is_visible() {
-            let location = format!("{}!{row}:{row}", sheet.name);
-            let id = intern_spec(styles, report, &location, spec);
+        let location = format!("{}!{from}:{to}", sheet.name);
+        let id = intern_spec(styles, report, &location, spec);
+        for row in from..=to {
             layout.row_styles.insert(row, id);
         }
     }
-    for (range, _format) in bounded {
-        let rows = u64::from(range.end.row - range.start.row + 1);
-        let cols = u64::from(range.end.column - range.start.column + 1);
-        let area = rows.saturating_mul(cols);
-        if area > MAX_CELL_STYLE_CELLS {
-            report.notice(
-                ExportNoticeKind::StyleRangeTooLarge,
-                format!("{}!{range}", sheet.name),
-                format!(
-                    "cell formatting covers {area} cells, too many to write; it was not written"
-                ),
-            );
-            continue;
-        }
-        for row in range.start.row..=range.end.row {
-            for column in range.start.column..=range.end.column {
-                let cell = CellRef::new(row, column);
-                let resolved = resolve_format(&sheet.formats, cell);
-                let spec = StyleSpec::from_resolved(&resolved);
-                if !spec.is_visible() {
-                    continue;
+
+    // Cell overrides where the column and row layers do not give the final format.
+    for r in 0..row_count {
+        for c in 0..col_count {
+            let mut current = ResolvedCellFormat::default();
+            for attr in ATTRS {
+                let row_value = get_attr(&row_override[r], attr);
+                let value = if row_value.is_default(attr) {
+                    get_attr(&col_base[c], attr)
+                } else {
+                    row_value
+                };
+                set_attr(&mut current, attr, value);
+            }
+            let effective = &grid[r][c];
+            let mut overrides = ResolvedCellFormat::default();
+            let mut differs = false;
+            for attr in ATTRS {
+                let value = get_attr(effective, attr);
+                if value != get_attr(&current, attr) {
+                    if value.is_default(attr) {
+                        continue;
+                    }
+                    set_attr(&mut overrides, attr, value);
+                    differs = true;
                 }
-                let location = format!("{}!{}", sheet.name, cell.to_a1());
-                let id = intern_spec(styles, report, &location, spec);
-                layout.cell_styles.insert(cell, id);
+            }
+            if !differs {
+                continue;
+            }
+            let spec = StyleSpec::from_resolved(&overrides);
+            if !spec.is_visible() {
+                continue;
+            }
+            let from_row = row_edges[r];
+            let to_row = row_edges[r + 1] - 1;
+            let from_col = col_edges[c];
+            let to_col = col_edges[c + 1] - 1;
+            let rows = u64::from(to_row - from_row + 1);
+            let cols = u64::from(to_col - from_col + 1);
+            let area = rows.saturating_mul(cols);
+            if area > MAX_CELL_STYLE_CELLS {
+                report.notice(
+                    ExportNoticeKind::StyleRangeTooLarge,
+                    format!(
+                        "{}!{}{}:{}{}",
+                        sheet.name,
+                        column_letter(from_col),
+                        from_row,
+                        column_letter(to_col),
+                        to_row
+                    ),
+                    format!(
+                        "cell formatting covers {area} cells, too many to write; it was not written"
+                    ),
+                );
+                continue;
+            }
+            let location = format!(
+                "{}!{}{}:{}{}",
+                sheet.name,
+                column_letter(from_col),
+                from_row,
+                column_letter(to_col),
+                to_row
+            );
+            let id = intern_spec(styles, report, &location, spec);
+            for row in from_row..=to_row {
+                for column in from_col..=to_col {
+                    layout.cell_styles.insert(CellRef::new(row, column), id);
+                }
             }
         }
     }

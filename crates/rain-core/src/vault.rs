@@ -25,12 +25,13 @@ use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult,
     CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
-    EditOp, ExportFormat, ExportResults, ExportedSpreadsheet, IndexCalcMode, IndexCalcOutcome,
-    MAX_EDIT_BODY_BYTES, PrecomputedStructural, PreparedSpreadsheetRead,
+    EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet, IndexCalcMode,
+    IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PrecomputedStructural, PreparedSpreadsheetRead,
     PreparedSpreadsheetReadOutcome, ResultChange, Sheet, SheetCellRef, Spreadsheet,
     SpreadsheetCalculations, SpreadsheetCells, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
-    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange, export_csv,
-    export_xlsx, file_validator, structural_changed_ranges, verify_formula_references,
+    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange,
+    export_csv_with_options, export_xlsx, file_validator, structural_changed_ranges,
+    verify_formula_references,
 };
 
 enum LoadedSpreadsheet {
@@ -554,21 +555,38 @@ impl PreparedSpreadsheetExport {
         format: ExportFormat,
         sheet: Option<&str>,
     ) -> Result<PreparedSpreadsheetExportOutcome, VaultError> {
+        self.export_with_options(format, sheet, &ExportOptions::default(), None)
+    }
+
+    /// Calculates results and exports with options and optional cancellation.
+    pub fn export_with_options(
+        self,
+        format: ExportFormat,
+        sheet: Option<&str>,
+        options: &ExportOptions,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<PreparedSpreadsheetExportOutcome, VaultError> {
         let (timeout, timezone) = self.calculations.export_settings();
-        let results = match crate::spreadsheet::export::results::calculate_in_worker(
+        let results = match crate::spreadsheet::export::results::calculate_in_worker_cancellable(
             Arc::clone(&self.spreadsheet),
             timezone,
             timeout,
             Arc::clone(&self.validator),
             self.digest,
+            cancel,
         ) {
             Ok(Some(results)) => results,
             Ok(None) => return Ok(PreparedSpreadsheetExportOutcome::FileChanged),
+            Err(message) if message == crate::spreadsheet::export::EXPORT_INTERRUPTED => {
+                return Err(VaultError::InvalidEdit(message));
+            }
             Err(message) => ExportResults::failed(message),
         };
         let mut output = match format {
             ExportFormat::Xlsx => export_xlsx(&self.spreadsheet, &results),
-            ExportFormat::Csv => export_csv(&self.spreadsheet, &results, sheet),
+            ExportFormat::Csv => {
+                export_csv_with_options(&self.spreadsheet, &results, sheet, options)
+            }
         }
         .map_err(|error| {
             VaultError::InvalidEdit(format!("cannot export {}: {}", self.path, error.message))
@@ -2053,9 +2071,45 @@ impl Vault {
         format: ExportFormat,
         sheet: Option<&str>,
     ) -> Result<ExportedSpreadsheet, VaultError> {
+        self.export_spreadsheet_with_options(path, format, sheet, &ExportOptions::default())
+    }
+
+    /// Exports a Spreadsheet with explicit options.
+    pub fn export_spreadsheet_with_options(
+        &self,
+        path: &SpreadsheetPath,
+        format: ExportFormat,
+        sheet: Option<&str>,
+        options: &ExportOptions,
+    ) -> Result<ExportedSpreadsheet, VaultError> {
+        self.export_spreadsheet_cancellable(path, format, sheet, options, None)
+    }
+
+    /// Exports a Spreadsheet, stopping promptly when the cancel flag is set.
+    pub fn export_spreadsheet_cancellable(
+        &self,
+        path: &SpreadsheetPath,
+        format: ExportFormat,
+        sheet: Option<&str>,
+        options: &ExportOptions,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<ExportedSpreadsheet, VaultError> {
         for _ in 0..8 {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            {
+                return Err(VaultError::InvalidEdit(
+                    crate::spreadsheet::export::EXPORT_INTERRUPTED.to_owned(),
+                ));
+            }
             let prepared = self.prepare_spreadsheet_export(path)?;
-            match prepared.export(format, sheet)? {
+            match prepared.export_with_options(
+                format,
+                sheet,
+                options,
+                cancel.as_ref().map(Arc::clone),
+            )? {
                 PreparedSpreadsheetExportOutcome::Exported(output) => return Ok(output),
                 PreparedSpreadsheetExportOutcome::FileChanged => {}
             }

@@ -22,6 +22,9 @@ pub use results::{ExportCellResult, ExportResults, SheetExportResults};
 /// Maximum notices kept in one export report before the rest are summarised.
 pub const MAX_EXPORT_NOTICES: usize = 100;
 
+/// Error message used when an export is interrupted by Ctrl-C.
+pub(crate) const EXPORT_INTERRUPTED: &str = "export interrupted";
+
 /// Output format of an export.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,7 +76,7 @@ pub enum ExportNoticeKind {
     StyleRangeTooLarge,
     /// A number format was longer than Excel allows.
     NumberFormatTooLong,
-    /// A text cell starting with a formula character was prefixed in CSV.
+    /// Text cells in CSV could be run as formulas by other apps.
     CsvFormulaPrefix,
     /// Calculation failed, so results could not be saved.
     CalculationFailed,
@@ -121,6 +124,9 @@ pub struct ExportReport {
     /// Sheet chosen for CSV, when the format is CSV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet: Option<String>,
+    /// Count of CSV text cells that another app might run as a formula.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formula_like_text_cells: Option<usize>,
     /// Things changed or clamped to fit Excel or CSV.
     #[serde(default)]
     pub notices: Vec<ExportNotice>,
@@ -143,6 +149,7 @@ impl ExportReport {
         Self {
             format,
             sheet: None,
+            formula_like_text_cells: None,
             notices: Vec::new(),
             notes: Vec::new(),
             recalculate_on_load: false,
@@ -184,6 +191,13 @@ impl ExportReport {
             self.note(format!("Excel will recalculate on load: {reason}"));
         }
     }
+}
+
+/// Choices for an export that do not change the Spreadsheet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Prefix CSV text cells that could be run as formulas with an apostrophe.
+    pub csv_escape_formulas: bool,
 }
 
 /// The exported bytes and the report of anything that had to change.
@@ -230,5 +244,15 @@ pub fn export_csv(
     results: &ExportResults,
     sheet_name: Option<&str>,
 ) -> Result<ExportedSpreadsheet, ExportError> {
-    csv::write(spreadsheet, results, sheet_name)
+    csv::write(spreadsheet, results, sheet_name, &ExportOptions::default())
+}
+
+/// Exports one Sheet's displayed values to CSV with explicit options.
+pub fn export_csv_with_options(
+    spreadsheet: &Spreadsheet,
+    results: &ExportResults,
+    sheet_name: Option<&str>,
+    options: &ExportOptions,
+) -> Result<ExportedSpreadsheet, ExportError> {
+    csv::write(spreadsheet, results, sheet_name, options)
 }

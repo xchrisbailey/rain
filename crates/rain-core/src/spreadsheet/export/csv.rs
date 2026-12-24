@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 
 use super::super::{CellRef, CellValue, CellValueType, Spreadsheet, format_number};
 use super::{
-    ExportCellResult, ExportError, ExportFormat, ExportNoticeKind, ExportReport, ExportResults,
-    ExportedSpreadsheet, SheetExportResults,
+    ExportCellResult, ExportError, ExportFormat, ExportNoticeKind, ExportOptions, ExportReport,
+    ExportResults, ExportedSpreadsheet, SheetExportResults,
 };
 
 pub(crate) fn write(
     spreadsheet: &Spreadsheet,
     results: &ExportResults,
     sheet_name: Option<&str>,
+    options: &ExportOptions,
 ) -> Result<ExportedSpreadsheet, ExportError> {
     let index = choose_sheet(spreadsheet, sheet_name)?;
     let sheet = &spreadsheet.sheets[index];
@@ -38,7 +39,7 @@ pub(crate) fn write(
     }
 
     let mut out = String::new();
-    let mut prefixed = 0usize;
+    let mut formula_like = 0usize;
     for row in 1..=max_row {
         let mut fields: Vec<String> = Vec::new();
         for column in 1..=max_col {
@@ -48,14 +49,11 @@ pub(crate) fn write(
                 .map(|result| (result.displayed.as_str(), result.value_type))
                 .unwrap_or(("", CellValueType::Empty));
             let mut field = displayed.to_owned();
-            if value_type == CellValueType::Text
-                && field
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '@'))
-            {
-                field.insert(0, '\'');
-                prefixed += 1;
+            if value_type == CellValueType::Text && looks_formula_like(&field) {
+                formula_like += 1;
+                if options.csv_escape_formulas {
+                    field.insert(0, '\'');
+                }
             }
             fields.push(csv_field(&field));
         }
@@ -66,10 +64,17 @@ pub(crate) fn write(
         out.push_str(&fields[..last].join(","));
         out.push_str("\r\n");
     }
-    if prefixed > 0 {
-        let detail = format!(
-            "{prefixed} text cells starting with =, +, - or @ were prefixed with ' so spreadsheet apps do not run them as formulas"
-        );
+    report.formula_like_text_cells = Some(formula_like);
+    if formula_like > 0 {
+        let detail = if options.csv_escape_formulas {
+            format!(
+                "{formula_like} text cells could be run as formulas by other apps; prefixed with ' to keep them as text"
+            )
+        } else {
+            format!(
+                "{formula_like} text cells could be run as formulas by other apps; written as displayed (use --escape-formulas to prefix them with ')"
+            )
+        };
         report.note(detail.clone());
         report.notice(
             ExportNoticeKind::CsvFormulaPrefix,
@@ -151,6 +156,49 @@ fn collect_cells(
         });
     }
     cells
+}
+
+/// Text another spreadsheet app might run as a formula on opening a CSV.
+fn looks_formula_like(value: &str) -> bool {
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    match first {
+        '=' | '@' => true,
+        '+' | '-' => {
+            if value.trim() == "+" || value.trim() == "-" {
+                return false;
+            }
+            !looks_like_number(value) && !looks_like_phone(value)
+        }
+        _ => false,
+    }
+}
+
+fn looks_like_number(value: &str) -> bool {
+    let body = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if body.is_empty() {
+        return false;
+    }
+    let cleaned: String = body.chars().filter(|ch| *ch != ',').collect();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let has_digit = cleaned.chars().any(|ch| ch.is_ascii_digit());
+    let allowed = cleaned
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | 'e' | 'E' | '+' | '-'));
+    has_digit && allowed && cleaned.parse::<f64>().is_ok()
+}
+
+fn looks_like_phone(value: &str) -> bool {
+    let body = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let digits = body.chars().filter(|ch| ch.is_ascii_digit()).count();
+    digits >= 7
+        && body
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, ' ' | '-' | '.' | '(' | ')' | '/'))
 }
 
 fn csv_field(field: &str) -> String {

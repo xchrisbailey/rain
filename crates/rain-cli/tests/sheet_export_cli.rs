@@ -229,6 +229,11 @@ async fn cli_export_remote_writes_file_locally() {
     let vault = tmp.path().join("vault");
     fs::create_dir_all(&vault).unwrap();
     fs::write(vault.join("Remote.sheet"), sample_sheet()).unwrap();
+    fs::write(
+        vault.join("RemoteCsv.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n+1 555 0100\t-\t'=1+1\t@cmd\t-abc\n",
+    )
+    .unwrap();
     let mut cfg = ServerConfig::new(vault.clone());
     cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.advertise_host = Some("127.0.0.1".into());
@@ -259,6 +264,231 @@ async fn cli_export_remote_writes_file_locally() {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .filter(|name| name != ".rain")
         .collect();
-    assert_eq!(entries, vec!["Remote.sheet"]);
+    assert_eq!(entries, vec!["Remote.sheet", "RemoteCsv.sheet"]);
+    let csv_out = tmp.path().join("out").join("Remote.csv");
+    let csv_arg = csv_out.to_str().unwrap().to_owned();
+    let (u, t) = (url.clone(), token.clone());
+    let csv_val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(&[
+            "--server",
+            &u,
+            "--token",
+            &t,
+            "--json",
+            "sheet",
+            "export",
+            "RemoteCsv",
+            &csv_arg,
+            "--escape-formulas",
+        ]);
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(csv_val["data"]["report"]["formula_like_text_cells"], 3);
+    assert_eq!(
+        fs::read_to_string(&csv_out).unwrap(),
+        "+1 555 0100,-,'=1+1,'@cmd,'-abc\r\n"
+    );
+    handle.shutdown().await;
+}
+
+fn wait_for_exit(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> std::process::Output {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(pipe) = child.stdout.as_mut() {
+                pipe.read_to_end(&mut stdout).expect("read stdout");
+            }
+            if let Some(pipe) = child.stderr.as_mut() {
+                pipe.read_to_end(&mut stderr).expect("read stderr");
+            }
+            return std::process::Output {
+                status,
+                stdout,
+                stderr,
+            };
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("CLI process did not exit after SIGINT");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+fn send_sigint(pid: u32) {
+    let status = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -INT failed");
+}
+
+fn slow_sheet() -> String {
+    let mut sheet = String::from("# rain-spreadsheet 1\n\n@sheet Big\n@rows 1\nA\tB\tC\tD\tE\n");
+    for row in 2..=20_001u32 {
+        sheet.push_str(&format!(
+            "{row}\t{}\t{}\t{}\t=SUM(A{row}:D{row})\n",
+            row * 2,
+            row * 3,
+            row * 4
+        ));
+    }
+    sheet
+}
+
+fn assert_no_export_temps(dir: &std::path::Path) {
+    let leftovers: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".rain-export-"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn cli_export_csv_exact_by_default_and_apostrophe_with_flag() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(
+        vault.join("Csv.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n+1 555 0100\t-\t'=1+1\t@cmd\t-abc\n",
+    )
+    .unwrap();
+    let vault_s = vault.to_str().unwrap();
+    let csv = tmp.path().join("Csv.csv");
+    let (ok, val) = run_json(&[
+        "--vault",
+        vault_s,
+        "--json",
+        "sheet",
+        "export",
+        "Csv",
+        csv.to_str().unwrap(),
+    ]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(&csv).unwrap(),
+        "+1 555 0100,-,=1+1,@cmd,-abc\r\n"
+    );
+    assert_eq!(val["data"]["report"]["formula_like_text_cells"], 3);
+    assert!(
+        val["data"]["report"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("3 text cells"))
+    );
+
+    let escaped = tmp.path().join("Csv-escaped.csv");
+    let (ok, val) = run_json(&[
+        "--vault",
+        vault_s,
+        "--json",
+        "sheet",
+        "export",
+        "Csv",
+        escaped.to_str().unwrap(),
+        "--escape-formulas",
+    ]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(&escaped).unwrap(),
+        "+1 555 0100,-,'=1+1,'@cmd,'-abc\r\n"
+    );
+    assert_eq!(val["data"]["report"]["formula_like_text_cells"], 3);
+}
+
+#[test]
+fn cli_export_ctrl_c_local_exits_130_cleans_temp_and_keeps_old_target() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(vault.join("Big.sheet"), slow_sheet()).unwrap();
+    let target = out.join("Big.xlsx");
+    fs::write(&target, b"old target").unwrap();
+    let vault_s = vault.to_str().unwrap().to_owned();
+    let target_s = target.to_str().unwrap().to_owned();
+    let child = rain_cmd()
+        .args([
+            "--vault", &vault_s, "--json", "sheet", "export", "Big", &target_s, "--force",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    send_sigint(child.id());
+    let output = wait_for_exit(child, std::time::Duration::from_secs(10));
+    assert_eq!(
+        output.status.code(),
+        Some(130),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("interrupted"), "{stdout}");
+    assert_eq!(fs::read(&target).unwrap(), b"old target");
+    assert_no_export_temps(&out);
+}
+
+#[tokio::test]
+async fn cli_export_ctrl_c_remote_exits_130_cleans_temp_and_keeps_old_target() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(vault.join("Big.sheet"), slow_sheet()).unwrap();
+    let mut cfg = ServerConfig::new(vault.clone());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let token = handle.local_token().to_owned();
+    let target = out.join("Big.xlsx");
+    fs::write(&target, b"old target").unwrap();
+    let target_s = target.to_str().unwrap().to_owned();
+    let (u, t) = (url.clone(), token.clone());
+    let out_dir = out.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let child = rain_cmd()
+            .args([
+                "--server", &u, "--token", &t, "--json", "sheet", "export", "Big", &target_s,
+                "--force",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        send_sigint(child.id());
+        let output = wait_for_exit(child, std::time::Duration::from_secs(10));
+        assert_eq!(
+            output.status.code(),
+            Some(130),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("interrupted"), "{stdout}");
+        assert_eq!(fs::read(&target_s).unwrap(), b"old target");
+        assert_no_export_temps(&out_dir);
+        output
+    })
+    .await
+    .unwrap();
+    let _ = output;
     handle.shutdown().await;
 }
