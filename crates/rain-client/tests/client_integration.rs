@@ -189,10 +189,7 @@ async fn client_lists_reads_overview_and_cells_without_rewriting() {
     assert_eq!(overview.sheets[0].cells, 9);
     assert_eq!(overview.sheets[0].frozen.rows, 1);
     assert_eq!(overview.sheets[0].format_rules.len(), 1);
-    assert_eq!(
-        overview.sheets[0].format_rules[0].format.bold,
-        Some(true)
-    );
+    assert_eq!(overview.sheets[0].format_rules[0].format.bold, Some(true));
     assert!(overview.sheets[0].kept_cells.is_empty());
 
     let range = rain_core::CellRange::parse_a1("A2:C3").unwrap();

@@ -1287,9 +1287,7 @@ impl PreparedSpreadsheetRead {
     pub fn read(self) -> PreparedSpreadsheetReadOutcome {
         match self.kind {
             PreparedKind::Immediate(cells) => PreparedSpreadsheetReadOutcome::Cells(*cells),
-            PreparedKind::ImmediateStats(stats) => {
-                PreparedSpreadsheetReadOutcome::Stats(*stats)
-            }
+            PreparedKind::ImmediateStats(stats) => PreparedSpreadsheetReadOutcome::Stats(*stats),
             PreparedKind::Calculate(prepared) => {
                 let PreparedCalculation {
                     calculations,
@@ -1297,9 +1295,7 @@ impl PreparedSpreadsheetRead {
                 } = *prepared;
                 match calculations.read(request) {
                     CalcReadOutcome::Cells(cells) => PreparedSpreadsheetReadOutcome::Cells(cells),
-                    CalcReadOutcome::Stats(stats) => {
-                        PreparedSpreadsheetReadOutcome::Stats(*stats)
-                    }
+                    CalcReadOutcome::Stats(stats) => PreparedSpreadsheetReadOutcome::Stats(*stats),
                     CalcReadOutcome::FileChanged => PreparedSpreadsheetReadOutcome::FileChanged,
                 }
             }

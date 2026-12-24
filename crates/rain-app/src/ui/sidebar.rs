@@ -563,7 +563,11 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .pb(3.0)
                 .justify_between()
                 .center_y()
-                .child(text("SPREADSHEETS").font(section_style).color(palette.fg_subtle))
+                .child(
+                    text("SPREADSHEETS")
+                        .font(section_style)
+                        .color(palette.fg_subtle),
+                )
                 .child(
                     text(state.spreadsheets.len().to_string())
                         .font(count_style)

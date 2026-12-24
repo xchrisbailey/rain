@@ -591,11 +591,7 @@ impl GridGeometry {
     fn cell_width(&self, col: usize) -> f32 {
         let idx = col.min(self.col_count.saturating_sub(1));
         let left = self.xs.get(idx + 1).copied().unwrap_or(0.0);
-        let right = self
-            .xs
-            .get(idx + 2)
-            .copied()
-            .unwrap_or(left + 100.0);
+        let right = self.xs.get(idx + 2).copied().unwrap_or(left + 100.0);
         (right - left).max(1.0)
     }
 
@@ -727,7 +723,9 @@ impl<S: 'static> RowRender<S> {
         let style = &cell.style;
         let pos = GridCellPos::new(r, col);
         let is_active = self.selection.anchor == pos;
-        let is_selected = self.selection.contains(r, col, self.row_count, self.col_count);
+        let is_selected = self
+            .selection
+            .contains(r, col, self.row_count, self.col_count);
         let base_fill = style
             .fill
             .map(opaque)
@@ -759,30 +757,24 @@ impl<S: 'static> RowRender<S> {
         if let Some(mark) = style.mark {
             a11y_label.push_str(mark.a11y());
         }
-        let mut el_cell = aria_cell_selected(
-            row(),
-            true,
-            Some(col + 2),
-            None,
-            Some(is_selected),
-        )
-        .key(cell_key(&self.key, r, col))
-        .label(a11y_label)
-        .w(width)
-        .min_w(width)
-        .h_full()
-        .px(6.0)
-        .center_y()
-        .clip_soft(0.0)
-        .fill(fill)
-        .border(
-            if is_active { 2.0 } else { 1.0 },
-            if is_active {
-                self.palette.accent
-            } else {
-                self.palette.border
-            },
-        );
+        let mut el_cell = aria_cell_selected(row(), true, Some(col + 2), None, Some(is_selected))
+            .key(cell_key(&self.key, r, col))
+            .label(a11y_label)
+            .w(width)
+            .min_w(width)
+            .h_full()
+            .px(6.0)
+            .center_y()
+            .clip_soft(0.0)
+            .fill(fill)
+            .border(
+                if is_active { 2.0 } else { 1.0 },
+                if is_active {
+                    self.palette.accent
+                } else {
+                    self.palette.border
+                },
+            );
         el_cell = match style.align {
             GridAlign::Left => el_cell.justify_start(),
             GridAlign::Center => el_cell.justify_center(),
@@ -800,10 +792,7 @@ impl<S: 'static> RowRender<S> {
                 GridMark::Kept => self.palette.warning,
                 GridMark::NotCalculated => self.palette.fg_muted,
             };
-            let mark_font = self
-                .palette
-                .ui_font(10.0, 700.0)
-                .features("'tnum' 1");
+            let mark_font = self.palette.ui_font(10.0, 700.0).features("'tnum' 1");
             el_cell = el_cell.child(
                 text(cell.text.clone())
                     .font(font)
@@ -813,7 +802,9 @@ impl<S: 'static> RowRender<S> {
                     .min_w(0.0)
                     .cond(style.strike, |t| t.strike(0, cell.text.len(), None))
                     .cond(style.underline, |t| {
-                        t.text_decoration(TextDecoration::underline(0..cell.text.len()).color(text_color))
+                        t.text_decoration(
+                            TextDecoration::underline(0..cell.text.len()).color(text_color),
+                        )
                     }),
             );
             el_cell = el_cell.child(
@@ -834,7 +825,9 @@ impl<S: 'static> RowRender<S> {
                     .min_w(0.0)
                     .cond(style.strike, |t| t.strike(0, cell.text.len(), None))
                     .cond(style.underline, |t| {
-                        t.text_decoration(TextDecoration::underline(0..cell.text.len()).color(text_color))
+                        t.text_decoration(
+                            TextDecoration::underline(0..cell.text.len()).color(text_color),
+                        )
                     }),
             );
         }
@@ -849,9 +842,7 @@ impl<S: 'static> RowRender<S> {
             None,
         );
         if let Some(inset) = sticky_top {
-            r_el = r_el
-                .fill(opaque(self.palette.surface))
-                .sticky_top(inset);
+            r_el = r_el.fill(opaque(self.palette.surface)).sticky_top(inset);
         }
         let mut spacer_idx = 0usize;
         for item in &self.plan.items {
@@ -998,7 +989,11 @@ fn header_row(spec: HeaderSpec<'_>) -> El {
                         cell.child(
                             text(label)
                                 .font(header_font)
-                                .color(if hit { palette.accent } else { palette.fg_muted })
+                                .color(if hit {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                })
                                 .truncate()
                                 .shrink()
                                 .min_w(0.0),
@@ -1346,12 +1341,12 @@ impl<S: 'static> Grid<S> {
                                 );
                             }
                             GridHit::RowHeader(row) => {
-                                let anchor = if mods.shift && current.kind == GridSelectionKind::Rows
-                                {
-                                    current.anchor
-                                } else {
-                                    GridCellPos::new(row, 0)
-                                };
+                                let anchor =
+                                    if mods.shift && current.kind == GridSelectionKind::Rows {
+                                        current.anchor
+                                    } else {
+                                        GridCellPos::new(row, 0)
+                                    };
                                 let next = GridSelection {
                                     anchor,
                                     focus: GridCellPos::new(row, 0),
@@ -1438,12 +1433,10 @@ impl<S: 'static> Grid<S> {
 
         let geom_apply = Rc::clone(&geom);
         let state_apply = grid_state.clone();
-        let apply_selection = move |s: &mut S,
-                                    next: GridSelection,
-                                    on_selection: &OnSelectionFn<S>,
-                                    tx: &mut Tx| {
-            commit_selection(s, next, on_selection, &geom_apply, &state_apply, tx);
-        };
+        let apply_selection =
+            move |s: &mut S, next: GridSelection, on_selection: &OnSelectionFn<S>, tx: &mut Tx| {
+                commit_selection(s, next, on_selection, &geom_apply, &state_apply, tx);
+            };
         let geom_key = Rc::clone(&geom);
         let state_key = grid_state.clone();
         aria_table(
@@ -1470,10 +1463,7 @@ impl<S: 'static> Grid<S> {
             let shift = ev.mods.shift;
             let cmd = ev.mods.cmd;
             let clamp = |pos: GridCellPos| {
-                GridCellPos::new(
-                    pos.row.min(rows_n - 1),
-                    pos.col.min(cols_n - 1),
-                )
+                GridCellPos::new(pos.row.min(rows_n - 1), pos.col.min(cols_n - 1))
             };
             let base = if shift { current.focus } else { current.anchor };
             let extend_cells = |target: GridCellPos, keep: GridCellPos| {
@@ -1496,13 +1486,9 @@ impl<S: 'static> Grid<S> {
                     } else {
                         let (dr, dc) = match dir {
                             GridDirection::Up => (-(base.row as isize), 0),
-                            GridDirection::Down => {
-                                (rows_n as isize - 1 - base.row as isize, 0)
-                            }
+                            GridDirection::Down => (rows_n as isize - 1 - base.row as isize, 0),
                             GridDirection::Left => (0, -(base.col as isize)),
-                            GridDirection::Right => {
-                                (0, cols_n as isize - 1 - base.col as isize)
-                            }
+                            GridDirection::Right => (0, cols_n as isize - 1 - base.col as isize),
                         };
                         step(base, dr, dc)
                     }
@@ -1518,8 +1504,7 @@ impl<S: 'static> Grid<S> {
             };
             // Editing (#34) will intercept Enter/F2/typing here before grid navigation.
             let select_all = ev.is_command('a')
-                || (cmd
-                    && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("a")));
+                || (cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("a")));
             let next = if select_all {
                 GridSelection::cells(
                     GridCellPos::new(0, 0),
@@ -1527,7 +1512,9 @@ impl<S: 'static> Grid<S> {
                 )
             } else {
                 match &ev.key {
-                    Key::Left => extend_cells(direction_target(GridDirection::Left), current.anchor),
+                    Key::Left => {
+                        extend_cells(direction_target(GridDirection::Left), current.anchor)
+                    }
                     Key::Right => {
                         extend_cells(direction_target(GridDirection::Right), current.anchor)
                     }
@@ -1566,19 +1553,13 @@ impl<S: 'static> Grid<S> {
                         }
                     }
                     Key::End => {
-                        let end_col = (used_bounds)(s).map_or(cols_n - 1, |(_, col)| col.min(cols_n - 1));
+                        let end_col =
+                            (used_bounds)(s).map_or(cols_n - 1, |(_, col)| col.min(cols_n - 1));
                         if cmd {
                             let (end_row, end_col) = (used_bounds)(s)
-                                .map(|(row, col)| {
-                                    (row.min(rows_n - 1), col.min(cols_n - 1))
-                                })
+                                .map(|(row, col)| (row.min(rows_n - 1), col.min(cols_n - 1)))
                                 .unwrap_or((rows_n - 1, cols_n - 1));
-                            let target = if base.row.min(base.col) == 0 && end_row == rows_n - 1 {
-                                GridCellPos::new(end_row, end_col)
-                            } else {
-                                GridCellPos::new(end_row, end_col)
-                            };
-                            extend_cells(target, current.anchor)
+                            extend_cells(GridCellPos::new(end_row, end_col), current.anchor)
                         } else {
                             extend_cells(GridCellPos::new(base.row, end_col), current.anchor)
                         }

@@ -12,8 +12,8 @@ use rain_core::{
     AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
     PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem,
-    VaultEvent, default_settings_path, resolve_vault_path_from_env,
+    SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, VaultEvent,
+    default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -71,6 +71,7 @@ use tokio::runtime::{Builder, Runtime};
 use crate::editor::inline::WIKILINK_PILL_PREFIX;
 use crate::editor::model::{ConflictBanner, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
+use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
 use crate::ui::backlinks::BacklinksState;
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::home_view::{self, CaptureKind, HomeViewState};
@@ -78,7 +79,6 @@ use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
 use crate::ui::todos_view::TodosViewState;
-use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, editor_view, folder_modal, pair_modal, palette,
     sidebar, spreadsheet_view, todos_view,
@@ -341,9 +341,7 @@ impl RainApp {
     ) -> Result<Self, String> {
         let (msg_tx, msg_rx) = mpsc::channel();
         let pages = rt.block_on(client.list_pages(None)).unwrap_or_default();
-        let spreadsheets = rt
-            .block_on(client.list_spreadsheets())
-            .unwrap_or_default();
+        let spreadsheets = rt.block_on(client.list_spreadsheets()).unwrap_or_default();
         let folders = rt.block_on(client.list_folders()).unwrap_or_default();
         let open_todos = rt
             .block_on(client.list_todos(TodoFilter::Open, None))

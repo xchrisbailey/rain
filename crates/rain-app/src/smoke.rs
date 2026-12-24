@@ -703,13 +703,21 @@ fn scenario_8_spreadsheet(
         ));
     }
     let col_head = cell_rect(rt, "sheet-grid-colhead-1")?;
-    rt.pointer_move(col_head[0] + col_head[2] * 0.5, col_head[1] + col_head[3] * 0.5);
-    rt.pointer_down(col_head[0] + col_head[2] * 0.5, col_head[1] + col_head[3] * 0.5);
-    rt.pointer_up(col_head[0] + col_head[2] * 0.5, col_head[1] + col_head[3] * 0.5);
+    rt.pointer_move(
+        col_head[0] + col_head[2] * 0.5,
+        col_head[1] + col_head[3] * 0.5,
+    );
+    rt.pointer_down(
+        col_head[0] + col_head[2] * 0.5,
+        col_head[1] + col_head[3] * 0.5,
+    );
+    rt.pointer_up(
+        col_head[0] + col_head[2] * 0.5,
+        col_head[1] + col_head[3] * 0.5,
+    );
     rt.frame(1.0 / 60.0);
     if rt.state.spreadsheet.selection.kind != crate::ui::grid::GridSelectionKind::Columns
-        || rt.state.spreadsheet.selection.anchor
-            != crate::ui::grid::GridCellPos::new(0, 1)
+        || rt.state.spreadsheet.selection.anchor != crate::ui::grid::GridCellPos::new(0, 1)
     {
         return Err(format!(
             "scenario 8: column header click selected {:?}",
@@ -718,18 +726,27 @@ fn scenario_8_spreadsheet(
     }
     // Whole column stats come from the server (larger than loaded cells).
     pump_until(rt, "scenario 8: whole column stats", |app| {
-        app.spreadsheet.stats.as_ref().is_some_and(|stats| {
-            (stats.sum - 4100.0).abs() < 1e-6 && stats.count == 6
-        })
+        app.spreadsheet
+            .stats
+            .as_ref()
+            .is_some_and(|stats| (stats.sum - 4100.0).abs() < 1e-6 && stats.count == 6)
     })?;
     let row_head = cell_rect(rt, "sheet-grid-rowhead-1")?;
-    rt.pointer_move(row_head[0] + row_head[2] * 0.5, row_head[1] + row_head[3] * 0.5);
-    rt.pointer_down(row_head[0] + row_head[2] * 0.5, row_head[1] + row_head[3] * 0.5);
-    rt.pointer_up(row_head[0] + row_head[2] * 0.5, row_head[1] + row_head[3] * 0.5);
+    rt.pointer_move(
+        row_head[0] + row_head[2] * 0.5,
+        row_head[1] + row_head[3] * 0.5,
+    );
+    rt.pointer_down(
+        row_head[0] + row_head[2] * 0.5,
+        row_head[1] + row_head[3] * 0.5,
+    );
+    rt.pointer_up(
+        row_head[0] + row_head[2] * 0.5,
+        row_head[1] + row_head[3] * 0.5,
+    );
     rt.frame(1.0 / 60.0);
     if rt.state.spreadsheet.selection.kind != crate::ui::grid::GridSelectionKind::Rows
-        || rt.state.spreadsheet.selection.anchor
-            != crate::ui::grid::GridCellPos::new(1, 0)
+        || rt.state.spreadsheet.selection.anchor != crate::ui::grid::GridCellPos::new(1, 0)
     {
         return Err(format!(
             "scenario 8: row header click selected {:?}",
@@ -760,10 +777,7 @@ fn scenario_8_spreadsheet(
         .stats
         .as_ref()
         .ok_or_else(|| "scenario 8: missing stats".to_owned())?;
-    if (stats.sum - 2900.0).abs() > 1e-6
-        || stats.average != Some(1450.0)
-        || stats.count != 2
-    {
+    if (stats.sum - 2900.0).abs() > 1e-6 || stats.average != Some(1450.0) || stats.count != 2 {
         return Err(format!(
             "scenario 8: unexpected selection B2:C2 stats sum {} avg {:?} count {}",
             stats.sum, stats.average, stats.count
@@ -884,8 +898,7 @@ fn scenario_8_spreadsheet(
         return Err("scenario 8: kept value reason missing".into());
     }
     if !rt.elements().iter().any(|e| {
-        e.key.as_deref() == Some("sheet-grid-cell-1-4-mark")
-            && e.text.as_deref() == Some("K")
+        e.key.as_deref() == Some("sheet-grid-cell-1-4-mark") && e.text.as_deref() == Some("K")
     }) {
         return Err("scenario 8: kept value mark missing".into());
     }
@@ -903,8 +916,7 @@ fn scenario_8_spreadsheet(
         return Err("scenario 8: error reason missing".into());
     }
     if !rt.elements().iter().any(|e| {
-        e.key.as_deref() == Some("sheet-grid-cell-1-5-mark")
-            && e.text.as_deref() == Some("▲")
+        e.key.as_deref() == Some("sheet-grid-cell-1-5-mark") && e.text.as_deref() == Some("▲")
     }) {
         return Err("scenario 8: error mark missing".into());
     }
@@ -921,7 +933,11 @@ fn scenario_8_spreadsheet(
             .map(|c| (c.displayed.clone(), c.value_type));
         return Err(format!(
             "scenario 8: wide number did not show ###; G2={g2:?} cell_text={:?}",
-            rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.contains("cell-1-6"))).map(|e| (e.key.clone(), e.text.clone(), e.label.clone())).collect::<Vec<_>>()
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.contains("cell-1-6")))
+                .map(|e| (e.key.clone(), e.text.clone(), e.label.clone()))
+                .collect::<Vec<_>>()
         ));
     }
     rt.update(|app, _tx| {
@@ -953,16 +969,15 @@ fn scenario_8_spreadsheet(
         app.spreadsheet.grid.scroll_offset().0 > 1.0
     })?;
     if !rt.elements().iter().any(|e| {
-        e.key.as_deref() == Some("sheet-grid-cell-1-21")
-            && e.visible[2] > 0.0
-            && e.visible[3] > 0.0
+        e.key.as_deref() == Some("sheet-grid-cell-1-21") && e.visible[2] > 0.0 && e.visible[3] > 0.0
     }) {
         return Err("scenario 8: horizontally revealed cell missing".into());
     }
-    if !rt.elements().iter().any(|e| {
-        e.key.as_deref() == Some("sheet-grid-cell-1-0")
-            && e.visible[2] > 0.0
-    }) {
+    if !rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("sheet-grid-cell-1-0") && e.visible[2] > 0.0)
+    {
         return Err("scenario 8: frozen column cell not visible".into());
     }
     rt.frame(1.0 / 60.0);
@@ -1064,9 +1079,10 @@ fn scenario_8_spreadsheet(
     let damaged_ok = rt.elements().iter().any(|e| {
         e.key.as_deref() == Some("sheet-damaged-notice")
             && e.label.as_deref().is_some_and(|l| l.contains("read-only"))
-    }) || rt.elements().iter().any(|e| {
-        e.key.as_deref() == Some("sheet-damaged-view")
-    });
+    }) || rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("sheet-damaged-view"));
     if !damaged_ok {
         return Err("scenario 8: damaged view missing".into());
     }

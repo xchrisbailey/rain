@@ -1402,17 +1402,9 @@ impl ThemePalette {
         let (hue, chroma, _) = Self::spreadsheet_hue(color);
         let (hue_shift, _, chroma_scale) = self.spreadsheet_theme_adjust();
         if self.is_dark {
-            oklch(
-                0.80,
-                chroma * chroma_scale * 0.85,
-                hue + hue_shift,
-            )
+            oklch(0.80, chroma * chroma_scale * 0.85, hue + hue_shift)
         } else {
-            oklch(
-                0.46,
-                chroma * chroma_scale,
-                hue + hue_shift,
-            )
+            oklch(0.46, chroma * chroma_scale, hue + hue_shift)
         }
     }
 }
@@ -1491,7 +1483,11 @@ mod tests {
             for dark in [false, true] {
                 let palette = ThemePalette::for_theme(
                     preset,
-                    if dark { ThemeMode::Dark } else { ThemeMode::Light },
+                    if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
                     false,
                 );
                 for color in colors {

@@ -1,15 +1,13 @@
 //! Headless Spreadsheet screenshots for visual review in light and dark themes.
 
 use std::fs;
-use std::path::Path;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rain_client::RainClient;
-use rain_core::{
-    AppSettings, CellRef, ConnectionMode, SpreadsheetPath, ThemeMode, ThemePreset,
-};
+use rain_core::{AppSettings, CellRef, ConnectionMode, SpreadsheetPath, ThemeMode, ThemePreset};
 use rain_server::{RainServer, ServerConfig};
 use rune::tooling::{HeadlessStepper, HeadlessStepperConfig};
 use rune::{App, Env};
@@ -26,23 +24,38 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
     let out = Path::new(dir);
     fs::create_dir_all(out).map_err(|e| format!("create screenshot dir: {e}"))?;
     for (mode, label) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-        capture(out, mode, label, "Budget.sheet", "budget", |app| {
-            app.spreadsheet
-                .set_selection(GridSelection::single(1, 4));
-        }, |app| {
-            app.active_view == ActiveView::Spreadsheet
-                && app.spreadsheet.active_sheet_name() == Some("Budget")
-                && app
-                    .spreadsheet
-                    .cells
-                    .contains_key(&CellRef::parse_a1("A1").unwrap())
-                && app.spreadsheet.stats.is_some()
-        })
+        capture(
+            out,
+            mode,
+            label,
+            "Budget.sheet",
+            "budget",
+            |app| {
+                app.spreadsheet.set_selection(GridSelection::single(1, 4));
+            },
+            |app| {
+                app.active_view == ActiveView::Spreadsheet
+                    && app.spreadsheet.active_sheet_name() == Some("Budget")
+                    && app
+                        .spreadsheet
+                        .cells
+                        .contains_key(&CellRef::parse_a1("A1").unwrap())
+                    && app.spreadsheet.stats.is_some()
+            },
+        )
         .map_err(|e| format!("budget-{label}: {e}"))?;
-        capture(out, mode, label, "Damaged.sheet", "damaged", |_| {}, |app| {
-            app.active_view == ActiveView::Spreadsheet
-                && app.spreadsheet.damaged_problem.is_some()
-        })
+        capture(
+            out,
+            mode,
+            label,
+            "Damaged.sheet",
+            "damaged",
+            |_| {},
+            |app| {
+                app.active_view == ActiveView::Spreadsheet
+                    && app.spreadsheet.damaged_problem.is_some()
+            },
+        )
         .map_err(|e| format!("damaged-{label}: {e}"))?;
     }
     Ok(())
@@ -81,18 +94,15 @@ fn capture(
         ws_connected: false,
         embedded_server: Some(handle),
     };
-    let mut settings = AppSettings::default();
-    settings.theme = mode;
-    settings.theme_preset = ThemePreset::Atelier;
+    let settings = AppSettings {
+        theme: mode,
+        theme_preset: ThemePreset::Atelier,
+        ..AppSettings::default()
+    };
     let settings_path = tmp.path().join(".rain/settings.json");
-    let app_state = RainApp::from_existing_client(
-        Arc::clone(&tokio_rt),
-        client,
-        conn,
-        settings,
-        settings_path,
-    )
-    .map_err(|e| format!("app: {e}"))?;
+    let app_state =
+        RainApp::from_existing_client(Arc::clone(&tokio_rt), client, conn, settings, settings_path)
+            .map_err(|e| format!("app: {e}"))?;
     let app = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
         .with_state(app_state)
         .titlebar(app_titlebar());

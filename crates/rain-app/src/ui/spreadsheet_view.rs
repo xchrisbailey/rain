@@ -160,19 +160,15 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .center_y()
         .clip_soft(0.0)
         .child(
-            el().w(70.0)
-                .h_full()
-                .px(10.0)
-                .center_y()
-                .child(
-                    text(address)
-                        .key("sheet-address")
-                        .font(mono_small)
-                        .color(palette.fg_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                ),
+            el().w(70.0).h_full().px(10.0).center_y().child(
+                text(address)
+                    .key("sheet-address")
+                    .font(mono_small)
+                    .color(palette.fg_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            ),
         )
         .child(el().w(1.0).h_full().fill(palette.border))
         .child(
@@ -197,11 +193,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 text(reason)
                     .key("sheet-formula-reason")
                     .font(palette.ui_font(12.0, 500.0))
-                    .color(if state.spreadsheet.selected_cell().is_some_and(|cell| cell.error.is_some()) {
-                        palette.danger
-                    } else {
-                        palette.fg_muted
-                    })
+                    .color(
+                        if state
+                            .spreadsheet
+                            .selected_cell()
+                            .is_some_and(|cell| cell.error.is_some())
+                        {
+                            palette.danger
+                        } else {
+                            palette.fg_muted
+                        },
+                    )
                     .truncate()
                     .shrink()
                     .min_w(0.0),
@@ -307,11 +309,12 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 })
                 .child(
                     text(name)
-                        .font(palette.ui_font(
-                            12.5,
-                            if active { 560.0 } else { 450.0 },
-                        ))
-                        .color(if active { palette.accent } else { palette.fg_muted }),
+                        .font(palette.ui_font(12.5, if active { 560.0 } else { 450.0 }))
+                        .color(if active {
+                            palette.accent
+                        } else {
+                            palette.fg_muted
+                        }),
                 );
             tabs = tabs.child(button);
         }
@@ -321,7 +324,12 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         Some(stats) => format!("Sum {}", format_stat_number(stats.sum)),
         None => "Sum —".to_owned(),
     };
-    let average_text = match state.spreadsheet.stats.as_ref().and_then(|stats| stats.average) {
+    let average_text = match state
+        .spreadsheet
+        .stats
+        .as_ref()
+        .and_then(|stats| stats.average)
+    {
         Some(average) => format!("Average {}", format_stat_number(average)),
         None => "Average —".to_owned(),
     };

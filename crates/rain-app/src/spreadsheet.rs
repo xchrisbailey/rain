@@ -223,7 +223,8 @@ impl SpreadsheetState {
     /// Active Sheet name, when the overview has loaded.
     #[must_use]
     pub fn active_sheet_name(&self) -> Option<&str> {
-        self.active_sheet_overview().map(|sheet| sheet.name.as_str())
+        self.active_sheet_overview()
+            .map(|sheet| sheet.name.as_str())
     }
 
     #[must_use]
@@ -336,8 +337,7 @@ impl SpreadsheetState {
 
     #[must_use]
     pub fn selection_range(&self) -> Option<CellRange> {
-        let (top, bottom, left, right) =
-            self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+        let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
         CellRange::new(
             CellRef::new(top as u32 + 1, left as u32 + 1),
             CellRef::new(bottom as u32 + 1, right as u32 + 1),
@@ -347,8 +347,7 @@ impl SpreadsheetState {
 
     #[must_use]
     pub fn selection_address(&self) -> String {
-        let (top, bottom, left, right) =
-            self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+        let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
         let start = CellRef::new(top as u32 + 1, left as u32 + 1).to_a1();
         let end = CellRef::new(bottom as u32 + 1, right as u32 + 1).to_a1();
         if start == end {
@@ -440,14 +439,12 @@ impl SpreadsheetState {
         {
             style.align = GridAlign::Right;
         }
-        let mut text = if cell.displayed.is_empty()
-            && is_not_calculated(cell)
-            && !self.is_kept(cell_ref)
-        {
-            contents_as_typed(&cell.contents)
-        } else {
-            cell.displayed.clone()
-        };
+        let mut text =
+            if cell.displayed.is_empty() && is_not_calculated(cell) && !self.is_kept(cell_ref) {
+                contents_as_typed(&cell.contents)
+            } else {
+                cell.displayed.clone()
+            };
         if cell.value_type == CellValueType::Number
             && !text.is_empty()
             && numeric_too_wide(&text, width, resolved.bold)
@@ -558,11 +555,7 @@ impl SpreadsheetState {
         for col in 0..frozen_cols.min(MAX_COLS_USIZE) {
             col_blocks.insert(col / BLOCK_COLS);
         }
-        let frozen_w_data = self
-            .col_offsets
-            .get(frozen_cols)
-            .copied()
-            .unwrap_or(0.0);
+        let frozen_w_data = self.col_offsets.get(frozen_cols).copied().unwrap_or(0.0);
         let left_content = scroll_x + frozen_w_data;
         let right_content = scroll_x + vp_w - HEADING_WIDTH;
         if right_content >= left_content {
@@ -587,7 +580,9 @@ impl SpreadsheetState {
         let top_row = frozen_rows + ((scroll_y / ROW_HEIGHT).floor().max(0.0) as usize);
         let bottom_row = if vp_h > HEADING_HEIGHT {
             frozen_rows
-                + (((scroll_y + vp_h - HEADING_HEIGHT) / ROW_HEIGHT).floor().max(0.0) as usize)
+                + (((scroll_y + vp_h - HEADING_HEIGHT) / ROW_HEIGHT)
+                    .floor()
+                    .max(0.0) as usize)
         } else {
             top_row
         };
@@ -676,9 +671,10 @@ impl SpreadsheetState {
             && let Some(range) = self.selection_range()
             && let Some(request) = self.current_stats_request(range)
         {
-            let already = self.stats.as_ref().is_some_and(|stats| {
-                stats.range == request.range && stats.sheet == request.sheet
-            });
+            let already = self
+                .stats
+                .as_ref()
+                .is_some_and(|stats| stats.range == request.range && stats.sheet == request.sheet);
             if already || self.stats_inflight.as_ref() == Some(&request) {
                 self.stats_pending_since = None;
             } else {
@@ -782,12 +778,8 @@ impl SpreadsheetState {
                 if request.from.is_none() {
                     self.cells.retain(|cell, _| !request.block.contains(*cell));
                 }
-                self.cells.extend(
-                    cells
-                        .cells
-                        .into_iter()
-                        .map(|cell| (cell.cell, cell)),
-                );
+                self.cells
+                    .extend(cells.cells.into_iter().map(|cell| (cell.cell, cell)));
                 if let Some(reason) = &cells.calculation_problem {
                     self.calculation_problem = Some(reason.clone());
                 } else {
@@ -815,10 +807,10 @@ impl SpreadsheetState {
                             self.lru.push_back(oldest);
                             continue;
                         }
-                        if let Some(info) = self.blocks.remove(&oldest) {
-                            if info.loaded || info.next_from.is_some() {
-                                self.cells.retain(|cell, _| !oldest.contains(*cell));
-                            }
+                        if let Some(info) = self.blocks.remove(&oldest)
+                            && (info.loaded || info.next_from.is_some())
+                        {
+                            self.cells.retain(|cell, _| !oldest.contains(*cell));
                         }
                     }
                 }
@@ -827,7 +819,11 @@ impl SpreadsheetState {
         }
     }
 
-    fn apply_stats(&mut self, request: &StatsRequest, result: Result<SpreadsheetStats, ClientError>) -> bool {
+    fn apply_stats(
+        &mut self,
+        request: &StatsRequest,
+        result: Result<SpreadsheetStats, ClientError>,
+    ) -> bool {
         if self.path.as_ref() != Some(&request.path)
             || self.epoch != request.epoch
             || self.active_sheet_name() != Some(request.sheet.as_str())
@@ -996,9 +992,9 @@ impl RainApp {
                 }
                 let previous_sheet = self.spreadsheet.active_sheet_name().map(str::to_owned);
                 let new_rev = overview.rev;
-                let sheet_missing = previous_sheet.as_deref().is_some_and(|name| {
-                    !overview.sheets.iter().any(|sheet| sheet.name == name)
-                });
+                let sheet_missing = previous_sheet
+                    .as_deref()
+                    .is_some_and(|name| !overview.sheets.iter().any(|sheet| sheet.name == name));
                 self.spreadsheet.overview = Some(overview);
                 if previous_sheet.is_none() || sheet_missing {
                     self.spreadsheet.active_sheet = 0;
@@ -1012,7 +1008,11 @@ impl RainApp {
                 self.spreadsheet.rebuild_col_offsets();
                 self.spreadsheet.damaged_problem = None;
                 self.spreadsheet.damaged_text = None;
-                if self.spreadsheet.rev.is_none_or(|current| new_rev >= current) {
+                if self
+                    .spreadsheet
+                    .rev
+                    .is_none_or(|current| new_rev >= current)
+                {
                     self.spreadsheet.rev = Some(new_rev);
                 }
                 self.spreadsheet.missing_notice = None;
@@ -1119,9 +1119,7 @@ impl RainApp {
             self.spreadsheet.reset_scroll = false;
             changed = true;
         }
-        if self.spreadsheet.focus_pending
-            && self.spreadsheet.active_sheet_overview().is_some()
-        {
+        if self.spreadsheet.focus_pending && self.spreadsheet.active_sheet_overview().is_some() {
             tx.focus_when_shown(SHEET_GRID_KEY, false);
             self.spreadsheet.focus_pending = false;
             changed = true;
@@ -1210,36 +1208,41 @@ mod tests {
         SpreadsheetOverview {
             path: test_path("Test.sheet"),
             rev: SpreadsheetRevision::new(5),
-            sheets: vec![SheetOverview {
-                name: "Budget".to_owned(),
-                cells: 4,
-                used_range: Some(CellRange::parse_a1("A1:G5").unwrap()),
-                frozen: FrozenPanes {
-                    rows: 1,
-                    columns: 1,
-                },
-                column_widths: [(7, 50)].into_iter().collect(),
-                formats: 1,
-                format_rules: vec![FormatRule {
-                    target: rain_core::FormatRange::Cells(CellRange::parse_a1("A1:C1").unwrap()),
-                    format: CellFormat {
-                        bold: Some(true),
-                        ..CellFormat::default()
+            sheets: vec![
+                SheetOverview {
+                    name: "Budget".to_owned(),
+                    cells: 4,
+                    used_range: Some(CellRange::parse_a1("A1:G5").unwrap()),
+                    frozen: FrozenPanes {
+                        rows: 1,
+                        columns: 1,
                     },
-                }],
-                kept_values: 1,
-                kept_cells: vec![CellRef::parse_a1("E2").unwrap()],
-            }, SheetOverview {
-                name: "Summary".to_owned(),
-                cells: 0,
-                used_range: None,
-                frozen: FrozenPanes::default(),
-                column_widths: Default::default(),
-                formats: 0,
-                format_rules: Vec::new(),
-                kept_values: 0,
-                kept_cells: Vec::new(),
-            }],
+                    column_widths: [(7, 50)].into_iter().collect(),
+                    formats: 1,
+                    format_rules: vec![FormatRule {
+                        target: rain_core::FormatRange::Cells(
+                            CellRange::parse_a1("A1:C1").unwrap(),
+                        ),
+                        format: CellFormat {
+                            bold: Some(true),
+                            ..CellFormat::default()
+                        },
+                    }],
+                    kept_values: 1,
+                    kept_cells: vec![CellRef::parse_a1("E2").unwrap()],
+                },
+                SheetOverview {
+                    name: "Summary".to_owned(),
+                    cells: 0,
+                    used_range: None,
+                    frozen: FrozenPanes::default(),
+                    column_widths: Default::default(),
+                    formats: 0,
+                    format_rules: Vec::new(),
+                    kept_values: 0,
+                    kept_cells: Vec::new(),
+                },
+            ],
             problem: None,
             text: None,
         }
