@@ -221,7 +221,7 @@ pub fn display_cell_text_for_format(
     display_cell_text(value, region)
 }
 
-fn parse_edit_cell_text(
+pub(crate) fn parse_edit_cell_text(
     raw: &str,
     region: &SheetRegion,
     percent_cell: bool,
@@ -1956,6 +1956,25 @@ fn filter_conflicted_ops(ops: &[EditOp], conflicted: &HashSet<SheetCellRef>) -> 
                     });
                 }
             }
+            EditOp::RestoreCells { restore } => {
+                let mut filtered = (**restore).clone();
+                for sheet in &mut filtered.sheets {
+                    sheet.cells.retain(|entry| {
+                        !conflicted.contains(&SheetCellRef {
+                            sheet: sheet.sheet.clone(),
+                            cell: entry.cell,
+                        })
+                    });
+                }
+                filtered
+                    .sheets
+                    .retain(|sheet| !sheet.cells.is_empty() || sheet.formats.is_some());
+                if !filtered.sheets.is_empty() {
+                    out.push(EditOp::RestoreCells {
+                        restore: Box::new(filtered),
+                    });
+                }
+            }
             other => out.push(other.clone()),
         }
     }
@@ -2976,6 +2995,7 @@ impl RainApp {
             && self.spreadsheet.edit.mode == EditMode::Select
             && self.spreadsheet.edit.kept_warning.is_none()
         {
+            self.clear_sheet_clipboard();
             tx.focus_when_shown(SHEET_GRID_KEY, false);
             return true;
         }
@@ -3007,6 +3027,33 @@ impl RainApp {
                     return true;
                 }
                 _ => {}
+            }
+            if let Some(c) = command_letter(ev)
+                && !ev.mods.shift
+            {
+                match c {
+                    'c' => {
+                        self.start_sheet_copy(false, tx);
+                        return true;
+                    }
+                    'x' => {
+                        self.start_sheet_copy(true, tx);
+                        return true;
+                    }
+                    'v' => {
+                        self.request_sheet_paste(tx);
+                        return true;
+                    }
+                    'd' => {
+                        self.fill_selection_shortcut(true, tx);
+                        return true;
+                    }
+                    'r' => {
+                        self.fill_selection_shortcut(false, tx);
+                        return true;
+                    }
+                    _ => {}
+                }
             }
             if let Some(c) = command_letter(ev)
                 && matches!(c, 'b' | 'i' | 'u')
@@ -3250,6 +3297,9 @@ impl RainApp {
                         .collect()
                 })
                 .unwrap_or_default();
+            if !crate::sheet_clipboard::ops_contain_cut_paste(&batch.ops) {
+                self.cancel_sheet_cut();
+            }
             self.spawn_sheet_edit(entry, batch);
             return;
         }
@@ -3451,6 +3501,9 @@ impl RainApp {
                 self.advance_pending_base_revs(&path, response.rev);
                 match entry.purpose {
                     EditPurpose::User => {
+                        if crate::sheet_clipboard::ops_contain_cut_paste(&sent_batch.ops) {
+                            self.spreadsheet.clipboard.active = None;
+                        }
                         for cell in &entry.cells {
                             self.spreadsheet.edit.remove_overlay_owned(
                                 &path,
@@ -3677,6 +3730,15 @@ impl RainApp {
                 } else {
                     self.apply_sheet_conflict_result(path, entry, sent_batch, current_rev, cells);
                 }
+            }
+            Err(ClientError::BadRequest(message))
+                if entry.purpose == EditPurpose::User
+                    && crate::sheet_clipboard::ops_are_clipboard(&sent_batch.ops) =>
+            {
+                if crate::sheet_clipboard::ops_contain_cut_paste(&sent_batch.ops) {
+                    self.spreadsheet.clipboard.active = None;
+                }
+                self.spreadsheet.edit.notice = Some(message);
             }
             Err(error) => {
                 let message = format!("Could not save: {error}");
@@ -4010,6 +4072,14 @@ fn history_focus_sheet(ops: &[EditOp]) -> Option<String> {
             | EditOp::SetFrozen { sheet, .. }
             | EditOp::SetCells { sheet, .. }
             | EditOp::ClearCells { sheet, .. } => return Some(sheet.clone()),
+            EditOp::Paste { sheet, .. } | EditOp::Fill { sheet, .. } => {
+                return Some(sheet.clone());
+            }
+            EditOp::RestoreCells { restore } => {
+                if let Some(first) = restore.sheets.first() {
+                    return Some(first.sheet.clone());
+                }
+            }
             EditOp::DeleteSheet { .. } => {}
         }
     }

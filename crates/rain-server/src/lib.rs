@@ -1,4 +1,5 @@
 //! Authoritative HTTP REST, WebSocket, Streamable HTTP MCP, and Tailscale pairing server for Rain.
+#![recursion_limit = "256"]
 
 pub mod auth;
 pub mod calendar;

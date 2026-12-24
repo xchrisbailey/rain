@@ -67,7 +67,7 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 
 Against a running Rain server (the normal case), pass `--base-rev` to make a stale edit refuse. Offline with no server, an explicit `base_rev` is always refused because history does not survive a restart, so omit it to apply to the file as it is now.
 
-Edit Batch operations: `set_cells`, `clear_cells`, `format`, `set_column_widths`, `set_frozen`, `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`, `add_sheet`, `rename_sheet`, `move_sheet`, `delete_sheet`. Short forms: ranges `"B2:C5"`, `"A:C"`, `"2:4"`, `"*"`; colours `"blue"`, `"none"`, `"auto"`; widths `{"B": 90, "D": null}`; `set_cells` `{"A1": 5, "B1": "=A1*2"}`. A positional formula change (INDEX, OFFSET) is refused unless `allow_changed_results` is true.
+Edit Batch operations: `set_cells`, `clear_cells`, `format`, `set_column_widths`, `set_frozen`, `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`, `add_sheet`, `rename_sheet`, `move_sheet`, `delete_sheet`, `fill`. Short forms: ranges `"B2:C5"`, `"A:C"`, `"2:4"`, `"*"`; colours `"blue"`, `"none"`, `"auto"`; widths `{"B": 90, "D": null}`; `set_cells` `{"A1": 5, "B1": "=A1*2"}`; `fill` `{"op": "fill", "sheet": "Items", "source": "B2", "target": "B3:B500"}` copies formulas, formatting and series (numbers, dates, quarters, months, weekdays, text with numbers) from adjacent source to target. A positional formula change (INDEX, OFFSET) is refused unless `allow_changed_results` is true.
 
 ### MCP
 
@@ -107,6 +107,8 @@ rain sheet edit Work/Budget --json <<'JSON'
 JSON
 rain sheet read Work/Budget --sheet Budget --range A1:C4 --both --json
 ```
+
+Fill the formula in `B2` down through neighboring rows with `{"op": "fill", "sheet": "Budget", "source": "B2", "target": "B3:B500"}`; it adjusts relative references, extends series and copies formatting, and the reply lists at most 200 changed results with changed_ranges covering the rest.
 
 ### 2. Adding a row to a list with totals
 

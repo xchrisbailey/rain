@@ -82,6 +82,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
         .titlebar(crate::app::app_titlebar())
         .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
     rt.frame(1.0 / 60.0);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
 
     // Give the WebSocket event forwarder a brief window to complete its handshake.
     std::thread::sleep(Duration::from_millis(120));
@@ -139,6 +141,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 14: Import a workbook, cancel one, export and import the export back.
     scenario_11_import_export(&mut rt, tmp.path())?;
+
+    // Scenario 15: Copy/fill/cut/paste and undo both through the memory clipboard.
+    scenario_13_sheet_clipboard(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -666,8 +671,20 @@ pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), 
         .map_err(|e| format!("scenario 11: write Menus.sheet: {e}"))?;
     fs::write(vault.join("Picking.sheet"), PICK_SHEET)
         .map_err(|e| format!("scenario 13: write Picking.sheet: {e}"))?;
+    fs::write(vault.join("Clipboard.sheet"), CLIPBOARD_SHEET)
+        .map_err(|e| format!("scenario 13: write Clipboard.sheet: {e}"))?;
     Ok(())
 }
+
+const CLIPBOARD_SHEET: &str = "# rain-spreadsheet 1
+
+@sheet Data
+@format A1:C1 bold
+@rows 1
+1	10	=A1*B1	=SUM(A1:A2)
+2	20
+3	30
+";
 
 const MENUS_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=120 B=90 C=90\n@frozen rows=1\n@rows 1\nLabel\tTotal\tCheck\nItem 1\t10\t=B2*2\nItem 2\t20\t=B3*2\nSum\t=SUM(B2:B3)\t=B4*2\n\n@sheet Notes\n@rows 1\nHello\n";
 
@@ -3381,6 +3398,109 @@ fn scenario_12_sheet_formula_picking(
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 13 (picked formula saved)")?;
     let _ = (tokio_rt, client);
+    Ok(())
+}
+
+fn scenario_13_sheet_clipboard(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    _tokio_rt: &Arc<tokio::runtime::Runtime>,
+    _client: &RainClient,
+) -> Result<(), String> {
+    let path = SpreadsheetPath::new("Clipboard.sheet").map_err(|e| e.to_string())?;
+    let original = fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(rt, "scenario 13: Clipboard sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("C1").unwrap())
+                .is_some_and(|cell| cell.displayed == "10")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 13 (open Clipboard.sheet)")?;
+
+    // Fill the formula down with Cmd+D and undo.
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::cells(
+                crate::ui::grid::GridCellPos::new(0, 2),
+                crate::ui::grid::GridCellPos::new(2, 2),
+            ));
+    });
+    rt.frame(1.0 / 60.0);
+    send_cmd(rt, 'd', false);
+    pump_until(rt, "scenario 13: fill done", |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("C3").unwrap())
+                .is_some_and(|cell| cell.displayed == "90")
+    })?;
+    let after_fill =
+        fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())?;
+    if !after_fill.contains("=A2*B2") || !after_fill.contains("=A3*B3") {
+        return Err(format!("scenario 13: fill missing formulas:\n{after_fill}"));
+    }
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 13: fill undone", |app| {
+        app.spreadsheet.edit.in_flight.is_none() && app.spreadsheet.edit.queue.is_empty()
+    })?;
+    if fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())? != original {
+        return Err("scenario 13: undo fill did not restore bytes".into());
+    }
+
+    // Cut A1:B2 to E1; the formula in D1 follows the moved cells; undo restores.
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::cells(
+                crate::ui::grid::GridCellPos::new(0, 0),
+                crate::ui::grid::GridCellPos::new(1, 1),
+            ));
+    });
+    rt.frame(1.0 / 60.0);
+    send_cmd(rt, 'x', false);
+    pump_until(rt, "scenario 13: cut active", |app| {
+        app.spreadsheet
+            .clipboard
+            .active
+            .as_ref()
+            .is_some_and(|a| a.cut)
+            && app.spreadsheet.clipboard.copy_request.is_none()
+    })?;
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::single(0, 4));
+    });
+    rt.frame(1.0 / 60.0);
+    send_cmd(rt, 'v', false);
+    pump_until(rt, "scenario 13: cut paste done", |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("E1").unwrap())
+                .is_some_and(|c| c.displayed == "1")
+    })?;
+    let after_cut = fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())?;
+    if !after_cut.contains("=SUM(E1:E2)") {
+        return Err(format!(
+            "scenario 13: cut formula did not follow:\n{after_cut}"
+        ));
+    }
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 13: cut undone", |app| {
+        app.spreadsheet.edit.in_flight.is_none() && app.spreadsheet.edit.queue.is_empty()
+    })?;
+    if fs::read_to_string(vault.join("Clipboard.sheet")).map_err(|e| e.to_string())? != original {
+        return Err("scenario 13: undo cut paste did not restore bytes".into());
+    }
+    assert_no_overflows(rt, "scenario 13 (after clipboard actions)")?;
     Ok(())
 }
 
