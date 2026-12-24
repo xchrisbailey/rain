@@ -2447,10 +2447,7 @@ impl RainApp {
                             if count == 1 { "it" } else { "them" }
                         ),
                         action: crate::sheet_filter::HiddenEditAction::ClearSelection {
-                            range: CellRange {
-                                start: CellRef::new(top as u32 + 1, left as u32 + 1),
-                                end: CellRef::new(bottom as u32 + 1, right as u32 + 1),
-                            },
+                            range: crate::grid_coords::clamped_grid_range(top, bottom, left, right),
                         },
                         base_rev,
                     },
@@ -2468,7 +2465,7 @@ impl RainApp {
         let mut has_kept = false;
         for row in top..=bottom {
             for col in left..=right {
-                let cell = CellRef::new(row as u32 + 1, col as u32 + 1);
+                let cell = crate::grid_coords::clamped_cell_ref(row, col);
                 if self
                     .spreadsheet
                     .cells

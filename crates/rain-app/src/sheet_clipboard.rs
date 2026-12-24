@@ -653,8 +653,10 @@ impl RainApp {
         let pos = self
             .spreadsheet
             .grid_cell_pos_at(drag.pointer.0, drag.pointer.1);
-        let row = pos.row as u32 + 1;
-        let col = pos.col as u32 + 1;
+        let Some(cell) = crate::grid_coords::cell_ref(pos.row, pos.col) else {
+            return;
+        };
+        let (row, col) = (cell.row, cell.column);
         let source = drag.source;
         let dr_down = row.saturating_sub(source.end.row);
         let dr_up = source.start.row.saturating_sub(row);

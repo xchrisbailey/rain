@@ -161,19 +161,15 @@ fn format_target(app: &RainApp) -> Option<FormatRange> {
     let (top, bottom, left, right) = selection.bounds(MAX_ROWS as usize, MAX_COLUMNS as usize);
     match selection.kind {
         GridSelectionKind::Cells => Some(FormatRange::Cells(
-            CellRange::new(
-                CellRef::new(top as u32 + 1, left as u32 + 1),
-                CellRef::new(bottom as u32 + 1, right as u32 + 1),
-            )
-            .ok()?,
+            crate::grid_coords::clamped_grid_range(top, bottom, left, right),
         )),
         GridSelectionKind::Rows => Some(FormatRange::Rows {
-            from: top as u32 + 1,
-            to: bottom as u32 + 1,
+            from: crate::grid_coords::axis_index(top, MAX_ROWS)?,
+            to: crate::grid_coords::axis_index(bottom, MAX_ROWS)?,
         }),
         GridSelectionKind::Columns => Some(FormatRange::Columns {
-            from: left as u32 + 1,
-            to: right as u32 + 1,
+            from: crate::grid_coords::axis_index(left, MAX_COLUMNS)?,
+            to: crate::grid_coords::axis_index(right, MAX_COLUMNS)?,
         }),
     }
 }

@@ -857,14 +857,14 @@ impl SpreadsheetState {
 
     #[must_use]
     pub fn cell(&self, row: usize, col: usize) -> Option<&SheetCell> {
-        let cell = CellRef::new(row as u32 + 1, col as u32 + 1);
+        let cell = crate::grid_coords::clamped_cell_ref(row, col);
         self.cells.get(&cell)
     }
 
     #[must_use]
     pub fn selected_cell_ref(&self) -> CellRef {
         let pos = self.selection.anchor;
-        CellRef::new(pos.row as u32 + 1, pos.col as u32 + 1)
+        crate::grid_coords::clamped_cell_ref(pos.row, pos.col)
     }
 
     #[must_use]
@@ -948,11 +948,9 @@ impl SpreadsheetState {
     #[must_use]
     pub fn selection_range(&self) -> Option<CellRange> {
         let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
-        CellRange::new(
-            CellRef::new(top as u32 + 1, left as u32 + 1),
-            CellRef::new(bottom as u32 + 1, right as u32 + 1),
-        )
-        .ok()
+        Some(crate::grid_coords::clamped_grid_range(
+            top, bottom, left, right,
+        ))
     }
 
     /// True while a formula is being edited from another Sheet's view.
@@ -1062,7 +1060,7 @@ impl SpreadsheetState {
     }
 
     pub fn grid_cell(&self, row: usize, col: usize, palette: &ThemePalette) -> GridCell {
-        let cell_ref = CellRef::new(row as u32 + 1, col as u32 + 1);
+        let cell_ref = crate::grid_coords::clamped_cell_ref(row, col);
         let resolved = self.prepared_formats.resolve(cell_ref);
         let width = self.column_width(col);
         let mut style = GridCellStyle {
@@ -1082,10 +1080,7 @@ impl SpreadsheetState {
         };
         let editing_cell = self.edit.mode != EditMode::Select
             && self.edit.edit_sheet.as_deref() == self.active_sheet_name()
-            && self
-                .edit
-                .edit_cell
-                .is_some_and(|cell| cell.row == row as u32 + 1 && cell.column == col as u32 + 1);
+            && self.edit.edit_cell.is_some_and(|cell| cell == cell_ref);
         if editing_cell {
             if style.align == GridAlign::Left && matches!(resolved.align, Alignment::Auto) {
                 let normalized = crate::spreadsheet_edit::normalize_cell_text(
