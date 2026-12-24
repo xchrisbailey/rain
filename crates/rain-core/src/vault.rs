@@ -102,6 +102,10 @@ enum ConflictRegion {
     Sheet {
         sheet: String,
     },
+    Cell {
+        sheet: String,
+        cell: CellRef,
+    },
 }
 
 impl ConflictRegion {
@@ -115,7 +119,22 @@ impl ConflictRegion {
             }
             Self::Rect { sheet, range } => cell.sheet == *sheet && range.contains(cell.cell),
             Self::Sheet { sheet } => cell.sheet == *sheet,
+            Self::Cell { sheet, cell: region_cell } => {
+                cell.sheet == *sheet && cell.cell == *region_cell
+            }
         }
+    }
+}
+
+fn push_restored_formula_regions(
+    regions: &mut Vec<ConflictRegion>,
+    formulas: &BTreeMap<SheetCellRef, crate::spreadsheet::FormulaOverride>,
+) {
+    for key in formulas.keys() {
+        regions.push(ConflictRegion::Cell {
+            sheet: key.sheet.clone(),
+            cell: key.cell,
+        });
     }
 }
 
@@ -124,36 +143,114 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
     for op in &batch.ops {
         match op {
             EditOp::DeleteRows {
-                sheet, row, count, ..
+                sheet,
+                row,
+                count,
+                restore,
             } => {
                 regions.push(ConflictRegion::Rows {
                     sheet: sheet.clone(),
                     start: *row,
                     end: row.saturating_add(*count).saturating_sub(1),
                 });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                        regions.push(ConflictRegion::Cell {
+                            sheet: sheet.clone(),
+                            cell: *cell,
+                        });
+                    }
+                }
+            }
+            EditOp::InsertRows {
+                sheet,
+                row,
+                count,
+                restore,
+            } => {
+                if let Some(restore) = restore {
+                    regions.push(ConflictRegion::Rows {
+                        sheet: sheet.clone(),
+                        start: *row,
+                        end: row.saturating_add(*count).saturating_sub(1),
+                    });
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                        regions.push(ConflictRegion::Cell {
+                            sheet: sheet.clone(),
+                            cell: *cell,
+                        });
+                    }
+                }
             }
             EditOp::DeleteColumns {
                 sheet,
                 column,
                 count,
-                ..
+                restore,
             } => {
                 regions.push(ConflictRegion::Columns {
                     sheet: sheet.clone(),
                     start: *column,
                     end: column.saturating_add(*count).saturating_sub(1),
                 });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                        regions.push(ConflictRegion::Cell {
+                            sheet: sheet.clone(),
+                            cell: *cell,
+                        });
+                    }
+                }
             }
-            EditOp::DeleteSheet { sheet, .. } => {
+            EditOp::InsertColumns {
+                sheet,
+                column,
+                count,
+                restore,
+            } => {
+                if let Some(restore) = restore {
+                    regions.push(ConflictRegion::Columns {
+                        sheet: sheet.clone(),
+                        start: *column,
+                        end: column.saturating_add(*count).saturating_sub(1),
+                    });
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                    for cell in restore.cells.keys().chain(restore.kept.keys()) {
+                        regions.push(ConflictRegion::Cell {
+                            sheet: sheet.clone(),
+                            cell: *cell,
+                        });
+                    }
+                }
+            }
+            EditOp::DeleteSheet { sheet, restore } => {
                 regions.push(ConflictRegion::Sheet {
                     sheet: sheet.clone(),
                 });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                }
+            }
+            EditOp::AddSheet {
+                name, restore, ..
+            } => {
+                regions.push(ConflictRegion::Sheet {
+                    sheet: name.trim().to_owned(),
+                });
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                }
+            }
+            EditOp::RenameSheet { restore, .. } => {
+                if let Some(restore) = restore {
+                    push_restored_formula_regions(&mut regions, &restore.formulas);
+                }
             }
             EditOp::Sort {
-                sheet,
-                range,
-                restore: None,
-                ..
+                sheet, range, ..
             } => {
                 regions.push(ConflictRegion::Rect {
                     sheet: sheet.clone(),

@@ -813,7 +813,7 @@ impl SpreadsheetState {
                         widths_dirty = true;
                     }
                 }
-                rain_core::EditOp::SetFrozen { sheet, frozen } => {
+                rain_core::EditOp::SetFrozen { sheet, frozen, .. } => {
                     let Some(overview) = self.overview.as_mut() else {
                         continue;
                     };

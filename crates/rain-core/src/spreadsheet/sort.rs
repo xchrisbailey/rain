@@ -42,6 +42,9 @@ pub struct SortColumn {
 pub struct SortRestore {
     /// Sheet state before the sort.
     pub sheet: SheetSnapshot,
+    /// Format rules right after the sort, to tell later changes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_formats: Option<Vec<FormatRule>>,
 }
 
 /// Resolved order of one sort: old row -> new row for the data rows.
@@ -119,6 +122,9 @@ pub(crate) fn validate_sort_op(
     }
     if let Some(restore) = restore {
         validate_sheet_snapshot(&restore.sheet, sheet)?;
+        if let Some(after) = &restore.after_formats {
+            validate_formats(after)?;
+        }
     }
     Ok(())
 }
@@ -526,25 +532,46 @@ pub(crate) fn apply_sort(
         .position(|sheet| sheet.name == sheet_name)
         .ok_or_else(|| EditError(format!("sheet '{sheet_name}' not found")))?;
     let before = snapshot_sheet(&spreadsheet.sheets[sheet_index]);
-    let reverse = EditOp::Sort {
-        sheet: sheet_name.to_owned(),
-        range,
-        columns: columns.to_vec(),
-        heading_row,
-        restore: Some(Box::new(SortRestore { sheet: before })),
-    };
     if let Some(restore) = restore {
         validate_sheet_snapshot(&restore.sheet, sheet_name)?;
-        let name = spreadsheet.sheets[sheet_index].name.clone();
-        let restored = restore.sheet.clone();
+        let current = spreadsheet.sheets[sheet_index].clone();
+        let mut cells = current.cells.clone();
+        cells.retain(|cell, _| !range.contains(*cell));
+        for (cell, value) in &restore.sheet.cells {
+            if range.contains(*cell) {
+                cells.insert(*cell, value.clone());
+            }
+        }
+        let mut kept_values = current.kept_values.clone();
+        kept_values.retain(|cell, _| !range.contains(*cell));
+        for (cell, text) in &restore.sheet.kept_values {
+            if range.contains(*cell) {
+                kept_values.insert(*cell, text.clone());
+            }
+        }
+        let formats = if let Some(after) = &restore.after_formats {
+            super::restored_formats(&restore.sheet.formats, after, &current.formats)
+        } else {
+            restore.sheet.formats.clone()
+        };
         spreadsheet.sheets[sheet_index] = Sheet {
-            name,
-            cells: restored.cells,
-            column_widths: restored.column_widths,
-            frozen: restored.frozen,
-            formats: restored.formats,
-            kept_values: restored.kept_values,
-            preserved: restored.preserved,
+            name: current.name.clone(),
+            cells,
+            column_widths: current.column_widths.clone(),
+            frozen: current.frozen,
+            formats: formats.clone(),
+            kept_values,
+            preserved: restore.sheet.preserved.clone(),
+        };
+        let reverse = EditOp::Sort {
+            sheet: sheet_name.to_owned(),
+            range,
+            columns: columns.to_vec(),
+            heading_row,
+            restore: Some(Box::new(SortRestore {
+                sheet: before,
+                after_formats: Some(formats),
+            })),
         };
         return Ok(vec![reverse]);
     }
@@ -625,6 +652,7 @@ pub(crate) fn apply_sort(
         &working.formats,
         &new_formats,
     );
+    let after_formats = new_formats.clone();
     spreadsheet.sheets[sheet_index] = Sheet {
         name: working.name,
         cells,
@@ -634,7 +662,16 @@ pub(crate) fn apply_sort(
         kept_values,
         preserved,
     };
-    Ok(vec![reverse])
+    Ok(vec![EditOp::Sort {
+        sheet: sheet_name.to_owned(),
+        range,
+        columns: columns.to_vec(),
+        heading_row,
+        restore: Some(Box::new(SortRestore {
+            sheet: before,
+            after_formats: Some(after_formats),
+        })),
+    }])
 }
 
 fn rewrite_sorted_formula(

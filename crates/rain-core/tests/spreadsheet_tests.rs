@@ -4097,6 +4097,7 @@ fn format_width_and_freeze_operations_reverse_exactly_and_preserve_unknown_lines
                 rows: 1,
                 columns: 2,
             },
+            restore: None,
         },
     ];
     let applied = spreadsheet.apply_edit(&batch).unwrap();
@@ -4563,5 +4564,430 @@ fn spilled_cells_use_destination_number_format_then_anchor_format_and_style_only
                 && change.displayed == "3,000"),
         "changed results: {:?}",
         reformatted.changed
+    );
+}
+
+#[test]
+fn reversals_keep_later_cells_formats_widths_frozen_and_preserved_lines() {
+    use rain_core::{
+        CellFormat, CellRange, CellRef, ColorChoice, ColumnWidth, EditOp, FormatRange, FrozenPanes,
+        NamedColor, SortColumn, SortDirection, SpreadsheetRevision,
+    };
+    let cell = |a1: &str| CellRef::parse_a1(a1).unwrap();
+
+    // Undoing a sort keeps later cells and formats outside its range and later formats inside it.
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+2	b	999
+1	a
+",
+    );
+    let sort = EditOp::Sort {
+        sheet: "S".into(),
+        range: CellRange::parse_a1("A1:B2").unwrap(),
+        columns: vec![SortColumn {
+            column: 1,
+            direction: SortDirection::Asc,
+        }],
+        heading_row: false,
+        restore: None,
+    };
+    let applied = ss.apply_edit(&[sort]).unwrap();
+    assert_eq!(
+        ss.sheet("S").unwrap().cells.get(&cell("A1")),
+        Some(&CellValue::Number(1.0))
+    );
+    let later = ss
+        .apply_edit(&[
+            EditOp::SetCells {
+                sheet: "S".into(),
+                cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                    cell: cell("C1"),
+                    value: "123".into(),
+                    kept: None,
+                }]),
+            },
+            EditOp::Format {
+                sheet: "S".into(),
+                range: FormatRange::Cells(CellRange::single(cell("C1"))),
+                format: CellFormat {
+                    fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                    ..CellFormat::default()
+                },
+                restore: None,
+            },
+            EditOp::Format {
+                sheet: "S".into(),
+                range: FormatRange::Cells(CellRange::single(cell("B1"))),
+                format: CellFormat {
+                    italic: Some(true),
+                    ..CellFormat::default()
+                },
+                restore: None,
+            },
+            EditOp::SetColumnWidths {
+                sheet: "S".into(),
+                widths: vec![ColumnWidth {
+                    column: 4,
+                    width: Some(200),
+                }],
+                restore: None,
+            },
+            EditOp::SetFrozen {
+                sheet: "S".into(),
+                frozen: FrozenPanes {
+                    rows: 1,
+                    columns: 0,
+                },
+                restore: None,
+            },
+        ])
+        .unwrap();
+    let _ = later;
+    let undo = applied.reverse_batch(SpreadsheetRevision::new(10));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(sheet.cells.get(&cell("A1")), Some(&CellValue::Number(2.0)));
+    assert_eq!(sheet.cells.get(&cell("C1")), Some(&CellValue::Number(123.0)));
+    assert!(sheet.cell_format(cell("B1")).italic);
+    assert_eq!(
+        sheet.cell_format(cell("C1")).fill,
+        Some(NamedColor::Blue)
+    );
+    assert_eq!(sheet.column_widths.get(&4), Some(&200));
+    assert_eq!(sheet.frozen.rows, 1);
+
+    // Undoing a row insert keeps later formats, widths, frozen panes, cells and preserved lines.
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
+
+@sheet S
+@format A1 bold
+@rows 1
+first
+@rows 3
+third
+@unknown note
+",
+    );
+    let inserted = ss
+        .apply_edit(&[EditOp::InsertRows {
+            sheet: "S".into(),
+            row: 2,
+            count: 1,
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[
+        EditOp::Format {
+            sheet: "S".into(),
+            range: FormatRange::Cells(CellRange::single(cell("C1"))),
+            format: CellFormat {
+                fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                ..CellFormat::default()
+            },
+            restore: None,
+        },
+        EditOp::SetColumnWidths {
+            sheet: "S".into(),
+            widths: vec![ColumnWidth {
+                column: 4,
+                width: Some(210),
+            }],
+            restore: None,
+        },
+        EditOp::SetFrozen {
+            sheet: "S".into(),
+            frozen: FrozenPanes {
+                rows: 2,
+                columns: 0,
+            },
+            restore: None,
+        },
+        EditOp::SetCells {
+            sheet: "S".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: cell("D1"),
+                value: "later".into(),
+                kept: None,
+            }]),
+        },
+    ])
+    .unwrap();
+    let undo = inserted.reverse_batch(SpreadsheetRevision::new(11));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(
+        sheet.cells.get(&cell("D1")),
+        Some(&CellValue::Text("later".into()))
+    );
+    assert!(sheet.cell_format(cell("A1")).bold);
+    assert_eq!(
+        sheet.cell_format(cell("C1")).fill,
+        Some(NamedColor::Blue)
+    );
+    assert_eq!(sheet.column_widths.get(&4), Some(&210));
+    assert_eq!(sheet.frozen.rows, 2);
+    assert_eq!(sheet.cells.get(&cell("A2")), None);
+    assert_eq!(
+        sheet.cells.get(&cell("A3")),
+        Some(&CellValue::Text("third".into()))
+    );
+    assert!(ss.to_text().contains("@unknown note"));
+
+    // Formatting, widths and frozen panes: later changes win without conflicting.
+    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+");
+    let formatted = ss
+        .apply_edit(&[EditOp::Format {
+            sheet: "S".into(),
+            range: FormatRange::Cells(CellRange::single(cell("A1"))),
+            format: CellFormat {
+                bold: Some(true),
+                ..CellFormat::default()
+            },
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[EditOp::Format {
+        sheet: "S".into(),
+        range: FormatRange::Cells(CellRange::single(cell("A1"))),
+        format: CellFormat {
+            fill: Some(ColorChoice::Named(NamedColor::Blue)),
+            ..CellFormat::default()
+        },
+        restore: None,
+    }])
+    .unwrap();
+    let undo = formatted.reverse_batch(SpreadsheetRevision::new(12));
+    ss.apply_batch(&undo).unwrap();
+    let format = ss.sheet("S").unwrap().cell_format(cell("A1"));
+    assert!(!format.bold);
+    assert_eq!(format.fill, Some(NamedColor::Blue));
+
+    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+");
+    let widths = ss
+        .apply_edit(&[EditOp::SetColumnWidths {
+            sheet: "S".into(),
+            widths: vec![ColumnWidth {
+                column: 1,
+                width: Some(140),
+            }],
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[EditOp::SetColumnWidths {
+        sheet: "S".into(),
+        widths: vec![
+            ColumnWidth {
+                column: 1,
+                width: Some(180),
+            },
+            ColumnWidth {
+                column: 2,
+                width: Some(120),
+            },
+        ],
+        restore: None,
+    }])
+    .unwrap();
+    let undo = widths.reverse_batch(SpreadsheetRevision::new(13));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(sheet.column_widths.get(&1), Some(&180));
+    assert_eq!(sheet.column_widths.get(&2), Some(&120));
+
+    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+");
+    let frozen = ss
+        .apply_edit(&[EditOp::SetFrozen {
+            sheet: "S".into(),
+            frozen: FrozenPanes {
+                rows: 1,
+                columns: 0,
+            },
+            restore: None,
+        }])
+        .unwrap();
+    ss.apply_edit(&[EditOp::SetFrozen {
+        sheet: "S".into(),
+        frozen: FrozenPanes {
+            rows: 2,
+            columns: 1,
+        },
+        restore: None,
+    }])
+    .unwrap();
+    let undo = frozen.reverse_batch(SpreadsheetRevision::new(14));
+    ss.apply_batch(&undo).unwrap();
+    assert_eq!(
+        ss.sheet("S").unwrap().frozen,
+        FrozenPanes {
+            rows: 2,
+            columns: 1
+        }
+    );
+
+    // Undoing a fill keeps later cells and formats outside the filled cells.
+    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+
+@sheet S
+@rows 1
+1	2
+");
+    let filled = ss
+        .apply_edit(&[EditOp::Fill {
+            sheet: "S".into(),
+            source: CellRange::parse_a1("A1:A1").unwrap(),
+            target: CellRange::parse_a1("A2:A3").unwrap(),
+            skip_rows: Vec::new(),
+        }])
+        .unwrap();
+    ss.apply_edit(&[
+        EditOp::SetCells {
+            sheet: "S".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: cell("C1"),
+                value: "5".into(),
+                kept: None,
+            }]),
+        },
+        EditOp::Format {
+            sheet: "S".into(),
+            range: FormatRange::Cells(CellRange::single(cell("C1"))),
+            format: CellFormat {
+                fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                ..CellFormat::default()
+            },
+            restore: None,
+        },
+    ])
+    .unwrap();
+    let undo = filled.reverse_batch(SpreadsheetRevision::new(15));
+    ss.apply_batch(&undo).unwrap();
+    let sheet = ss.sheet("S").unwrap();
+    assert_eq!(sheet.cells.get(&cell("A2")), None);
+    assert_eq!(sheet.cells.get(&cell("A3")), None);
+    assert_eq!(sheet.cells.get(&cell("C1")), Some(&CellValue::Number(5.0)));
+    assert_eq!(
+        sheet.cell_format(cell("C1")).fill,
+        Some(NamedColor::Blue)
+    );
+}
+
+#[test]
+fn reverse_conflicts_name_later_changed_cells_inside_the_restored_area() {
+    use rain_core::{
+        CellAssignment, CellAssignments, CellRange, CellRef, EditOp, SortColumn, SortDirection,
+        SpreadsheetRevision,
+    };
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("C.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n2\tb\n1\ta\n",
+    )
+    .unwrap();
+    let path = SpreadsheetPath::new("C.sheet").unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let cell = |a1: &str| CellRef::parse_a1(a1).unwrap();
+    let set = |base: SpreadsheetRevision, a1: &str, value: &str| EditBatch {
+        base_rev: base,
+        ops: vec![EditOp::SetCells {
+            sheet: "S".into(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: cell(a1),
+                value: value.to_owned().into(),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let sorted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::Sort {
+                    sheet: "S".into(),
+                    range: CellRange::parse_a1("A1:B2").unwrap(),
+                    columns: vec![SortColumn {
+                        column: 1,
+                        direction: SortDirection::Asc,
+                    }],
+                    heading_row: false,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    // A later cell change inside the sorted range makes the reverse conflict and names it.
+    let _ = vault
+        .edit_spreadsheet(&path, &set(sorted.rev, "A1", "99"))
+        .unwrap();
+    let error = vault
+        .edit_spreadsheet(&path, &sorted.reverse)
+        .unwrap_err();
+    let VaultError::SpreadsheetConflict { cells, .. } = error else {
+        panic!("expected conflict, got {error:?}");
+    };
+    assert!(
+        cells
+            .iter()
+            .any(|item| item.sheet == "S" && item.cell == cell("A1")),
+        "{cells:?}"
+    );
+
+    // The same for reversing an inserted row after a later edit in that row.
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let inserted = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "S".into(),
+                    row: 2,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .unwrap();
+    let _ = vault
+        .edit_spreadsheet(&path, &set(inserted.rev, "A2", "later"))
+        .unwrap();
+    let error = vault
+        .edit_spreadsheet(&path, &inserted.reverse)
+        .unwrap_err();
+    let VaultError::SpreadsheetConflict { cells, .. } = error else {
+        panic!("expected conflict, got {error:?}");
+    };
+    assert!(
+        cells
+            .iter()
+            .any(|item| item.sheet == "S" && item.cell == cell("A2")),
+        "{cells:?}"
     );
 }

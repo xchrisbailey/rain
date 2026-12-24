@@ -1000,3 +1000,132 @@ async fn a_client_cannot_list_revisions_as_own_to_skip_another_writers_edit() {
     let cells = fs::read_to_string(tmp.path().join(path)).unwrap();
     assert!(cells.contains("20"), "{cells}");
 }
+
+#[tokio::test]
+async fn reversing_a_sort_keeps_later_changes_and_cached_results_match_the_file() {
+    use rain_core::{
+        CellAssignment, CellAssignments, CellFormat, CellRange, CellRef, ColorChoice, EditBatch,
+        EditOp, FormatRange, NamedColor, SortColumn, SortDirection, SpreadsheetRevision,
+    };
+    let tmp = TempDir::new().unwrap();
+    let path = "Sorted.sheet";
+    fs::write(
+        tmp.path().join(path),
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n2\tb\t999\n1\ta\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+    let overview: serde_json::Value = client
+        .get(format!("{base}/v1/spreadsheets/{path}"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rev = SpreadsheetRevision::new(overview["rev"].as_u64().unwrap());
+    let sorted: serde_json::Value = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&EditBatch {
+            base_rev: rev,
+            ops: vec![EditOp::Sort {
+                sheet: "S".into(),
+                range: CellRange::parse_a1("A1:B2").unwrap(),
+                columns: vec![SortColumn {
+                    column: 1,
+                    direction: SortDirection::Asc,
+                }],
+                heading_row: false,
+                restore: None,
+            }],
+            allow_changed_results: false,
+            origin: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sorted_rev = SpreadsheetRevision::new(sorted["rev"].as_u64().unwrap());
+    let reverse: EditBatch = serde_json::from_value(sorted["reverse"].clone()).unwrap();
+    let later: serde_json::Value = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&EditBatch {
+            base_rev: sorted_rev,
+            ops: vec![
+                EditOp::SetCells {
+                    sheet: "S".into(),
+                    cells: CellAssignments(vec![CellAssignment {
+                        cell: CellRef::parse_a1("C1").unwrap(),
+                        value: "123".into(),
+                        kept: None,
+                    }]),
+                },
+                EditOp::Format {
+                    sheet: "S".into(),
+                    range: FormatRange::Cells(CellRange::single(CellRef::parse_a1("C1").unwrap())),
+                    format: CellFormat {
+                        fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                        ..CellFormat::default()
+                    },
+                    restore: None,
+                },
+            ],
+            allow_changed_results: false,
+            origin: None,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(later["rev"].as_u64().is_some(), true, "{later}");
+    let reversed = client
+        .post(format!("{base}/v1/spreadsheets/{path}/edit"))
+        .bearer_auth(tok)
+        .json(&reverse)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reversed.status(), StatusCode::OK);
+    let cells: rain_core::spreadsheet::SpreadsheetCells = client
+        .get(format!("{base}/v1/spreadsheets/{path}/read?sheet=S&range=C1:C1"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c1 = cells
+        .cells
+        .iter()
+        .find(|cell| cell.cell == CellRef::parse_a1("C1").unwrap())
+        .unwrap();
+    assert_eq!(c1.displayed, "123");
+    assert_eq!(c1.contents, rain_core::CellValue::Number(123.0));
+    let text = fs::read_to_string(tmp.path().join(path)).unwrap();
+    assert!(text.contains("123"), "{text}");
+    let overview_body: serde_json::Value = client
+        .get(format!("{base}/v1/spreadsheets/{path}"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        overview_body["sheets"][0]["format_rules"][0]["format"]["fill"]["named"],
+        "blue",
+        "{overview_body}"
+    );
+}

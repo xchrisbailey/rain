@@ -1008,6 +1008,7 @@ pub(crate) fn apply_fill_with_skipped_rows(
             }
         }
         spreadsheet.sheets[sheet_idx].formats = super::simplify_format_rules(&new_rules);
+        let after_formats = spreadsheet.sheets[sheet_idx].formats.clone();
         for (cell, value, kept) in final_values {
             let sheet = &mut spreadsheet.sheets[sheet_idx];
             match value {
@@ -1037,6 +1038,7 @@ pub(crate) fn apply_fill_with_skipped_rows(
                 cells,
                 formats: Some(FormatsRestore {
                     formats: original_formats,
+                    after_formats: Some(after_formats),
                     preserved: Some(original_preserved),
                 }),
             }],
@@ -1242,6 +1244,7 @@ pub(crate) fn apply_fill_with_skipped_rows(
     }
     let new_formats = super::simplify_format_rules(&rules);
     spreadsheet.sheets[sheet_idx].formats = new_formats;
+    let after_formats = spreadsheet.sheets[sheet_idx].formats.clone();
 
     for (cell, value, kept) in final_values {
         let sheet = &mut spreadsheet.sheets[sheet_idx];
@@ -1274,6 +1277,7 @@ pub(crate) fn apply_fill_with_skipped_rows(
             cells,
             formats: Some(FormatsRestore {
                 formats: original_formats,
+                after_formats: Some(after_formats),
                 preserved: Some(original_preserved),
             }),
         }],

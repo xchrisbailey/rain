@@ -85,12 +85,12 @@ pub use clipboard::{
 };
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
-    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, MAX_EDIT_CELLS,
-    SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
+    ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, FrozenRestore,
+    MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use fill::fill_preview_value;
-pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
+pub use format::{apply_format_rule, restored_formats, simplify_format_rules, whole_sheet_target};
 pub use formula::{
     FormulaReference, ReferenceCell, ReferenceKind, adjust_formula, formula_references,
     quote_sheet_name,

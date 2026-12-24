@@ -263,9 +263,15 @@ pub struct RowsRestore {
     /// Earlier format rules, when they must be restored exactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formats: Option<Vec<FormatRule>>,
+    /// Format rules right after the structural edit, to tell later changes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_formats: Option<Vec<FormatRule>>,
     /// Earlier frozen panes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<FrozenPanes>,
+    /// Frozen panes right after the structural edit, to tell later changes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_frozen: Option<FrozenPanes>,
     /// Earlier preserved lines and anchors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preserved: Option<Vec<PreservedLine>>,
@@ -290,9 +296,15 @@ pub struct ColumnsRestore {
     /// Earlier format rules, when they must be restored exactly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formats: Option<Vec<FormatRule>>,
+    /// Format rules right after the structural edit, to tell later changes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_formats: Option<Vec<FormatRule>>,
     /// Earlier frozen panes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<FrozenPanes>,
+    /// Frozen panes right after the structural edit, to tell later changes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_frozen: Option<FrozenPanes>,
     /// Earlier column widths.
     #[serde(
         default,
@@ -300,6 +312,13 @@ pub struct ColumnsRestore {
         skip_serializing_if = "Option::is_none"
     )]
     pub column_widths: Option<BTreeMap<u32, u32>>,
+    /// Column widths right after the structural edit, to tell later changes apart.
+    #[serde(
+        default,
+        with = "option_u32_map_serde",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub after_widths: Option<BTreeMap<u32, u32>>,
     /// Earlier preserved lines and anchors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preserved: Option<Vec<PreservedLine>>,
@@ -593,8 +612,14 @@ fn validate_rows_restore(restore: Option<&RowsRestore>) -> Result<(), EditError>
     if let Some(formats) = &restore.formats {
         validate_formats(formats)?;
     }
+    if let Some(after) = &restore.after_formats {
+        validate_formats(after)?;
+    }
     if let Some(frozen) = &restore.frozen {
         validate_frozen(*frozen)?;
+    }
+    if let Some(frozen) = restore.after_frozen {
+        validate_frozen(frozen)?;
     }
     if let Some(preserved) = &restore.preserved {
         validate_preserved(preserved)?;
@@ -619,10 +644,23 @@ fn validate_columns_restore(restore: Option<&ColumnsRestore>) -> Result<(), Edit
     if let Some(formats) = &restore.formats {
         validate_formats(formats)?;
     }
+    if let Some(after) = &restore.after_formats {
+        validate_formats(after)?;
+    }
     if let Some(frozen) = &restore.frozen {
         validate_frozen(*frozen)?;
     }
+    if let Some(frozen) = restore.after_frozen {
+        validate_frozen(frozen)?;
+    }
     if let Some(widths) = &restore.column_widths {
+        for column in widths.keys() {
+            if *column == 0 || *column > MAX_COLUMNS {
+                return Err(EditError(format!("column {column} out of range")));
+            }
+        }
+    }
+    if let Some(widths) = &restore.after_widths {
         for column in widths.keys() {
             if *column == 0 || *column > MAX_COLUMNS {
                 return Err(EditError(format!("column {column} out of range")));
@@ -1134,6 +1172,20 @@ impl<'a> AxisRestore<'a> {
         }
     }
 
+    fn frozen(&self) -> Option<FrozenPanes> {
+        match self {
+            Self::Rows(r) => r.frozen,
+            Self::Columns(r) => r.frozen,
+        }
+    }
+
+    fn after_frozen(&self) -> Option<FrozenPanes> {
+        match self {
+            Self::Rows(r) => r.after_frozen,
+            Self::Columns(r) => r.after_frozen,
+        }
+    }
+
     fn formats(&self) -> Option<&Vec<FormatRule>> {
         match self {
             Self::Rows(r) => r.formats.as_ref(),
@@ -1141,10 +1193,10 @@ impl<'a> AxisRestore<'a> {
         }
     }
 
-    fn frozen(&self) -> Option<FrozenPanes> {
+    fn after_formats(&self) -> Option<&Vec<FormatRule>> {
         match self {
-            Self::Rows(r) => r.frozen,
-            Self::Columns(r) => r.frozen,
+            Self::Rows(r) => r.after_formats.as_ref(),
+            Self::Columns(r) => r.after_formats.as_ref(),
         }
     }
 
@@ -1159,6 +1211,13 @@ impl<'a> AxisRestore<'a> {
         match self {
             Self::Rows(_) => None,
             Self::Columns(r) => r.column_widths.as_ref(),
+        }
+    }
+
+    fn after_widths(&self) -> Option<&BTreeMap<u32, u32>> {
+        match self {
+            Self::Rows(_) => None,
+            Self::Columns(r) => r.after_widths.as_ref(),
         }
     }
 
@@ -1392,16 +1451,55 @@ fn apply_axis(
             sheet.kept_values.insert(*cell, text.clone());
         }
         if let Some(formats) = restore.formats() {
-            sheet.formats = formats.clone();
+            sheet.formats = if let Some(after) = restore.after_formats() {
+                let after_in_geometry = transform_formats_only(after, movement);
+                super::restored_formats(formats, &after_in_geometry, &sheet.formats)
+            } else {
+                formats.clone()
+            };
         }
-        if let Some(frozen) = restore.frozen() {
-            sheet.frozen = frozen;
+        if let Some(before_frozen) = restore.frozen() {
+            let desired = if let Some(after) = restore.after_frozen() {
+                if old_frozen == after {
+                    before_frozen
+                } else {
+                    old_frozen
+                }
+            } else {
+                before_frozen
+            };
+            sheet.frozen = desired;
         }
         if let Some(preserved) = restore.preserved() {
             sheet.preserved = preserved.clone();
         }
         if let Some(widths) = restore.column_widths() {
-            sheet.column_widths = widths.clone();
+            let merged = if let Some(after) = restore.after_widths() {
+                let after_in_geometry = transform_widths_only(after, movement);
+                let current = sheet.column_widths.clone();
+                let mut columns: BTreeSet<u32> = BTreeSet::new();
+                columns.extend(widths.keys().copied());
+                columns.extend(after_in_geometry.keys().copied());
+                columns.extend(current.keys().copied());
+                let mut result = BTreeMap::new();
+                for column in columns {
+                    let before_value = widths.get(&column).copied();
+                    let after_value = after_in_geometry.get(&column).copied();
+                    let current_value = current.get(&column).copied();
+                    let desired = if current_value == after_value {
+                        before_value
+                    } else {
+                        current_value
+                    };
+                    if let Some(width) = desired {
+                        result.insert(column, width);
+                    }
+                }
+                result
+            } else {
+                widths.clone()
+            };
+            sheet.column_widths = merged;
         }
         apply_formula_restore(spreadsheet, restore.formulas())?;
     }
@@ -1467,7 +1565,9 @@ fn apply_axis(
                 cells: deleted_cells,
                 kept: deleted_kept,
                 formats: Some(old_formats),
+                after_formats: Some(spreadsheet.sheets[target_index].formats.clone()),
                 frozen: Some(old_frozen),
+                after_frozen: Some(spreadsheet.sheets[target_index].frozen),
                 preserved: Some(old_preserved),
                 formulas: formula_restore,
             };
@@ -1492,8 +1592,11 @@ fn apply_axis(
                 cells: deleted_cells,
                 kept: deleted_kept,
                 formats: Some(old_formats),
+                after_formats: Some(spreadsheet.sheets[target_index].formats.clone()),
                 frozen: Some(old_frozen),
+                after_frozen: Some(spreadsheet.sheets[target_index].frozen),
                 column_widths: Some(old_widths),
+                after_widths: Some(spreadsheet.sheets[target_index].column_widths.clone()),
                 preserved: Some(old_preserved),
                 formulas: formula_restore,
             };
@@ -1636,6 +1739,36 @@ fn transform_format_target(target: &FormatRange, movement: AxisMove) -> Option<F
             }))
         }
     }
+}
+
+fn transform_widths_only(
+    widths: &BTreeMap<u32, u32>,
+    movement: AxisMove,
+) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    if movement.axis != Axis::Columns {
+        return widths.clone();
+    }
+    for (column, width) in widths {
+        if let Some(new_column) = movement.move_value(*column)
+            && new_column <= MAX_COLUMNS
+        {
+            out.insert(new_column, *width);
+        }
+    }
+    out
+}
+
+fn transform_formats_only(rules: &[FormatRule], movement: AxisMove) -> Vec<FormatRule> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            transform_format_target(&rule.target, movement).map(|target| FormatRule {
+                target,
+                format: rule.format.clone(),
+            })
+        })
+        .collect()
 }
 
 fn transform_formats_and_preserved(sheet: &mut Sheet, movement: AxisMove) {

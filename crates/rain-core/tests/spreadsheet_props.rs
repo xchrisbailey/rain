@@ -1018,6 +1018,7 @@ fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
                                 rows: *count % 4,
                                 columns: (aux % 3) as u32,
                             },
+                            restore: None,
                         });
                     }
                 }

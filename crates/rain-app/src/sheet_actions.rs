@@ -1694,11 +1694,16 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                 restore: restore.clone(),
             })
         }
-        EditOp::SetFrozen { sheet, frozen } => {
+        EditOp::SetFrozen {
+            sheet,
+            frozen,
+            restore,
+        } => {
             let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
             Some(EditOp::SetFrozen {
                 sheet: new_sheet,
                 frozen: *frozen,
+                restore: restore.clone(),
             })
         }
         EditOp::Sort {

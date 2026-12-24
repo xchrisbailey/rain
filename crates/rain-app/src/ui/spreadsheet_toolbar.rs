@@ -376,6 +376,7 @@ fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
                 vec![EditOp::SetFrozen {
                     sheet,
                     frozen: rain_core::FrozenPanes { rows, columns },
+                    restore: None,
                 }],
             );
             app.spreadsheet.toolbar.menu = None;

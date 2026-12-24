@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use super::{
     Alignment, CellFormat, CellRange, CellRef, ColorChoice, FormatRange, FormatRule, MAX_COLUMNS,
-    MAX_ROWS,
+    MAX_ROWS, NamedColor,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +328,182 @@ pub fn simplify_format_rules(rules: &[FormatRule]) -> Vec<FormatRule> {
         out.push(FormatRule { target, format });
     }
     out
+}
+
+fn rect_contains(rect: Rect, r: u32, c: u32) -> bool {
+    r >= rect.r1 && r <= rect.r2 && c >= rect.c1 && c <= rect.c2
+}
+
+fn resolved_at<T: Clone>(regions: &[(Rect, T)], default: &T, r: u32, c: u32) -> T {
+    for (rect, value) in regions {
+        if rect_contains(*rect, r, c) {
+            return value.clone();
+        }
+    }
+    default.clone()
+}
+
+fn restore_attribute<T: Clone + PartialEq>(
+    before: &[FormatRule],
+    after: &[FormatRule],
+    current: &[FormatRule],
+    changes: &mut Vec<FormatRule>,
+    extract: impl Fn(&CellFormat) -> Option<T>,
+    default: T,
+    apply: impl Fn(&mut CellFormat, T),
+) {
+    let before_regions = regions(before, &extract, default.clone());
+    let after_regions = regions(after, &extract, default.clone());
+    let current_regions = regions(current, &extract, default.clone());
+    let mut rects: Vec<Rect> = Vec::new();
+    for list in [&before_regions, &after_regions, &current_regions] {
+        for (rect, _) in list.iter() {
+            rects.push(*rect);
+        }
+    }
+    if rects.is_empty() {
+        return;
+    }
+    let bounds = Boundaries::for_rects(&rects);
+    for r in 0..bounds.rows.len().saturating_sub(1) {
+        for c in 0..bounds.cols.len().saturating_sub(1) {
+            let sample_r = bounds.rows[r];
+            let sample_c = bounds.cols[c];
+            let before_value = resolved_at(&before_regions, &default, sample_r, sample_c);
+            let after_value = resolved_at(&after_regions, &default, sample_r, sample_c);
+            let current_value = resolved_at(&current_regions, &default, sample_r, sample_c);
+            let desired = if current_value == after_value {
+                before_value
+            } else {
+                current_value.clone()
+            };
+            if desired == current_value {
+                continue;
+            }
+            let mut format = CellFormat::default();
+            apply(&mut format, desired);
+            changes.push(FormatRule {
+                target: FormatRange::Cells(CellRange {
+                    start: CellRef::new(bounds.rows[r], bounds.cols[c]),
+                    end: CellRef::new(
+                        bounds.rows[r + 1].saturating_sub(1),
+                        bounds.cols[c + 1].saturating_sub(1),
+                    ),
+                }),
+                format,
+            });
+        }
+    }
+}
+
+/// Restores formatting changed by an edit while keeping formatting changed
+/// later: on tiles where the current format still equals the format right
+/// after the edit, the earlier format returns; elsewhere the current wins.
+#[must_use]
+pub fn restored_formats(
+    before: &[FormatRule],
+    after: &[FormatRule],
+    current: &[FormatRule],
+) -> Vec<FormatRule> {
+    if current == after {
+        return before.to_vec();
+    }
+    let mut changes = current.to_vec();
+    restore_attribute(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| format.bold,
+        false,
+        |target, value| target.bold = Some(value),
+    );
+    restore_attribute(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| format.italic,
+        false,
+        |target, value| target.italic = Some(value),
+    );
+    restore_attribute(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| format.underline,
+        false,
+        |target, value| target.underline = Some(value),
+    );
+    restore_attribute(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| format.strike,
+        false,
+        |target, value| target.strike = Some(value),
+    );
+    restore_attribute(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| format.align,
+        Alignment::Auto,
+        |target, value| target.align = Some(value),
+    );
+    restore_attribute::<Option<NamedColor>>(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| {
+            format.text.map(|choice| match choice {
+                ColorChoice::Named(color) => Some(color),
+                ColorChoice::Auto => None,
+            })
+        },
+        None,
+        |target, value| {
+            target.text = Some(match value {
+                Some(color) => ColorChoice::Named(color),
+                None => ColorChoice::Auto,
+            });
+        },
+    );
+    restore_attribute::<Option<NamedColor>>(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| {
+            format.fill.map(|choice| match choice {
+                ColorChoice::Named(color) => Some(color),
+                ColorChoice::Auto => None,
+            })
+        },
+        None,
+        |target, value| {
+            target.fill = Some(match value {
+                Some(color) => ColorChoice::Named(color),
+                None => ColorChoice::Auto,
+            });
+        },
+    );
+    restore_attribute::<String>(
+        before,
+        after,
+        current,
+        &mut changes,
+        |format| format.number_format.clone(),
+        String::new(),
+        |target, value| {
+            target.number_format = Some(value);
+        },
+    );
+    simplify_format_rules(&changes)
 }
 
 /// Applies one format rule and simplifies the result.
