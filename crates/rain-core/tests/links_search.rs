@@ -19,6 +19,7 @@ fn set_cell(sheet: &str, cell: &str, value: &str) -> EditBatch {
                 kept: None,
             }]),
         }],
+        own_revs: Vec::new(),
     }
 }
 
@@ -39,6 +40,7 @@ fn set_cells(sheet: &str, values: &[(&str, &str)]) -> EditBatch {
                     .collect(),
             ),
         }],
+        own_revs: Vec::new(),
     }
 }
 

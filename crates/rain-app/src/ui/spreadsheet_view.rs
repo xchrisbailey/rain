@@ -67,7 +67,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .overlays
                 .get(path)
                 .is_some_and(|sheets| !sheets.is_empty())
-                || state.spreadsheet.edit.failure.is_some()
+                || state.spreadsheet.edit.has_failed_for(path)
                 || state
                     .spreadsheet
                     .edit
@@ -182,7 +182,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .single_line()
         .w_full()
         .min_w(0.0)
-        .h_full()
         .px(2.0)
         .color(palette.fg)
         .caret(palette.accent, palette.accent_soft)
@@ -358,8 +357,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     }
-    if let Some(failure) = state.spreadsheet.edit.failure.clone()
-        && state.spreadsheet.edit.failed_path == active_path
+    if let Some(active_path) = active_path.as_ref()
+        && let Some(failure) = state.spreadsheet.edit.failure_message_for(active_path)
     {
         shell = shell.child(
             row()
@@ -397,10 +396,28 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                                 .font(palette.ui_font(12.0, 550.0))
                                 .color(palette.accent),
                         ),
+                )
+                .child(
+                    el().key("sheet-save-discard")
+                        .role("button")
+                        .label("Discard")
+                        .px(9.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                            app.discard_failed_sheet_save(tx);
+                        })
+                        .child(
+                            text("Discard")
+                                .font(palette.ui_font(12.0, 550.0))
+                                .color(palette.fg_muted),
+                        ),
                 ),
         );
     }
-    let conflicts: Vec<(u64, String, String, String)> = state
+    let conflicts: Vec<(u64, String, String, String, bool)> = state
         .spreadsheet
         .active_conflicts()
         .into_iter()
@@ -410,10 +427,20 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 format!("{}!{}", conflict.sheet, conflict.cell.to_a1()),
                 conflict.raw.clone(),
                 state.spreadsheet.conflict_newer_text(conflict),
+                conflict.deleted,
             )
         })
         .collect();
-    for (id, address, typed, newer) in conflicts {
+    for (id, address, typed, newer, deleted) in conflicts {
+        let message = if deleted {
+            format!(
+                "{address} was deleted elsewhere. Your text: \"{typed}\" is kept and not saved."
+            )
+        } else {
+            format!(
+                "{address} changed elsewhere. Your text: \"{typed}\" — newer value: \"{newer}\"."
+            )
+        };
         shell = shell.child(
             row()
                 .key(format!("sheet-conflict-{id}"))
@@ -425,15 +452,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .fill(palette.warning_soft)
                 .border(1.0, palette.warning)
                 .child(
-                    text(format!(
-                        "{address} changed elsewhere. Your text: \"{typed}\" — newer value: \"{newer}\"."
-                    ))
-                    .key(format!("sheet-conflict-text-{id}"))
-                    .font(palette.ui_font(12.5, 500.0))
-                    .color(palette.fg)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
+                    text(message)
+                        .key(format!("sheet-conflict-text-{id}"))
+                        .font(palette.ui_font(12.5, 500.0))
+                        .color(palette.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     el().key(format!("sheet-conflict-keep-{id}"))
@@ -686,6 +711,22 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         .text
         .map(|c| named_text(palette, c))
         .unwrap_or(palette.fg);
+    let normalized = crate::spreadsheet_edit::normalize_cell_text(
+        &state.spreadsheet.edit.buffer.text,
+        &state.spreadsheet.sheet_region,
+    );
+    let right_for_value = matches!(resolved.align, rain_core::Alignment::Auto)
+        && matches!(
+            rain_core::parse_typed_cell(&normalized),
+            Some(rain_core::CellValue::Number(_) | rain_core::CellValue::Date(_))
+        );
+    let alignment = match resolved.align {
+        rain_core::Alignment::Left => rune::Align::Start,
+        rain_core::Alignment::Center => rune::Align::Center,
+        rain_core::Alignment::Right => rune::Align::End,
+        rain_core::Alignment::Auto if right_for_value => rune::Align::End,
+        rain_core::Alignment::Auto => rune::Align::Start,
+    };
     let mut style = palette.ui_font(12.0, if resolved.bold { 650.0 } else { 450.0 });
     if resolved.italic {
         style = style.italic();
@@ -711,8 +752,8 @@ pub(crate) fn build_cell_editor(state: &RainApp, palette: &ThemePalette) -> Opti
         .single_line()
         .grow(1.0)
         .min_w(0.0)
-        .h_full()
         .px(6.0)
+        .align(alignment)
         .color(text_color)
         .caret(palette.accent, palette.accent_soft)
         .on_edit(|app: &mut RainApp| &mut app.spreadsheet.edit.buffer)

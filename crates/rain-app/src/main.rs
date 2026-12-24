@@ -113,39 +113,29 @@ fn main() -> ExitCode {
         .with_state(rain_app)
         .titlebar(app_titlebar())
         .on_close_request(|state: &mut RainApp, _tx| {
-            if !state.has_unsaved_sheet_edits() {
-                return CloseResponse::Close;
-            }
-            match state.flush_all_sheet_edits_blocking() {
-                Ok(()) if !state.has_unsaved_sheet_edits() => CloseResponse::Close,
-                Ok(()) => CloseResponse::Defer,
-                Err(reason) => {
-                    state.spreadsheet.edit.notice =
-                        Some(format!("Spreadsheet edits are not saved yet: {reason}"));
-                    CloseResponse::Defer
-                }
+            if state.handle_close_request() {
+                CloseResponse::Close
+            } else {
+                CloseResponse::Defer
             }
         })
         .on_quit_request(|state: &mut RainApp, _tx| {
-            if !state.has_unsaved_sheet_edits() {
-                return QuitResponse::Quit;
-            }
-            match state.flush_all_sheet_edits_blocking() {
-                Ok(()) if !state.has_unsaved_sheet_edits() => QuitResponse::Quit,
-                Ok(()) => QuitResponse::Defer,
-                Err(reason) => {
-                    state.spreadsheet.edit.notice =
-                        Some(format!("Spreadsheet edits are not saved yet: {reason}"));
-                    QuitResponse::Defer
-                }
+            if state.handle_quit_request() {
+                QuitResponse::Quit
+            } else {
+                QuitResponse::Defer
             }
         })
         .on_close(|state: &mut RainApp, _tx| {
-            let _ = state.flush_all_sheet_edits_blocking();
+            if !state.quit_discarding_sheets {
+                let _ = state.flush_all_sheet_edits_blocking();
+            }
         })
         // AppKit may end the process without dropping the state, so write queued settings here.
         .on_quit(|state: &mut RainApp, _tx| {
-            let _ = state.flush_all_sheet_edits_blocking();
+            if !state.quit_discarding_sheets {
+                let _ = state.flush_all_sheet_edits_blocking();
+            }
             state.flush_persistence();
         });
     #[cfg(target_os = "macos")]

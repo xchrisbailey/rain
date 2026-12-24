@@ -76,7 +76,7 @@ pub use edit::{
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use structure::{
     ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
-    StructureChange,
+    StructureChange, StructureMove,
 };
 pub(crate) use structure::{apply_structural, is_structural, validate_structural};
 

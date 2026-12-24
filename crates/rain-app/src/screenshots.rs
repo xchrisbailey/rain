@@ -16,7 +16,9 @@ use tokio::runtime::Builder;
 
 use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
 use crate::spreadsheet::{HEADING_HEIGHT, ROW_HEIGHT, SHEET_GRID_KEY};
-use crate::spreadsheet_edit::{CellConflict, EditOrigin, OptimisticCell, OverlayKind};
+use crate::spreadsheet_edit::{
+    CellConflict, EditOrigin, EditPurpose, OptimisticCell, OverlayKind, PendingCell, PendingEdit,
+};
 use crate::ui::grid::{GridCellPos, GridSelection, viewport_key};
 
 const SIZE: (f32, f32) = (1280.0, 820.0);
@@ -92,6 +94,9 @@ fn capture(
         shot,
         Shot::BudgetKept
             | Shot::Range
+            | Shot::Typing
+            | Shot::Conflict
+            | Shot::FailedSave
             | Shot::Bottom
             | Shot::Damaged
             | Shot::Palette
@@ -313,6 +318,7 @@ fn capture(
                                     kind: OverlayKind::Conflict,
                                 },
                             );
+                        let base_rev = app.spreadsheet.rev.unwrap_or_default();
                         app.spreadsheet.edit.conflicts.push(CellConflict {
                             id,
                             path,
@@ -320,6 +326,8 @@ fn capture(
                             cell,
                             raw: "1250".to_owned(),
                             typed: "1250".to_owned(),
+                            base_rev,
+                            deleted: false,
                         });
                         app.spreadsheet.edit.buffer.replace_text("1250".to_owned());
                         app.spreadsheet
@@ -352,9 +360,24 @@ fn capture(
                                     kind: OverlayKind::Unsaved,
                                 },
                             );
-                        app.spreadsheet.edit.failure =
-                            Some("Could not save: connection refused".to_owned());
-                        app.spreadsheet.edit.failed_path = Some(path);
+                        let base_rev = app.spreadsheet.rev.unwrap_or_default();
+                        app.spreadsheet.edit.add_failed_edit(
+                            path.clone(),
+                            "Could not save: connection refused".to_owned(),
+                            PendingEdit {
+                                id,
+                                path,
+                                purpose: EditPurpose::User,
+                                cells: vec![PendingCell {
+                                    sheet: "Budget".to_owned(),
+                                    cell,
+                                    raw: "1250".to_owned(),
+                                    typed: "1250".to_owned(),
+                                }],
+                                batch: None,
+                                base_rev: Some(base_rev),
+                            },
+                        );
                         app.spreadsheet.edit.buffer.replace_text("1250".to_owned());
                         app.spreadsheet
                             .edit

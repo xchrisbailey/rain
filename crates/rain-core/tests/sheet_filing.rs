@@ -23,6 +23,7 @@ fn set_cell(sheet: &str, cell: &str, value: &str) -> EditBatch {
             }]),
         }],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     }
 }
 

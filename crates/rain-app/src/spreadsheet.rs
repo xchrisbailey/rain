@@ -174,6 +174,7 @@ pub struct SpreadsheetState {
     pub reset_scroll: bool,
     pub focus_pending: bool,
     pub prepared_formats: PreparedFormats,
+    pub sheet_region: crate::spreadsheet_edit::SheetRegion,
     pub edit: SheetEditState,
     pub pending_edge: Option<EdgeRequest>,
     pub next_edge_request: u64,
@@ -218,6 +219,7 @@ impl Default for SpreadsheetState {
             reset_scroll: false,
             focus_pending: false,
             prepared_formats: PreparedFormats::default(),
+            sheet_region: crate::spreadsheet_edit::SheetRegion::default(),
             edit: SheetEditState::default(),
             pending_edge: None,
             next_edge_request: 0,
@@ -486,7 +488,8 @@ impl SpreadsheetState {
         let Some(cell) = self.selected_cell() else {
             return String::new();
         };
-        typed_cell_text(&cell.contents)
+        // The formula bar shows the same regional text the cell editor uses.
+        crate::spreadsheet_edit::display_cell_text(&cell.contents, &self.sheet_region)
     }
 
     /// Reason shown beside the formula bar for the selected cell.
@@ -553,6 +556,18 @@ impl SpreadsheetState {
         };
         if self.edit.mode != EditMode::Select && self.selection.anchor == GridCellPos::new(row, col)
         {
+            if style.align == GridAlign::Left && matches!(resolved.align, Alignment::Auto) {
+                let normalized = crate::spreadsheet_edit::normalize_cell_text(
+                    &self.edit.buffer.text,
+                    &self.sheet_region,
+                );
+                if matches!(
+                    rain_core::parse_typed_cell(&normalized),
+                    Some(rain_core::CellValue::Number(_) | rain_core::CellValue::Date(_))
+                ) {
+                    style.align = GridAlign::Right;
+                }
+            }
             style.mark = Some(GridMark::Unsaved);
             return GridCell::styled(self.edit.buffer.text.clone(), style);
         }
@@ -1271,7 +1286,11 @@ impl SpreadsheetState {
                     }
                     return false;
                 }
-                let previous_sheet = self.active_sheet_name().map(str::to_owned);
+                let editing_sheet = (self.edit.mode != EditMode::Select)
+                    .then(|| self.edit.edit_sheet.clone())
+                    .flatten();
+                let previous_sheet =
+                    editing_sheet.or_else(|| self.active_sheet_name().map(str::to_owned));
                 let previous_rules = self.format_rules().to_vec();
                 let new_rev = overview.rev;
                 let sheet_missing = previous_sheet
@@ -1292,7 +1311,16 @@ impl SpreadsheetState {
                     self.cells.clear();
                     self.blocks.clear();
                     self.lru.clear();
-                    self.selection = GridSelection::single(0, 0);
+                    if let Some(cell) = self.edit.edit_cell
+                        && self.edit.mode != EditMode::Select
+                    {
+                        self.selection = GridSelection::single(
+                            cell.row.saturating_sub(1) as usize,
+                            cell.column.saturating_sub(1) as usize,
+                        );
+                    } else {
+                        self.selection = GridSelection::single(0, 0);
+                    }
                     self.stats = None;
                     self.stats_inflight = None;
                     self.stats_pending_since = Some(Instant::now());
@@ -1313,7 +1341,9 @@ impl SpreadsheetState {
                 if self.rev.is_none_or(|current| new_rev >= current) {
                     self.rev = Some(new_rev);
                 }
-                self.edit.observe_rev_idle(&path, new_rev);
+                let drafting =
+                    self.path.as_ref() == Some(&path) && self.edit.mode != EditMode::Select;
+                self.edit.observe_rev_idle(&path, new_rev, drafting);
                 self.missing_notice = None;
                 self.open_error = None;
                 self.overview_refresh_failed = false;
@@ -1551,6 +1581,9 @@ impl RainApp {
         changed_ranges: Vec<ChangedRange>,
         structure: Option<StructureChange>,
     ) {
+        if let Some(structure) = structure.as_ref() {
+            self.apply_sheet_structure_change(&path, rev, structure);
+        }
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
@@ -1645,6 +1678,7 @@ impl RainApp {
         if self.active_view != ActiveView::Spreadsheet || self.spreadsheet.path.is_none() {
             return;
         }
+        self.retry_all_failed_sheet_edits();
         self.refresh_spreadsheets();
         self.spreadsheet.mark_reload();
     }
@@ -1690,7 +1724,12 @@ impl RainApp {
             changed = true;
         }
         if self.spreadsheet.focus_pending && self.spreadsheet.active_sheet_overview().is_some() {
-            tx.focus_when_shown(crate::spreadsheet_edit::SHEET_CELL_EDITOR_KEY, false);
+            let key = if self.spreadsheet.edit.mode == EditMode::Select {
+                SHEET_GRID_KEY
+            } else {
+                crate::spreadsheet_edit::SHEET_CELL_EDITOR_KEY
+            };
+            tx.focus_when_shown(key, false);
             self.spreadsheet.focus_pending = false;
             changed = true;
         }

@@ -8,7 +8,8 @@ use rain_client::ClientError;
 use rain_core::{
     CellAssignment, CellAssignments, CellInput, CellRange, CellRef, CellValue, ChangedRange,
     EditBatch, EditOp, EditSpreadsheetResponse, MAX_COLUMNS, MAX_ROWS, SheetCellRef,
-    SpreadsheetPath, SpreadsheetRevision, parse_typed_cell, typed_cell_text,
+    SpreadsheetPath, SpreadsheetRevision, StructureChange, StructureMove, parse_typed_cell,
+    typed_cell_text,
 };
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
@@ -157,12 +158,47 @@ pub fn normalize_cell_text(raw: &str, region: &SheetRegion) -> String {
     raw.to_owned()
 }
 
+/// Formats a stored cell value for editing in the given region.
+///
+/// The result reads back as the same value through normalize_cell_text.
+#[must_use]
+pub fn display_cell_text(value: &CellValue, region: &SheetRegion) -> String {
+    match value {
+        CellValue::Text(text) => {
+            let normalized = normalize_cell_text(text, region);
+            if parse_typed_cell(&normalized).as_ref() == Some(value) {
+                text.clone()
+            } else {
+                format!("'{text}")
+            }
+        }
+        CellValue::Number(number) => {
+            let base = typed_cell_text(value);
+            if region.decimal == DecimalMark::Comma && base.contains('.') {
+                let candidate = base.replace('.', ",");
+                if parse_typed_cell(&normalize_cell_text(&candidate, region)).as_ref()
+                    == Some(value)
+                {
+                    return candidate;
+                }
+            }
+            if parse_typed_cell(&normalize_cell_text(&base, region)).as_ref() == Some(value) {
+                base
+            } else {
+                // Fall back to an escaped literal only when the value cannot round-trip.
+                typed_cell_text(&CellValue::Number(*number))
+            }
+        }
+        CellValue::Bool(_) | CellValue::Date(_) | CellValue::Formula(_) => typed_cell_text(value),
+    }
+}
+
 fn parse_regional_date(raw: &str, region: &SheetRegion) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.len() != raw.len() || trimmed.is_empty() {
         return None;
     }
-    if let Some(date) = parse_numeric_date(trimmed, region.date_order) {
+    if let Some(date) = parse_numeric_date(trimmed, region) {
         return Some(date);
     }
     parse_named_date(trimmed)
@@ -195,11 +231,17 @@ fn iso_date(year: i32, month: u32, day: u32) -> Option<String> {
     Some(date.format("%Y-%m-%d").to_string())
 }
 
-fn parse_numeric_date(raw: &str, order: DateOrder) -> Option<String> {
+fn parse_numeric_date(raw: &str, region: &SheetRegion) -> Option<String> {
     let sep = raw.chars().find(|c| matches!(c, '/' | '.' | '-'))?;
     if !matches!(sep, '/' | '.' | '-') {
         return None;
     }
+    // A dot is a decimal mark in dot-decimal locales such as en_US, where 1.2.26 is text.
+    // Locales that use a comma decimal also write dates with dots (24.12.2026).
+    if sep == '.' && region.decimal != DecimalMark::Comma {
+        return None;
+    }
+    let order = region.date_order;
     let parts: Vec<&str> = raw.split(sep).collect();
     if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
         return None;
@@ -513,6 +555,10 @@ pub struct CellConflict {
     pub cell: CellRef,
     pub raw: String,
     pub typed: String,
+    /// Revision whose newer value the conflict banner shows.
+    pub base_rev: SpreadsheetRevision,
+    /// True when the cell was deleted by a structural change.
+    pub deleted: bool,
 }
 
 /// One locally queued cell edit.
@@ -541,6 +587,8 @@ pub struct KeptWarning {
     pub title: String,
     pub detail: String,
     pub action: KeptAction,
+    /// Revision the view showed when the edit or clear began.
+    pub base_rev: Option<SpreadsheetRevision>,
 }
 
 /// What a queued batch is for.
@@ -559,6 +607,8 @@ pub struct PendingEdit {
     pub purpose: EditPurpose,
     pub cells: Vec<PendingCell>,
     pub batch: Option<EditBatch>,
+    /// Revision the person was viewing when this draft began, or the banner's newer revision.
+    pub base_rev: Option<SpreadsheetRevision>,
 }
 
 /// Ordered work in the save queue.
@@ -573,6 +623,18 @@ pub enum QueueItem {
 pub struct InFlightEdit {
     pub entry: PendingEdit,
     pub batch: EditBatch,
+}
+
+/// Result of checking whether a conflict's server cell contents equal the typed text.
+pub struct SheetConflictCheck {
+    pub path: SpreadsheetPath,
+    pub id: u64,
+    pub entry: PendingEdit,
+    pub sent_batch: EditBatch,
+    pub current_rev: SpreadsheetRevision,
+    pub cells: Vec<SheetCellRef>,
+    pub fetched: Vec<(String, CellRef, Option<rain_core::SheetCell>)>,
+    pub error: Option<ClientError>,
 }
 
 /// Per-Spreadsheet undo and redo batches from this window only.
@@ -592,6 +654,16 @@ pub struct SheetEditState {
     pub edit_sheet: Option<String>,
     pub original_raw: String,
     pub original_value: Option<CellValue>,
+    /// Revision shown when the active draft began.
+    pub edit_base_rev: Option<SpreadsheetRevision>,
+    /// Spreadsheet owning the active draft, when one is being edited.
+    pub draft_path: Option<SpreadsheetPath>,
+    /// True when a structural change deleted the cell being edited.
+    pub edit_deleted: bool,
+    /// Revisions accepted in this window, per path, for own-edit conflict skipping.
+    pub own_revs: HashMap<SpreadsheetPath, Vec<SpreadsheetRevision>>,
+    /// Last revision whose structural moves were applied to pending cells.
+    pub applied_structure_revs: HashMap<SpreadsheetPath, SpreadsheetRevision>,
     pub overlays: HashMap<SpreadsheetPath, HashMap<String, HashMap<CellRef, OptimisticCell>>>,
     pub conflicts: Vec<CellConflict>,
     pub kept_warning: Option<KeptWarning>,
@@ -602,6 +674,12 @@ pub struct SheetEditState {
     pub queue: VecDeque<QueueItem>,
     pub in_flight: Option<InFlightEdit>,
     pub failed_edit: Option<PendingEdit>,
+    /// Failed edits per Spreadsheet, kept until retried, discarded or superseded.
+    pub failed_edits: HashMap<SpreadsheetPath, Vec<PendingEdit>>,
+    /// Last failure message per Spreadsheet.
+    pub failure_messages: HashMap<SpreadsheetPath, String>,
+    /// Set while the server cell values for a conflict are being checked.
+    pub pending_conflict_check: Option<u64>,
     pub next_id: u64,
     pub histories: HashMap<SpreadsheetPath, SheetHistory>,
     pub pending_reveal: Option<(SpreadsheetPath, Vec<SheetCellRef>)>,
@@ -618,6 +696,11 @@ impl Default for SheetEditState {
             edit_sheet: None,
             original_raw: String::new(),
             original_value: None,
+            edit_base_rev: None,
+            draft_path: None,
+            edit_deleted: false,
+            own_revs: HashMap::new(),
+            applied_structure_revs: HashMap::new(),
             overlays: HashMap::new(),
             conflicts: Vec::new(),
             kept_warning: None,
@@ -628,6 +711,9 @@ impl Default for SheetEditState {
             queue: VecDeque::new(),
             in_flight: None,
             failed_edit: None,
+            failed_edits: HashMap::new(),
+            failure_messages: HashMap::new(),
+            pending_conflict_check: None,
             next_id: 0,
             histories: HashMap::new(),
             pending_reveal: None,
@@ -645,6 +731,9 @@ impl SheetEditState {
         self.edit_sheet = None;
         self.original_raw.clear();
         self.original_value = None;
+        self.edit_base_rev = None;
+        self.draft_path = None;
+        self.edit_deleted = false;
     }
 
     pub fn set_both_buffers(&mut self, text: &str, select_all: bool) {
@@ -724,6 +813,14 @@ impl SheetEditState {
 
     #[must_use]
     pub fn has_pending_for(&self, path: &SpreadsheetPath) -> bool {
+        if self.draft_path.as_ref() == Some(path)
+            || self
+                .kept_warning
+                .as_ref()
+                .is_some_and(|warning| &warning.path == path)
+        {
+            return true;
+        }
         if self
             .in_flight
             .as_ref()
@@ -731,7 +828,9 @@ impl SheetEditState {
         {
             return true;
         }
-        if self.failed_edit.as_ref().is_some_and(|e| &e.path == path) {
+        if self.failed_edit.as_ref().is_some_and(|e| &e.path == path)
+            || self.failed_edits.contains_key(path)
+        {
             return true;
         }
         self.queue.iter().any(|item| match item {
@@ -746,6 +845,12 @@ impl SheetEditState {
         }
         if let Some(rev) = self.base_revs.remove(from) {
             self.base_revs.insert(to.clone(), rev);
+        }
+        if let Some(revs) = self.own_revs.remove(from) {
+            self.own_revs.insert(to.clone(), revs);
+        }
+        if let Some(rev) = self.applied_structure_revs.remove(from) {
+            self.applied_structure_revs.insert(to.clone(), rev);
         }
         if let Some(overlays) = self.overlays.remove(from) {
             self.overlays.insert(to.clone(), overlays);
@@ -779,6 +884,19 @@ impl SheetEditState {
         {
             failed.path = to.clone();
         }
+        if let Some(entries) = self.failed_edits.remove(from) {
+            let entries = entries
+                .into_iter()
+                .map(|mut entry| {
+                    entry.path = to.clone();
+                    entry
+                })
+                .collect();
+            self.failed_edits.insert(to.clone(), entries);
+        }
+        if let Some(message) = self.failure_messages.remove(from) {
+            self.failure_messages.insert(to.clone(), message);
+        }
         if let Some(flight) = &mut self.in_flight
             && &flight.entry.path == from
         {
@@ -795,8 +913,13 @@ impl SheetEditState {
         }
     }
 
-    pub fn observe_rev_idle(&mut self, path: &SpreadsheetPath, rev: SpreadsheetRevision) {
-        if self.has_pending_for(path) {
+    pub fn observe_rev_idle(
+        &mut self,
+        path: &SpreadsheetPath,
+        rev: SpreadsheetRevision,
+        drafting: bool,
+    ) {
+        if drafting || self.has_pending_for(path) {
             return;
         }
         self.base_revs.insert(path.clone(), rev);
@@ -805,6 +928,84 @@ impl SheetEditState {
     fn restore_select_buffer(&mut self) {
         let raw = self.original_raw.clone();
         self.set_both_buffers(&raw, true);
+    }
+
+    fn sync_failure_compat(&mut self) {
+        if let Some((path, entries)) = self.failed_edits.iter().next()
+            && let Some(first) = entries.first()
+        {
+            self.failed_path = Some(path.clone());
+            self.failure = Some(
+                self.failure_messages
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| "Could not save.".to_owned()),
+            );
+            self.failed_edit = Some(first.clone());
+        } else {
+            self.failed_path = None;
+            self.failure = None;
+            self.failed_edit = None;
+        }
+    }
+
+    pub fn add_failed_edit(&mut self, path: SpreadsheetPath, message: String, entry: PendingEdit) {
+        self.failed_edits
+            .entry(path.clone())
+            .or_default()
+            .push(entry);
+        self.failure_messages.insert(path, message);
+        self.sync_failure_compat();
+    }
+
+    pub fn failure_message_for(&self, path: &SpreadsheetPath) -> Option<String> {
+        self.failure_messages.get(path).cloned().or_else(|| {
+            (self.failed_path.as_ref() == Some(path))
+                .then(|| self.failure.clone())
+                .flatten()
+        })
+    }
+
+    pub fn failed_count_for(&self, path: &SpreadsheetPath) -> usize {
+        self.failed_edits.get(path).map_or(0, Vec::len)
+    }
+
+    pub fn has_failed_for(&self, path: &SpreadsheetPath) -> bool {
+        self.failed_edits.contains_key(path) || self.failure_message_for(path).is_some()
+    }
+
+    pub fn supersede_failed_cell(&mut self, path: &SpreadsheetPath, sheet: &str, cell: CellRef) {
+        let Some(entries) = self.failed_edits.get_mut(path) else {
+            return;
+        };
+        for entry in entries.iter_mut() {
+            entry
+                .cells
+                .retain(|pending| !(pending.sheet == sheet && pending.cell == cell));
+        }
+        entries.retain(|entry| !entry.cells.is_empty());
+        if entries.is_empty() {
+            self.failed_edits.remove(path);
+            self.failure_messages.remove(path);
+        }
+        self.sync_failure_compat();
+    }
+
+    pub fn take_failed_edits_for(&mut self, path: &SpreadsheetPath) -> Vec<PendingEdit> {
+        let entries = self.failed_edits.remove(path).unwrap_or_default();
+        self.failure_messages.remove(path);
+        self.sync_failure_compat();
+        entries
+    }
+
+    pub fn take_all_failed_edits(&mut self) -> Vec<(SpreadsheetPath, Vec<PendingEdit>)> {
+        let mut out = Vec::new();
+        for (path, entries) in self.failed_edits.drain() {
+            out.push((path, entries));
+        }
+        self.failure_messages.clear();
+        self.sync_failure_compat();
+        out
     }
 }
 
@@ -840,7 +1041,7 @@ impl SpreadsheetState {
             (overlay.raw.clone(), value)
         } else if let Some(cell_data) = self.cells.get(&cell) {
             (
-                typed_cell_text(&cell_data.contents),
+                display_cell_text(&cell_data.contents, &self.sheet_region),
                 Some(cell_data.contents.clone()),
             )
         } else {
@@ -853,6 +1054,9 @@ impl SpreadsheetState {
         self.edit.edit_sheet = Some(sheet);
         self.edit.original_value = value;
         self.edit.original_raw = raw;
+        self.edit.edit_base_rev = None;
+        self.edit.draft_path = None;
+        self.edit.edit_deleted = false;
     }
 
     #[must_use]
@@ -942,6 +1146,9 @@ impl SpreadsheetState {
 
     #[must_use]
     pub fn conflict_newer_text(&self, conflict: &CellConflict) -> String {
+        if conflict.deleted {
+            return "cell deleted elsewhere".to_owned();
+        }
         if self.active_sheet_name() != Some(conflict.sheet.as_str()) {
             return "another Sheet".to_owned();
         }
@@ -962,7 +1169,435 @@ impl RainApp {
             || !self.spreadsheet.edit.queue.is_empty()
             || self.spreadsheet.edit.in_flight.is_some()
             || self.spreadsheet.edit.failed_edit.is_some()
+            || !self.spreadsheet.edit.failed_edits.is_empty()
             || !self.spreadsheet.edit.conflicts.is_empty()
+    }
+
+    /// Carries drafts, queued edits, failed edits and conflicts through an external structure change.
+    pub(crate) fn apply_sheet_structure_change(
+        &mut self,
+        path: &SpreadsheetPath,
+        rev: SpreadsheetRevision,
+        structure: &StructureChange,
+    ) {
+        if self
+            .spreadsheet
+            .edit
+            .applied_structure_revs
+            .get(path)
+            .is_some_and(|last| *last >= rev)
+        {
+            return;
+        }
+        self.spreadsheet
+            .edit
+            .applied_structure_revs
+            .insert(path.clone(), rev);
+        let map = |sheet: &str, cell: CellRef| map_cell_through_structure(sheet, cell, structure);
+
+        // Move overlays first so pending cells and their marks stay aligned.
+        if let Some(old_sheets) = self.spreadsheet.edit.overlays.remove(path) {
+            let mut new_sheets: HashMap<String, HashMap<CellRef, OptimisticCell>> = HashMap::new();
+            for (sheet, cells) in old_sheets {
+                for (cell, overlay) in cells {
+                    if let StructureCellMap::Kept {
+                        sheet: new_sheet,
+                        cell: new_cell,
+                    } = map(&sheet, cell)
+                    {
+                        new_sheets
+                            .entry(new_sheet)
+                            .or_default()
+                            .insert(new_cell, overlay);
+                    }
+                }
+            }
+            if !new_sheets.is_empty() {
+                self.spreadsheet
+                    .edit
+                    .overlays
+                    .insert(path.clone(), new_sheets);
+            }
+        }
+
+        let mut deleted_conflicts: Vec<(String, CellRef, String, String)> = Vec::new();
+        let mut deleted_notices: Vec<String> = Vec::new();
+
+        // Active draft text follows its cell or stays as unsaved text when deleted.
+        if self.spreadsheet.path.as_ref() == Some(path)
+            && self.spreadsheet.edit.mode != EditMode::Select
+            && !self.spreadsheet.edit.edit_deleted
+        {
+            let old_sheet = self
+                .spreadsheet
+                .edit
+                .edit_sheet
+                .clone()
+                .or_else(|| self.spreadsheet.active_sheet_name().map(str::to_owned))
+                .unwrap_or_default();
+            let old_cell = self
+                .spreadsheet
+                .edit
+                .edit_cell
+                .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+            match map(&old_sheet, old_cell) {
+                StructureCellMap::Kept {
+                    sheet: new_sheet,
+                    cell: new_cell,
+                } => {
+                    self.spreadsheet.edit.edit_sheet = Some(new_sheet);
+                    self.spreadsheet.edit.edit_cell = Some(new_cell);
+                    self.spreadsheet.edit.edit_base_rev = Some(rev);
+                    if new_cell != old_cell {
+                        self.spreadsheet.set_selection(GridSelection::single(
+                            new_cell.row.saturating_sub(1) as usize,
+                            new_cell.column.saturating_sub(1) as usize,
+                        ));
+                    }
+                }
+                StructureCellMap::Deleted => {
+                    self.spreadsheet.edit.edit_deleted = true;
+                    self.spreadsheet.edit.notice = Some(format!(
+                        "{}!{} was deleted elsewhere; your text is kept and not saved.",
+                        old_sheet,
+                        old_cell.to_a1()
+                    ));
+                }
+            }
+        }
+
+        // Queued edits.
+        let old_queue = std::mem::take(&mut self.spreadsheet.edit.queue);
+        for item in old_queue {
+            match item {
+                QueueItem::Edit(mut entry)
+                    if &entry.path == path && entry.purpose == EditPurpose::User =>
+                {
+                    let mut kept_cells = Vec::new();
+                    for cell in entry.cells {
+                        match map(&cell.sheet, cell.cell) {
+                            StructureCellMap::Kept {
+                                sheet: new_sheet,
+                                cell: new_cell,
+                            } => {
+                                kept_cells.push(PendingCell {
+                                    sheet: new_sheet,
+                                    cell: new_cell,
+                                    raw: cell.raw,
+                                    typed: cell.typed,
+                                });
+                            }
+                            StructureCellMap::Deleted => {
+                                deleted_notices.push(format!(
+                                    "{}!{} was deleted elsewhere; your text is kept.",
+                                    cell.sheet,
+                                    cell.cell.to_a1()
+                                ));
+                                deleted_conflicts
+                                    .push((cell.sheet, cell.cell, cell.raw, cell.typed));
+                            }
+                        }
+                    }
+                    if !kept_cells.is_empty() {
+                        entry.cells = kept_cells;
+                        entry.base_rev = Some(rev);
+                        self.spreadsheet
+                            .edit
+                            .queue
+                            .push_back(QueueItem::Edit(entry));
+                    }
+                }
+                other => self.spreadsheet.edit.queue.push_back(other),
+            }
+        }
+
+        // Failed edits.
+        if let Some(entries) = self.spreadsheet.edit.failed_edits.remove(path) {
+            let mut kept_entries = Vec::new();
+            for mut entry in entries {
+                if entry.purpose != EditPurpose::User {
+                    self.spreadsheet.edit.notice = Some(
+                        "An undo or redo could not be saved after a structure change; left alone."
+                            .to_owned(),
+                    );
+                    continue;
+                }
+                let mut kept_cells = Vec::new();
+                for cell in entry.cells {
+                    match map(&cell.sheet, cell.cell) {
+                        StructureCellMap::Kept {
+                            sheet: new_sheet,
+                            cell: new_cell,
+                        } => kept_cells.push(PendingCell {
+                            sheet: new_sheet,
+                            cell: new_cell,
+                            raw: cell.raw,
+                            typed: cell.typed,
+                        }),
+                        StructureCellMap::Deleted => {
+                            deleted_conflicts.push((cell.sheet, cell.cell, cell.raw, cell.typed));
+                        }
+                    }
+                }
+                if !kept_cells.is_empty() {
+                    entry.cells = kept_cells;
+                    entry.base_rev = Some(rev);
+                    kept_entries.push(entry);
+                }
+            }
+            if kept_entries.is_empty() {
+                self.spreadsheet.edit.failure_messages.remove(path);
+            } else {
+                self.spreadsheet
+                    .edit
+                    .failed_edits
+                    .insert(path.clone(), kept_entries);
+            }
+            self.spreadsheet.edit.sync_failure_compat();
+        }
+
+        // In-flight entry coordinates (the server request itself keeps its old addresses).
+        if let Some(flight) = self.spreadsheet.edit.in_flight.as_mut()
+            && &flight.entry.path == path
+            && flight.entry.purpose == EditPurpose::User
+        {
+            let mut kept_cells = Vec::new();
+            for cell in std::mem::take(&mut flight.entry.cells) {
+                match map(&cell.sheet, cell.cell) {
+                    StructureCellMap::Kept {
+                        sheet: new_sheet,
+                        cell: new_cell,
+                    } => kept_cells.push(PendingCell {
+                        sheet: new_sheet,
+                        cell: new_cell,
+                        raw: cell.raw,
+                        typed: cell.typed,
+                    }),
+                    StructureCellMap::Deleted => {
+                        deleted_conflicts.push((cell.sheet, cell.cell, cell.raw, cell.typed));
+                    }
+                }
+            }
+            flight.entry.cells = kept_cells;
+        }
+
+        // Conflicts follow surviving cells; deleted conflicts keep their typed text.
+        for conflict in self
+            .spreadsheet
+            .edit
+            .conflicts
+            .iter_mut()
+            .filter(|conflict| &conflict.path == path)
+        {
+            if conflict.deleted {
+                continue;
+            }
+            match map(&conflict.sheet, conflict.cell) {
+                StructureCellMap::Kept {
+                    sheet: new_sheet,
+                    cell: new_cell,
+                } => {
+                    conflict.sheet = new_sheet;
+                    conflict.cell = new_cell;
+                    conflict.base_rev = rev;
+                }
+                StructureCellMap::Deleted => {
+                    conflict.deleted = true;
+                }
+            }
+        }
+
+        for (sheet, cell, raw, typed) in deleted_conflicts {
+            let conflict_id = self.spreadsheet.edit.next_id();
+            let notice = format!(
+                "{sheet}!{} was deleted elsewhere; your text is kept.",
+                cell.to_a1()
+            );
+            self.spreadsheet.edit.notice = Some(notice);
+            self.spreadsheet.edit.conflicts.push(CellConflict {
+                id: conflict_id,
+                path: path.clone(),
+                sheet,
+                cell,
+                raw,
+                typed,
+                base_rev: rev,
+                deleted: true,
+            });
+        }
+        if !deleted_notices.is_empty() && self.spreadsheet.edit.notice.is_none() {
+            self.spreadsheet.edit.notice = Some(deleted_notices.join(" "));
+        }
+    }
+
+    /// Names every Spreadsheet edit that still needs saving before close or quit.
+    #[must_use]
+    pub fn unsaved_sheet_items(&self) -> Vec<String> {
+        let edit = &self.spreadsheet.edit;
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        if edit.mode != EditMode::Select
+            && let Some(path) = self.spreadsheet.path.as_ref()
+        {
+            let cell = edit
+                .edit_cell
+                .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+            let sheet = edit
+                .edit_sheet
+                .clone()
+                .or_else(|| self.spreadsheet.active_sheet_name().map(str::to_owned))
+                .unwrap_or_default();
+            push_unsaved_item(&mut items, &mut seen, path, &sheet, cell, "editing");
+        }
+        for item in &edit.queue {
+            match item {
+                QueueItem::Edit(entry) => {
+                    for cell in &entry.cells {
+                        let label = if entry.purpose == EditPurpose::User {
+                            "waiting to save"
+                        } else {
+                            "undo or redo waiting"
+                        };
+                        push_unsaved_item(
+                            &mut items,
+                            &mut seen,
+                            &entry.path,
+                            &cell.sheet,
+                            cell.cell,
+                            label,
+                        );
+                    }
+                }
+                QueueItem::HistoryRequest { path, redo } => {
+                    let label = if *redo {
+                        "redo waiting"
+                    } else {
+                        "undo waiting"
+                    };
+                    if !items.iter().any(|item| item.starts_with(path.as_str())) {
+                        items.push(format!("{} ({label})", path.as_str()));
+                    }
+                }
+            }
+        }
+        if let Some(flight) = &edit.in_flight {
+            for cell in &flight.entry.cells {
+                let label = if flight.entry.purpose == EditPurpose::User {
+                    "saving"
+                } else {
+                    "undo or redo saving"
+                };
+                push_unsaved_item(
+                    &mut items,
+                    &mut seen,
+                    &flight.entry.path,
+                    &cell.sheet,
+                    cell.cell,
+                    label,
+                );
+            }
+        }
+        if edit.pending_conflict_check.is_some() {
+            items.push("Spreadsheet edit waiting for conflict check".to_owned());
+        }
+        for (path, entries) in &edit.failed_edits {
+            for entry in entries {
+                for cell in &entry.cells {
+                    push_unsaved_item(
+                        &mut items,
+                        &mut seen,
+                        path,
+                        &cell.sheet,
+                        cell.cell,
+                        "could not save",
+                    );
+                }
+            }
+        }
+        for conflict in &edit.conflicts {
+            push_unsaved_item(
+                &mut items,
+                &mut seen,
+                &conflict.path,
+                &conflict.sheet,
+                conflict.cell,
+                "conflict",
+            );
+        }
+        if let Some(warning) = &edit.kept_warning {
+            push_unsaved_item(
+                &mut items,
+                &mut seen,
+                &warning.path,
+                &warning.sheet,
+                warning.cell,
+                "Kept Value warning",
+            );
+        }
+        items
+    }
+
+    fn show_quit_confirm(&mut self, action: crate::ui::quit_modal::QuitConfirmAction) {
+        if self.quit_confirm.is_some() {
+            return;
+        }
+        self.quit_confirm = Some(crate::ui::quit_modal::QuitConfirmState {
+            action,
+            items: self.unsaved_sheet_items(),
+        });
+    }
+
+    fn handle_sheet_close_or_quit(
+        &mut self,
+        action: crate::ui::quit_modal::QuitConfirmAction,
+    ) -> bool {
+        if self.quit_discarding_sheets {
+            return true;
+        }
+        if !self.has_unsaved_sheet_edits() {
+            return true;
+        }
+        if self.quit_confirm.is_some() {
+            return false;
+        }
+        if self.spreadsheet.edit.kept_warning.is_some()
+            || !self.spreadsheet.edit.conflicts.is_empty()
+            || !self.spreadsheet.edit.failed_edits.is_empty()
+        {
+            self.show_quit_confirm(action);
+            return false;
+        }
+        if self.flush_all_sheet_edits_blocking().is_ok() && !self.has_unsaved_sheet_edits() {
+            return true;
+        }
+        self.show_quit_confirm(action);
+        false
+    }
+
+    /// Runs close consent, asking once when Spreadsheet edits cannot be saved.
+    pub fn handle_close_request(&mut self) -> bool {
+        self.handle_sheet_close_or_quit(crate::ui::quit_modal::QuitConfirmAction::Close)
+    }
+
+    /// Runs quit consent, asking once when Spreadsheet edits cannot be saved.
+    pub fn handle_quit_request(&mut self) -> bool {
+        self.handle_sheet_close_or_quit(crate::ui::quit_modal::QuitConfirmAction::Quit)
+    }
+
+    pub fn cancel_quit_confirm(&mut self, tx: &mut Tx) {
+        self.quit_confirm = None;
+        tx.cancel_quit();
+    }
+
+    pub fn confirm_quit_without_saving(&mut self, tx: &mut Tx) {
+        let Some(modal) = self.quit_confirm.take() else {
+            return;
+        };
+        self.quit_discarding_sheets = true;
+        match modal.action {
+            crate::ui::quit_modal::QuitConfirmAction::Close => tx.close_window(),
+            crate::ui::quit_modal::QuitConfirmAction::Quit => tx.quit(),
+        }
     }
 
     /// Saves every queued Spreadsheet edit synchronously for close/quit hooks.
@@ -975,27 +1610,34 @@ impl RainApp {
             self.spreadsheet.sync_edit_to_selection();
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut retried_failed = false;
         loop {
-            if let Some(entry) = self.spreadsheet.edit.failed_edit.take() {
-                self.spreadsheet.edit.failure = None;
-                self.spreadsheet.edit.failed_path = None;
-                self.spreadsheet
-                    .edit
-                    .queue
-                    .push_front(QueueItem::Edit(entry));
+            if !retried_failed && !self.spreadsheet.edit.failed_edits.is_empty() {
+                retried_failed = true;
+                let all = self.spreadsheet.edit.take_all_failed_edits();
+                for (_, entries) in all {
+                    for entry in entries.into_iter().rev() {
+                        self.spreadsheet
+                            .edit
+                            .queue
+                            .push_front(QueueItem::Edit(entry));
+                    }
+                }
             }
             self.pump_sheet_edits();
             if !self.spreadsheet.edit.conflicts.is_empty() {
                 return Err("Resolve the Spreadsheet conflict first.".to_owned());
             }
             if self.spreadsheet.edit.in_flight.is_none()
+                && self.spreadsheet.edit.pending_conflict_check.is_none()
                 && self.spreadsheet.edit.queue.is_empty()
+                && self.spreadsheet.edit.failed_edits.is_empty()
                 && self.spreadsheet.edit.failed_edit.is_none()
                 && self.spreadsheet.edit.overlays.is_empty()
             {
                 return Ok(());
             }
-            if self.spreadsheet.edit.failed_edit.is_some() {
+            if !self.spreadsheet.edit.failed_edits.is_empty() {
                 return Err(self
                     .spreadsheet
                     .edit
@@ -1009,6 +1651,123 @@ impl RainApp {
             std::thread::sleep(std::time::Duration::from_millis(5));
             self.drain_messages();
         }
+    }
+}
+
+enum StructureCellMap {
+    Kept { sheet: String, cell: CellRef },
+    Deleted,
+}
+
+fn map_cell_through_structure(
+    sheet: &str,
+    cell: CellRef,
+    structure: &StructureChange,
+) -> StructureCellMap {
+    if structure.moves.is_empty() {
+        if structure
+            .rows_or_columns_moved
+            .iter()
+            .any(|name| name == sheet)
+            || structure.sheets_changed
+        {
+            return StructureCellMap::Deleted;
+        }
+        return StructureCellMap::Kept {
+            sheet: sheet.to_owned(),
+            cell,
+        };
+    }
+    let mut current_sheet = sheet.to_owned();
+    let mut current_cell = cell;
+    for movement in &structure.moves {
+        match movement {
+            StructureMove::InsertRows {
+                sheet: moved_sheet,
+                row,
+                count,
+            } if &current_sheet == moved_sheet => {
+                if current_cell.row >= *row {
+                    let Some(new_row) = current_cell.row.checked_add(*count) else {
+                        return StructureCellMap::Deleted;
+                    };
+                    if new_row > MAX_ROWS {
+                        return StructureCellMap::Deleted;
+                    }
+                    current_cell = CellRef::new(new_row, current_cell.column);
+                }
+            }
+            StructureMove::DeleteRows {
+                sheet: moved_sheet,
+                row,
+                count,
+            } if &current_sheet == moved_sheet => {
+                let end = row.saturating_add(*count).saturating_sub(1);
+                if current_cell.row >= *row && current_cell.row <= end {
+                    return StructureCellMap::Deleted;
+                }
+                if current_cell.row > end {
+                    current_cell = CellRef::new(current_cell.row - *count, current_cell.column);
+                }
+            }
+            StructureMove::InsertColumns {
+                sheet: moved_sheet,
+                column,
+                count,
+            } if &current_sheet == moved_sheet => {
+                if current_cell.column >= *column {
+                    let Some(new_col) = current_cell.column.checked_add(*count) else {
+                        return StructureCellMap::Deleted;
+                    };
+                    if new_col > MAX_COLUMNS {
+                        return StructureCellMap::Deleted;
+                    }
+                    current_cell = CellRef::new(current_cell.row, new_col);
+                }
+            }
+            StructureMove::DeleteColumns {
+                sheet: moved_sheet,
+                column,
+                count,
+            } if &current_sheet == moved_sheet => {
+                let end = column.saturating_add(*count).saturating_sub(1);
+                if current_cell.column >= *column && current_cell.column <= end {
+                    return StructureCellMap::Deleted;
+                }
+                if current_cell.column > end {
+                    current_cell = CellRef::new(current_cell.row, current_cell.column - *count);
+                }
+            }
+            StructureMove::RenameSheet { sheet: old, name } if &current_sheet == old => {
+                current_sheet = name.clone();
+            }
+            StructureMove::DeleteSheet { sheet: deleted } if &current_sheet == deleted => {
+                return StructureCellMap::Deleted;
+            }
+            _ => {}
+        }
+    }
+    StructureCellMap::Kept {
+        sheet: current_sheet,
+        cell: current_cell,
+    }
+}
+
+fn push_unsaved_item(
+    items: &mut Vec<String>,
+    seen: &mut HashSet<(String, String, CellRef)>,
+    path: &SpreadsheetPath,
+    sheet: &str,
+    cell: CellRef,
+    label: &str,
+) {
+    if seen.insert((path.as_str().to_owned(), sheet.to_owned(), cell)) {
+        items.push(format!(
+            "{} {}!{} ({label})",
+            path.as_str(),
+            sheet,
+            cell.to_a1()
+        ));
     }
 }
 
@@ -1096,6 +1855,7 @@ fn build_user_batch(base_rev: SpreadsheetRevision, cells: &[PendingCell]) -> Opt
         base_rev,
         ops,
         allow_changed_results: false,
+        own_revs: Vec::new(),
     })
 }
 
@@ -1120,6 +1880,18 @@ impl RainApp {
         self.spreadsheet.active_sheet_name().is_some()
     }
 
+    fn sync_sheet_region(&mut self) {
+        self.spreadsheet.sheet_region = self.sheet_region;
+    }
+
+    /// Records the revision the person was viewing when this draft began.
+    fn capture_sheet_edit_base(&mut self, path: &SpreadsheetPath) {
+        if self.spreadsheet.edit.edit_base_rev.is_none() {
+            self.spreadsheet.edit.edit_base_rev = self.sheet_base_rev(path);
+        }
+        self.spreadsheet.edit.draft_path = Some(path.clone());
+    }
+
     fn restore_select_buffer(&mut self) {
         self.spreadsheet.edit.restore_select_buffer();
     }
@@ -1129,6 +1901,7 @@ impl RainApp {
     }
 
     fn start_replace_with_text(&mut self, text: String) {
+        self.sync_sheet_region();
         if !self.sheet_can_edit() {
             return;
         }
@@ -1160,6 +1933,11 @@ impl RainApp {
         if self.spreadsheet.is_kept(cell)
             && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
         {
+            let base_rev = self
+                .spreadsheet
+                .edit
+                .edit_base_rev
+                .or_else(|| self.sheet_base_rev(&path));
             self.spreadsheet.edit.kept_warning = Some(KeptWarning {
                 path,
                 sheet,
@@ -1167,10 +1945,12 @@ impl RainApp {
                 title: format!("{} holds a Kept Value", cell.to_a1()),
                 detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
                 action: KeptAction::Replace { text },
+                base_rev,
             });
             self.restore_select_buffer();
             return;
         }
+        self.capture_sheet_edit_base(&path);
         self.spreadsheet
             .edit
             .buffer
@@ -1192,6 +1972,7 @@ impl RainApp {
     }
 
     pub fn handle_sheet_editor_changed_from(&mut self, origin: EditOrigin) {
+        self.sync_sheet_region();
         let new_raw = match origin {
             EditOrigin::Cell => self.spreadsheet.edit.buffer.text.clone(),
             EditOrigin::FormulaBar => self.spreadsheet.edit.formula_buffer.text.clone(),
@@ -1248,6 +2029,11 @@ impl RainApp {
         if self.spreadsheet.is_kept(cell)
             && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
         {
+            let base_rev = self
+                .spreadsheet
+                .edit
+                .edit_base_rev
+                .or_else(|| self.sheet_base_rev(&path));
             self.spreadsheet.edit.kept_warning = Some(KeptWarning {
                 path,
                 sheet,
@@ -1255,10 +2041,12 @@ impl RainApp {
                 title: format!("{} holds a Kept Value", cell.to_a1()),
                 detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
                 action: KeptAction::Replace { text: new_raw },
+                base_rev,
             });
             self.restore_select_buffer();
             return;
         }
+        self.capture_sheet_edit_base(&path);
         self.spreadsheet.edit.mode = EditMode::Replace;
         self.spreadsheet.edit.origin = EditOrigin::Cell;
         let len = self.spreadsheet.edit.buffer.text.len();
@@ -1302,6 +2090,11 @@ impl RainApp {
                     if self.spreadsheet.is_kept(cell)
                         && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
                     {
+                        let base_rev = self
+                            .spreadsheet
+                            .edit
+                            .edit_base_rev
+                            .or_else(|| self.sheet_base_rev(&path));
                         self.spreadsheet.edit.kept_warning = Some(KeptWarning {
                             path,
                             sheet,
@@ -1310,11 +2103,13 @@ impl RainApp {
                             detail: "Editing replaces the Kept Value and its saved formula."
                                 .to_owned(),
                             action: KeptAction::Edit,
+                            base_rev,
                         });
                         self.restore_select_buffer();
                         tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
                         return;
                     }
+                    self.capture_sheet_edit_base(&path);
                     self.spreadsheet.edit.mode = EditMode::Edit;
                     let len = self.spreadsheet.edit.formula_buffer.text.len();
                     self.spreadsheet.edit.formula_buffer.set_caret(len);
@@ -1341,6 +2136,7 @@ impl RainApp {
     }
 
     pub fn begin_sheet_edit_current(&mut self) -> bool {
+        self.sync_sheet_region();
         if !self.sheet_can_edit() {
             return false;
         }
@@ -1371,6 +2167,11 @@ impl RainApp {
         if self.spreadsheet.is_kept(cell)
             && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
         {
+            let base_rev = self
+                .spreadsheet
+                .edit
+                .edit_base_rev
+                .or_else(|| self.sheet_base_rev(&path));
             self.spreadsheet.edit.kept_warning = Some(KeptWarning {
                 path,
                 sheet,
@@ -1378,9 +2179,11 @@ impl RainApp {
                 title: format!("{} holds a Kept Value", cell.to_a1()),
                 detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
                 action: KeptAction::Edit,
+                base_rev,
             });
             return false;
         }
+        self.capture_sheet_edit_base(&path);
         self.spreadsheet.edit.mode = EditMode::Edit;
         self.spreadsheet.edit.origin = EditOrigin::Cell;
         let len = self.spreadsheet.edit.buffer.text.len();
@@ -1391,6 +2194,7 @@ impl RainApp {
     }
 
     pub fn on_sheet_selection(&mut self, selection: GridSelection, tx: &mut Tx) {
+        self.sync_sheet_region();
         if selection != self.spreadsheet.selection {
             if self.spreadsheet.edit.mode != EditMode::Select {
                 self.commit_sheet_edit_no_sync();
@@ -1411,13 +2215,28 @@ impl RainApp {
 
     /// Commits the current edit into the save queue without syncing the buffer back.
     pub fn commit_sheet_edit_no_sync(&mut self) -> bool {
+        self.sync_sheet_region();
         if self.spreadsheet.edit.mode == EditMode::Select {
             return false;
         }
         let Some(path) = self.spreadsheet.path.clone() else {
             self.spreadsheet.edit.mode = EditMode::Select;
+            self.spreadsheet.edit.edit_base_rev = None;
+            self.spreadsheet.edit.draft_path = None;
             return false;
         };
+        if self.spreadsheet.edit.edit_deleted {
+            let address = self
+                .spreadsheet
+                .edit
+                .edit_cell
+                .map(|cell| cell.to_a1())
+                .unwrap_or_else(|| "This cell".to_owned());
+            self.spreadsheet.edit.notice = Some(format!(
+                "{address} was deleted elsewhere; your text is kept and not saved."
+            ));
+            return false;
+        }
         let raw = self.spreadsheet.edit.buffer.text.clone();
         let normalized = normalize_cell_text(&raw, &self.sheet_region);
         let new_value = if normalized.is_empty() {
@@ -1427,6 +2246,8 @@ impl RainApp {
         };
         if new_value == self.spreadsheet.edit.original_value {
             self.spreadsheet.edit.mode = EditMode::Select;
+            self.spreadsheet.edit.edit_base_rev = None;
+            self.spreadsheet.edit.draft_path = None;
             return false;
         }
         let Some(sheet) = self
@@ -1437,6 +2258,8 @@ impl RainApp {
             .or_else(|| self.spreadsheet.active_sheet_name().map(str::to_owned))
         else {
             self.spreadsheet.edit.mode = EditMode::Select;
+            self.spreadsheet.edit.edit_base_rev = None;
+            self.spreadsheet.edit.draft_path = None;
             return false;
         };
         let cell = self
@@ -1444,6 +2267,15 @@ impl RainApp {
             .edit
             .edit_cell
             .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+        self.spreadsheet
+            .edit
+            .supersede_failed_cell(&path, &sheet, cell);
+        let base_rev = self
+            .spreadsheet
+            .edit
+            .edit_base_rev
+            .take()
+            .or_else(|| self.sheet_base_rev(&path));
         let id = self.spreadsheet.edit.next_id();
         let cell_draft = PendingCell {
             sheet: sheet.clone(),
@@ -1474,6 +2306,7 @@ impl RainApp {
                 purpose: EditPurpose::User,
                 cells: vec![cell_draft],
                 batch: None,
+                base_rev,
             }));
         self.pump_sheet_edits();
         true
@@ -1514,12 +2347,14 @@ impl RainApp {
     }
 
     pub fn clear_sheet_selection(&mut self) {
+        self.sync_sheet_region();
         if !self.sheet_can_edit() {
             return;
         }
         let Some(path) = self.spreadsheet.path.clone() else {
             return;
         };
+        self.capture_sheet_edit_base(&path);
         let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
             return;
         };
@@ -1568,6 +2403,11 @@ impl RainApp {
                 .find(|c| self.spreadsheet.is_kept(c.cell))
                 .map(|c| c.cell)
                 .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+            let base_rev = self
+                .spreadsheet
+                .edit
+                .edit_base_rev
+                .or_else(|| self.sheet_base_rev(&path));
             self.spreadsheet.edit.kept_warning = Some(KeptWarning {
                 path,
                 sheet,
@@ -1575,13 +2415,26 @@ impl RainApp {
                 title: "The selection includes a Kept Value".to_owned(),
                 detail: "Clearing removes Kept Values and their saved formulas.".to_owned(),
                 action: KeptAction::Clear { cells },
+                base_rev,
             });
             return;
         }
-        self.enqueue_clear_cells(path, cells);
+        let base_rev = self
+            .spreadsheet
+            .edit
+            .edit_base_rev
+            .take()
+            .or_else(|| self.sheet_base_rev(&path));
+        self.enqueue_clear_cells(path, cells, base_rev);
     }
 
-    fn enqueue_clear_cells(&mut self, path: SpreadsheetPath, cells: Vec<PendingCell>) {
+    fn enqueue_clear_cells(
+        &mut self,
+        path: SpreadsheetPath,
+        cells: Vec<PendingCell>,
+        base_rev: Option<SpreadsheetRevision>,
+    ) {
+        self.sync_sheet_region();
         let id = self.spreadsheet.edit.next_id();
         for cell in &cells {
             let overlay = self
@@ -1609,6 +2462,7 @@ impl RainApp {
                 purpose: EditPurpose::User,
                 cells,
                 batch: None,
+                base_rev,
             }));
         self.spreadsheet.sync_edit_to_selection();
         self.pump_sheet_edits();
@@ -1620,6 +2474,7 @@ impl RainApp {
         };
         match warning.action {
             KeptAction::Edit => {
+                self.spreadsheet.edit.edit_base_rev = warning.base_rev;
                 self.spreadsheet.edit.mode = EditMode::Edit;
                 self.spreadsheet.edit.origin = EditOrigin::Cell;
                 let len = self.spreadsheet.edit.buffer.text.len();
@@ -1628,6 +2483,7 @@ impl RainApp {
                 tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
             }
             KeptAction::Replace { text } => {
+                self.spreadsheet.edit.edit_base_rev = warning.base_rev;
                 self.spreadsheet.edit.set_both_buffers(&text, false);
                 let len = text.len();
                 self.spreadsheet.edit.buffer.set_caret(len);
@@ -1638,7 +2494,7 @@ impl RainApp {
             }
             KeptAction::Clear { cells } => {
                 self.spreadsheet.edit.mode = EditMode::Select;
-                self.enqueue_clear_cells(warning.path, cells);
+                self.enqueue_clear_cells(warning.path, cells, warning.base_rev);
                 tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
             }
         }
@@ -1665,7 +2521,9 @@ impl RainApp {
         if mode == EditMode::Select {
             match &ev.key {
                 Key::Enter | Key::Function(2) => {
-                    self.begin_sheet_edit_current();
+                    if self.begin_sheet_edit_current() {
+                        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                    }
                     return true;
                 }
                 Key::Backspace | Key::Delete => {
@@ -1675,6 +2533,9 @@ impl RainApp {
                 Key::Text(text) if !ev.mods.cmd => {
                     let text = text.clone();
                     self.start_replace_with_text(text);
+                    if self.spreadsheet.edit.mode != EditMode::Select {
+                        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+                    }
                     return true;
                 }
                 _ => {}
@@ -1718,6 +2579,7 @@ impl RainApp {
     }
 
     pub fn request_sheet_history(&mut self, redo: bool) {
+        self.sync_sheet_region();
         if self.spreadsheet.edit.mode != EditMode::Select {
             return;
         }
@@ -1763,11 +2625,59 @@ impl RainApp {
         });
     }
 
+    fn advance_pending_base_revs(&mut self, path: &SpreadsheetPath, new_rev: SpreadsheetRevision) {
+        let own = self
+            .spreadsheet
+            .edit
+            .own_revs
+            .get(path)
+            .cloned()
+            .unwrap_or_default();
+        let can_advance = |from: SpreadsheetRevision| -> bool {
+            if new_rev.0 <= from.0 {
+                return false;
+            }
+            let needed = new_rev.0 - from.0;
+            let count = own
+                .iter()
+                .filter(|rev| rev.0 > from.0 && rev.0 <= new_rev.0)
+                .count() as u64;
+            count == needed
+        };
+        for item in &mut self.spreadsheet.edit.queue {
+            if let QueueItem::Edit(entry) = item
+                && &entry.path == path
+                && entry.purpose == EditPurpose::User
+                && let Some(base) = entry.base_rev
+                && can_advance(base)
+            {
+                entry.base_rev = Some(new_rev);
+            }
+        }
+        if let Some(entries) = self.spreadsheet.edit.failed_edits.get_mut(path) {
+            for entry in entries {
+                if entry.purpose == EditPurpose::User
+                    && let Some(base) = entry.base_rev
+                    && can_advance(base)
+                {
+                    entry.base_rev = Some(new_rev);
+                }
+            }
+        }
+        if self.spreadsheet.path.as_ref() == Some(path)
+            && self.spreadsheet.edit.mode != EditMode::Select
+            && let Some(base) = self.spreadsheet.edit.edit_base_rev
+            && can_advance(base)
+        {
+            self.spreadsheet.edit.edit_base_rev = Some(new_rev);
+        }
+    }
+
     /// Sends queued edits in order; only one batch is in flight and history waits for its stack.
     pub fn pump_sheet_edits(&mut self) {
         loop {
             if self.spreadsheet.edit.in_flight.is_some()
-                || self.spreadsheet.edit.failed_edit.is_some()
+                || self.spreadsheet.edit.pending_conflict_check.is_some()
             {
                 return;
             }
@@ -1802,14 +2712,17 @@ impl RainApp {
                         },
                         cells: Vec::new(),
                         batch: Some(batch),
+                        base_rev: None,
                     }
                 }
                 QueueItem::Edit(entry) => entry,
             };
-            let batch = match entry.batch.clone() {
+            let mut batch = match entry.batch.clone() {
                 Some(batch) => batch,
                 None => {
-                    let Some(base_rev) = self.sheet_base_rev(&entry.path) else {
+                    let Some(base_rev) =
+                        entry.base_rev.or_else(|| self.sheet_base_rev(&entry.path))
+                    else {
                         self.spreadsheet
                             .edit
                             .queue
@@ -1822,8 +2735,164 @@ impl RainApp {
                     batch
                 }
             };
+            batch.own_revs = self
+                .spreadsheet
+                .edit
+                .own_revs
+                .get(&entry.path)
+                .map(|revs| {
+                    revs.iter()
+                        .copied()
+                        .filter(|rev| rev.0 > batch.base_rev.0)
+                        .collect()
+                })
+                .unwrap_or_default();
             self.spawn_sheet_edit(entry, batch);
             return;
+        }
+    }
+
+    fn apply_sheet_conflict_result(
+        &mut self,
+        path: SpreadsheetPath,
+        mut entry: PendingEdit,
+        sent_batch: EditBatch,
+        current_rev: SpreadsheetRevision,
+        cells: Vec<SheetCellRef>,
+    ) {
+        let reply_purpose = entry.purpose;
+        let conflicted: HashSet<SheetCellRef> = cells.iter().cloned().collect();
+        let mut ranges = Vec::new();
+        match entry.purpose {
+            EditPurpose::User => {
+                let mut conflicted_cells = Vec::new();
+                let mut remaining = Vec::new();
+                let cells_to_split = std::mem::take(&mut entry.cells);
+                for cell in cells_to_split {
+                    let key = SheetCellRef {
+                        sheet: cell.sheet.clone(),
+                        cell: cell.cell,
+                    };
+                    if conflicted.is_empty() || conflicted.contains(&key) {
+                        conflicted_cells.push(cell);
+                    } else {
+                        remaining.push(cell);
+                    }
+                }
+                for cell in conflicted_cells {
+                    let conflict_id = self.spreadsheet.edit.next_id();
+                    let overlay = self
+                        .spreadsheet
+                        .edit
+                        .overlay_mut(&path, &cell.sheet, cell.cell);
+                    overlay.owner = conflict_id;
+                    overlay.raw = cell.raw.clone();
+                    overlay.typed = cell.typed.clone();
+                    overlay.kind = OverlayKind::Conflict;
+                    self.spreadsheet.edit.conflicts.push(CellConflict {
+                        id: conflict_id,
+                        path: path.clone(),
+                        sheet: cell.sheet.clone(),
+                        cell: cell.cell,
+                        raw: cell.raw,
+                        typed: cell.typed,
+                        base_rev: current_rev,
+                        deleted: false,
+                    });
+                    ranges.push(ChangedRange {
+                        sheet: cell.sheet,
+                        range: CellRange {
+                            start: cell.cell,
+                            end: cell.cell,
+                        },
+                    });
+                }
+                if !remaining.is_empty() {
+                    let mut retry = entry;
+                    retry.cells = remaining;
+                    retry.base_rev = Some(current_rev);
+                    self.spreadsheet
+                        .edit
+                        .queue
+                        .push_front(QueueItem::Edit(retry));
+                }
+            }
+            EditPurpose::Undo | EditPurpose::Redo => {
+                let names: Vec<String> = cells
+                    .iter()
+                    .map(|c| format!("{}!{}", c.sheet, c.cell.to_a1()))
+                    .collect();
+                let label = if names.is_empty() {
+                    "A cell".to_owned()
+                } else {
+                    names.join(", ")
+                };
+                self.spreadsheet.edit.notice =
+                    Some(format!("{label} changed by someone else; left alone."));
+                let filtered = filter_conflicted_ops(&sent_batch.ops, &conflicted);
+                if filtered.is_empty() || sent_batch.requires_full_reindex() {
+                    // Nothing safe could be undone; leave the changed cells alone.
+                } else {
+                    let mut retry = entry;
+                    retry.batch = Some(EditBatch {
+                        base_rev: current_rev,
+                        ops: filtered,
+                        allow_changed_results: sent_batch.allow_changed_results,
+                        own_revs: Vec::new(),
+                    });
+                    retry.base_rev = Some(current_rev);
+                    self.spreadsheet
+                        .edit
+                        .queue
+                        .push_front(QueueItem::Edit(retry));
+                }
+                for c in &cells {
+                    ranges.push(ChangedRange {
+                        sheet: c.sheet.clone(),
+                        range: CellRange {
+                            start: c.cell,
+                            end: c.cell,
+                        },
+                    });
+                }
+            }
+        }
+        if self.spreadsheet.path.as_ref() == Some(&path) && !ranges.is_empty() {
+            self.spreadsheet
+                .apply_sheet_edit_refresh(current_rev, &ranges);
+        }
+        if reply_purpose == EditPurpose::User
+            && self.spreadsheet.path.as_ref() == Some(&path)
+            && self.spreadsheet.edit.mode == EditMode::Select
+            && self.spreadsheet.edit.queue.is_empty()
+            && self.spreadsheet.edit.failed_edit.is_none()
+            && let Some(conflict) = self
+                .spreadsheet
+                .edit
+                .conflicts
+                .iter()
+                .find(|c| {
+                    c.path == path
+                        && cells
+                            .iter()
+                            .any(|cell| cell.sheet == c.sheet && cell.cell == c.cell)
+                })
+                .cloned()
+        {
+            if let Some(index) = self.spreadsheet.overview.as_ref().and_then(|overview| {
+                overview
+                    .sheets
+                    .iter()
+                    .position(|sheet| sheet.name == conflict.sheet)
+            }) && index != self.spreadsheet.active_sheet
+            {
+                self.spreadsheet.set_active_sheet(index);
+            }
+            let row = conflict.cell.row.saturating_sub(1) as usize;
+            let col = conflict.cell.column.saturating_sub(1) as usize;
+            self.spreadsheet
+                .set_selection(GridSelection::single(row, col));
+            self.spreadsheet.sync_edit_to_selection();
         }
     }
 
@@ -1840,15 +2909,21 @@ impl RainApp {
             self.spreadsheet.edit.in_flight = Some(in_flight);
             return;
         }
-        let mut entry = in_flight.entry;
+        let entry = in_flight.entry;
         let sent_batch = in_flight.batch;
-        let reply_purpose = entry.purpose;
         match result {
             Ok(response) => {
                 self.spreadsheet
                     .edit
                     .base_revs
                     .insert(path.clone(), response.rev);
+                self.spreadsheet
+                    .edit
+                    .own_revs
+                    .entry(path.clone())
+                    .or_default()
+                    .push(response.rev);
+                self.advance_pending_base_revs(&path, response.rev);
                 match entry.purpose {
                     EditPurpose::User => {
                         for cell in &entry.cells {
@@ -1893,18 +2968,6 @@ impl RainApp {
                         }
                     }
                 }
-                let touched: std::collections::HashSet<SheetCellRef> =
-                    sent_batch.touched_cells().into_iter().collect();
-                if let Some(history) = self.spreadsheet.edit.histories.get_mut(&path) {
-                    for entry in history.undo.iter_mut().chain(history.redo.iter_mut()) {
-                        let entry_cells = entry.touched_cells();
-                        if !entry_cells.is_empty()
-                            && entry_cells.iter().all(|cell| touched.contains(cell))
-                        {
-                            entry.base_rev = response.rev;
-                        }
-                    }
-                }
                 if self.spreadsheet.path.as_ref() == Some(&path) {
                     self.spreadsheet.apply_sheet_edit_response(&response);
                     if matches!(entry.purpose, EditPurpose::Undo | EditPurpose::Redo) {
@@ -1929,160 +2992,86 @@ impl RainApp {
                 {
                     self.spreadsheet.rev = Some(current_rev);
                 }
-                let conflicted: HashSet<SheetCellRef> = cells.iter().cloned().collect();
-                let mut ranges = Vec::new();
-                match entry.purpose {
-                    EditPurpose::User => {
-                        let mut conflicted_cells = Vec::new();
-                        let mut remaining = Vec::new();
-                        let cells_to_split = std::mem::take(&mut entry.cells);
-                        for cell in cells_to_split {
-                            let key = SheetCellRef {
-                                sheet: cell.sheet.clone(),
-                                cell: cell.cell,
+                if entry.purpose == EditPurpose::User && !cells.is_empty() {
+                    let id = entry.id;
+                    self.spreadsheet.edit.pending_conflict_check = Some(id);
+                    let client = self.client.clone();
+                    let tx = self.msg_tx.clone();
+                    let waker = self.waker.clone();
+                    let path_for_task = path.clone();
+                    let cells_for_task = cells.clone();
+                    self.rt.spawn(async move {
+                        let mut fetched: Vec<(String, CellRef, Option<rain_core::SheetCell>)> =
+                            Vec::new();
+                        let mut error = None;
+                        for wanted in &cells_for_task {
+                            let range = CellRange {
+                                start: wanted.cell,
+                                end: wanted.cell,
                             };
-                            if conflicted.is_empty() || conflicted.contains(&key) {
-                                conflicted_cells.push(cell);
-                            } else {
-                                remaining.push(cell);
+                            match client
+                                .read_spreadsheet_cells(
+                                    &path_for_task,
+                                    Some(&wanted.sheet),
+                                    Some(range),
+                                    None,
+                                    Some(1),
+                                )
+                                .await
+                            {
+                                Ok(result) => {
+                                    let cell = result
+                                        .cells
+                                        .into_iter()
+                                        .find(|cell| cell.cell == wanted.cell);
+                                    fetched.push((wanted.sheet.clone(), wanted.cell, cell));
+                                }
+                                Err(err) => {
+                                    error = Some(err);
+                                    break;
+                                }
                             }
                         }
-                        for cell in conflicted_cells {
-                            let conflict_id = self.spreadsheet.edit.next_id();
-                            let overlay =
-                                self.spreadsheet
-                                    .edit
-                                    .overlay_mut(&path, &cell.sheet, cell.cell);
-                            overlay.owner = conflict_id;
-                            overlay.raw = cell.raw.clone();
-                            overlay.typed = cell.typed.clone();
-                            overlay.kind = OverlayKind::Conflict;
-                            self.spreadsheet.edit.conflicts.push(CellConflict {
-                                id: conflict_id,
-                                path: path.clone(),
-                                sheet: cell.sheet.clone(),
-                                cell: cell.cell,
-                                raw: cell.raw,
-                                typed: cell.typed,
-                            });
-                            ranges.push(ChangedRange {
-                                sheet: cell.sheet,
-                                range: CellRange {
-                                    start: cell.cell,
-                                    end: cell.cell,
-                                },
-                            });
+                        let _ = tx.send(AppMsg::SpreadsheetConflictChecked(
+                            crate::spreadsheet_edit::SheetConflictCheck {
+                                path: path_for_task,
+                                id,
+                                entry,
+                                sent_batch,
+                                current_rev,
+                                cells: cells_for_task,
+                                fetched,
+                                error,
+                            },
+                        ));
+                        if let Some(w) = waker {
+                            w();
                         }
-                        if !remaining.is_empty() {
-                            let mut retry = entry;
-                            retry.cells = remaining;
-                            self.spreadsheet
-                                .edit
-                                .queue
-                                .push_front(QueueItem::Edit(retry));
-                        }
-                    }
-                    EditPurpose::Undo | EditPurpose::Redo => {
-                        let names: Vec<String> = cells
-                            .iter()
-                            .map(|c| format!("{}!{}", c.sheet, c.cell.to_a1()))
-                            .collect();
-                        let label = if names.is_empty() {
-                            "A cell".to_owned()
-                        } else {
-                            names.join(", ")
-                        };
-                        self.spreadsheet.edit.notice =
-                            Some(format!("{label} changed by someone else; left alone."));
-                        let filtered = filter_conflicted_ops(&sent_batch.ops, &conflicted);
-                        if filtered.is_empty() {
-                            // Nothing could be undone; leave the changed cell alone and move on.
-                        } else {
-                            let mut retry = entry;
-                            retry.batch = Some(EditBatch {
-                                base_rev: current_rev,
-                                ops: filtered,
-                                allow_changed_results: sent_batch.allow_changed_results,
-                            });
-                            self.spreadsheet
-                                .edit
-                                .queue
-                                .push_front(QueueItem::Edit(retry));
-                        }
-                        for c in &cells {
-                            ranges.push(ChangedRange {
-                                sheet: c.sheet.clone(),
-                                range: CellRange {
-                                    start: c.cell,
-                                    end: c.cell,
-                                },
-                            });
-                        }
-                    }
-                }
-                if self.spreadsheet.path.as_ref() == Some(&path) && !ranges.is_empty() {
-                    self.spreadsheet
-                        .apply_sheet_edit_refresh(current_rev, &ranges);
-                }
-                if reply_purpose == EditPurpose::User
-                    && self.spreadsheet.path.as_ref() == Some(&path)
-                    && self.spreadsheet.edit.mode == EditMode::Select
-                    && self.spreadsheet.edit.queue.is_empty()
-                    && self.spreadsheet.edit.failed_edit.is_none()
-                    && let Some(conflict) = self
-                        .spreadsheet
-                        .edit
-                        .conflicts
-                        .iter()
-                        .find(|c| {
-                            c.path == path
-                                && cells
-                                    .iter()
-                                    .any(|cell| cell.sheet == c.sheet && cell.cell == c.cell)
-                        })
-                        .cloned()
-                {
-                    if let Some(index) = self.spreadsheet.overview.as_ref().and_then(|overview| {
-                        overview
-                            .sheets
-                            .iter()
-                            .position(|sheet| sheet.name == conflict.sheet)
-                    }) && index != self.spreadsheet.active_sheet
-                    {
-                        self.spreadsheet.set_active_sheet(index);
-                    }
-                    let row = conflict.cell.row.saturating_sub(1) as usize;
-                    let col = conflict.cell.column.saturating_sub(1) as usize;
-                    self.spreadsheet
-                        .set_selection(GridSelection::single(row, col));
-                    self.spreadsheet.sync_edit_to_selection();
+                    });
+                } else {
+                    self.apply_sheet_conflict_result(path, entry, sent_batch, current_rev, cells);
                 }
             }
             Err(error) => {
-                self.spreadsheet.edit.failure = Some(format!("Could not save: {error}"));
-                self.spreadsheet.edit.failed_path = Some(path.clone());
-                self.spreadsheet.edit.failed_edit = Some(entry);
+                let message = format!("Could not save: {error}");
                 let refocus = if self.spreadsheet.path.as_ref() == Some(&path)
                     && self.spreadsheet.edit.mode == EditMode::Select
                     && self.spreadsheet.edit.queue.is_empty()
                 {
-                    self.spreadsheet
-                        .edit
-                        .failed_edit
-                        .as_ref()
-                        .and_then(|failed| {
-                            if failed.purpose == EditPurpose::User {
-                                failed
-                                    .cells
-                                    .first()
-                                    .map(|cell| (cell.sheet.clone(), cell.cell))
-                            } else {
-                                None
-                            }
-                        })
+                    if entry.purpose == EditPurpose::User {
+                        entry
+                            .cells
+                            .first()
+                            .map(|cell| (cell.sheet.clone(), cell.cell))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
+                self.spreadsheet
+                    .edit
+                    .add_failed_edit(path.clone(), message, entry);
                 if let Some((sheet, cell)) = refocus {
                     if let Some(index) =
                         self.spreadsheet.overview.as_ref().and_then(|overview| {
@@ -2103,17 +3092,165 @@ impl RainApp {
         self.pump_sheet_edits();
     }
 
-    pub fn retry_failed_sheet_save(&mut self, tx: &mut Tx) {
-        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
-        let Some(entry) = self.spreadsheet.edit.failed_edit.take() else {
+    pub(crate) fn apply_sheet_conflict_checked(
+        &mut self,
+        check: crate::spreadsheet_edit::SheetConflictCheck,
+    ) {
+        let crate::spreadsheet_edit::SheetConflictCheck {
+            path,
+            id,
+            entry,
+            sent_batch,
+            current_rev,
+            cells,
+            fetched,
+            error,
+        } = check;
+        if self.spreadsheet.edit.pending_conflict_check == Some(id) {
+            self.spreadsheet.edit.pending_conflict_check = None;
+        }
+        if error.is_some() {
+            self.apply_sheet_conflict_result(path, entry, sent_batch, current_rev, cells);
+            self.pump_sheet_edits();
             return;
-        };
-        self.spreadsheet.edit.failure = None;
-        self.spreadsheet.edit.failed_path = None;
+        }
+        let conflicted: HashSet<SheetCellRef> = cells.iter().cloned().collect();
+        let mut all_equal = !cells.is_empty();
+        for wanted in &cells {
+            let Some(pending) = entry
+                .cells
+                .iter()
+                .find(|cell| cell.sheet == wanted.sheet && cell.cell == wanted.cell)
+            else {
+                all_equal = false;
+                break;
+            };
+            let expected = if pending.typed.is_empty() {
+                None
+            } else {
+                parse_typed_cell(&pending.typed)
+            };
+            let actual = fetched
+                .iter()
+                .find(|(sheet, cell, _)| sheet == &wanted.sheet && cell == &wanted.cell)
+                .and_then(|(_, _, cell)| cell.as_ref())
+                .map(|cell| cell.contents.clone());
+            if actual != expected {
+                all_equal = false;
+                break;
+            }
+        }
+        if !all_equal {
+            self.apply_sheet_conflict_result(path, entry, sent_batch, current_rev, cells);
+            self.pump_sheet_edits();
+            return;
+        }
+        // A lost reply already applied this edit; matching server contents mean it is saved.
+        for cell in &entry.cells {
+            self.spreadsheet
+                .edit
+                .remove_overlay_owned(&path, &cell.sheet, cell.cell, entry.id);
+        }
+        if self.spreadsheet.path.as_ref() == Some(&path) {
+            for (sheet, cell, fetched_cell) in fetched {
+                if self.spreadsheet.active_sheet_name() == Some(sheet.as_str()) {
+                    match fetched_cell {
+                        Some(cell_data) => {
+                            self.spreadsheet.cells.insert(cell, cell_data);
+                        }
+                        None => {
+                            self.spreadsheet.cells.remove(&cell);
+                        }
+                    }
+                }
+            }
+            if self.spreadsheet.rev.is_none_or(|rev| rev.0 < current_rev.0) {
+                self.spreadsheet.rev = Some(current_rev);
+            }
+        }
         self.spreadsheet
             .edit
-            .queue
-            .push_front(QueueItem::Edit(entry));
+            .base_revs
+            .insert(path.clone(), current_rev);
+        let remaining: Vec<PendingCell> = entry
+            .cells
+            .iter()
+            .filter(|cell| {
+                !conflicted.contains(&SheetCellRef {
+                    sheet: cell.sheet.clone(),
+                    cell: cell.cell,
+                })
+            })
+            .cloned()
+            .collect();
+        if !remaining.is_empty() {
+            let mut retry = entry;
+            retry.cells = remaining;
+            retry.id = self.spreadsheet.edit.next_id();
+            retry.base_rev = Some(current_rev);
+            self.spreadsheet
+                .edit
+                .queue
+                .push_front(QueueItem::Edit(retry));
+        }
+        self.spreadsheet.edit.failure = None;
+        self.spreadsheet.edit.failed_path = None;
+        self.pump_sheet_edits();
+    }
+
+    pub fn retry_failed_sheet_save(&mut self, tx: &mut Tx) {
+        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let entries = self.spreadsheet.edit.take_failed_edits_for(&path);
+        if entries.is_empty() {
+            return;
+        }
+        for entry in entries.into_iter().rev() {
+            self.spreadsheet
+                .edit
+                .queue
+                .push_front(QueueItem::Edit(entry));
+        }
+        self.pump_sheet_edits();
+    }
+
+    pub fn discard_failed_sheet_save(&mut self, tx: &mut Tx) {
+        tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let entries = self.spreadsheet.edit.take_failed_edits_for(&path);
+        for entry in entries {
+            if entry.purpose == EditPurpose::User {
+                for cell in &entry.cells {
+                    self.spreadsheet.edit.remove_overlay_owned(
+                        &path,
+                        &cell.sheet,
+                        cell.cell,
+                        entry.id,
+                    );
+                }
+            }
+        }
+        self.spreadsheet.sync_edit_to_selection();
+    }
+
+    /// Retries every failed edit after the connection returns.
+    pub fn retry_all_failed_sheet_edits(&mut self) {
+        let all = self.spreadsheet.edit.take_all_failed_edits();
+        if all.is_empty() {
+            return;
+        }
+        for (_, entries) in all {
+            for entry in entries.into_iter().rev() {
+                self.spreadsheet
+                    .edit
+                    .queue
+                    .push_front(QueueItem::Edit(entry));
+            }
+        }
         self.pump_sheet_edits();
     }
 
@@ -2128,6 +3265,13 @@ impl RainApp {
         else {
             return;
         };
+        if self.spreadsheet.edit.conflicts[pos].deleted {
+            let address = self.spreadsheet.edit.conflicts[pos].cell.to_a1();
+            self.spreadsheet.edit.notice = Some(format!(
+                "{address} was deleted elsewhere; your text is kept and not saved."
+            ));
+            return;
+        }
         let conflict = self.spreadsheet.edit.conflicts.remove(pos);
         let path = conflict.path.clone();
         let entry_id = self.spreadsheet.edit.next_id();
@@ -2153,6 +3297,7 @@ impl RainApp {
                     typed: conflict.typed,
                 }],
                 batch: None,
+                base_rev: Some(conflict.base_rev),
             }));
         self.spreadsheet.sync_edit_to_selection();
         self.pump_sheet_edits();
@@ -2200,6 +3345,69 @@ mod tests {
         assert_eq!(normalize_cell_text("13/24/2026", &us), "13/24/2026");
         assert_eq!(normalize_cell_text("'12/24/26", &us), "'12/24/26");
         assert_eq!(normalize_cell_text("=1/2", &us), "=1/2");
+    }
+
+    #[test]
+    fn display_text_reads_back_as_the_same_value_in_every_region() {
+        let date =
+            CellValue::Date(rain_core::SpreadsheetDate::parse("2026-12-24").expect("valid date"));
+        let timed = CellValue::Date(
+            rain_core::SpreadsheetDate::parse("2026-12-24T10:30:15.5").expect("valid date"),
+        );
+        let values = [
+            CellValue::Text(String::new()),
+            CellValue::Text("Name".into()),
+            CellValue::Text("12/24/26".into()),
+            CellValue::Text("1.234".into()),
+            CellValue::Text("1,234".into()),
+            CellValue::Text("1.2.26".into()),
+            CellValue::Text("TRUE".into()),
+            CellValue::Text("'quoted".into()),
+            CellValue::Text("=formula".into()),
+            CellValue::Text("0123".into()),
+            CellValue::Number(0.0),
+            CellValue::Number(-0.25),
+            CellValue::Number(12.5),
+            CellValue::Number(1234.0),
+            CellValue::Number(1.234),
+            CellValue::Number(1e-7),
+            CellValue::Number(1e21),
+            CellValue::Bool(true),
+            CellValue::Bool(false),
+            date,
+            timed,
+            CellValue::Formula("=SUM(A1:A2)".into()),
+            CellValue::Formula("=1,5+2,25".into()),
+        ];
+        let orders = [DateOrder::Mdy, DateOrder::Dmy, DateOrder::Ymd];
+        let marks = [DecimalMark::Dot, DecimalMark::Comma];
+        for order in orders {
+            for mark in marks {
+                let region = SheetRegion::fixed(order, mark);
+                for value in &values {
+                    let shown = display_cell_text(value, &region);
+                    let normalized = normalize_cell_text(&shown, &region);
+                    let parsed = parse_typed_cell(&normalized);
+                    assert_eq!(
+                        parsed.as_ref(),
+                        Some(value),
+                        "value={value:?} region={region:?} shown={shown:?} normalized={normalized:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dot_dates_only_parse_in_comma_decimal_regions() {
+        let us = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
+        let eu = SheetRegion::fixed(DateOrder::Dmy, DecimalMark::Comma);
+        assert_eq!(normalize_cell_text("1.2.26", &us), "1.2.26");
+        assert_eq!(
+            parse_typed_cell(&normalize_cell_text("1.2.26", &us)),
+            Some(CellValue::Text("1.2.26".into()))
+        );
+        assert_eq!(normalize_cell_text("1.2.26", &eu), "2026-02-01");
     }
 
     #[test]

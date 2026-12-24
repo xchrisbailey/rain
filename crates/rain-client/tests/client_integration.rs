@@ -580,6 +580,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "1"), ("B1", "=A1+1")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -627,11 +628,13 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
         base_rev: base,
         ops: vec![sheet_set("Sheet1", &[("A1", "left")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let right_batch = EditBatch {
         base_rev: base,
         ops: vec![sheet_set("Sheet1", &[("B1", "right")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let (left, right) = tokio::join!(
         client.edit_spreadsheet(&path, &left_batch),
@@ -646,11 +649,13 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
         base_rev: latest,
         ops: vec![sheet_set("Sheet1", &[("C1", "one")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let two_batch = EditBatch {
         base_rev: latest,
         ops: vec![sheet_set("Sheet1", &[("C1", "two")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let (one, two) = tokio::join!(
         client.edit_spreadsheet(&path, &one_batch),
@@ -684,6 +689,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("D1", "same")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -695,6 +701,7 @@ async fn client_creates_edits_two_writers_conflicts_events_and_reverse() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("D1", "same")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -729,6 +736,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "1")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -772,6 +780,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
                 base_rev: edited.rev,
                 ops: vec![sheet_set("Sheet1", &[("B1", "x")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -807,6 +816,7 @@ async fn client_reports_outside_sheet_changes_damage_and_deletion() {
                 base_rev: damaged_rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "x")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -873,6 +883,7 @@ async fn client_validates_batch_limits_and_bad_input() {
                 base_rev: created.rev,
                 ops: vec![too_many],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -889,6 +900,7 @@ async fn client_validates_batch_limits_and_bad_input() {
                 base_rev: created.rev,
                 ops: vec![sheet_set("Missing", &[("A1", "x")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -912,6 +924,7 @@ async fn client_validates_batch_limits_and_bad_input() {
                     }]),
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -952,6 +965,7 @@ async fn client_validates_batch_limits_and_bad_input() {
             base_rev: created.rev,
             ops: vec![],
             allow_changed_results: false,
+            own_revs: Vec::new(),
         })
         .send()
         .await
@@ -998,6 +1012,7 @@ async fn benchmarks_one_cell_edit_with_100_000_formulas() {
         base_rev: overview.rev,
         ops: vec![sheet_set("Bench", &[("A1", "2")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let started = std::time::Instant::now();
     let response = client.edit_spreadsheet(&path, &batch).await.unwrap();
@@ -1049,6 +1064,7 @@ async fn client_edits_slow_sheet_after_timeout_and_recalculates_repaired_formula
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "=1+1")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -1090,6 +1106,7 @@ async fn client_edit_on_seeded_sheet_reports_dependent_formula_result() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("A1", "2")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -1154,6 +1171,7 @@ async fn client_edit_right_after_start_reports_unknown_results_and_covers_formul
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Bench", &[("A1", "2")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -1216,6 +1234,7 @@ async fn events_are_sent_when_the_edit_caller_disconnects_before_calculation() {
         base_rev: overview.rev,
         ops: vec![sheet_set("Sheet1", &[("C1", "x")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let url = format!("{}/v1/spreadsheets/Slow.sheet/edit", handle.base_url());
     let token = handle.local_token().to_owned();
@@ -1342,6 +1361,7 @@ async fn timed_out_edit_saves_says_results_unknown_and_covers_formula_sheet() {
                 base_rev: overview.rev,
                 ops: vec![sheet_set("Sheet1", &[("C1", "saved")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -1448,6 +1468,7 @@ async fn client_renames_and_deletes_spreadsheets_with_events_trash_and_folder_co
         base_rev: created.rev,
         ops: vec![sheet_set("Sheet1", &[("A1", "7")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let edited = client
         .edit_spreadsheet(&renamed_case, &batch)
@@ -1525,6 +1546,7 @@ async fn client_renames_and_deletes_spreadsheets_with_events_trash_and_folder_co
         base_rev: before_rev,
         ops: vec![sheet_set("Sheet1", &[("A2", "still works")])],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     client
         .edit_spreadsheet(&moved_sheet, &moved_batch)
@@ -1636,6 +1658,7 @@ plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMP
                     base_rev: rev,
                     ops: vec![sheet_set("Slow", &[("F1", "edited")])],
                     allow_changed_results: false,
+                    own_revs: Vec::new(),
                 },
             )
             .await
@@ -1682,6 +1705,7 @@ plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMP
                     base_rev: rev,
                     ops: vec![sheet_set("Slow", &[("G1", "edited")])],
                     allow_changed_results: false,
+                    own_revs: Vec::new(),
                 },
             )
             .await
@@ -1785,6 +1809,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
                     "Spending",
                     &[("A1", "Groceries"), ("B1", "1000"), ("C1", "=B1*2")],
                 )],
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -1856,6 +1881,7 @@ async fn client_links_rename_and_search_spreadsheets_against_server() {
                 base_rev: overview.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Spending", &[("B1", "1500")])],
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2165,6 +2191,7 @@ async fn structural_edits_update_search_hits_and_undo_restores_them() {
                 base_rev,
                 ops,
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             };
             match client.edit_spreadsheet(&path, &batch).await {
                 Ok(response) => response,
@@ -2331,6 +2358,7 @@ async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2384,6 +2412,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                 base_rev: overview.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("A1", "100")])],
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2395,6 +2424,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                 base_rev: first.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("Z9", "5")])],
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2453,6 +2483,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                         ("C1", "=SUMPRODUCT(A100:A900000,B100:B900000)"),
                     ],
                 )],
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2479,6 +2510,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                 base_rev: overview.rev,
                 allow_changed_results: false,
                 ops: vec![sheet_set("Data", &[("C1", "=1")])],
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2582,6 +2614,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     sheet_set("Other", &[("A1", "=Sheet1!B1")]),
                 ],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2601,6 +2634,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2664,6 +2698,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                 base_rev: initial.rev,
                 ops: vec![sheet_set("Sheet1", &[("C1", "x")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2703,6 +2738,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2728,6 +2764,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                 base_rev: reverted.rev,
                 ops: vec![sheet_set("Other", &[("A2", "='Sheet1'!B1+1")])],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2743,6 +2780,7 @@ async fn client_structural_edits_events_structure_conflicts_and_reverse() {
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2801,6 +2839,7 @@ async fn benchmarks_structural_edits_through_server() {
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2855,6 +2894,7 @@ async fn benchmarks_structural_edits_through_server() {
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2877,6 +2917,7 @@ async fn benchmarks_structural_edits_through_server() {
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2913,6 +2954,7 @@ async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sh
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -2975,6 +3017,7 @@ async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sh
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -3026,6 +3069,7 @@ async fn slow_structural_check_does_not_block_page_reads() {
                         restore: None,
                     }],
                     allow_changed_results: false,
+                    own_revs: Vec::new(),
                 },
             )
             .await
@@ -3066,6 +3110,7 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
             restore: None,
         }],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     let refused = client.edit_spreadsheet(&path, &batch).await.unwrap_err();
     match refused {
@@ -3106,6 +3151,7 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
                 base_rev: overview.rev,
                 ops: batch.ops.clone(),
                 allow_changed_results: true,
+                own_revs: Vec::new(),
             },
         )
         .await
@@ -3175,6 +3221,7 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
                     restore: None,
                 }],
                 allow_changed_results: true,
+                own_revs: Vec::new(),
             },
         )
         .await

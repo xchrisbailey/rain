@@ -1,0 +1,1094 @@
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rain_app::app::{ActiveView, AppMsg, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::spreadsheet_edit::{DateOrder, DecimalMark, EditOrigin, SheetRegion};
+use rain_app::ui::grid::GridSelection;
+use rain_client::RainClient;
+use rain_core::{
+    AppSettings, CellAssignment, CellAssignments, CellInput, CellRef, ConnectionMode, EditBatch,
+    EditOp, FolderPath, SpreadsheetPath,
+};
+use rain_server::{RainServer, ServerConfig};
+use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+use tempfile::TempDir;
+use tokio::runtime::Builder;
+
+fn start_app(
+    files: &[(&str, &str)],
+) -> (
+    TempDir,
+    Arc<tokio::runtime::Runtime>,
+    RainClient,
+    Runtime<RainApp>,
+) {
+    let tmp = TempDir::new().unwrap();
+    for (path, contents) in files {
+        let abs = tmp.path().join(path);
+        if let Some(parent) = abs.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(abs, contents).unwrap();
+    }
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    cfg.seed_if_empty = false;
+    cfg.enable_watcher = true;
+    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Local,
+        server_url: handle.base_url().to_owned(),
+        ws_connected: false,
+        embedded_server: Some(handle),
+    };
+    let app_state = RainApp::from_existing_client(
+        Arc::clone(&tokio_rt),
+        client.clone(),
+        conn,
+        AppSettings::default(),
+        tmp.path().join(".rain/settings.json"),
+    )
+    .unwrap();
+    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    std::thread::sleep(Duration::from_millis(120));
+    (tmp, tokio_rt, client, rt)
+}
+
+fn stop(mut rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
+    if let Some(task) = rt.state.ws_task.take() {
+        task.abort();
+    }
+    let server = rt.state.connection.embedded_server.take();
+    drop(rt);
+    if let Some(server) = server {
+        tokio_rt.block_on(server.shutdown());
+    }
+}
+
+fn pump_until(
+    rt: &mut Runtime<RainApp>,
+    label: &str,
+    timeout: Duration,
+    mut pred: impl FnMut(&RainApp) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+            state.pump_sheet_edits();
+        });
+        rt.frame(1.0 / 60.0);
+        if pred(&rt.state) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {label}: path={:?} rev={:?} cell={:?} sheet={:?} buffer={:?} mode={:?} notice={:?} conflicts={:?}",
+            rt.state.spreadsheet.path,
+            rt.state.spreadsheet.rev,
+            rt.state.spreadsheet.edit.edit_cell,
+            rt.state.spreadsheet.edit.edit_sheet,
+            rt.state.spreadsheet.edit.buffer.text,
+            rt.state.spreadsheet.edit.mode,
+            rt.state.spreadsheet.edit.notice,
+            rt.state.spreadsheet.edit.conflicts.len(),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
+    let p = path.clone();
+    rt.update(move |app, _tx| app.open_spreadsheet(p));
+    pump_until(rt, "sheet open", Duration::from_secs(4), |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(path)
+            && app.spreadsheet.overview.is_some()
+            && app.spreadsheet.active_sheet_name().is_some()
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn select(rt: &mut Runtime<RainApp>, row: usize, col: usize) {
+    rt.update(move |app, _tx| {
+        app.spreadsheet
+            .set_selection(GridSelection::single(row, col));
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn select_range(rt: &mut Runtime<RainApp>, r1: usize, c1: usize, r2: usize, c2: usize) {
+    rt.update(move |app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::cells(
+            rain_app::ui::grid::GridCellPos::new(r1, c1),
+            rain_app::ui::grid::GridCellPos::new(r2, c2),
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn start_typing(rt: &mut Runtime<RainApp>, text: &str) {
+    let text = text.to_owned();
+    rt.update(move |app, tx| {
+        if let Some(first) = text.chars().next() {
+            let head = first.to_string();
+            app.handle_sheet_key_preview(
+                &KeyEvent {
+                    key: Key::Text(head),
+                    mods: Mods::default(),
+                },
+                tx,
+            );
+            if text.len() > first.len_utf8() {
+                app.spreadsheet.edit.buffer.replace_text(text.clone());
+                app.spreadsheet
+                    .edit
+                    .formula_buffer
+                    .replace_text(text.clone());
+                app.handle_sheet_editor_changed_from(EditOrigin::Cell);
+            }
+        }
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn commit_edit(rt: &mut Runtime<RainApp>) {
+    rt.update(|app, tx| {
+        let _ = app.handle_sheet_key_preview(
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn type_and_commit(rt: &mut Runtime<RainApp>, text: &str) {
+    start_typing(rt, text);
+    commit_edit(rt);
+}
+
+fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
+    pump_until(rt, label, Duration::from_secs(6), |app| {
+        let edit = &app.spreadsheet.edit;
+        edit.queue.is_empty()
+            && edit.in_flight.is_none()
+            && edit.pending_conflict_check.is_none()
+            && edit.failed_edits.is_empty()
+            && edit.conflicts.is_empty()
+    });
+}
+
+fn read_display(
+    client: &RainClient,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    path: &SpreadsheetPath,
+    sheet: &str,
+    a1: &str,
+) -> String {
+    let cell = CellRef::parse_a1(a1).unwrap();
+    let range = rain_core::CellRange {
+        start: cell,
+        end: cell,
+    };
+    let result = tokio_rt
+        .block_on(client.read_spreadsheet_cells(path, Some(sheet), Some(range), None, Some(1)))
+        .unwrap();
+    result
+        .cells
+        .into_iter()
+        .find(|item| item.cell == cell)
+        .map(|item| item.displayed)
+        .unwrap_or_default()
+}
+
+fn external_set(
+    client: &RainClient,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    path: &SpreadsheetPath,
+    sheet: &str,
+    a1: &str,
+    value: &str,
+) -> rain_core::SpreadsheetRevision {
+    let overview = tokio_rt.block_on(client.read_spreadsheet(path)).unwrap();
+    let response = tokio_rt
+        .block_on(client.edit_spreadsheet(
+            path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: sheet.to_owned(),
+                    cells: CellAssignments(vec![CellAssignment {
+                        cell: CellRef::parse_a1(a1).unwrap(),
+                        value: CellInput::Typed(value.to_owned()),
+                        kept: None,
+                    }]),
+                }],
+                allow_changed_results: false,
+                own_revs: Vec::new(),
+            },
+        ))
+        .unwrap();
+    response.rev
+}
+
+fn external_op(
+    client: &RainClient,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    path: &SpreadsheetPath,
+    op: EditOp,
+) -> rain_core::SpreadsheetRevision {
+    let overview = tokio_rt.block_on(client.read_spreadsheet(path)).unwrap();
+    let response = tokio_rt
+        .block_on(client.edit_spreadsheet(
+            path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![op],
+                allow_changed_results: true,
+                own_revs: Vec::new(),
+            },
+        ))
+        .unwrap();
+    response.rev
+}
+
+#[test]
+fn typing_conflicts_follow_view_revision_and_multi_cell_undo_is_per_cell() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\none\ntwo\nthree\n";
+    let (tmp, tokio_rt, client, mut rt) = start_app(&[
+        ("Work.sheet", initial),
+        (
+            "Other.sheet",
+            "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nx\n",
+        ),
+    ]);
+    let path = SpreadsheetPath::new("Work.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
+    });
+    rt.frame(1.0 / 60.0);
+
+    select(&mut rt, 0, 0);
+    start_typing(&mut rt, "Mine");
+    let external_rev = external_set(&client, &tokio_rt, &path, "Data", "A1", "Theirs");
+    pump_until(
+        &mut rt,
+        "overview refresh while drafting",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .overview
+                .as_ref()
+                .is_some_and(|overview| overview.rev >= external_rev)
+        },
+    );
+    commit_edit(&mut rt);
+    pump_until(&mut rt, "draft conflict", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+            conflict.path == path
+                && conflict.cell == CellRef::parse_a1("A1").unwrap()
+                && conflict.raw == "Mine"
+        })
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "Theirs"
+    );
+    let conflict_id = rt.state.spreadsheet.edit.conflicts[0].id;
+    rt.update(|app, tx| app.resolve_sheet_conflict_keep(conflict_id, tx));
+    wait_idle(&mut rt, "keep mine saved");
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "Mine"
+    );
+
+    let before_clear = fs::read_to_string(tmp.path().join("Work.sheet")).unwrap();
+    select_range(&mut rt, 0, 0, 2, 0);
+    rt.update(|app, _tx| app.clear_sheet_selection());
+    wait_idle(&mut rt, "multi-cell clear saved");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A1"), "");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A3"), "");
+    select(&mut rt, 0, 0);
+    type_and_commit(&mut rt, "edited");
+    wait_idle(&mut rt, "edit after clear saved");
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "edited"
+    );
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    wait_idle(&mut rt, "undo edit");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A1"), "");
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    wait_idle(&mut rt, "undo clear");
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A1"),
+        "Mine"
+    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "two");
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A3"),
+        "three"
+    );
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    wait_idle(&mut rt, "undo keep mine");
+    let restored = fs::read_to_string(tmp.path().join("Work.sheet")).unwrap();
+    let expected = before_clear.replace("Mine", "Theirs");
+    assert_eq!(restored, expected);
+
+    select(&mut rt, 3, 0);
+    type_and_commit(&mut rt, "mine");
+    wait_idle(&mut rt, "mine saved");
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "A4", "theirs");
+    rt.update(|app, _tx| app.request_sheet_history(false));
+    pump_until(
+        &mut rt,
+        "undo conflict left alone",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("left alone"))
+        },
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A4"),
+        "theirs"
+    );
+
+    select(&mut rt, 5, 0);
+    type_and_commit(&mut rt, "1.2.26");
+    wait_idle(&mut rt, "dot date typed");
+    let cells = tokio_rt
+        .block_on(client.read_spreadsheet_cells(
+            &path,
+            Some("Data"),
+            Some(rain_core::CellRange {
+                start: CellRef::parse_a1("A6").unwrap(),
+                end: CellRef::parse_a1("A6").unwrap(),
+            }),
+            None,
+            Some(1),
+        ))
+        .unwrap();
+    assert_eq!(
+        cells.cells[0].contents,
+        rain_core::CellValue::Text("1.2.26".into())
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn failed_saves_are_per_sheet_and_lost_reply_with_equal_value_is_saved() {
+    let sheet_a = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na1\na2\na3\n";
+    let sheet_b = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nb1\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("A.sheet", sheet_a), ("B.sheet", sheet_b)]);
+    let path_a = SpreadsheetPath::new("A.sheet").unwrap();
+    let path_b = SpreadsheetPath::new("B.sheet").unwrap();
+    open_sheet(&mut rt, &path_a);
+
+    select(&mut rt, 0, 0);
+    let real_client = rt.state.client.clone();
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+    });
+    type_and_commit(&mut rt, "failA");
+    pump_until(&mut rt, "A failed save", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.has_failed_for(&path_a)
+            && app.spreadsheet.edit.failure_message_for(&path_a).is_some()
+    });
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .active_overlay(CellRef::parse_a1("A1").unwrap())
+            .map(|overlay| overlay.raw.as_str()),
+        Some("failA")
+    );
+
+    // Restore the client and edit another Spreadsheet while the first failure remains.
+    rt.update(|app, _tx| app.client = real_client.clone());
+    open_sheet(&mut rt, &path_b);
+    select(&mut rt, 0, 0);
+    type_and_commit(&mut rt, "okB");
+    pump_until(
+        &mut rt,
+        "B saved while A failed",
+        Duration::from_secs(4),
+        |app| {
+            read_display(&client, &tokio_rt, &path_b, "Data", "A1") == "okB"
+                && app.spreadsheet.edit.has_failed_for(&path_a)
+        },
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path_b, "Data", "A1"),
+        "okB"
+    );
+
+    // A new edit of the failed cell supersedes the failed text.
+    open_sheet(&mut rt, &path_a);
+    select(&mut rt, 0, 0);
+    type_and_commit(&mut rt, "newA");
+    pump_until(
+        &mut rt,
+        "failed cell superseded",
+        Duration::from_secs(4),
+        |app| {
+            read_display(&client, &tokio_rt, &path_a, "Data", "A1") == "newA"
+                && !app.spreadsheet.edit.has_failed_for(&path_a)
+        },
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path_a, "Data", "A1"),
+        "newA"
+    );
+
+    // Discard removes failed text and its overlay; auto retry saves after reconnect.
+    select(&mut rt, 1, 0);
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+    });
+    type_and_commit(&mut rt, "discardMe");
+    pump_until(&mut rt, "second failure", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.has_failed_for(&path_a)
+    });
+    rt.update(|app, tx| app.discard_failed_sheet_save(tx));
+    assert!(!rt.state.spreadsheet.edit.has_failed_for(&path_a));
+    assert!(
+        rt.state
+            .spreadsheet
+            .active_overlay(CellRef::parse_a1("A2").unwrap())
+            .is_none()
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path_a, "Data", "A2"),
+        "a2"
+    );
+
+    select(&mut rt, 2, 0);
+    type_and_commit(&mut rt, "autoSave");
+    pump_until(&mut rt, "third failure", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.has_failed_for(&path_a)
+    });
+    rt.update(|app, _tx| {
+        app.client = real_client.clone();
+        app.retry_all_failed_sheet_edits();
+    });
+    pump_until(&mut rt, "auto retry saved", Duration::from_secs(4), |app| {
+        read_display(&client, &tokio_rt, &path_a, "Data", "A3") == "autoSave"
+            && !app.spreadsheet.edit.has_failed_for(&path_a)
+    });
+
+    // A lost reply retry that sees the same typed value on the server is treated as saved.
+    open_sheet(&mut rt, &path_b);
+    select(&mut rt, 1, 0);
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+    });
+    type_and_commit(&mut rt, "same");
+    pump_until(
+        &mut rt,
+        "lost reply failed",
+        Duration::from_secs(4),
+        |app| app.spreadsheet.edit.has_failed_for(&path_b),
+    );
+    let _ = external_set(&client, &tokio_rt, &path_b, "Data", "A2", "same");
+    rt.update(|app, tx| {
+        app.client = real_client.clone();
+        app.retry_failed_sheet_save(tx);
+    });
+    pump_until(
+        &mut rt,
+        "equal conflict saved",
+        Duration::from_secs(4),
+        |app| {
+            let edit = &app.spreadsheet.edit;
+            edit.pending_conflict_check.is_none()
+                && !edit.has_failed_for(&path_b)
+                && edit.conflicts.is_empty()
+                && edit
+                    .overlays
+                    .get(&path_b)
+                    .is_none_or(|sheets| sheets.values().all(|cells| cells.is_empty()))
+        },
+    );
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path_b, "Data", "A2"),
+        "same"
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn quit_confirm_defers_once_names_items_and_cancel_is_default() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\none\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Q.sheet", initial)]);
+    let path = SpreadsheetPath::new("Q.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, 0, 0);
+    let real_client = rt.state.client.clone();
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+    });
+    start_typing(&mut rt, "unsaved");
+    let mut allowed = true;
+    rt.update(|app, _tx| {
+        allowed = app.handle_quit_request();
+    });
+    assert!(!allowed, "unreachable save must defer quit");
+    let modal = rt.state.quit_confirm.as_ref().expect("quit confirmation");
+    assert!(
+        modal
+            .items
+            .iter()
+            .any(|item| item.contains("Q.sheet") && item.contains("A1"))
+    );
+    rt.frame(1.0 / 60.0);
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    assert!(keys.iter().any(|k| k == "quit-modal"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "quit-modal-cancel"), "{keys:?}");
+    assert!(keys.iter().any(|k| k == "quit-modal-discard"), "{keys:?}");
+    // Asking again while the dialog is open still defers and asks only once.
+    rt.update(|app, _tx| {
+        assert!(app.quit_confirm.is_some());
+    });
+    // Cancel clears the dialog and does not lose the typed text.
+    rt.update(|app, tx| app.cancel_quit_confirm(tx));
+    assert!(rt.state.quit_confirm.is_none());
+    assert_eq!(rt.state.spreadsheet.edit.buffer.text, "unsaved");
+    rt.update(|app, _tx| app.client = real_client);
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn structure_changes_carry_drafts_and_conflicts_and_deleted_cells_keep_text() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\nr2\nr3\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    // Insert a row above A2 while A2 is being edited: text follows the cell to A3.
+    select(&mut rt, 1, 0);
+    start_typing(&mut rt, "typed");
+    let rev = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 2,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "draft follows insert",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.rev.is_some_and(|current| current >= rev)
+                && app.spreadsheet.edit.edit_cell == Some(CellRef::parse_a1("A3").unwrap())
+                && app.spreadsheet.edit.buffer.text == "typed"
+        },
+    );
+    commit_edit(&mut rt);
+    wait_idle(&mut rt, "moved draft saved");
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A3"),
+        "typed"
+    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "");
+
+    // A conflict follows its moved cell; Keep mine writes the moved address only.
+    select(&mut rt, 2, 1);
+    start_typing(&mut rt, "mine");
+    let _ = external_set(&client, &tokio_rt, &path, "Data", "B3", "theirs");
+    commit_edit(&mut rt);
+    pump_until(&mut rt, "conflict at B3", Duration::from_secs(4), |app| {
+        app.spreadsheet
+            .edit
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.cell == CellRef::parse_a1("B3").unwrap())
+    });
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 2,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "conflict follows insert",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+                conflict.cell == CellRef::parse_a1("B4").unwrap() && !conflict.deleted
+            })
+        },
+    );
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.cell == CellRef::parse_a1("B4").unwrap())
+        .map(|conflict| conflict.id)
+        .unwrap();
+    rt.update(|app, tx| app.resolve_sheet_conflict_keep(conflict_id, tx));
+    wait_idle(&mut rt, "moved conflict kept");
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B4"),
+        "mine"
+    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "B3"), "");
+
+    // Deleting the edited cell says so, keeps the text and never overwrites the old address.
+    select(&mut rt, 0, 0);
+    start_typing(&mut rt, "lost");
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "draft deleted notice",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.edit_deleted
+                && app
+                    .spreadsheet
+                    .edit
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("deleted"))
+        },
+    );
+    assert_eq!(rt.state.spreadsheet.edit.buffer.text, "lost");
+    rt.update(|app, _tx| {
+        assert!(!app.commit_sheet_edit_no_sync());
+    });
+    assert_eq!(rt.state.spreadsheet.edit.buffer.text, "lost");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A1"), "");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn rename_move_and_delete_while_typing_keep_text() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\none\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Work/Budget.sheet", initial)]);
+    let path = SpreadsheetPath::new("Work/Budget.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, 0, 0);
+    start_typing(&mut rt, "draft");
+
+    // Rename/move the Spreadsheet while typing.
+    let to = SpreadsheetPath::new("Archive/Budget.sheet").unwrap();
+    let from_clone = path.clone();
+    let to_clone = to.clone();
+    rt.update(move |app, _tx| app.rename_spreadsheet(from_clone, to_clone));
+    pump_until(
+        &mut rt,
+        "renamed while typing",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.path.as_ref() == Some(&to)
+                && app.spreadsheet.edit.buffer.text == "draft"
+        },
+    );
+
+    // Rename its Folder while typing.
+    let from_folder = FolderPath::new("Archive").unwrap();
+    let to_folder = FolderPath::new("Moved").unwrap();
+    let f1 = from_folder.clone();
+    let f2 = to_folder.clone();
+    rt.update(move |app, _tx| app.rename_folder(f1, f2));
+    pump_until(
+        &mut rt,
+        "folder renamed while typing",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|path| path.as_str() == "Moved/Budget.sheet")
+                && app.spreadsheet.edit.buffer.text == "draft"
+        },
+    );
+
+    // Delete the Folder while typing: keep the open Spreadsheet and its text with a notice.
+    let del = FolderPath::new("Moved").unwrap();
+    rt.update(move |app, _tx| app.delete_folder(del));
+    pump_until(
+        &mut rt,
+        "folder deleted while typing",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.missing_notice.is_some() && app.spreadsheet.edit.buffer.text == "draft"
+        },
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn open_and_commit_without_typing_changes_nothing_in_any_region() {
+    use rain_core::{CellValue, Sheet, Spreadsheet, SpreadsheetDate};
+    let mut sheet = Sheet::new("Data");
+    sheet
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(1.234));
+    sheet.cells.insert(
+        CellRef::parse_a1("A2").unwrap(),
+        CellValue::Text("12/24/26".into()),
+    );
+    sheet.cells.insert(
+        CellRef::parse_a1("A3").unwrap(),
+        CellValue::Text("1.234".into()),
+    );
+    sheet.cells.insert(
+        CellRef::parse_a1("A4").unwrap(),
+        CellValue::Date(SpreadsheetDate::parse("2026-12-24").unwrap()),
+    );
+    sheet
+        .cells
+        .insert(CellRef::parse_a1("A5").unwrap(), CellValue::Bool(true));
+    let text = Spreadsheet::new(vec![sheet]).to_text();
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Region.sheet", &text)]);
+    let path = SpreadsheetPath::new("Region.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    let original = fs::read_to_string(_tmp.path().join("Region.sheet")).unwrap();
+    for region in [
+        SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot),
+        SheetRegion::fixed(DateOrder::Dmy, DecimalMark::Comma),
+        SheetRegion::fixed(DateOrder::Ymd, DecimalMark::Dot),
+    ] {
+        rt.update(move |app, _tx| app.sheet_region = region);
+        rt.frame(1.0 / 60.0);
+        for row in 0..5 {
+            select(&mut rt, row, 0);
+            if region.decimal == DecimalMark::Comma && row == 0 {
+                assert_eq!(rt.state.spreadsheet.formula_contents(), "1,234");
+            }
+            if region.date_order == DateOrder::Mdy && row == 1 {
+                assert_eq!(rt.state.spreadsheet.formula_contents(), "'12/24/26");
+            }
+            rt.update(|app, tx| {
+                let ev = KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                };
+                let _ = app.handle_sheet_key_preview(&ev, tx);
+                assert!(!app.commit_sheet_edit_no_sync());
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.spreadsheet.edit.queue.is_empty());
+            assert!(rt.state.spreadsheet.edit.in_flight.is_none());
+        }
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    rt.update(|app, _tx| {
+        app.drain_messages();
+    });
+    let after = fs::read_to_string(_tmp.path().join("Region.sheet")).unwrap();
+    assert_eq!(after, original);
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn queued_edits_follow_structure_and_deleted_conflict_keep_mine_is_safe() {
+    use rain_app::spreadsheet_edit::{
+        EditPurpose, OptimisticCell, OverlayKind, PendingCell, PendingEdit, QueueItem,
+    };
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nr1\nr2\nr3\nr4\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Q.sheet", initial)]);
+    let path = SpreadsheetPath::new("Q.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    let queue_entry = |rt: &mut Runtime<RainApp>, a1: &str, text: &str, id: u64, base_rev| {
+        let path_for_entry = path.clone();
+        let a1 = a1.to_owned();
+        let text = text.to_owned();
+        rt.update(move |app, _tx| {
+            // Block sending until the structure event has remapped the queued cell.
+            app.spreadsheet.edit.pending_conflict_check = Some(999);
+            let cell = CellRef::parse_a1(&a1).unwrap();
+            app.spreadsheet
+                .edit
+                .overlays
+                .entry(path_for_entry.clone())
+                .or_default()
+                .entry("Data".into())
+                .or_default()
+                .insert(
+                    cell,
+                    OptimisticCell {
+                        owner: id,
+                        raw: text.clone(),
+                        typed: text.clone(),
+                        kind: OverlayKind::Unsaved,
+                    },
+                );
+            app.spreadsheet
+                .edit
+                .queue
+                .push_back(QueueItem::Edit(PendingEdit {
+                    id,
+                    path: path_for_entry,
+                    purpose: EditPurpose::User,
+                    cells: vec![PendingCell {
+                        sheet: "Data".into(),
+                        cell,
+                        raw: text.clone(),
+                        typed: text,
+                    }],
+                    batch: None,
+                    base_rev: Some(base_rev),
+                }));
+        });
+    };
+    let rev = rt.state.spreadsheet.rev.unwrap();
+    let id = rt.state.spreadsheet.edit.next_id();
+    queue_entry(&mut rt, "A2", "queued", id, rev);
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 2,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "queued edit mapped",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+            .edit
+            .queue
+            .iter()
+            .any(|item| matches!(item, QueueItem::Edit(entry) if entry.cells.first().is_some_and(|cell| cell.cell == CellRef::parse_a1("A3").unwrap())))
+            && app
+                .spreadsheet
+                .edit
+                .overlays
+                .get(&path)
+                .is_some_and(|sheets| sheets.get("Data").is_some_and(|cells| cells.contains_key(&CellRef::parse_a1("A3").unwrap())))
+        },
+    );
+    rt.update(|app, _tx| {
+        app.spreadsheet.edit.pending_conflict_check = None;
+        app.pump_sheet_edits();
+    });
+    wait_idle(&mut rt, "mapped queued edit saved");
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "A3"),
+        "queued"
+    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "");
+
+    // Deleting the queued cell turns its text into a deleted conflict; Keep mine stays safe.
+    let rev = rt.state.spreadsheet.rev.unwrap();
+    let id = rt.state.spreadsheet.edit.next_id();
+    queue_entry(&mut rt, "A3", "queuedDel", id, rev);
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 3,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(
+        &mut rt,
+        "queued delete conflict",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.conflicts.iter().any(|conflict| {
+                conflict.deleted
+                    && conflict.raw == "queuedDel"
+                    && conflict.cell == CellRef::parse_a1("A3").unwrap()
+            })
+        },
+    );
+    rt.update(|app, _tx| app.spreadsheet.edit.pending_conflict_check = None);
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.deleted && conflict.raw == "queuedDel")
+        .map(|conflict| conflict.id)
+        .unwrap();
+    rt.update(|app, tx| app.resolve_sheet_conflict_keep(conflict_id, tx));
+    pump_until(
+        &mut rt,
+        "deleted keep mine safe",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("deleted"))
+        },
+    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A3"), "r3");
+    assert!(
+        rt.state
+            .spreadsheet
+            .edit
+            .conflicts
+            .iter()
+            .any(|conflict| conflict.raw == "queuedDel")
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn creating_spreadsheet_focuses_grid_for_immediate_typing() {
+    use rain_app::spreadsheet_edit::EditMode;
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[]);
+    rt.update(|app, _tx| app.create_untitled_spreadsheet());
+    pump_until(
+        &mut rt,
+        "created sheet ready",
+        Duration::from_secs(4),
+        |app| {
+            app.active_view == ActiveView::Spreadsheet
+                && app.spreadsheet.path.is_some()
+                && app.spreadsheet.overview.is_some()
+                && app.spreadsheet.active_sheet_name().is_some()
+                && !app.spreadsheet.focus_pending
+        },
+    );
+    rt.frame(1.0 / 60.0);
+    for ch in "hello".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.spreadsheet.edit.mode, EditMode::Replace);
+    assert_eq!(rt.state.spreadsheet.edit.buffer.text, "hello");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn changing_server_saves_pending_spreadsheet_edits_first() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\none\n";
+    let (tmp, tokio_rt, client, mut rt) = start_app(&[("Switch.sheet", initial)]);
+    let path = SpreadsheetPath::new("Switch.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, 0, 0);
+    start_typing(&mut rt, "switch");
+    let url = rt.state.connection.server_url.clone();
+    let token = fs::read_to_string(tmp.path().join(".rain/local.token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    rt.update(move |app, _tx| {
+        let _ = app.msg_tx.send(AppMsg::RemoteConnected {
+            url,
+            token,
+            device_id: None,
+        });
+    });
+    pump_until(
+        &mut rt,
+        "server switch applied",
+        Duration::from_secs(4),
+        |app| app.active_view == ActiveView::Home && app.spreadsheet.path.is_none(),
+    );
+    let saved = fs::read_to_string(tmp.path().join("Switch.sheet")).unwrap();
+    assert!(saved.contains("switch"), "{saved}");
+    let _ = client;
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn typing_after_switching_sheet_and_bad_client_still_commits() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\none\n\n@sheet Other\n@rows 1\nx\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("T.sheet", initial)]);
+    let path = SpreadsheetPath::new("T.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    rt.update(|app, _tx| app.switch_sheet(1));
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| app.switch_sheet(0));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, "switched back", Duration::from_secs(4), |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data")
+    });
+    select(&mut rt, 0, 0);
+    let real = rt.state.client.clone();
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+    });
+    for ch in "kept".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(
+        &mut rt,
+        "failed save after switch",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.has_failed_for(&path)
+                && app
+                    .spreadsheet
+                    .active_overlay(CellRef::parse_a1("A1").unwrap())
+                    .is_some()
+        },
+    );
+    rt.update(|app, _tx| app.client = real);
+    stop(rt, &tokio_rt);
+}
