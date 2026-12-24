@@ -199,8 +199,14 @@ fn sort_menu_dialog_outline_applies_and_undoes_with_formulas() {
 
     right_click_key(&mut rt, "sheet-grid-colhead-1");
     let labels = menu_labels(&rt);
-    assert!(labels.contains(&"Smallest first".to_owned()), "{labels:?}");
-    assert!(labels.contains(&"Largest first".to_owned()), "{labels:?}");
+    assert!(
+        labels.contains(&"Sort smallest first".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Sort largest first".to_owned()),
+        "{labels:?}"
+    );
     rt.click("sheet-menu-col-sort-asc");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.spreadsheet.sort_dialog.is_some());
@@ -1213,7 +1219,7 @@ fn a_row_being_edited_does_not_vanish_when_it_stops_matching() {
 }
 
 #[test]
-fn sort_dialog_keyboard_path_changes_heading_and_columns() {
+fn sort_dialog_keyboard_path_toggles_heading_and_cancels() {
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", TABLE)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -1222,38 +1228,474 @@ fn sort_dialog_keyboard_path_changes_heading_and_columns() {
         app.run_sheet_menu_action(rain_app::sheet_actions::SheetMenuAction::SortMultiple, tx);
     });
     rt.frame(1.0 / 60.0);
-    // Focus starts on Sort (apply); Up moves to the last column control, Space cycles it.
-    send_key(&mut rt, Key::Up, Mods::default());
-    let dialog = rt.state.spreadsheet.sort_dialog.as_ref().unwrap();
-    let last_col = *dialog.range_columns().last().unwrap();
-    let before = dialog.direction_for(last_col);
+    let focused_key = |rt: &Runtime<RainApp>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+    };
+    assert_eq!(focused_key(&rt).as_deref(), Some("sheet-sort-apply"));
+    // Walk backwards to the heading checkbox and toggle it with Space.
+    for _ in 0..4 {
+        send_key(&mut rt, Key::Tab, Mods::SHIFT);
+    }
+    assert_eq!(focused_key(&rt).as_deref(), Some("sheet-sort-heading"));
     send_key(&mut rt, Key::Text(" ".into()), Mods::default());
-    let after = rt
-        .state
-        .spreadsheet
-        .sort_dialog
-        .as_ref()
-        .unwrap()
-        .direction_for(last_col);
-    assert_ne!(before, after);
-    // Move down to Cancel; Enter closes without sorting.
-    send_key(&mut rt, Key::Down, Mods::default());
-    send_key(&mut rt, Key::Down, Mods::default());
-    let focus = rt.state.spreadsheet.sort_dialog.as_ref().unwrap().focus;
+    assert!(
+        !rt.state
+            .spreadsheet
+            .sort_dialog
+            .as_ref()
+            .unwrap()
+            .heading_row
+    );
+    assert_eq!(text_by_key(&rt, "sheet-sort-title"), "Sort 4 rows");
+    // Escape closes without sorting.
+    send_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.spreadsheet.sort_dialog.is_none());
     assert_eq!(
-        focus,
+        fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
+        TABLE
+    );
+    stop(rt, &tokio_rt);
+}
+
+const RICH_TABLE: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:D1 bold\n@rows 1\nName\tAmount\tWhen\tDouble\nBeta\t20\t2026-02-01\t=B2*2\nAlpha\t5\t2026-01-01\t=B3*2\nGamma\t10\t2026-03-01\t=B4*2\n";
+
+fn open_rich(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
+    open_sheet(rt, path);
+    pump_until(rt, "calculated results loaded", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("D2").unwrap())
+            .is_some_and(|cell| cell.displayed == "40")
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn element_by_key(rt: &Runtime<RainApp>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing {key}"))
+}
+
+fn text_by_key(rt: &Runtime<RainApp>, key: &str) -> String {
+    let e = element_by_key(rt, key);
+    e.text.or(e.label).unwrap_or_default()
+}
+
+#[test]
+fn sort_dialog_has_ordered_levels_heading_checkbox_names_and_moving_outline() {
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", RICH_TABLE)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_rich(&mut rt, &path);
+    rt.update(|app, tx| {
+        app.open_column_heading_menu(1, [200.0, 100.0], tx);
+        app.run_sheet_menu_action(rain_app::sheet_actions::SheetMenuAction::SortMultiple, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(text_by_key(&rt, "sheet-sort-title"), "Sort 3 rows");
+    assert_eq!(
+        text_by_key(&rt, "sheet-sort-subtitle"),
+        "The outlined rows will move."
+    );
+    let heading = element_by_key(&rt, "sheet-sort-heading");
+    assert_eq!(heading.role, "checkbox", "{heading:?}");
+    assert!(
+        heading
+            .label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("First row is a heading"),
+        "{:?}",
+        heading.label
+    );
+    let outline = element_by_key(&rt, "sheet-sort-outline");
+    assert!(
+        outline
+            .label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("A2:D4"),
+        "outline label should cover only moving rows: {:?}",
+        outline.label
+    );
+    let col0 = element_by_key(&rt, "sheet-sort-col-0");
+    let col0_label = col0.label.unwrap_or_default();
+    assert!(col0_label.contains("Amount"), "{col0_label}");
+    assert!(col0_label.contains("Column B"), "{col0_label}");
+    let dir0 = element_by_key(&rt, "sheet-sort-dir-0");
+    assert!(
+        dir0.label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Smallest first"),
+        "{:?}",
+        dir0.label
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Sort by")),
+        "missing Sort by label"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Then by")),
+        "Then by should only show after adding a level"
+    );
+
+    // Adding a second level names it by its heading and offers A to Z.
+    click_key(&mut rt, "sheet-sort-add");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
         rt.state
             .spreadsheet
             .sort_dialog
             .as_ref()
             .unwrap()
-            .cancel_index()
+            .order
+            .len(),
+        2
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Then by")),
+        "missing Then by label"
+    );
+    let col1 = element_by_key(&rt, "sheet-sort-col-1");
+    let col1_label = col1.label.unwrap_or_default();
+    assert!(col1_label.contains("Name"), "{col1_label}");
+    assert!(col1_label.contains("Column A"), "{col1_label}");
+    let dir1 = element_by_key(&rt, "sheet-sort-dir-1");
+    assert!(
+        dir1.label.as_deref().unwrap_or_default().contains("A to Z"),
+        "{:?}",
+        dir1.label
+    );
+
+    // Turning the heading off includes row 1 in the move and drops heading names.
+    click_key(&mut rt, "sheet-sort-heading");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state
+            .spreadsheet
+            .sort_dialog
+            .as_ref()
+            .unwrap()
+            .heading_row
+    );
+    assert_eq!(text_by_key(&rt, "sheet-sort-title"), "Sort 4 rows");
+    let outline = element_by_key(&rt, "sheet-sort-outline");
+    assert!(
+        outline
+            .label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("A1:D4"),
+        "{:?}",
+        outline.label
+    );
+    let col0 = element_by_key(&rt, "sheet-sort-col-0");
+    let col0_label = col0.label.unwrap_or_default();
+    assert!(col0_label.contains("Column B"), "{col0_label}");
+    assert!(!col0_label.contains("Amount"), "{col0_label}");
+    let col1 = element_by_key(&rt, "sheet-sort-col-1");
+    assert!(
+        col1.label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Column A"),
+        "{:?}",
+        col1.label
+    );
+    // Turning it back on restores heading names and the smaller outline.
+    click_key(&mut rt, "sheet-sort-heading");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .spreadsheet
+            .sort_dialog
+            .as_ref()
+            .unwrap()
+            .heading_row
+    );
+    assert_eq!(text_by_key(&rt, "sheet-sort-title"), "Sort 3 rows");
+    assert!(
+        element_by_key(&rt, "sheet-sort-outline")
+            .label
+            .as_deref()
+            .unwrap_or_default()
+            .contains("A2:D4")
+    );
+    // Removing a level uses the visible remove control.
+    click_key(&mut rt, "sheet-sort-remove-1");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .sort_dialog
+            .as_ref()
+            .unwrap()
+            .order
+            .len(),
+        1
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn sort_directions_follow_calculated_results_and_menu_labels_say_sort() {
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", RICH_TABLE)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_rich(&mut rt, &path);
+
+    let dialog_direction = |rt: &mut Runtime<RainApp>, col0: usize| -> String {
+        rt.update(|app, tx| {
+            app.open_column_heading_menu(col0, [200.0, 100.0], tx);
+            app.run_sheet_menu_action(rain_app::sheet_actions::SheetMenuAction::SortMultiple, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let label = element_by_key(rt, "sheet-sort-dir-0")
+            .label
+            .unwrap_or_default();
+        send_key(rt, Key::Escape, Mods::default());
+        label
+    };
+    // Column D holds formulas whose calculated results are numbers.
+    assert!(
+        dialog_direction(&mut rt, 3).contains("Smallest first"),
+        "formula column should offer number words"
+    );
+    assert!(
+        dialog_direction(&mut rt, 2).contains("Oldest first"),
+        "date column should offer date words"
+    );
+    assert!(
+        dialog_direction(&mut rt, 0).contains("A to Z"),
+        "text column should offer text words"
+    );
+
+    right_click_key(&mut rt, "sheet-grid-colhead-3");
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.contains(&"Sort smallest first".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Sort largest first".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .filter(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sheet-menu-separator")))
+            .count()
+            >= 2,
+        "column menu needs thin separators"
+    );
+    send_key(&mut rt, Key::Escape, Mods::default());
+
+    right_click_key(&mut rt, "sheet-grid-colhead-2");
+    let labels = menu_labels(&rt);
+    assert!(
+        labels.contains(&"Sort oldest first".to_owned()),
+        "{labels:?}"
+    );
+    assert!(
+        labels.contains(&"Sort newest first".to_owned()),
+        "{labels:?}"
+    );
+    send_key(&mut rt, Key::Escape, Mods::default());
+
+    right_click_key(&mut rt, "sheet-grid-colhead-0");
+    let labels = menu_labels(&rt);
+    assert!(labels.contains(&"Sort A to Z".to_owned()), "{labels:?}");
+    assert!(labels.contains(&"Sort Z to A".to_owned()), "{labels:?}");
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn filter_dialog_uses_heading_name_placeholder_checkboxes_short_height_empty_and_disabled_apply() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:B1 bold\n@rows 1\nItem\tAmount\nA\t10\nB\t20\nC\t40\nD\t\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    filter_open_and_load(&mut rt, 1);
+    assert_eq!(text_by_key(&rt, "sheet-filter-title"), "Filter Amount");
+    let search = element_by_key(&rt, "sheet-filter-search");
+    assert_eq!(search.label.as_deref(), Some("Search values"));
+    let rows: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            e.key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sheet-filter-value-"))
+        })
+        .collect();
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    for row in &rows {
+        assert_eq!(row.role, "checkbox", "{row:?}");
+        let label = row.label.clone().unwrap_or_default();
+        assert!(!label.contains('☑') && !label.contains('☐'), "{label}");
+    }
+    let labels: Vec<String> = rows.iter().filter_map(|r| r.label.clone()).collect();
+    assert!(labels.iter().any(|l| l.contains("(Empty)")), "{labels:?}");
+    assert!(labels.iter().any(|l| l.starts_with("10 ")), "{labels:?}");
+    let wrap = element_by_key(&rt, "sheet-filter-values-wrap");
+    assert!(
+        wrap.rect[3] < 140.0,
+        "short list height should shrink, got {}",
+        wrap.rect[3]
+    );
+
+    click_key(&mut rt, "sheet-filter-none");
+    rt.frame(1.0 / 60.0);
+    let apply = element_by_key(&rt, "sheet-filter-apply");
+    assert!(apply.disabled, "apply must be disabled with nothing ticked");
+    let reason = text_by_key(&rt, "sheet-filter-apply-reason");
+    assert!(reason.contains("value"), "{reason}");
+    click_key(&mut rt, "sheet-filter-apply");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.spreadsheet.has_active_filter());
+
+    click_key(&mut rt, "sheet-filter-value-0");
+    rt.frame(1.0 / 60.0);
+    let apply = element_by_key(&rt, "sheet-filter-apply");
+    assert!(
+        !apply.disabled,
+        "apply should enable once a value is ticked"
+    );
+    click_key(&mut rt, "sheet-filter-apply");
+    pump_until(&mut rt, "filter applied after tick", |app| {
+        app.spreadsheet.has_active_filter()
+    });
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn sort_dialog_can_be_driven_with_the_keyboard_alone_to_add_change_sort_and_undo() {
+    let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", RICH_TABLE)]);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_rich(&mut rt, &path);
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(rain_app::ui::grid::GridSelection::single(1, 1));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.update(|_app, tx| tx.focus(rain_app::spreadsheet::SHEET_GRID_KEY, false));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    // Open the selection menu by keyboard and move to Sort... with arrows.
+    send_key(&mut rt, Key::ContextMenu, Mods::default());
+    assert!(rt.state.spreadsheet.chrome.menu.is_some());
+    for _ in 0..20 {
+        let entries = rt.state.sheet_menu_entries();
+        let focus = rt
+            .state
+            .spreadsheet
+            .chrome
+            .menu
+            .as_ref()
+            .map(|m| m.focus)
+            .unwrap_or(0);
+        if entries
+            .get(focus)
+            .is_some_and(|entry| entry.label == "Sort...")
+        {
+            break;
+        }
+        send_key(&mut rt, Key::Down, Mods::default());
+    }
+    let entries = rt.state.sheet_menu_entries();
+    let focus = rt.state.spreadsheet.chrome.menu.as_ref().unwrap().focus;
+    assert_eq!(entries[focus].label, "Sort...");
+    send_key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.spreadsheet.sort_dialog.is_some());
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+            .as_deref(),
+        Some("sheet-sort-apply")
+    );
+    // Shift+Tab to Add another column and add a level.
+    send_key(&mut rt, Key::Tab, Mods::SHIFT);
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+            .as_deref(),
+        Some("sheet-sort-add")
     );
     send_key(&mut rt, Key::Enter, Mods::default());
-    assert!(rt.state.spreadsheet.sort_dialog.is_none());
+    assert_eq!(
+        rt.state
+            .spreadsheet
+            .sort_dialog
+            .as_ref()
+            .unwrap()
+            .order
+            .len(),
+        2
+    );
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+            .as_deref(),
+        Some("sheet-sort-col-1")
+    );
+    // Tab to the new level's direction, open its drop-down and pick the other direction.
+    send_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+            .as_deref(),
+        Some("sheet-sort-dir-1")
+    );
+    send_key(&mut rt, Key::Enter, Mods::default());
+    send_key(&mut rt, Key::Down, Mods::default());
+    send_key(&mut rt, Key::Enter, Mods::default());
+    let dialog = rt.state.spreadsheet.sort_dialog.as_ref().unwrap();
+    assert_eq!(dialog.order.len(), 2);
+    assert_eq!(dialog.order[1].direction, rain_core::SortDirection::Desc);
+    // Tab through Remove and Add to Sort, then apply.
+    send_key(&mut rt, Key::Tab, Mods::default());
+    send_key(&mut rt, Key::Tab, Mods::default());
+    send_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|e| e.focused)
+            .and_then(|e| e.key)
+            .as_deref(),
+        Some("sheet-sort-apply")
+    );
+    send_key(&mut rt, Key::Enter, Mods::default());
+    wait_idle(&mut rt, "keyboard sort applied");
+    let sorted = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
+    assert!(
+        sorted.contains("Name\tAmount\tWhen\tDouble\nAlpha\t5\t2026-01-01\t=B2*2\nGamma\t10\t2026-03-01\t=B3*2\nBeta\t20\t2026-02-01\t=B4*2"),
+        "{sorted}"
+    );
+    send_cmd(&mut rt, 'z', false);
+    wait_idle(&mut rt, "keyboard sort undone");
     assert_eq!(
         fs::read_to_string(tmp.path().join("S.sheet")).unwrap(),
-        TABLE
+        RICH_TABLE
     );
     stop(rt, &tokio_rt);
 }

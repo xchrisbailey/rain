@@ -681,7 +681,7 @@ pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), 
     Ok(())
 }
 
-const SORT_FILTER_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:C1 bold\n@rows 1\nName\tAmount\tDouble\nBeta\t20\t=B2*2\nAlpha\t5\t=B3*2\nGamma\t10\t=B4*2\n";
+const SORT_FILTER_SHEET: &str = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:D1 bold\n@rows 1\nName\tAmount\tWhen\tDouble\nBeta\t20\t2026-02-01\t=B2*2\nAlpha\t5\t2026-01-01\t=B3*2\nGamma\t10\t2026-03-01\t=B4*2\nDelta\t\t2026-04-01\t=B5*2\n";
 
 const CLIPBOARD_SHEET: &str = "# rain-spreadsheet 1
 
@@ -3558,7 +3558,7 @@ fn scenario_14_sheet_sort_filter(
                 .is_some_and(|cell| cell.displayed == "Alpha")
     })?;
     let sorted = fs::read_to_string(vault.join("SortFilter.sheet")).map_err(|e| e.to_string())?;
-    if !sorted.contains("Name\tAmount\tDouble\nAlpha\t5\t=B2*2\nGamma\t10\t=B3*2\nBeta\t20\t=B4*2")
+    if !sorted.contains("Name\tAmount\tWhen\tDouble\nAlpha\t5\t2026-01-01\t=B2*2\nGamma\t10\t2026-03-01\t=B3*2\nBeta\t20\t2026-02-01\t=B4*2\nDelta\t\t2026-04-01\t=B5*2")
     {
         return Err(format!(
             "scenario 14: sorted rows or formulas wrong:\n{sorted}"

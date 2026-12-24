@@ -168,6 +168,16 @@ pub enum ColumnKind {
     Text,
 }
 
+fn looks_like_iso_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
 pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -> ColumnKind {
     let mut numbers = 0usize;
     let mut dates = 0usize;
@@ -175,10 +185,34 @@ pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -
     let data_start = table.data_start_row();
     for row in data_start..=table.data_end_row().min(data_start.saturating_add(120)) {
         if let Some(cell) = state.cells.get(&CellRef::new(row + 1, column0 + 1)) {
+            let displayed = cell.displayed.trim();
+            if displayed.is_empty() && cell.value_type == CellValueType::Empty {
+                continue;
+            }
             match cell.value_type {
                 CellValueType::Number => numbers += 1,
                 CellValueType::Date => dates += 1,
-                CellValueType::Empty => {}
+                CellValueType::Empty => {
+                    if parse_displayed_number(displayed).is_some() {
+                        numbers += 1;
+                    } else if looks_like_iso_date(displayed) {
+                        dates += 1;
+                    }
+                }
+                CellValueType::Text => {
+                    // Formula results may be shown without a numeric type; follow the displayed result.
+                    if matches!(cell.contents, rain_core::CellValue::Formula(_)) {
+                        if parse_displayed_number(displayed).is_some() {
+                            numbers += 1;
+                        } else if looks_like_iso_date(displayed) {
+                            dates += 1;
+                        } else {
+                            others += 1;
+                        }
+                    } else {
+                        others += 1;
+                    }
+                }
                 _ => others += 1,
             }
         }
@@ -190,6 +224,22 @@ pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -
     } else {
         ColumnKind::Text
     }
+}
+
+/// Heading text shown in the first table row for this column, when there is one.
+pub fn column_heading_name(
+    state: &SpreadsheetState,
+    table: TableBounds,
+    column0: u32,
+) -> Option<String> {
+    if !table.heading_row || column0 >= rain_core::MAX_COLUMNS {
+        return None;
+    }
+    let cell = state
+        .cells
+        .get(&CellRef::new(table.start_row + 1, column0 + 1))?;
+    let name = cell.displayed.trim();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1289,6 +1339,42 @@ pub fn build_value_table(mut values: Vec<FilteredValue>) -> FilterValueTable {
     FilterValueTable { values, distinct }
 }
 
+pub fn filter_panel_selected_count(panel: &FilterPanelState, entry: &SheetFilter) -> usize {
+    let Some(cache) = entry.caches.get(&panel.column) else {
+        return 0;
+    };
+    if panel.selected_all {
+        cache
+            .distinct
+            .iter()
+            .filter(|(key, _)| !panel.selected_keys.contains(key))
+            .count()
+    } else {
+        cache
+            .distinct
+            .iter()
+            .filter(|(key, _)| panel.selected_keys.contains(key))
+            .count()
+    }
+}
+
+/// Why Apply is unavailable, or None when the current tab can be applied.
+pub fn filter_panel_apply_reason(
+    panel: &FilterPanelState,
+    entry: &SheetFilter,
+) -> Option<&'static str> {
+    if panel.tab != FilterTab::Values {
+        return None;
+    }
+    if !panel.selection_initialized {
+        return Some("Values are still loading.");
+    }
+    if filter_panel_selected_count(panel, entry) == 0 {
+        return Some("Tick at least one value to apply the filter.");
+    }
+    None
+}
+
 pub fn distinct_value_keys(entry: &SheetFilter, column: u32) -> Vec<(String, u32)> {
     entry
         .caches
@@ -1621,22 +1707,28 @@ impl RainApp {
     }
 
     pub(crate) fn filter_panel_apply(&mut self, tx: &mut rune::Tx) {
-        let Some(panel) = self.spreadsheet.filters.panel.take() else {
+        let Some(mut panel) = self.spreadsheet.filters.panel.take() else {
             return;
         };
-        let kind_filter = match panel.tab {
-            FilterTab::Values => {
-                if !panel.selection_initialized {
-                    let mut panel = panel;
-                    panel.error = Some("Values are still loading.".to_owned());
-                    self.spreadsheet.filters.panel = Some(panel);
-                    return;
-                }
-                ColumnFilter::Values {
-                    all: panel.selected_all,
-                    keys: panel.selected_keys.clone(),
-                }
+        if matches!(panel.tab, FilterTab::Values) {
+            let reason = self
+                .spreadsheet
+                .filters
+                .sheets
+                .get(&panel.sheet)
+                .and_then(|entry| filter_panel_apply_reason(&panel, entry))
+                .map(str::to_owned);
+            if let Some(reason) = reason {
+                panel.error = Some(reason);
+                self.spreadsheet.filters.panel = Some(panel);
+                return;
             }
+        }
+        let kind_filter = match panel.tab {
+            FilterTab::Values => ColumnFilter::Values {
+                all: panel.selected_all,
+                keys: panel.selected_keys.clone(),
+            },
             FilterTab::Conditions => match &panel.condition {
                 FilterCondition::Empty => ColumnFilter::Conditions {
                     rule: FilterCondition::Empty,

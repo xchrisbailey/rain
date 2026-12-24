@@ -263,7 +263,7 @@ impl RainApp {
             .then(|| "Select a cell or column in a table to sort or filter.".to_owned());
         entries.push(SheetMenuEntry {
             key: "sheet-menu-col-sort-asc",
-            label: crate::sheet_sort::sort_action_label(kind, rain_core::SortDirection::Asc)
+            label: crate::sheet_sort::sort_menu_label(kind, rain_core::SortDirection::Asc)
                 .to_owned(),
             action: SheetMenuAction::SortAscending,
             disabled: !has_table,
@@ -271,7 +271,7 @@ impl RainApp {
         });
         entries.push(SheetMenuEntry {
             key: "sheet-menu-col-sort-desc",
-            label: crate::sheet_sort::sort_action_label(kind, rain_core::SortDirection::Desc)
+            label: crate::sheet_sort::sort_menu_label(kind, rain_core::SortDirection::Desc)
                 .to_owned(),
             action: SheetMenuAction::SortDescending,
             disabled: !has_table,
