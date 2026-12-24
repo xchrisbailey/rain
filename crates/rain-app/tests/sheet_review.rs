@@ -2402,3 +2402,170 @@ fn undo_after_own_structure_edits_restores_cells_without_others_in_the_way() {
     assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A2"), "r2");
     stop(rt, &tokio_rt);
 }
+
+#[test]
+fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
+    use rain_app::spreadsheet_edit::{EditPurpose, PendingEdit, QueueItem};
+    use rain_core::{
+        CellFormat, CellRange, CellValue, ClipboardBlock, ClipboardCell, FormatRange,
+    };
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na1\na2\na3\na4\na5\na6\n";
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Ops.sheet", initial)]);
+    let path = SpreadsheetPath::new("Ops.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+
+    let queue_op = |rt: &mut Runtime<RainApp>, op: EditOp| {
+        let path_for_entry = path.clone();
+        rt.update(move |app, _tx| {
+            app.spreadsheet.edit.pending_conflict_check = Some(999);
+            let id = app.spreadsheet.edit.next_id();
+            let base = app.sheet_base_rev(&path_for_entry);
+            app.spreadsheet
+                .edit
+                .queue
+                .push_back(QueueItem::Edit(PendingEdit {
+                    id,
+                    path: path_for_entry,
+                    purpose: EditPurpose::User,
+                    cells: Vec::new(),
+                    ops: vec![op],
+                    batch: None,
+                    base_rev: base,
+                }));
+        });
+    };
+
+    // A queued paste follows an inserted row to its new address and still applies.
+    let block = ClipboardBlock {
+        rows: 1,
+        columns: 1,
+        cells: vec![ClipboardCell {
+            row: 0,
+            column: 0,
+            value: Some(CellValue::Text("pasted".into())),
+            kept: None,
+            spilled: false,
+        }],
+        formats: Vec::new(),
+        source: None,
+        carries_formats: false,
+        partial_spill: false,
+    };
+    queue_op(
+        &mut rt,
+        EditOp::Paste {
+            sheet: "Data".into(),
+            at: CellRef::parse_a1("B2").unwrap(),
+            block: block.clone(),
+            tiles_rows: 1,
+            tiles_cols: 1,
+        },
+    );
+    let shifted = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::InsertRows {
+            sheet: "Data".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "paste mapped", Duration::from_secs(4), |app| {
+        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+            && app.spreadsheet.edit.queue.iter().any(|item| {
+                matches!(item, QueueItem::Edit(entry)
+                    if matches!(&entry.ops[0], EditOp::Paste { at, .. } if *at == CellRef::parse_a1("B3").unwrap()))
+            })
+    });
+    rt.update(|app, _tx| {
+        app.spreadsheet.edit.pending_conflict_check = None;
+        app.pump_sheet_edits();
+    });
+    pump_until(&mut rt, "mapped paste saved", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.queue.is_empty()
+            && app.spreadsheet.edit.in_flight.is_none()
+    });
+    assert_eq!(
+        read_display(&client, &tokio_rt, &path, "Data", "B3"),
+        "pasted"
+    );
+
+    // A queued row delete whose anchor was deleted refuses to run on another row and says so.
+    rt.update(move |app, _tx| app.spreadsheet.edit.notice = None);
+    queue_op(
+        &mut rt,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 5,
+            count: 1,
+            restore: None,
+        },
+    );
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 4,
+            count: 2,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "row delete refused", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("not applied"))
+    });
+    // Rows a5 and a6 survived; the old fallback would have deleted a5 at row 5.
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A4"), "a5");
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A5"), "a6");
+
+    // A queued format whose target was deleted is refused with a message, not dropped silently.
+    rt.update(move |app, _tx| app.spreadsheet.edit.notice = None);
+    queue_op(
+        &mut rt,
+        EditOp::Format {
+            sheet: "Data".into(),
+            range: FormatRange::Cells(CellRange::single(CellRef::parse_a1("A5").unwrap())),
+            format: CellFormat {
+                bold: Some(true),
+                ..CellFormat::default()
+            },
+            restore: None,
+        },
+    );
+    let _ = external_op(
+        &client,
+        &tokio_rt,
+        &path,
+        EditOp::DeleteRows {
+            sheet: "Data".into(),
+            row: 5,
+            count: 1,
+            restore: None,
+        },
+    );
+    pump_until(&mut rt, "format refused", Duration::from_secs(4), |app| {
+        app.spreadsheet.edit.queue.is_empty()
+            && app
+                .spreadsheet
+                .edit
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("not applied"))
+    });
+    let overview = tokio_rt.block_on(client.read_spreadsheet(&path)).unwrap();
+    assert!(
+        overview.sheets[0].format_rules.is_empty(),
+        "{:?}",
+        overview.sheets[0].format_rules
+    );
+    stop(rt, &tokio_rt);
+}

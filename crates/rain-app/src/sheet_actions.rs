@@ -1476,21 +1476,39 @@ fn map_cell_for_sheet(
     }
 }
 
-pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -> Option<EditOp> {
+/// Outcome of carrying a queued operation through somebody else's structure change.
+pub enum EditOpMap {
+    Mapped(EditOp),
+    /// The operation was not applied and the person should be told why.
+    Refused(String),
+}
+
+pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -> EditOpMap {
     if structure.moves.is_empty() {
-        return Some(op.clone());
+        return EditOpMap::Mapped(op.clone());
     }
+    let map = |sheet: &str, row: u32, col: u32| {
+        map_cell_for_sheet(sheet, row, col, structure)
+    };
+    let refuse_range = || {
+        EditOpMap::Refused(
+            "A queued change was not applied because its cells were deleted or changed elsewhere."
+                .to_owned(),
+        )
+    };
     match op {
         EditOp::SetCells { sheet, cells } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
+            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued change was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
             let mut kept = Vec::new();
             for assignment in &cells.0 {
-                if let Some((mapped_sheet, row, col)) = map_cell_for_sheet(
-                    sheet,
-                    assignment.cell.row,
-                    assignment.cell.column,
-                    structure,
-                ) && mapped_sheet == new_sheet
+                if let Some((mapped_sheet, row, col)) =
+                    map(sheet, assignment.cell.row, assignment.cell.column)
+                    && mapped_sheet == new_sheet
                 {
                     let mut assignment = assignment.clone();
                     assignment.cell = CellRef::new(row, col);
@@ -1498,20 +1516,27 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                 }
             }
             if kept.is_empty() {
-                None
+                EditOpMap::Refused(
+                    "A queued change was not applied because its cell was deleted elsewhere."
+                        .to_owned(),
+                )
             } else {
-                Some(EditOp::SetCells {
+                EditOpMap::Mapped(EditOp::SetCells {
                     sheet: new_sheet,
                     cells: rain_core::CellAssignments(kept),
                 })
             }
         }
         EditOp::ClearCells { sheet, cells } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
+            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued change was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
             let mut kept = Vec::new();
             for target in &cells.0 {
-                if let Some((mapped_sheet, row, col)) =
-                    map_cell_for_sheet(sheet, target.cell.row, target.cell.column, structure)
+                if let Some((mapped_sheet, row, col)) = map(sheet, target.cell.row, target.cell.column)
                     && mapped_sheet == new_sheet
                 {
                     let mut target = target.clone();
@@ -1520,9 +1545,12 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                 }
             }
             if kept.is_empty() {
-                None
+                EditOpMap::Refused(
+                    "A queued change was not applied because its cell was deleted elsewhere."
+                        .to_owned(),
+                )
             } else {
-                Some(EditOp::ClearCells {
+                EditOpMap::Mapped(EditOp::ClearCells {
                     sheet: new_sheet,
                     cells: rain_core::ClearTargets(kept),
                 })
@@ -1533,95 +1561,94 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             row,
             count,
             restore,
-        } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            let mapped = map_cell_for_sheet(sheet, *row, 1, structure)
-                .map(|(_, row, _)| row)
-                .unwrap_or(*row);
-            Some(EditOp::InsertRows {
-                sheet: new_sheet,
-                row: mapped,
-                count: *count,
-                restore: restore.clone(),
-            })
-        }
+        } => map_row_op(
+            sheet,
+            *row,
+            *count,
+            structure,
+            true,
+            restore.as_deref(),
+            refuse_range,
+        ),
         EditOp::DeleteRows {
             sheet,
             row,
             count,
             restore,
-        } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            let mapped = map_cell_for_sheet(sheet, *row, 1, structure)
-                .map(|(_, row, _)| row)
-                .unwrap_or(*row);
-            Some(EditOp::DeleteRows {
-                sheet: new_sheet,
-                row: mapped,
-                count: *count,
-                restore: restore.clone(),
-            })
-        }
+        } => map_row_op(
+            sheet,
+            *row,
+            *count,
+            structure,
+            false,
+            restore.as_deref(),
+            refuse_range,
+        ),
         EditOp::InsertColumns {
             sheet,
             column,
             count,
             restore,
-        } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            let mapped = map_cell_for_sheet(sheet, 1, *column, structure)
-                .map(|(_, _, column)| column)
-                .unwrap_or(*column);
-            Some(EditOp::InsertColumns {
-                sheet: new_sheet,
-                column: mapped,
-                count: *count,
-                restore: restore.clone(),
-            })
-        }
+        } => map_column_op(
+            sheet,
+            *column,
+            *count,
+            structure,
+            true,
+            restore.as_deref(),
+            refuse_range,
+        ),
         EditOp::DeleteColumns {
             sheet,
             column,
             count,
             restore,
-        } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            let mapped = map_cell_for_sheet(sheet, 1, *column, structure)
-                .map(|(_, _, column)| column)
-                .unwrap_or(*column);
-            Some(EditOp::DeleteColumns {
-                sheet: new_sheet,
-                column: mapped,
-                count: *count,
-                restore: restore.clone(),
-            })
-        }
-        EditOp::AddSheet { .. } => Some(op.clone()),
+        } => map_column_op(
+            sheet,
+            *column,
+            *count,
+            structure,
+            false,
+            restore.as_deref(),
+            refuse_range,
+        ),
+        EditOp::AddSheet { .. } => EditOpMap::Mapped(op.clone()),
         EditOp::RenameSheet {
             sheet,
             name,
             restore,
-        } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            Some(EditOp::RenameSheet {
+        } => match map_sheet_name_through_structure(sheet, structure) {
+            Some(new_sheet) => EditOpMap::Mapped(EditOp::RenameSheet {
                 sheet: new_sheet,
                 name: name.clone(),
                 restore: restore.clone(),
-            })
-        }
-        EditOp::MoveSheet { sheet, index } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            Some(EditOp::MoveSheet {
+            }),
+            None => EditOpMap::Refused(
+                "A queued rename was not applied because its Sheet was deleted elsewhere.".to_owned(),
+            ),
+        },
+        EditOp::MoveSheet { sheet, index } => match map_sheet_name_through_structure(sheet, structure)
+        {
+            Some(new_sheet) => EditOpMap::Mapped(EditOp::MoveSheet {
                 sheet: new_sheet,
                 index: *index,
-            })
-        }
+            }),
+            None => EditOpMap::Refused(
+                "A queued Sheet move was not applied because its Sheet was deleted elsewhere."
+                    .to_owned(),
+            ),
+        },
         EditOp::DeleteSheet { sheet, restore } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            Some(EditOp::DeleteSheet {
-                sheet: new_sheet,
-                restore: restore.clone(),
-            })
+            match map_sheet_name_through_structure(sheet, structure) {
+                Some(new_sheet) => EditOpMap::Mapped(EditOp::DeleteSheet {
+                    sheet: new_sheet,
+                    restore: restore.clone(),
+                }),
+                None => EditOpMap::Refused(
+                    "A queued Sheet delete was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                ),
+            }
         }
         EditOp::Format {
             sheet,
@@ -1629,41 +1656,53 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             format,
             restore,
         } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            let map_pos = |row: u32, col: u32| {
-                map_cell_for_sheet(sheet, row, col, structure)
-                    .map(|(_, r, c)| (r, c))
-                    .unwrap_or((row, col))
+            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued format was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
             };
-            let range = match range {
+            let mapped = match range {
                 rain_core::FormatRange::Cells(cells) => {
-                    let (r1, c1) = map_pos(cells.start.row, cells.start.column);
-                    let (r2, c2) = map_pos(cells.end.row, cells.end.column);
+                    let Some((_, r1, c1)) = map(sheet, cells.start.row, cells.start.column) else {
+                        return refuse_range();
+                    };
+                    let Some((_, r2, c2)) = map(sheet, cells.end.row, cells.end.column) else {
+                        return refuse_range();
+                    };
                     rain_core::FormatRange::Cells(CellRange {
                         start: CellRef::new(r1.min(r2), c1.min(c2)),
                         end: CellRef::new(r1.max(r2), c1.max(c2)),
                     })
                 }
                 rain_core::FormatRange::Rows { from, to } => {
-                    let (r1, _) = map_pos(*from, 1);
-                    let (r2, _) = map_pos(*to, 1);
+                    let Some((_, r1, _)) = map(sheet, *from, 1) else {
+                        return refuse_range();
+                    };
+                    let Some((_, r2, _)) = map(sheet, *to, 1) else {
+                        return refuse_range();
+                    };
                     rain_core::FormatRange::Rows {
                         from: r1.min(r2),
                         to: r1.max(r2),
                     }
                 }
                 rain_core::FormatRange::Columns { from, to } => {
-                    let (_, c1) = map_pos(1, *from);
-                    let (_, c2) = map_pos(1, *to);
+                    let Some((_, _, c1)) = map(sheet, 1, *from) else {
+                        return refuse_range();
+                    };
+                    let Some((_, _, c2)) = map(sheet, 1, *to) else {
+                        return refuse_range();
+                    };
                     rain_core::FormatRange::Columns {
                         from: c1.min(c2),
                         to: c1.max(c2),
                     }
                 }
             };
-            Some(EditOp::Format {
+            EditOpMap::Mapped(EditOp::Format {
                 sheet: new_sheet,
-                range,
+                range: mapped,
                 format: format.clone(),
                 restore: restore.clone(),
             })
@@ -1673,24 +1712,28 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             widths,
             restore,
         } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            let map_widths = |items: &[rain_core::ColumnWidth]| {
-                items
-                    .iter()
-                    .map(|change| {
-                        let column = map_cell_for_sheet(sheet, 1, change.column, structure)
-                            .map(|(_, _, col)| col)
-                            .unwrap_or(change.column);
-                        rain_core::ColumnWidth {
-                            column,
-                            width: change.width,
-                        }
-                    })
-                    .collect::<Vec<_>>()
+            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued width change was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
             };
-            Some(EditOp::SetColumnWidths {
+            let mut mapped = Vec::new();
+            for change in widths {
+                let Some((_, _, column)) = map(sheet, 1, change.column) else {
+                    return EditOpMap::Refused(
+                        "A queued column width change was not applied because its column was deleted elsewhere."
+                            .to_owned(),
+                    );
+                };
+                mapped.push(rain_core::ColumnWidth {
+                    column,
+                    width: change.width,
+                });
+            }
+            EditOpMap::Mapped(EditOp::SetColumnWidths {
                 sheet: new_sheet,
-                widths: map_widths(widths),
+                widths: mapped,
                 restore: restore.clone(),
             })
         }
@@ -1698,14 +1741,17 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             sheet,
             frozen,
             restore,
-        } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            Some(EditOp::SetFrozen {
+        } => match map_sheet_name_through_structure(sheet, structure) {
+            Some(new_sheet) => EditOpMap::Mapped(EditOp::SetFrozen {
                 sheet: new_sheet,
                 frozen: *frozen,
                 restore: restore.clone(),
-            })
-        }
+            }),
+            None => EditOpMap::Refused(
+                "A queued freeze change was not applied because its Sheet was deleted elsewhere."
+                    .to_owned(),
+            ),
+        },
         EditOp::Sort {
             sheet,
             range,
@@ -1713,40 +1759,282 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             heading_row,
             restore,
         } => {
-            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
-            let map_pos = |row: u32, col: u32| {
-                map_cell_for_sheet(sheet, row, col, structure)
-                    .map(|(_, r, c)| (r, c))
-                    .unwrap_or((row, col))
+            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued sort was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
             };
-            let (r1, c1) = map_pos(range.start.row, range.start.column);
-            let (r2, c2) = map_pos(range.end.row, range.end.column);
-            let columns = columns
-                .iter()
-                .map(|column| {
-                    let mapped = map_cell_for_sheet(sheet, 1, column.column, structure)
-                        .map(|(_, _, col)| col)
-                        .unwrap_or(column.column);
-                    rain_core::SortColumn {
-                        column: mapped,
-                        direction: column.direction,
-                    }
-                })
-                .collect();
-            Some(EditOp::Sort {
+            let Some((_, r1, c1)) = map(sheet, range.start.row, range.start.column) else {
+                return EditOpMap::Refused(
+                    "A queued sort was not applied because its range was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            let Some((_, r2, c2)) = map(sheet, range.end.row, range.end.column) else {
+                return EditOpMap::Refused(
+                    "A queued sort was not applied because its range was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            let mut mapped_columns = Vec::new();
+            for column in columns {
+                let Some((_, _, mapped)) = map(sheet, 1, column.column) else {
+                    return EditOpMap::Refused(
+                        "A queued sort was not applied because one of its columns was deleted elsewhere."
+                            .to_owned(),
+                    );
+                };
+                mapped_columns.push(rain_core::SortColumn {
+                    column: mapped,
+                    direction: column.direction,
+                });
+            }
+            EditOpMap::Mapped(EditOp::Sort {
                 sheet: new_sheet,
                 range: CellRange {
                     start: CellRef::new(r1.min(r2), c1.min(c2)),
                     end: CellRef::new(r1.max(r2), c1.max(c2)),
                 },
-                columns,
+                columns: mapped_columns,
                 heading_row: *heading_row,
                 restore: restore.clone(),
             })
         }
-        EditOp::Paste { .. } | EditOp::Fill { .. } => None,
-        EditOp::RestoreCells { .. } => Some(op.clone()),
+        EditOp::Paste {
+            sheet,
+            at,
+            block,
+            tiles_rows,
+            tiles_cols,
+        } => {
+            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued paste was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            let Some((mapped_sheet, row, col)) = map(sheet, at.row, at.column) else {
+                return EditOpMap::Refused(
+                    "The queued paste was not applied because its cells were deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            if mapped_sheet != new_sheet {
+                return refuse_range();
+            }
+            let end_row = at.row.saturating_add(
+                tiles_rows
+                    .saturating_mul(block.rows.max(1))
+                    .saturating_sub(1),
+            );
+            let end_col = at.column.saturating_add(
+                tiles_cols
+                    .saturating_mul(block.columns.max(1))
+                    .saturating_sub(1),
+            );
+            let Some((_, end_mapped_row, end_mapped_col)) = map(sheet, end_row, end_col) else {
+                return EditOpMap::Refused(
+                    "The queued paste was not applied because its cells were deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            if end_mapped_row.saturating_sub(row) != end_row - at.row
+                || end_mapped_col.saturating_sub(col) != end_col - at.column
+            {
+                return EditOpMap::Refused(
+                    "The queued paste was not applied because rows or columns inside it moved elsewhere."
+                        .to_owned(),
+                );
+            }
+            EditOpMap::Mapped(EditOp::Paste {
+                sheet: new_sheet,
+                at: CellRef::new(row, col),
+                block: block.clone(),
+                tiles_rows: *tiles_rows,
+                tiles_cols: *tiles_cols,
+            })
+        }
+        EditOp::Fill {
+            sheet,
+            source,
+            target,
+            skip_rows,
+        } => {
+            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "The queued fill was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            let map_range = |range: &CellRange| {
+                let start = map(sheet, range.start.row, range.start.column)?;
+                let end = map(sheet, range.end.row, range.end.column)?;
+                if start.0 != new_sheet || end.0 != new_sheet {
+                    return None;
+                }
+                if end.1.saturating_sub(start.1) != range.end.row - range.start.row
+                    || end.2.saturating_sub(start.2) != range.end.column - range.start.column
+                {
+                    return None;
+                }
+                Some(CellRange {
+                    start: CellRef::new(start.1, start.2),
+                    end: CellRef::new(end.1, end.2),
+                })
+            };
+            let Some(mapped_source) = map_range(source) else {
+                return EditOpMap::Refused(
+                    "The queued fill was not applied because its cells were deleted or changed elsewhere."
+                        .to_owned(),
+                );
+            };
+            let Some(mapped_target) = map_range(target) else {
+                return EditOpMap::Refused(
+                    "The queued fill was not applied because its cells were deleted or changed elsewhere."
+                        .to_owned(),
+                );
+            };
+            let mut mapped_skip = Vec::new();
+            for row in skip_rows {
+                if let Some((_, mapped, _)) = map(sheet, *row, 1) {
+                    mapped_skip.push(mapped);
+                }
+            }
+            EditOpMap::Mapped(EditOp::Fill {
+                sheet: new_sheet,
+                source: mapped_source,
+                target: mapped_target,
+                skip_rows: mapped_skip,
+            })
+        }
+        EditOp::RestoreCells { restore } => {
+            let mut mapped = restore.clone();
+            let mut mapped_any = false;
+            let mut missing = false;
+            for sheet_restore in &mut mapped.sheets {
+                if let Some(new_sheet) =
+                    map_sheet_name_through_structure(&sheet_restore.sheet, structure)
+                {
+                    sheet_restore.sheet = new_sheet;
+                    mapped_any = true;
+                } else {
+                    missing = true;
+                }
+            }
+            if mapped_any && !missing {
+                EditOpMap::Mapped(EditOp::RestoreCells { restore: mapped })
+            } else if mapped_any {
+                EditOpMap::Refused(
+                    "A queued undo was not applied because one of its Sheets was deleted elsewhere."
+                        .to_owned(),
+                )
+            } else {
+                EditOpMap::Refused(
+                    "A queued undo was not applied because its Sheets were deleted elsewhere."
+                        .to_owned(),
+                )
+            }
+        }
     }
+}
+
+fn map_row_op(
+    sheet: &str,
+    row: u32,
+    count: u32,
+    structure: &StructureChange,
+    insert: bool,
+    restore: Option<&rain_core::spreadsheet::RowsRestore>,
+    refuse: impl Fn() -> EditOpMap,
+) -> EditOpMap {
+    let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+        return EditOpMap::Refused(
+            "A queued row change was not applied because its Sheet was deleted elsewhere."
+                .to_owned(),
+        );
+    };
+    let Some((_, start, _)) = map_cell_for_sheet(sheet, row, 1, structure) else {
+        return EditOpMap::Refused(
+            "A queued row change was not applied because its row was deleted elsewhere."
+                .to_owned(),
+        );
+    };
+    let end = row.saturating_add(count.saturating_sub(1));
+    let Some((_, mapped_end, _)) = map_cell_for_sheet(sheet, end, 1, structure) else {
+        return EditOpMap::Refused(
+            "A queued row change was not applied because one of its rows was deleted elsewhere."
+                .to_owned(),
+        );
+    };
+    if mapped_end.saturating_sub(start) != end - row {
+        return refuse();
+    }
+    let mapped = if insert {
+        EditOp::InsertRows {
+            sheet: new_sheet,
+            row: start,
+            count,
+            restore: restore.cloned().map(Box::new),
+        }
+    } else {
+        EditOp::DeleteRows {
+            sheet: new_sheet,
+            row: start,
+            count,
+            restore: restore.cloned().map(Box::new),
+        }
+    };
+    EditOpMap::Mapped(mapped)
+}
+
+fn map_column_op(
+    sheet: &str,
+    column: u32,
+    count: u32,
+    structure: &StructureChange,
+    insert: bool,
+    restore: Option<&rain_core::spreadsheet::ColumnsRestore>,
+    refuse: impl Fn() -> EditOpMap,
+) -> EditOpMap {
+    let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+        return EditOpMap::Refused(
+            "A queued column change was not applied because its Sheet was deleted elsewhere."
+                .to_owned(),
+        );
+    };
+    let Some((_, _, start)) = map_cell_for_sheet(sheet, 1, column, structure) else {
+        return EditOpMap::Refused(
+            "A queued column change was not applied because its column was deleted elsewhere."
+                .to_owned(),
+        );
+    };
+    let end = column.saturating_add(count.saturating_sub(1));
+    let Some((_, _, mapped_end)) = map_cell_for_sheet(sheet, 1, end, structure) else {
+        return EditOpMap::Refused(
+            "A queued column change was not applied because one of its columns was deleted elsewhere."
+                .to_owned(),
+        );
+    };
+    if mapped_end.saturating_sub(start) != end - column {
+        return refuse();
+    }
+    let mapped = if insert {
+        EditOp::InsertColumns {
+            sheet: new_sheet,
+            column: start,
+            count,
+            restore: restore.cloned().map(Box::new),
+        }
+    } else {
+        EditOp::DeleteColumns {
+            sheet: new_sheet,
+            column: start,
+            count,
+            restore: restore.cloned().map(Box::new),
+        }
+    };
+    EditOpMap::Mapped(mapped)
 }
 
 pub fn friendly_edit_refusal(message: &str) -> String {

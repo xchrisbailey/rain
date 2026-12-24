@@ -1507,6 +1507,7 @@ impl RainApp {
 
         let mut deleted_conflicts: Vec<(String, CellRef, String, String)> = Vec::new();
         let mut deleted_notices: Vec<String> = Vec::new();
+        let mut refused_notices: Vec<String> = Vec::new();
 
         // Active draft text follows its cell or stays as unsaved text when deleted.
         if self.spreadsheet.path.as_ref() == Some(path)
@@ -1593,20 +1594,29 @@ impl RainApp {
                     }
                     entry.cells = kept_cells;
                     if !entry.ops.is_empty() {
-                        let before = entry.ops.len();
-                        let mapped: Vec<EditOp> = entry
-                            .ops
-                            .iter()
-                            .filter_map(|op| {
-                                crate::sheet_actions::map_edit_op_through_structure(op, structure)
-                            })
-                            .collect();
-                        if mapped.len() != before {
+                        let (mapped, refused) = map_pending_ops(&entry.ops, structure);
+                        if !refused.is_empty() {
                             changed = true;
+                            refused_notices.extend(refused);
                         }
                         entry.ops = mapped;
                     }
-                    if !entry.cells.is_empty() || !entry.ops.is_empty() {
+                    if let Some(batch) = entry.batch.as_mut()
+                        && !batch.ops.is_empty()
+                    {
+                        let (mapped, refused) = map_pending_ops(&batch.ops, structure);
+                        if !refused.is_empty() {
+                            changed = true;
+                            refused_notices.extend(refused);
+                        }
+                        batch.ops = mapped;
+                    }
+                    let has_ops = !entry.ops.is_empty()
+                        || entry
+                            .batch
+                            .as_ref()
+                            .is_some_and(|batch| !batch.ops.is_empty());
+                    if !entry.cells.is_empty() || has_ops {
                         if allow_advance && !changed && entry.base_rev == prev_seen {
                             entry.base_rev = Some(rev);
                             if let Some(batch) = entry.batch.as_mut() {
@@ -1657,20 +1667,29 @@ impl RainApp {
                 }
                 entry.cells = kept_cells;
                 if !entry.ops.is_empty() {
-                    let before = entry.ops.len();
-                    let mapped: Vec<EditOp> = entry
-                        .ops
-                        .iter()
-                        .filter_map(|op| {
-                            crate::sheet_actions::map_edit_op_through_structure(op, structure)
-                        })
-                        .collect();
-                    if mapped.len() != before {
+                    let (mapped, refused) = map_pending_ops(&entry.ops, structure);
+                    if !refused.is_empty() {
                         changed = true;
+                        refused_notices.extend(refused);
                     }
                     entry.ops = mapped;
                 }
-                if !entry.cells.is_empty() || !entry.ops.is_empty() {
+                if let Some(batch) = entry.batch.as_mut()
+                    && !batch.ops.is_empty()
+                {
+                    let (mapped, refused) = map_pending_ops(&batch.ops, structure);
+                    if !refused.is_empty() {
+                        changed = true;
+                        refused_notices.extend(refused);
+                    }
+                    batch.ops = mapped;
+                }
+                let has_ops = !entry.ops.is_empty()
+                    || entry
+                        .batch
+                        .as_ref()
+                        .is_some_and(|batch| !batch.ops.is_empty());
+                if !entry.cells.is_empty() || has_ops {
                     if allow_advance && !changed && entry.base_rev == prev_seen {
                         entry.base_rev = Some(rev);
                     }
@@ -1759,6 +1778,16 @@ impl RainApp {
         }
         if !deleted_notices.is_empty() && self.spreadsheet.edit.notice.is_none() {
             self.spreadsheet.edit.notice = Some(deleted_notices.join(" "));
+        }
+        if !refused_notices.is_empty() {
+            refused_notices.sort();
+            refused_notices.dedup();
+            let joined = refused_notices.join(" ");
+            self.spreadsheet.edit.notice = Some(match self.spreadsheet.edit.notice.take() {
+                Some(existing) if !existing.contains(&joined) => format!("{existing} {joined}"),
+                Some(existing) => existing,
+                None => joined,
+            });
         }
     }
 
@@ -1995,6 +2024,21 @@ fn range_covers_cell(ranges: &[ChangedRange], sheet: &str, cell: CellRef) -> boo
     ranges
         .iter()
         .any(|range| range.sheet == sheet && range.range.contains(cell))
+}
+
+fn map_pending_ops(
+    ops: &[EditOp],
+    structure: &StructureChange,
+) -> (Vec<EditOp>, Vec<String>) {
+    let mut mapped = Vec::new();
+    let mut refused = Vec::new();
+    for op in ops {
+        match crate::sheet_actions::map_edit_op_through_structure(op, structure) {
+            crate::sheet_actions::EditOpMap::Mapped(op) => mapped.push(op),
+            crate::sheet_actions::EditOpMap::Refused(message) => refused.push(message),
+        }
+    }
+    (mapped, refused)
 }
 
 pub(crate) fn map_cell_through_structure(
