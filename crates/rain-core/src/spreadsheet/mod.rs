@@ -58,6 +58,7 @@ mod edit;
 mod engine;
 mod format;
 mod formula;
+pub mod import;
 mod structure;
 
 pub(crate) use calc::{CalcQuery, PrecomputedStructural};

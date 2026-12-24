@@ -17,9 +17,9 @@ use crate::types::{
     AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
     CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope,
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DeviceInfo,
-    DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope,
-    PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
-    RenameSpreadsheetBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
+    DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody,
+    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody,
+    RenamePageBody, RenameSpreadsheetBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
     SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody,
     UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody,
     VaultInfo,
@@ -248,6 +248,23 @@ impl RainClient {
             .post(url)
             .bearer_auth(&self.token)
             .json(&CreateSpreadsheetBody { path, sheet_name })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/spreadsheets/{*path}/import` saves imported `.sheet` text as a new Spreadsheet.
+    pub async fn import_spreadsheet(
+        &self,
+        path: &SpreadsheetPath,
+        text: &str,
+    ) -> Result<CreateSpreadsheetResponse, ClientError> {
+        let url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("import"))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&ImportSpreadsheetBody { text })
             .send()
             .await?;
         decode_response(resp).await

@@ -67,6 +67,13 @@ pub struct CreateSpreadsheetRequest {
     pub sheet_name: Option<String>,
 }
 
+/// Request body for `POST /v1/spreadsheets/{*path}/import`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSpreadsheetRequest {
+    /// Canonical `.sheet` text produced by the importer.
+    pub text: String,
+}
+
 /// Conflict response for applying an Edit Batch (`409 Conflict`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpreadsheetConflictResponse {

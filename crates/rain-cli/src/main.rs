@@ -6,15 +6,18 @@ mod cli;
 mod mcp_stdio;
 mod output;
 
-use std::io::Read as _;
+use std::collections::HashMap;
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
-    EditOp, EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PagePath, SpreadsheetPath,
-    SpreadsheetRevision, TodoFilter, VaultError, serialize_page,
+    EditOp, EditSpreadsheetResponse, FolderPath, ImportFormat, ImportNotice, ImportOptions,
+    ImportReport, MAX_READ_CELLS, NoticeKind, PagePath, SpreadsheetPath, SpreadsheetRevision,
+    TodoFilter, VaultError, free_import_target, plan_import_file_with_options, serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -229,10 +232,30 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_folder_cmd(&mut backend, cmd, json_out).await
         }
-        Command::Sheet { cmd } => {
-            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
-            handle_sheet_cmd(&mut backend, cmd, json_out).await
-        }
+        Command::Sheet { cmd } => match cmd {
+            SheetCmd::Import {
+                source,
+                to,
+                yes,
+                all_text,
+            } => {
+                handle_sheet_import(
+                    vault_flag,
+                    server_flag,
+                    token_flag,
+                    &source,
+                    to.as_deref(),
+                    yes,
+                    all_text,
+                    json_out,
+                )
+                .await
+            }
+            other => {
+                let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+                handle_sheet_cmd(&mut backend, other, json_out).await
+            }
+        },
         Command::Todo { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_todo_cmd(&mut backend, cmd, json_out).await
@@ -330,6 +353,370 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             mcp_stdio::run_stdio_mcp(backend).await
         }
     }
+}
+
+fn human_notice_label(kind: NoticeKind) -> &'static str {
+    match kind {
+        NoticeKind::Chart => "charts",
+        NoticeKind::Image => "images and drawings",
+        NoticeKind::Comment => "comments",
+        NoticeKind::DataValidation => "data validation",
+        NoticeKind::ConditionalFormatting => "conditional formatting",
+        NoticeKind::PivotTable => "pivot tables",
+        NoticeKind::Macro => "macros",
+        NoticeKind::ExternalLink => "external workbook links",
+        NoticeKind::Hyperlink => "cell hyperlinks",
+        NoticeKind::Protection => "protection",
+        NoticeKind::Filter => "filters",
+        NoticeKind::Style => "fonts and styles",
+        NoticeKind::PrintSettings => "print settings",
+        NoticeKind::TableStyle => "table styles",
+        NoticeKind::MergedCells => "merged cells split",
+        NoticeKind::HiddenRows => "hidden rows made visible",
+        NoticeKind::HiddenColumns => "hidden columns made visible",
+        NoticeKind::HiddenSheet => "hidden Sheets made visible",
+        NoticeKind::SplitPanes => "split panes",
+        NoticeKind::Gridlines => "gridlines",
+        NoticeKind::RichText => "rich text flattened",
+        NoticeKind::Color => "colours mapped to named colours",
+        NoticeKind::NamedRange => "named ranges turned into ranges",
+        NoticeKind::TableReference => "tables turned into ranges",
+        NoticeKind::ArrayFormula => "array formulas",
+        NoticeKind::TimeOrDuration => "times or durations kept as numbers",
+        NoticeKind::UnknownPart => "unknown package parts",
+        NoticeKind::UnknownElement => "unknown elements",
+        NoticeKind::UnknownAttribute => "unknown attributes",
+        NoticeKind::UnknownRelationship => "unknown relationships",
+        NoticeKind::UnknownExtension => "unknown extensions",
+        NoticeKind::UnknownContent => "other unknown content",
+    }
+}
+
+fn sample_locations(locations: &[String], limit: usize) -> String {
+    let mut seen: Vec<&str> = Vec::new();
+    for location in locations {
+        if seen.len() >= limit {
+            break;
+        }
+        if !seen.contains(&location.as_str()) {
+            seen.push(location);
+        }
+    }
+    if seen.is_empty() {
+        return String::new();
+    }
+    let more = locations.len().saturating_sub(seen.len());
+    if more > 0 {
+        format!(" ({}, and {more} more)", seen.join(", "))
+    } else {
+        format!(" ({})", seen.join(", "))
+    }
+}
+
+fn grouped_notices(notices: &[ImportNotice]) -> Vec<(NoticeKind, usize, Vec<String>)> {
+    let mut positions: HashMap<NoticeKind, usize> = HashMap::new();
+    let mut grouped: Vec<(NoticeKind, usize, Vec<String>)> = Vec::new();
+    for notice in notices {
+        let index = if let Some(&index) = positions.get(&notice.kind) {
+            index
+        } else {
+            let index = grouped.len();
+            positions.insert(notice.kind, index);
+            grouped.push((notice.kind, 0, Vec::new()));
+            index
+        };
+        let group = &mut grouped[index];
+        group.1 += 1;
+        if group.2.len() < 3 {
+            group.2.push(notice.location.clone());
+        }
+    }
+    grouped
+}
+
+fn render_import_report(report: &ImportReport) -> String {
+    let mut out = String::new();
+    let format = match report.format {
+        ImportFormat::Xlsx => "xlsx",
+        ImportFormat::Csv => "csv",
+    };
+    let nothing_lost = report.changed.is_empty()
+        && report.dropped.is_empty()
+        && report.unknown.is_empty()
+        && report.kept_values.is_empty()
+        && report.result_differences.is_empty()
+        && report.sheet_renames.is_empty();
+    out.push_str(&format!("Import {} ({format})\n", report.source));
+    if nothing_lost {
+        out.push_str("Nothing was changed or dropped.\n");
+    }
+    if !report.kept_values.is_empty() {
+        out.push_str(&format!("Kept Values: {}\n", report.kept_values.len()));
+        let mut groups: Vec<(String, usize, Vec<String>)> = Vec::new();
+        for kept in &report.kept_values {
+            let location = format!("{}!{}", kept.sheet, kept.cell);
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|(reason, _, _)| *reason == kept.reason)
+            {
+                group.1 += 1;
+                if group.2.len() < 3 {
+                    group.2.push(location);
+                }
+            } else {
+                groups.push((kept.reason.clone(), 1, vec![location]));
+            }
+        }
+        for (reason, count, locations) in groups {
+            out.push_str(&format!(
+                "  {count} ({reason}){}\n",
+                sample_locations(&locations, 3)
+            ));
+        }
+    }
+    if !report.result_differences.is_empty() {
+        out.push_str(&format!(
+            "Result differences: {}\n",
+            report.result_differences.len()
+        ));
+        let mut groups: Vec<(String, usize, Vec<String>)> = Vec::new();
+        for diff in &report.result_differences {
+            let reason = diff
+                .reason
+                .clone()
+                .unwrap_or_else(|| "engine result differs from Excel".to_owned());
+            let location = format!("{}!{}", diff.sheet, diff.cell);
+            if let Some(group) = groups.iter_mut().find(|(label, _, _)| *label == reason) {
+                group.1 += 1;
+                if group.2.len() < 3 {
+                    group.2.push(location);
+                }
+            } else {
+                groups.push((reason, 1, vec![location]));
+            }
+        }
+        for (reason, count, locations) in groups {
+            out.push_str(&format!(
+                "  {count} ({reason}){}\n",
+                sample_locations(&locations, 3)
+            ));
+        }
+    }
+    if !report.sheet_renames.is_empty() {
+        let names: Vec<String> = report
+            .sheet_renames
+            .iter()
+            .map(|rename| format!("{} -> {}", rename.from, rename.to))
+            .collect();
+        out.push_str(&format!(
+            "Renamed Sheets: {}{}\n",
+            report.sheet_renames.len(),
+            sample_locations(&names, 3)
+        ));
+    }
+    let major_dropped = [
+        NoticeKind::Chart,
+        NoticeKind::Image,
+        NoticeKind::Comment,
+        NoticeKind::DataValidation,
+        NoticeKind::ConditionalFormatting,
+        NoticeKind::PivotTable,
+        NoticeKind::Macro,
+        NoticeKind::ExternalLink,
+        NoticeKind::Hyperlink,
+        NoticeKind::Protection,
+        NoticeKind::Filter,
+    ];
+    let dropped_groups = grouped_notices(&report.dropped);
+    for kind in major_dropped {
+        if let Some((_, count, locations)) = dropped_groups
+            .iter()
+            .find(|(group_kind, _, _)| *group_kind == kind)
+        {
+            out.push_str(&format!(
+                "Dropped {}: {count}{}\n",
+                human_notice_label(kind),
+                sample_locations(locations, 3)
+            ));
+        }
+    }
+    let minor_dropped: Vec<String> = dropped_groups
+        .iter()
+        .filter(|(kind, _, _)| !major_dropped.contains(kind))
+        .map(|(kind, count, _)| format!("{} ({count})", human_notice_label(*kind)))
+        .collect();
+    if !minor_dropped.is_empty() {
+        out.push_str(&format!("Not kept: {}\n", minor_dropped.join(", ")));
+    }
+    let changed_groups = grouped_notices(&report.changed);
+    if !changed_groups.is_empty() {
+        let parts: Vec<String> = changed_groups
+            .iter()
+            .map(|(kind, count, locations)| {
+                format!(
+                    "{} {count}{}",
+                    human_notice_label(*kind),
+                    sample_locations(locations, 2)
+                )
+            })
+            .collect();
+        out.push_str(&format!("Changed: {}\n", parts.join("; ")));
+    }
+    if !report.unknown.is_empty() {
+        let unknown_groups = grouped_notices(&report.unknown);
+        let parts: Vec<String> = unknown_groups
+            .iter()
+            .map(|(kind, count, locations)| {
+                format!(
+                    "{} {count}{}",
+                    human_notice_label(*kind),
+                    sample_locations(locations, 2)
+                )
+            })
+            .collect();
+        out.push_str(&format!("Unknown: {}\n", parts.join("; ")));
+    }
+    if !report.notes.is_empty() {
+        out.push_str("Notes:\n");
+        for note in &report.notes {
+            out.push_str(&format!("  {note}\n"));
+        }
+    }
+    if report.truncated {
+        out.push_str("  (report was truncated)\n");
+    }
+    out
+}
+
+fn print_import_report(report: &ImportReport) {
+    print!("{}", render_import_report(report));
+}
+#[allow(clippy::too_many_arguments)]
+async fn handle_sheet_import(
+    vault_flag: Option<&Path>,
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    source: &Path,
+    to: Option<&str>,
+    yes: bool,
+    all_text: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let plan = plan_import_file_with_options(
+        source,
+        &ImportOptions {
+            csv_all_text: all_text,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+    let existing: Vec<String> = match &backend {
+        Backend::Remote(client) => client
+            .list_spreadsheets()
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|summary| summary.path.as_str().to_owned())
+            .collect(),
+        Backend::Local(vault) => vault
+            .list_spreadsheets()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|summary| summary.path.as_str().to_owned())
+            .collect(),
+    };
+    let target = if let Some(raw) = to {
+        let path =
+            SpreadsheetPath::normalize_with_extension(raw).map_err(|error| error.to_string())?;
+        if existing
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(path.as_str()))
+        {
+            return Err(format!(
+                "spreadsheet already exists: {path}; choose another --to name"
+            ));
+        }
+        path
+    } else {
+        let source_name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        free_import_target(&source_name, &existing).map_err(|error| error.to_string())?
+    };
+    if !yes {
+        if !json_out {
+            print_import_report(&plan.report);
+        }
+        if !std::io::stdin().is_terminal() {
+            if json_out {
+                eprint!("{}", render_import_report(&plan.report));
+            }
+            return Err(
+                "refusing to save without a terminal; pass --yes to skip the confirmation"
+                    .to_owned(),
+            );
+        }
+        if json_out {
+            eprint!("Import to {target}? [y/N] ");
+            std::io::stderr()
+                .flush()
+                .map_err(|error| error.to_string())?;
+        } else {
+            print!("Import to {target}? [y/N] ");
+            std::io::stdout()
+                .flush()
+                .map_err(|error| error.to_string())?;
+        }
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|error| error.to_string())?;
+        let accepted = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        if !accepted {
+            if json_out {
+                emit_json_ok(&json!({
+                    "saved": false,
+                    "cancelled": true,
+                    "path": target,
+                    "report": plan.report,
+                }));
+            } else {
+                println!("Import cancelled; nothing saved.");
+            }
+            return Ok(());
+        }
+    } else if !json_out {
+        print_import_report(&plan.report);
+    }
+    let text = plan.to_text();
+    let created = match &mut backend {
+        Backend::Remote(client) => client
+            .import_spreadsheet(&target, &text)
+            .await
+            .map_err(|error| error.to_string())?,
+        Backend::Local(vault) => {
+            vault.set_read_only_revisions(false);
+            vault
+                .import_spreadsheet(&target, &text)
+                .map_err(|error| error.to_string())?
+        }
+    };
+    if json_out {
+        emit_json_ok(&json!({
+            "saved": true,
+            "path": created.path,
+            "rev": created.rev.value(),
+            "report": plan.report,
+        }));
+    } else {
+        println!(
+            "Imported {} at revision {}",
+            created.path,
+            created.rev.value()
+        );
+    }
+    Ok(())
 }
 
 async fn handle_sheet_cmd(
@@ -519,6 +906,7 @@ async fn handle_sheet_cmd(
             }
             Ok(())
         }
+        SheetCmd::Import { .. } => Err("internal error: import handled elsewhere".to_owned()),
         SheetCmd::Rename {
             target,
             to,
