@@ -57,7 +57,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
-                println!("[rain-smoke] PASS (9/9 scenarios, 0 overflow warnings)");
+                println!("[rain-smoke] PASS (10/10 scenarios, 0 overflow warnings)");
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -143,8 +143,10 @@ fn main() -> ExitCode {
         .on_close(|state: &mut RainApp, _tx| {
             let _ = state.flush_all_sheet_edits_blocking();
         })
+        // AppKit may end the process without dropping the state, so write queued settings here.
         .on_quit(|state: &mut RainApp, _tx| {
             let _ = state.flush_all_sheet_edits_blocking();
+            state.flush_persistence();
         });
     #[cfg(target_os = "macos")]
     let app = configure_app_menus(app);

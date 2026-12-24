@@ -1,11 +1,16 @@
 //! `Cmd+K` Quick Switcher & Command Palette modal overlay backed by server FTS5 search.
 
-use rain_core::{PagePath, SearchHit, ThemePreset};
+use std::collections::HashSet;
+use std::time::Instant;
+
+use rain_core::{CellRef, PagePath, SearchHit, SpreadsheetPath, ThemePreset, VaultItemPath};
 use rune::{
-    El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
+    El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
+    text_input,
 };
 
 use crate::app::RainApp;
+use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
 /// State for the `Cmd+K` Quick Switcher & Command Palette.
@@ -14,6 +19,10 @@ pub struct PaletteState {
     pub query: TextEdit,
     pub hits: Vec<SearchHit>,
     pub selected: usize,
+    pub indexing: bool,
+    pub search_generation: u64,
+    pub search_pending: bool,
+    pub next_refresh: Option<Instant>,
 }
 
 impl Default for PaletteState {
@@ -22,6 +31,10 @@ impl Default for PaletteState {
             query: TextEdit::new(""),
             hits: Vec::new(),
             selected: 0,
+            indexing: false,
+            search_generation: 0,
+            search_pending: false,
+            next_refresh: None,
         }
     }
 }
@@ -31,6 +44,7 @@ impl Default for PaletteState {
 pub enum PaletteAction {
     ViewHome,
     NewPage,
+    NewSpreadsheet,
     NewFolder,
     MovePage,
     TogglePinPage,
@@ -53,6 +67,7 @@ impl PaletteAction {
     pub const ALL: &'static [Self] = &[
         Self::ViewHome,
         Self::NewPage,
+        Self::NewSpreadsheet,
         Self::NewFolder,
         Self::MovePage,
         Self::TogglePinPage,
@@ -76,6 +91,7 @@ impl PaletteAction {
         match self {
             Self::ViewHome => "Go to Home",
             Self::NewPage => "New Page",
+            Self::NewSpreadsheet => "New Spreadsheet",
             Self::NewFolder => "New Folder...",
             Self::MovePage => "Move Page to Folder...",
             Self::TogglePinPage => "Pin / Unpin Current Page",
@@ -100,6 +116,7 @@ impl PaletteAction {
         match self {
             Self::ViewHome => "⌘0",
             Self::NewPage => "⌘N",
+            Self::NewSpreadsheet => "⌘⇧N",
             Self::NewFolder => "",
             Self::MovePage => "",
             Self::TogglePinPage => "",
@@ -121,11 +138,28 @@ impl PaletteAction {
 }
 
 /// Unified entry shown in the palette list.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PaletteEntry {
     Hit(SearchHit),
     CreatePage(String),
+    CreateSpreadsheet(String),
     Action(PaletteAction),
+}
+
+/// Folds duplicate Spreadsheet hits for the same Sheet and cell into one entry.
+#[must_use]
+pub(crate) fn dedupe_hits(hits: Vec<SearchHit>) -> Vec<SearchHit> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(hits.len());
+    for hit in hits {
+        if let SearchHit::Spreadsheet(sheet) = &hit
+            && !seen.insert((sheet.path.clone(), sheet.sheet.clone(), sheet.cell.clone()))
+        {
+            continue;
+        }
+        out.push(hit);
+    }
+    out
 }
 
 /// Builds the ordered list of palette entries for the current query and FTS5 hits.
@@ -134,19 +168,36 @@ pub fn build_entries(state: &RainApp) -> Vec<PaletteEntry> {
     let query = state.palette.query.text.trim();
     let q_lower = query.to_ascii_lowercase();
     let mut out = Vec::new();
+    let mut seen_sheets = HashSet::new();
 
     for hit in &state.palette.hits {
+        if let SearchHit::Spreadsheet(sheet) = hit
+            && !seen_sheets.insert((sheet.path.clone(), sheet.sheet.clone(), sheet.cell.clone()))
+        {
+            continue;
+        }
         out.push(PaletteEntry::Hit(hit.clone()));
     }
 
     if !query.is_empty() {
-        let exact_match = state.pages.iter().any(|p| {
+        let exact_page = state.pages.iter().any(|p| {
             p.title.to_ascii_lowercase() == q_lower
                 || p.path.file_stem().eq_ignore_ascii_case(query)
                 || p.path.as_str().eq_ignore_ascii_case(query)
         });
-        if !exact_match {
-            out.push(PaletteEntry::CreatePage(query.to_owned()));
+        let exact_sheet = state.spreadsheets.iter().any(|s| {
+            s.path.file_stem().eq_ignore_ascii_case(query)
+                || s.path.as_str().eq_ignore_ascii_case(query)
+                || s.path
+                    .as_str()
+                    .eq_ignore_ascii_case(&format!("{query}.sheet"))
+        });
+        if !exact_page && !exact_sheet {
+            if q_lower.ends_with(".sheet") {
+                out.push(PaletteEntry::CreateSpreadsheet(query.to_owned()));
+            } else {
+                out.push(PaletteEntry::CreatePage(query.to_owned()));
+            }
         }
     }
 
@@ -176,16 +227,17 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
     app.palette_open = false;
     app.palette.query.clear();
     app.palette.selected = 0;
+    app.palette.indexing = false;
+    app.palette.search_pending = false;
+    app.palette.next_refresh = None;
     match entry {
         PaletteEntry::Hit(hit) => match hit {
             SearchHit::Page(hit) => {
                 app.open_page(hit.path.as_str());
             }
             SearchHit::Spreadsheet(hit) => {
-                app.status_notice = Some(format!(
-                    "{}!{} is in Spreadsheet {} (opening Spreadsheets comes later)",
-                    hit.sheet, hit.cell, hit.path
-                ));
+                let cell = CellRef::parse_a1(&hit.cell).ok();
+                app.open_spreadsheet_at(hit.path, Some(&hit.sheet), cell);
             }
         },
         PaletteEntry::CreatePage(title) => {
@@ -193,18 +245,38 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
                 app.create_page(path, Some(title), None);
             }
         }
+        PaletteEntry::CreateSpreadsheet(title) => {
+            if let Ok(path) = SpreadsheetPath::normalize_with_extension(&title) {
+                app.create_spreadsheet(path);
+            }
+        }
         PaletteEntry::Action(action) => match action {
             PaletteAction::ViewHome => app.open_home_view(),
             PaletteAction::NewPage => app.create_untitled_page(),
+            PaletteAction::NewSpreadsheet => app.create_untitled_spreadsheet(),
             PaletteAction::NewFolder => app.open_create_folder_modal(None),
             PaletteAction::MovePage => {
-                if let Some(page) = app.doc.as_ref().map(|d| d.path.clone()) {
-                    app.open_move_page_modal(page);
+                let item = if let Some(doc) = app.doc.as_ref() {
+                    Some(VaultItemPath::Page(doc.path.clone()))
+                } else if app.active_view == crate::app::ActiveView::Spreadsheet {
+                    app.spreadsheet.path.clone().map(VaultItemPath::Spreadsheet)
+                } else {
+                    None
+                };
+                if let Some(item) = item {
+                    app.open_move_item_modal(item);
                 }
             }
             PaletteAction::TogglePinPage => {
-                if let Some(page) = app.doc.as_ref().map(|d| d.path.clone()) {
-                    app.toggle_pin_page(&page);
+                let item = if let Some(doc) = app.doc.as_ref() {
+                    Some(VaultItemPath::Page(doc.path.clone()))
+                } else if app.active_view == crate::app::ActiveView::Spreadsheet {
+                    app.spreadsheet.path.clone().map(VaultItemPath::Spreadsheet)
+                } else {
+                    None
+                };
+                if let Some(item) = item {
+                    app.toggle_pin_item(&item);
                 }
             }
             PaletteAction::ViewTodos => app.open_todos_view(),
@@ -212,8 +284,8 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
             PaletteAction::CalendarSettings => app.open_calendar_modal(),
             PaletteAction::SyncCalendars => app.sync_calendar(),
             PaletteAction::ToggleSidebar => {
-                app.sidebar_open = !app.sidebar_open;
-                app.settings.sidebar_open = app.sidebar_open;
+                let next = !app.sidebar_open;
+                app.set_sidebar_open(next);
             }
             PaletteAction::ToggleBacklinks => app.toggle_backlinks(),
             PaletteAction::ToggleTheme => app.cycle_theme(),
@@ -269,13 +341,16 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         .style_well(
             text_input(&state.palette.query, body_style)
                 .key("palette-input")
-                .label("Search pages or run a command")
+                .label("Search pages, spreadsheets or run a command")
                 .w_full()
                 .px(12.0)
                 .py(10.0),
         )
         .color(palette.fg)
-        .placeholder("Search pages or run a command...", palette.fg_subtle)
+        .placeholder(
+            "Search pages, spreadsheets or run a command...",
+            palette.fg_subtle,
+        )
         .caret(palette.accent, palette.sel)
         .single_line()
         .autofocus()
@@ -328,44 +403,111 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                 });
 
             match entry {
-                PaletteEntry::Hit(hit) => {
-                    let (title, snippet, location) = match &hit {
-                        SearchHit::Page(hit) => (
-                            hit.title.clone(),
-                            hit.snippet.clone(),
-                            hit.path.as_str().to_owned(),
-                        ),
-                        SearchHit::Spreadsheet(hit) => (
-                            format!("Spreadsheet · {}", hit.title),
-                            hit.row.clone(),
-                            format!("{}!{}", hit.sheet, hit.cell),
-                        ),
-                    };
-                    let mut left = col().grow(1.0).min_w(0.0).gap(1.0).child(
-                        text(title)
-                            .font(if is_sel { title_style } else { body_style })
-                            .color(palette.fg),
-                    );
-                    if !snippet.is_empty() {
-                        left = left.child(
+                PaletteEntry::Hit(hit) => match hit {
+                    SearchHit::Page(hit) => {
+                        let mut left = col().grow(1.0).min_w(0.0).gap(1.0).child(
                             el().w_full().clip_x().child(
-                                text(snippet)
-                                    .font(snippet_style)
-                                    .color(palette.fg_subtle)
+                                text(hit.title.clone())
+                                    .font(if is_sel { title_style } else { body_style })
+                                    .color(palette.fg)
                                     .truncate(),
                             ),
                         );
+                        if !hit.snippet.is_empty() {
+                            left = left.child(
+                                el().w_full().clip_x().child(
+                                    text(hit.snippet.clone())
+                                        .font(snippet_style)
+                                        .color(palette.fg_subtle)
+                                        .truncate(),
+                                ),
+                            );
+                        }
+                        item_row = item_row
+                            .child(icon(&icons::FILE_TEXT, 13.0).color(palette.fg_muted))
+                            .child(left)
+                            .child(
+                                text(hit.path.as_str().to_owned())
+                                    .font(kbd_style)
+                                    .color(palette.fg_subtle),
+                            );
                     }
-                    item_row = item_row
-                        .child(left)
-                        .child(text(location).font(kbd_style).color(palette.fg_subtle));
-                }
+                    SearchHit::Spreadsheet(hit) => {
+                        let mut left = col().grow(1.0).min_w(0.0).gap(1.0).child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    el().key(format!("palette-hit-sheet-badge-{i}"))
+                                        .px(5.0)
+                                        .py(1.0)
+                                        .radius(4.0)
+                                        .fill(palette.accent_soft)
+                                        .shrink()
+                                        .child(
+                                            text("Sheet")
+                                                .font(
+                                                    TextStyle::new(10.0, 640.0)
+                                                        .family(Family::Sans),
+                                                )
+                                                .color(palette.accent),
+                                        ),
+                                )
+                                .child(
+                                    el().grow(1.0).min_w(0.0).clip_x().child(
+                                        text(hit.title.clone())
+                                            .font(if is_sel { title_style } else { body_style })
+                                            .color(palette.fg)
+                                            .truncate(),
+                                    ),
+                                ),
+                        );
+                        if !hit.row.is_empty() {
+                            left = left.child(
+                                el().w_full().clip_x().child(
+                                    text(hit.row.clone())
+                                        .font(snippet_style)
+                                        .color(palette.fg_muted)
+                                        .truncate(),
+                                ),
+                            );
+                        }
+                        item_row = item_row
+                            .child(icon(&icons::SHEET, 13.0).color(palette.accent))
+                            .child(left)
+                            .child(
+                                el().px(5.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .fill(palette.well)
+                                    .border(1.0, palette.border)
+                                    .child(
+                                        text(format!("{}!{}", hit.sheet, hit.cell))
+                                            .font(kbd_style)
+                                            .color(palette.fg_muted),
+                                    ),
+                            );
+                    }
+                },
                 PaletteEntry::CreatePage(name) => {
-                    item_row = item_row.child(
-                        text(format!("Create page \"{name}\""))
-                            .font(title_style)
-                            .color(palette.accent),
-                    );
+                    item_row = item_row
+                        .child(icon(&icons::FILE_TEXT, 13.0).color(palette.accent))
+                        .child(
+                            text(format!("Create page \"{name}\""))
+                                .font(title_style)
+                                .color(palette.accent),
+                        );
+                }
+                PaletteEntry::CreateSpreadsheet(name) => {
+                    item_row = item_row
+                        .child(icon(&icons::SHEET, 13.0).color(palette.accent))
+                        .child(
+                            text(format!("Create spreadsheet \"{name}\""))
+                                .font(title_style)
+                                .color(palette.accent),
+                        );
                 }
                 PaletteEntry::Action(action) => {
                     item_row = item_row.child(
@@ -390,14 +532,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         }
     }
 
-    let dialog = palette
+    let mut dialog = palette
         .style_modal(
             col()
                 .key("palette-modal")
                 .role("dialog")
                 .label("Quick Switcher")
                 .w(560.0)
-                .max_h(460.0)
+                .max_h(480.0)
                 .padding(14.0)
                 .gap(10.0),
         )
@@ -405,8 +547,25 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
             app.palette_open = false;
         })
         .on_key(handle_key)
-        .child(input)
-        .child(list);
+        .child(input);
+    if state.palette.indexing {
+        dialog = dialog.child(
+            row()
+                .key("palette-indexing")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::CLOCK, 12.0).color(palette.accent))
+                .child(
+                    text("Indexing Spreadsheets... results refresh as they are found")
+                        .font(snippet_style)
+                        .color(palette.accent)
+                        .truncate(),
+                ),
+        );
+    }
+    dialog = dialog.child(list);
 
     el().key("palette-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))

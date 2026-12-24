@@ -694,6 +694,50 @@ impl VaultItemPath {
             Self::Spreadsheet(path) => Some(path),
         }
     }
+
+    /// Parses a stored vault-relative path by its suffix (Pages are `.md`, Spreadsheets `.sheet`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.ends_with(".sheet") {
+            SpreadsheetPath::new(trimmed).ok().map(Self::Spreadsheet)
+        } else {
+            PagePath::new(trimmed).ok().map(Self::Page)
+        }
+    }
+
+    /// Returns the file name including its extension.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        match self {
+            Self::Page(path) => path.file_name(),
+            Self::Spreadsheet(path) => path.file_name(),
+        }
+    }
+
+    /// Returns the file stem without its extension.
+    #[must_use]
+    pub fn file_stem(&self) -> &str {
+        match self {
+            Self::Page(path) => path.file_stem(),
+            Self::Spreadsheet(path) => path.file_stem(),
+        }
+    }
+
+    /// Returns the parent folder relative to the vault root, if any.
+    #[must_use]
+    pub fn folder(&self) -> Option<&str> {
+        match self {
+            Self::Page(path) => path.folder(),
+            Self::Spreadsheet(path) => path.folder(),
+        }
+    }
+
+    /// Returns true for a Spreadsheet item.
+    #[must_use]
+    pub fn is_spreadsheet(&self) -> bool {
+        matches!(self, Self::Spreadsheet(_))
+    }
 }
 
 impl fmt::Display for VaultItemPath {

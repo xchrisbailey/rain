@@ -165,6 +165,7 @@ pub struct SpreadsheetState {
     pub loading_overview: bool,
     pub calculation_problem: Option<String>,
     pub missing_notice: Option<String>,
+    pub sheet_notice: Option<String>,
     pub open_error: Option<String>,
     pub epoch: u64,
     pub fetch_gen: u64,
@@ -208,6 +209,7 @@ impl Default for SpreadsheetState {
             loading_overview: false,
             calculation_problem: None,
             missing_notice: None,
+            sheet_notice: None,
             open_error: None,
             epoch: 0,
             fetch_gen: 0,
@@ -271,6 +273,7 @@ impl SpreadsheetState {
         self.loading_overview = true;
         self.calculation_problem = None;
         self.missing_notice = None;
+        self.sheet_notice = None;
         self.open_error = None;
         self.reset_scroll = true;
         self.focus_pending = true;
@@ -309,6 +312,7 @@ impl SpreadsheetState {
             return;
         }
         self.active_sheet = index;
+        self.sheet_notice = None;
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.cells.clear();
         self.blocks.clear();
@@ -1410,8 +1414,14 @@ impl RainApp {
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Spreadsheet;
         self.status_notice = None;
+        self.pending_sheet_target = None;
+        self.set_last_open(path.as_str());
+        self.record_recent(path.as_str());
         self.spreadsheet.begin_open(path);
         self.spreadsheet.schedule_overview_refresh(Duration::ZERO);
+        if self.backlinks_open {
+            self.refresh_backlinks();
+        }
     }
 
     /// Switches to another Sheet after committing any edit in progress.
@@ -1424,13 +1434,18 @@ impl RainApp {
     }
 
     /// Triggers a background refresh of the sidebar Spreadsheet summaries.
-    pub fn refresh_spreadsheets(&self) {
+    pub fn refresh_spreadsheets(&mut self) {
+        let (request_id, mutation_epoch) = self.begin_spreadsheets_list_request();
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
             if let Ok(list) = client.list_spreadsheets().await {
-                let _ = tx.send(AppMsg::SpreadsheetsLoaded(list));
+                let _ = tx.send(AppMsg::SpreadsheetsLoaded {
+                    request_id,
+                    mutation_epoch,
+                    list,
+                });
                 if let Some(w) = waker {
                     w();
                 }
@@ -1560,6 +1575,7 @@ impl RainApp {
         self.spreadsheet.damaged_text = None;
         self.spreadsheet.calculation_problem = None;
         self.spreadsheet.missing_notice = None;
+        self.spreadsheet.sheet_notice = None;
         self.spreadsheet.open_error = None;
         self.spreadsheet.cells.clear();
         self.spreadsheet.blocks.clear();
