@@ -9,6 +9,7 @@ use crate::sheet_actions::{
     DraggedSheet, SHEET_REFUSAL_APPLY_KEY, SHEET_REFUSAL_CANCEL_KEY, SHEET_TAB_ADD_KEY,
     SHEET_TAB_RENAME_KEY, SheetMenuTarget, SheetRenameState,
 };
+use crate::spreadsheet_edit::EditMode;
 use crate::ui::theme::ThemePalette;
 
 pub fn tabs_strip(state: &RainApp, palette: &ThemePalette) -> El {
@@ -40,6 +41,9 @@ pub fn tabs_strip(state: &RainApp, palette: &ThemePalette) -> El {
             tabs = tabs.child(gap_el(index));
             let active = index == state.spreadsheet.active_sheet;
             let name = info.name.clone();
+            let editing_sheet = state.spreadsheet.edit.mode != EditMode::Select
+                && state.spreadsheet.edit.edit_sheet.as_deref() == Some(name.as_str())
+                && !active;
             let is_renaming = state
                 .spreadsheet
                 .chrome
@@ -60,102 +64,111 @@ pub fn tabs_strip(state: &RainApp, palette: &ThemePalette) -> El {
             let index_for_layout = index;
             let index_for_double = index;
             let index_for_focus = index;
-            let button = palette
-                .style_control(
-                    el().key(format!("sheet-tab-{index}"))
-                        .role("button")
-                        .label(name.clone())
-                        .help(name.clone())
-                        .a11y_selected(active)
-                        .focusable(true)
-                        .press_on_return()
-                        .px(9.0)
-                        .py(4.0)
-                        .min_w(0.0)
-                        .max_w(max_tab_width)
-                        .fill(if active {
-                            palette.accent_soft
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .hover(palette.surface_hover)
-                        .on_layout_tx(move |app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
-                            let changed = app
-                                .spreadsheet
+            let mut button = palette.style_control(
+                el().key(format!("sheet-tab-{index}"))
+                    .role("button")
+                    .label(name.clone())
+                    .help(name.clone())
+                    .a11y_selected(active)
+                    .focusable(true)
+                    .press_on_return()
+                    .px(9.0)
+                    .py(4.0)
+                    .min_w(0.0)
+                    .max_w(max_tab_width)
+                    .fill(if active {
+                        palette.accent_soft
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(palette.surface_hover)
+                    .on_layout_tx(move |app: &mut RainApp, rect: [f32; 4], tx: &mut Tx| {
+                        let changed = app
+                            .spreadsheet
+                            .chrome
+                            .tab_rects
+                            .get(&index_for_layout)
+                            .is_none_or(|old| {
+                                old.iter()
+                                    .zip(rect.iter())
+                                    .any(|(a, b)| (a - b).abs() > 0.25)
+                            });
+                        if changed {
+                            app.spreadsheet
                                 .chrome
                                 .tab_rects
-                                .get(&index_for_layout)
-                                .is_none_or(|old| {
-                                    old.iter()
-                                        .zip(rect.iter())
-                                        .any(|(a, b)| (a - b).abs() > 0.25)
-                                });
-                            if changed {
-                                app.spreadsheet
-                                    .chrome
-                                    .tab_rects
-                                    .insert(index_for_layout, rect);
-                                tx.live_only();
-                            }
-                        })
-                        .on_focus_change(move |app: &mut RainApp, focused: bool, _tx: &mut Tx| {
-                            if focused {
-                                app.spreadsheet.chrome.focused_tab = Some(index_for_focus);
-                            } else if app.spreadsheet.chrome.focused_tab == Some(index_for_focus) {
-                                app.spreadsheet.chrome.focused_tab = None;
-                            }
-                        })
-                        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
-                            app.switch_sheet(index);
-                            app.focus_sheet_surface(tx);
-                        })
-                        .on_double_press(move |app: &mut RainApp, tx: &mut Tx| {
-                            app.start_sheet_rename(index_for_double, tx);
-                        })
-                        .on_secondary_press(move |app: &mut RainApp, press, tx: &mut Tx| {
-                            app.open_sheet_menu(index, [press.x, press.y], tx);
-                        })
-                        .drag_payload(payload)
-                        .drag_preview_label(label)
-                        .on_payload_drop_as::<RainApp, DraggedSheet>(
-                            move |app: &mut RainApp,
-                                  dragged,
-                                  point: rune::PointerEvent,
-                                  tx: &mut Tx| {
-                                let gap = index + usize::from(point.x >= point.w * 0.5);
-                                app.drop_sheet_drag(dragged.from, gap, tx);
-                            },
-                        )
-                        .on_payload_hover(move |app: &mut RainApp, hover, _tx: &mut Tx| {
-                            let gap = index
-                                + usize::from(
-                                    hover.point().is_some_and(|point| point.x >= point.w * 0.5),
-                                );
-                            if hover.over() {
-                                app.spreadsheet.chrome.drag.source = Some(index);
-                                app.spreadsheet.chrome.drag.target_gap = Some(gap);
-                            } else if app.spreadsheet.chrome.drag.target_gap == Some(gap) {
-                                app.spreadsheet.chrome.drag.target_gap = None;
-                            }
-                        })
-                        .on_payload_drag_end(|app: &mut RainApp, _outcome, _tx: &mut Tx| {
-                            app.spreadsheet.chrome.drag = Default::default();
-                        }),
+                                .insert(index_for_layout, rect);
+                            tx.live_only();
+                        }
+                    })
+                    .on_focus_change(move |app: &mut RainApp, focused: bool, _tx: &mut Tx| {
+                        if focused {
+                            app.spreadsheet.chrome.focused_tab = Some(index_for_focus);
+                        } else if app.spreadsheet.chrome.focused_tab == Some(index_for_focus) {
+                            app.spreadsheet.chrome.focused_tab = None;
+                        }
+                    })
+                    .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                        app.switch_sheet(index);
+                        app.focus_sheet_surface(tx);
+                    })
+                    .on_double_press(move |app: &mut RainApp, tx: &mut Tx| {
+                        app.start_sheet_rename(index_for_double, tx);
+                    })
+                    .on_secondary_press(move |app: &mut RainApp, press, tx: &mut Tx| {
+                        app.open_sheet_menu(index, [press.x, press.y], tx);
+                    })
+                    .drag_payload(payload)
+                    .drag_preview_label(label)
+                    .on_payload_drop_as::<RainApp, DraggedSheet>(
+                        move |app: &mut RainApp,
+                              dragged,
+                              point: rune::PointerEvent,
+                              tx: &mut Tx| {
+                            let gap = index + usize::from(point.x >= point.w * 0.5);
+                            app.drop_sheet_drag(dragged.from, gap, tx);
+                        },
+                    )
+                    .on_payload_hover(move |app: &mut RainApp, hover, _tx: &mut Tx| {
+                        let gap = index
+                            + usize::from(
+                                hover.point().is_some_and(|point| point.x >= point.w * 0.5),
+                            );
+                        if hover.over() {
+                            app.spreadsheet.chrome.drag.source = Some(index);
+                            app.spreadsheet.chrome.drag.target_gap = Some(gap);
+                        } else if app.spreadsheet.chrome.drag.target_gap == Some(gap) {
+                            app.spreadsheet.chrome.drag.target_gap = None;
+                        }
+                    })
+                    .on_payload_drag_end(|app: &mut RainApp, _outcome, _tx: &mut Tx| {
+                        app.spreadsheet.chrome.drag = Default::default();
+                    }),
+            );
+            let label = text(name)
+                .key(format!("sheet-tab-label-{index}"))
+                .max_w(max_label_width)
+                .font(palette.ui_font(12.5, if active { 560.0 } else { 450.0 }))
+                .color(if active {
+                    palette.accent
+                } else {
+                    palette.fg_muted
+                })
+                .truncate()
+                .shrink()
+                .min_w(0.0);
+            button = if editing_sheet {
+                button.child(
+                    row().gap(3.0).center_y().child(label).child(
+                        text("●")
+                            .key(format!("sheet-tab-editing-{index}"))
+                            .font(palette.ui_font(8.0, 700.0))
+                            .color(palette.accent),
+                    ),
                 )
-                .child(
-                    text(name)
-                        .key(format!("sheet-tab-label-{index}"))
-                        .max_w(max_label_width)
-                        .font(palette.ui_font(12.5, if active { 560.0 } else { 450.0 }))
-                        .color(if active {
-                            palette.accent
-                        } else {
-                            palette.fg_muted
-                        })
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                );
+            } else {
+                button.child(label)
+            };
             tabs = tabs.child(button);
         }
         tabs = tabs.child(gap_el(count));

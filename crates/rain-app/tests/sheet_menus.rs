@@ -105,7 +105,7 @@ fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&Rain
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {label}: path={:?} rev={:?} mode={:?} notice={:?} failure={:?} menu={:?}",
+            "timed out waiting for {label}: path={:?} rev={:?} mode={:?} notice={:?} failure={:?} menu={:?} deleted={} active={:?} edit_sheet={:?}",
             rt.state.spreadsheet.path,
             rt.state.spreadsheet.rev,
             rt.state.spreadsheet.edit.mode,
@@ -117,6 +117,9 @@ fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&Rain
                 .menu
                 .as_ref()
                 .map(|m| m.target.clone()),
+            rt.state.spreadsheet.edit.edit_deleted,
+            rt.state.spreadsheet.active_sheet_name(),
+            rt.state.spreadsheet.edit.edit_sheet,
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -1586,6 +1589,36 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
     }
 }
 
+fn random_focus_grid(rt: &mut Runtime<RainApp>) {
+    rt.update(|_app, tx| tx.focus("sheet-grid", false));
+    rt.frame(1.0 / 60.0);
+}
+
+fn random_text_key(rt: &mut Runtime<RainApp>, ch: char) {
+    rt.key(KeyEvent {
+        key: Key::Text(ch.to_string()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+fn random_drag_cells(rt: &mut Runtime<RainApp>, from: (usize, usize), to: (usize, usize)) {
+    let a = element_rect(rt, &format!("sheet-grid-cell-{}-{}", from.0, from.1));
+    let b = element_rect(rt, &format!("sheet-grid-cell-{}-{}", to.0, to.1));
+    let (ax, ay) = (a[0] + a[2] * 0.5, a[1] + a[3] * 0.5);
+    let (bx, by) = (b[0] + b[2] * 0.5, b[1] + b[3] * 0.5);
+    rt.pointer_move(ax, ay);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(ax, ay);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move((ax + bx) * 0.5, (ay + by) * 0.5);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(bx, by);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(bx, by);
+    rt.frame(1.0 / 60.0);
+}
+
 fn run_random_round(seed: u64) {
     use rain_app::sheet_actions::SheetMenuAction;
     let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96\n@frozen rows=1\n@format A1:B1 bold\n@rows 1\nh1\th2\n1\t2\n3\t4\n5\t6\n\n@sheet Other\n@rows 1\nhello\tworld\n";
@@ -1629,6 +1662,155 @@ fn run_random_round(seed: u64) {
             start_typing(&mut rt, &text);
             commit_edit(&mut rt);
             settle(&mut rt, &format!("step {step} typed {text}"));
+        } else if kind < 18 {
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target_sheet_index = rng.range(sheet_count);
+            let original_row = 2 + rng.range(6);
+            let original_col = 2 + rng.range(2);
+            rt.update(move |app, _tx| {
+                if app.spreadsheet.active_sheet != target_sheet_index {
+                    app.switch_sheet(target_sheet_index);
+                }
+                app.spreadsheet
+                    .set_selection(GridSelection::single(original_row, original_col));
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            random_focus_grid(&mut rt);
+            random_text_key(&mut rt, '=');
+            let original_sheet = rt
+                .state
+                .spreadsheet
+                .active_sheet_name()
+                .map(str::to_owned)
+                .expect("sheet name");
+            let picks = 1 + rng.range(2);
+            for pick_index in 0..picks {
+                if pick_index > 0 {
+                    random_text_key(&mut rt, '+');
+                }
+                let gesture = rng.range(4);
+                match gesture {
+                    0 => {
+                        let row = rng.range(6);
+                        let col = rng.range(4);
+                        click_key(&mut rt, &format!("sheet-grid-cell-{row}-{col}"));
+                    }
+                    1 => {
+                        let r1 = rng.range(5);
+                        let c1 = rng.range(3);
+                        let r2 = (r1 + rng.range(2)).min(5);
+                        let c2 = (c1 + rng.range(2)).min(3);
+                        random_drag_cells(&mut rt, (r1, c1), (r2, c2));
+                    }
+                    2 => {
+                        let key = match rng.range(4) {
+                            0 => Key::Right,
+                            1 => Key::Down,
+                            2 => Key::Left,
+                            _ => Key::Up,
+                        };
+                        let shift = rng.range(2) == 0;
+                        let mods = if shift {
+                            Mods {
+                                shift: true,
+                                ..Mods::default()
+                            }
+                        } else {
+                            Mods::default()
+                        };
+                        rt.key(KeyEvent { key, mods });
+                        rt.frame(1.0 / 60.0);
+                        if rng.range(2) == 0 {
+                            let key2 = match rng.range(4) {
+                                0 => Key::Right,
+                                1 => Key::Down,
+                                2 => Key::Left,
+                                _ => Key::Up,
+                            };
+                            rt.key(KeyEvent { key: key2, mods });
+                            rt.frame(1.0 / 60.0);
+                        }
+                    }
+                    _ => {
+                        if sheet_count > 1 {
+                            let active = rt.state.spreadsheet.active_sheet;
+                            let other = (active + 1 + rng.range(sheet_count - 1)) % sheet_count;
+                            click_key(&mut rt, &format!("sheet-tab-{other}"));
+                            rt.frame(1.0 / 60.0);
+                            let row = rng.range(4);
+                            let col = rng.range(3);
+                            click_key(&mut rt, &format!("sheet-grid-cell-{row}-{col}"));
+                            if rng.range(2) == 0 {
+                                let original_index = rt
+                                    .state
+                                    .spreadsheet
+                                    .overview
+                                    .as_ref()
+                                    .and_then(|overview| {
+                                        overview
+                                            .sheets
+                                            .iter()
+                                            .position(|sheet| sheet.name == original_sheet)
+                                    })
+                                    .unwrap_or(0);
+                                click_key(&mut rt, &format!("sheet-tab-{original_index}"));
+                                rt.frame(1.0 / 60.0);
+                            }
+                        } else {
+                            let row = rng.range(6);
+                            let col = rng.range(4);
+                            click_key(&mut rt, &format!("sheet-grid-cell-{row}-{col}"));
+                        }
+                    }
+                }
+                if rng.range(4) == 0 {
+                    rt.key(KeyEvent {
+                        key: Key::Function(4),
+                        mods: Mods::default(),
+                    });
+                    rt.frame(1.0 / 60.0);
+                }
+            }
+            let shown = rt.state.spreadsheet.formula_contents();
+            rt.update(|app, tx| {
+                let _ = app.handle_sheet_key_preview(
+                    &KeyEvent {
+                        key: Key::Enter,
+                        mods: Mods::default(),
+                    },
+                    tx,
+                );
+            });
+            rt.frame(1.0 / 60.0);
+            settle(&mut rt, &format!("step {step} picked formula"));
+            let cell = CellRef::new(original_row as u32 + 1, original_col as u32 + 1);
+            let range = rain_core::CellRange::single(cell);
+            let reply = tokio_rt
+                .block_on(client.read_spreadsheet_cells(
+                    &path,
+                    Some(&original_sheet),
+                    Some(range),
+                    None,
+                    Some(1),
+                ))
+                .unwrap();
+            let saved = reply
+                .cells
+                .into_iter()
+                .find(|c| c.cell == cell)
+                .map(|c| c.contents);
+            assert_eq!(
+                saved,
+                Some(rain_core::CellValue::Formula(shown.clone())),
+                "step {step} picking saved formula mismatch sheet={original_sheet} cell={cell:?} shown={shown:?}"
+            );
         } else if kind < 28 {
             let sheet_count = rt
                 .state
