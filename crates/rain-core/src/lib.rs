@@ -56,6 +56,7 @@ pub use spreadsheet::{
     typed_cell_text, whole_sheet_target,
 };
 pub use vault::{
-    PreparedSpreadsheetExport, PreparedSpreadsheetExportOutcome, SelfWriteCache, Vault, VaultError,
+    PreparedSpreadsheetExport, PreparedSpreadsheetExportOutcome, SelfWriteCache,
+    SpreadsheetEditReport, Vault, VaultError,
 };
 pub use watcher::{VaultWatchEvent, VaultWatcher};
