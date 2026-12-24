@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser, Debug)]
 #[command(name = "rain", version, about = "Local-first Markdown second brain")]
@@ -259,7 +259,26 @@ pub enum SheetCmd {
         /// Maximum cells to return (clamped to 2,000).
         #[arg(long, default_value_t = 2000)]
         limit: usize,
+        /// Show calculated results, stored formulas/contents, or both.
+        #[arg(long, value_enum)]
+        show: Option<SheetReadView>,
+        /// Show formulas and contents instead of calculated results.
+        #[arg(long, conflicts_with = "show")]
+        formulas: bool,
+        /// Show both contents and calculated results.
+        #[arg(long, conflicts_with_all = ["show", "formulas"])]
+        both: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum SheetReadView {
+    /// Calculated values as displayed with saved number formats.
+    Results,
+    /// Stored cell contents with formulas as typed.
+    Formulas,
+    /// Stored contents and calculated results together.
+    Both,
 }
 
 #[derive(Subcommand, Debug)]

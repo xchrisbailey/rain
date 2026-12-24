@@ -18,8 +18,8 @@ use crate::domain::{
     SearchHit, SpreadsheetPath, TodoItem, VaultEvent,
 };
 use crate::spreadsheet::{
-    CellPage, CellRange, CellRef, Spreadsheet, SpreadsheetCells, SpreadsheetOverview,
-    SpreadsheetSummary,
+    CellPage, CellRange, CellRef, Engine, EngineError, Spreadsheet, SpreadsheetCells,
+    SpreadsheetOverview, SpreadsheetSummary, calculated_used_range, read_cells_with_engine,
 };
 
 enum LoadedSpreadsheet {
@@ -28,6 +28,85 @@ enum LoadedSpreadsheet {
         error: crate::spreadsheet::SpreadsheetParseError,
         text: String,
     },
+}
+
+const SPREADSHEET_CACHE_CAPACITY: usize = 16;
+
+#[derive(Default)]
+struct SpreadsheetCache {
+    entries: HashMap<SpreadsheetPath, CachedSpreadsheet>,
+    tick: u64,
+}
+
+struct CachedSpreadsheet {
+    digest: [u8; 32],
+    last_used: u64,
+    state: CachedSpreadsheetState,
+}
+
+enum CachedSpreadsheetState {
+    Valid {
+        spreadsheet: Spreadsheet,
+        engine: CachedEngine,
+    },
+    Invalid {
+        error: crate::spreadsheet::SpreadsheetParseError,
+        text: String,
+    },
+}
+
+enum CachedEngine {
+    Unbuilt,
+    Ready(Box<Engine>),
+    Failed(crate::spreadsheet::SpreadsheetParseError),
+}
+
+impl SpreadsheetCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict(&mut self) {
+        while self.entries.len() > SPREADSHEET_CACHE_CAPACITY {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(path, _)| path.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+}
+
+fn calculation_problem(error: EngineError) -> crate::spreadsheet::SpreadsheetParseError {
+    crate::spreadsheet::SpreadsheetParseError {
+        line: 0,
+        message: error.message(),
+    }
+}
+
+fn decode_spreadsheet(bytes: Vec<u8>) -> LoadedSpreadsheet {
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => {
+            let lossy = String::from_utf8_lossy(err.as_bytes()).into_owned();
+            return LoadedSpreadsheet::Invalid {
+                error: crate::spreadsheet::SpreadsheetParseError {
+                    line: 1,
+                    message: "file is not valid UTF-8".to_owned(),
+                },
+                text: lossy,
+            };
+        }
+    };
+    match Spreadsheet::parse(&text) {
+        Ok(spreadsheet) => LoadedSpreadsheet::Valid(spreadsheet),
+        Err(error) => LoadedSpreadsheet::Invalid { error, text },
+    }
 }
 use crate::index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 use crate::markdown::{parse_frontmatter, parse_markdown, serialize_markdown};
@@ -158,6 +237,7 @@ pub struct Vault {
     root: PathBuf,
     index: VaultIndex,
     self_writes: Arc<Mutex<SelfWriteCache>>,
+    spreadsheets: Mutex<SpreadsheetCache>,
 }
 
 impl Vault {
@@ -176,6 +256,7 @@ impl Vault {
             root,
             index,
             self_writes: Arc::new(Mutex::new(SelfWriteCache::new())),
+            spreadsheets: Mutex::new(SpreadsheetCache::default()),
         })
     }
 
@@ -247,43 +328,153 @@ impl Vault {
         from: Option<CellRef>,
         limit: usize,
     ) -> Result<SpreadsheetCells, VaultError> {
-        match self.load_spreadsheet(path)? {
-            LoadedSpreadsheet::Invalid { error, text } => Ok(SpreadsheetCells {
+        let abs = self.root.join(path.to_relative_path());
+        let bytes = match fs::read(&abs) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VaultError::NotFound(path.to_string()));
+            }
+            Err(e) => return Err(VaultError::Io(e)),
+        };
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let mut cache = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tick = cache.next_tick();
+        let needs_load = cache
+            .entries
+            .get(path)
+            .is_none_or(|entry| entry.digest != digest);
+        if needs_load {
+            let state = match decode_spreadsheet(bytes) {
+                LoadedSpreadsheet::Valid(spreadsheet) => CachedSpreadsheetState::Valid {
+                    spreadsheet,
+                    engine: CachedEngine::Unbuilt,
+                },
+                LoadedSpreadsheet::Invalid { error, text } => {
+                    CachedSpreadsheetState::Invalid { error, text }
+                }
+            };
+            cache.entries.insert(
+                path.clone(),
+                CachedSpreadsheet {
+                    digest,
+                    last_used: tick,
+                    state,
+                },
+            );
+            cache.evict();
+        }
+        let Some(entry) = cache.entries.get_mut(path) else {
+            return Err(VaultError::NotFound(path.to_string()));
+        };
+        entry.last_used = tick;
+        let invalid_sheet = sheet_name.unwrap_or_default().to_owned();
+        match &mut entry.state {
+            CachedSpreadsheetState::Invalid { error, text } => Ok(SpreadsheetCells {
                 path: path.clone(),
-                sheet: sheet_name.unwrap_or_default().to_owned(),
+                sheet: invalid_sheet,
                 range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
                 cells: Vec::new(),
                 next: None,
-                problem: Some(error),
-                text: Some(text),
+                problem: Some(error.clone()),
+                text: Some(text.clone()),
             }),
-            LoadedSpreadsheet::Valid(spreadsheet) => {
+            CachedSpreadsheetState::Valid {
+                spreadsheet,
+                engine,
+            } => {
                 let name = match sheet_name {
-                    Some(n) => n.to_owned(),
+                    Some(name) => name.to_owned(),
                     None => spreadsheet
                         .sheets
                         .first()
-                        .map(|s| s.name.clone())
+                        .map(|sheet| sheet.name.clone())
                         .ok_or_else(|| VaultError::NotFound(format!("no sheets in {path}")))?,
                 };
-                let sheet = spreadsheet.sheet(&name).ok_or_else(|| {
-                    VaultError::NotFound(format!("sheet '{name}' not found in {path}"))
-                })?;
-                let range = range.unwrap_or_else(|| {
+                let Some((sheet_index, sheet)) = spreadsheet
+                    .sheets
+                    .iter()
+                    .enumerate()
+                    .find(|(_, sheet)| sheet.name == name)
+                else {
+                    return Err(VaultError::NotFound(format!(
+                        "sheet '{name}' not found in {path}"
+                    )));
+                };
+                if matches!(engine, CachedEngine::Unbuilt) {
+                    *engine = match Engine::new(spreadsheet) {
+                        Ok(engine) => CachedEngine::Ready(Box::new(engine)),
+                        Err(error) => CachedEngine::Failed(calculation_problem(error)),
+                    };
+                }
+                let fallback_range = range.unwrap_or_else(|| {
                     sheet
                         .used_range()
                         .unwrap_or(CellRange::single(CellRef::new(1, 1)))
                 });
-                let CellPage { cells, next } = sheet.read_cells(range, from, limit);
-                Ok(SpreadsheetCells {
-                    path: path.clone(),
-                    sheet: name,
-                    range,
-                    cells,
-                    next,
-                    problem: None,
-                    text: None,
-                })
+                if let CachedEngine::Failed(problem) = engine {
+                    return Ok(SpreadsheetCells {
+                        path: path.clone(),
+                        sheet: name,
+                        range: fallback_range,
+                        cells: Vec::new(),
+                        next: None,
+                        problem: Some(problem.clone()),
+                        text: None,
+                    });
+                }
+                let outcome = {
+                    let CachedEngine::Ready(ready) = &mut *engine else {
+                        return Err(VaultError::NotFound(format!(
+                            "calculation unavailable for {path}"
+                        )));
+                    };
+                    (|| -> Result<(CellRange, CellPage), EngineError> {
+                        if ready.has_volatile() {
+                            ready.recalculate()?;
+                        }
+                        let chosen_range = match range {
+                            Some(range) => range,
+                            None => calculated_used_range(sheet, ready, sheet_index as u32)?
+                                .unwrap_or_else(|| CellRange::single(CellRef::new(1, 1))),
+                        };
+                        let page = read_cells_with_engine(
+                            sheet,
+                            ready,
+                            sheet_index as u32,
+                            chosen_range,
+                            from,
+                            limit,
+                        )?;
+                        Ok((chosen_range, page))
+                    })()
+                };
+                match outcome {
+                    Ok((chosen_range, page)) => Ok(SpreadsheetCells {
+                        path: path.clone(),
+                        sheet: name,
+                        range: chosen_range,
+                        cells: page.cells,
+                        next: page.next,
+                        problem: None,
+                        text: None,
+                    }),
+                    Err(error) => {
+                        let problem = calculation_problem(error);
+                        *engine = CachedEngine::Failed(problem.clone());
+                        Ok(SpreadsheetCells {
+                            path: path.clone(),
+                            sheet: name,
+                            range: fallback_range,
+                            cells: Vec::new(),
+                            next: None,
+                            problem: Some(problem),
+                            text: None,
+                        })
+                    }
+                }
             }
         }
     }
@@ -297,23 +488,7 @@ impl Vault {
             }
             Err(e) => return Err(VaultError::Io(e)),
         };
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(err) => {
-                let lossy = String::from_utf8_lossy(err.as_bytes()).into_owned();
-                return Ok(LoadedSpreadsheet::Invalid {
-                    error: crate::spreadsheet::SpreadsheetParseError {
-                        line: 1,
-                        message: "file is not valid UTF-8".to_owned(),
-                    },
-                    text: lossy,
-                });
-            }
-        };
-        match Spreadsheet::parse(&text) {
-            Ok(spreadsheet) => Ok(LoadedSpreadsheet::Valid(spreadsheet)),
-            Err(error) => Ok(LoadedSpreadsheet::Invalid { error, text }),
-        }
+        Ok(decode_spreadsheet(bytes))
     }
 
     /// Returns the shared self-write cache handle for wiring into [`crate::VaultWatcher`].
@@ -1593,4 +1768,62 @@ fn sanitize_meeting_title(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spreadsheet::CellRange;
+    use tempfile::TempDir;
+
+    #[test]
+    fn repeated_read_reuses_engine_until_file_changes() {
+        let tmp = TempDir::new().unwrap();
+        let path = SpreadsheetPath::new("Cache.sheet").unwrap();
+        fs::write(
+            tmp.path().join("Cache.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n=1+1\n",
+        )
+        .unwrap();
+        let vault = Vault::open(tmp.path()).unwrap();
+        let range = CellRange::parse_a1("A1").unwrap();
+
+        let read_value = |vault: &Vault| -> String {
+            let cells = vault
+                .read_spreadsheet_cells(&path, None, Some(range), None, 2000)
+                .unwrap();
+            assert!(cells.problem.is_none());
+            cells.cells[0].displayed.clone()
+        };
+        let engine_address = |vault: &Vault| -> usize {
+            let mut cache = vault
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = cache.entries.get_mut(&path).expect("cached entry");
+            match &mut entry.state {
+                CachedSpreadsheetState::Valid {
+                    engine: CachedEngine::Ready(engine),
+                    ..
+                } => &**engine as *const Engine as usize,
+                _ => panic!("engine not ready"),
+            }
+        };
+
+        assert_eq!(read_value(&vault), "2");
+        let first_engine = engine_address(&vault);
+        assert_eq!(read_value(&vault), "2");
+        assert_eq!(
+            engine_address(&vault),
+            first_engine,
+            "unchanged file must not rebuild the engine"
+        );
+
+        fs::write(
+            tmp.path().join("Cache.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n=22+1\n",
+        )
+        .unwrap();
+        assert_eq!(read_value(&vault), "23");
+    }
 }

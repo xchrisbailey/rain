@@ -53,8 +53,11 @@
 //!   are returned as damaged plain text naming the problem.
 
 mod codec;
+mod engine;
 
-use std::collections::BTreeMap;
+pub(crate) use engine::{Engine, EngineError, EngineResult};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -695,34 +698,6 @@ impl Sheet {
         resolved
     }
 
-    /// Reads non-empty cells in `range`, starting at the cursor `from` (inclusive).
-    ///
-    /// At most `limit.min(MAX_READ_CELLS)` cells are returned. When more cells
-    /// remain, [`CellPage::next`] names the cell to pass as `from` next time.
-    #[must_use]
-    pub fn read_cells(&self, range: CellRange, from: Option<CellRef>, limit: usize) -> CellPage {
-        let cap = limit.min(MAX_READ_CELLS);
-        let mut cells = Vec::new();
-        let mut next = None;
-        let mut iter = self
-            .cells
-            .iter()
-            .filter(|(cell, _)| range.contains(**cell) && from.is_none_or(|f| **cell >= f));
-        while cells.len() < cap {
-            let Some((cell, value)) = iter.next() else {
-                break;
-            };
-            cells.push(SheetCell {
-                cell: *cell,
-                value: value.clone(),
-            });
-        }
-        if let Some((cell, _)) = iter.next() {
-            next = Some(*cell);
-        }
-        CellPage { cells, next }
-    }
-
     fn overview(&self) -> SheetOverview {
         SheetOverview {
             name: self.name.clone(),
@@ -736,13 +711,49 @@ impl Sheet {
     }
 }
 
+/// Type of a cell's displayed result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CellValueType {
+    /// No value.
+    Empty,
+    /// Numeric value.
+    Number,
+    /// Text value.
+    Text,
+    /// Boolean value.
+    Boolean,
+    /// Date value.
+    Date,
+    /// Error value.
+    Error,
+}
+
 /// One cell returned by a range read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetCell {
     /// Cell address.
     pub cell: CellRef,
-    /// Typed value.
-    pub value: CellValue,
+    /// Cell contents as stored in the file, with formulas kept exactly as typed.
+    /// Kept Values carry their kept formula here.
+    pub contents: CellValue,
+    /// Value shown for the cell after applying its saved number format.
+    pub displayed: String,
+    /// Type of the displayed result.
+    #[serde(rename = "type")]
+    pub value_type: CellValueType,
+    /// Error code shown by the cell, when it is an error.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// True for a live result; false for a Kept Value showing its last value.
+    pub live: bool,
+    /// True for a spilled result that has no stored contents of its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub spilled: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// A capped page of cells from one Sheet range.
@@ -769,6 +780,13 @@ impl SpreadsheetParseError {
     pub(super) fn new(line: usize, message: impl Into<String>) -> Self {
         Self {
             line,
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn calculation(message: impl Into<String>) -> Self {
+        Self {
+            line: 0,
             message: message.into(),
         }
     }
@@ -821,7 +839,36 @@ impl Spreadsheet {
         self.sheets.iter().map(|s| s.name.clone()).collect()
     }
 
+    /// Calculates and reads cells from a named Sheet and range.
+    ///
+    /// Returns `Ok(None)` when the Sheet does not exist. A calculation failure
+    /// or engine panic is returned as a [`SpreadsheetParseError`] with line 0.
+    pub fn calculate_cells(
+        &self,
+        sheet_name: &str,
+        range: CellRange,
+        from: Option<CellRef>,
+        limit: usize,
+    ) -> Result<Option<CellPage>, SpreadsheetParseError> {
+        let Some((index, sheet)) = self
+            .sheets
+            .iter()
+            .enumerate()
+            .find(|(_, sheet)| sheet.name == sheet_name)
+        else {
+            return Ok(None);
+        };
+        let engine = Engine::new(self)
+            .map_err(|error| SpreadsheetParseError::calculation(error.message()))?;
+        let page = read_cells_with_engine(sheet, &engine, index as u32, range, from, limit)
+            .map_err(|error| SpreadsheetParseError::calculation(error.message()))?;
+        Ok(Some(page))
+    }
+
     /// Reads cells from a named Sheet and range with an optional continuation cursor.
+    ///
+    /// This convenience form drops calculation failures; use [`Self::calculate_cells`]
+    /// when a problem must be reported.
     #[must_use]
     pub fn read_cells(
         &self,
@@ -830,7 +877,9 @@ impl Spreadsheet {
         from: Option<CellRef>,
         limit: usize,
     ) -> Option<CellPage> {
-        self.sheet(sheet).map(|s| s.read_cells(range, from, limit))
+        self.calculate_cells(sheet, range, from, limit)
+            .ok()
+            .flatten()
     }
 
     /// Builds the overview returned by `rain sheet info`.
@@ -921,6 +970,227 @@ pub struct SpreadsheetCells {
     /// Raw file text when the file is malformed or newer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Bounding range used by a default range read, including spilled results.
+pub(crate) fn calculated_used_range(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+) -> Result<Option<CellRange>, EngineError> {
+    engine::guarded(|| {
+        let engine_range = engine.used_range(sheet_index)?;
+        Ok(merge_ranges(sheet.used_range(), engine_range))
+    })
+}
+
+fn merge_ranges(first: Option<CellRange>, second: Option<CellRange>) -> Option<CellRange> {
+    match (first, second) {
+        (None, None) => None,
+        (Some(range), None) | (None, Some(range)) => Some(range),
+        (Some(first), Some(second)) => Some(CellRange {
+            start: CellRef::new(
+                first.start.row.min(second.start.row),
+                first.start.column.min(second.start.column),
+            ),
+            end: CellRef::new(
+                first.end.row.max(second.end.row),
+                first.end.column.max(second.end.column),
+            ),
+        }),
+    }
+}
+
+/// Reads a calculated range from one Sheet using a prepared Engine.
+pub(crate) fn read_cells_with_engine(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    range: CellRange,
+    from: Option<CellRef>,
+    limit: usize,
+) -> Result<CellPage, EngineError> {
+    engine::guarded(|| read_cells_inner(sheet, engine, sheet_index, range, from, limit))
+}
+
+fn read_cells_inner(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    range: CellRange,
+    from: Option<CellRef>,
+    limit: usize,
+) -> Result<CellPage, String> {
+    let mut coords: BTreeSet<CellRef> = BTreeSet::new();
+    for cell in sheet.cells.keys().chain(sheet.kept_values.keys()) {
+        if range.contains(*cell) {
+            coords.insert(*cell);
+        }
+    }
+    for cell in engine.occupied_cells(sheet_index, range)? {
+        coords.insert(cell);
+    }
+    let cap = limit.min(MAX_READ_CELLS);
+    let mut cells = Vec::new();
+    let mut next = None;
+    let mut iter = coords
+        .into_iter()
+        .filter(|cell| from.is_none_or(|cursor| *cell >= cursor));
+    while cells.len() < cap {
+        let Some(cell) = iter.next() else {
+            break;
+        };
+        cells.push(build_sheet_cell(sheet, engine, sheet_index, cell)?);
+    }
+    if let Some(cell) = iter.next() {
+        next = Some(cell);
+    }
+    Ok(CellPage { cells, next })
+}
+
+fn build_sheet_cell(
+    sheet: &Sheet,
+    engine: &Engine,
+    sheet_index: u32,
+    cell: CellRef,
+) -> Result<SheetCell, String> {
+    let resolved = sheet.cell_format(cell);
+    let has_number_format = resolved.number_format.is_some();
+    let engine_result = engine.result_at(sheet_index, cell)?;
+
+    if let Some(formula) = sheet.kept_values.get(&cell) {
+        let (mut displayed, mut value_type, mut error, spilled) = (
+            String::new(),
+            CellValueType::Empty,
+            None,
+            engine_result.as_ref().is_some_and(|result| result.spilled),
+        );
+        if let Some(stored) = sheet.cells.get(&cell) {
+            if let CellValue::Date(date) = stored {
+                let (text, kind) = date_display(*date, has_number_format, engine_result.as_ref());
+                displayed = text;
+                value_type = kind;
+            } else if !matches!(stored, CellValue::Formula(_)) {
+                if let Some(result) = &engine_result {
+                    displayed.clone_from(&result.displayed);
+                    value_type = result.value_type;
+                    error.clone_from(&result.error);
+                } else {
+                    let fallback = fallback_result(stored);
+                    displayed = fallback.displayed;
+                    value_type = fallback.value_type;
+                }
+            } else if let Some(result) = &engine_result {
+                displayed.clone_from(&result.displayed);
+                value_type = result.value_type;
+                error.clone_from(&result.error);
+            }
+        }
+        return Ok(SheetCell {
+            cell,
+            contents: CellValue::Formula(formula.clone()),
+            displayed,
+            value_type,
+            error,
+            live: false,
+            spilled,
+        });
+    }
+
+    if let Some(stored) = sheet.cells.get(&cell) {
+        if let CellValue::Date(date) = stored {
+            let (displayed, value_type) =
+                date_display(*date, has_number_format, engine_result.as_ref());
+            return Ok(SheetCell {
+                cell,
+                contents: stored.clone(),
+                displayed,
+                value_type,
+                error: None,
+                live: true,
+                spilled: false,
+            });
+        }
+        let result = engine_result.unwrap_or_else(|| fallback_result(stored));
+        return Ok(SheetCell {
+            cell,
+            contents: stored.clone(),
+            displayed: result.displayed,
+            value_type: result.value_type,
+            error: result.error,
+            live: true,
+            spilled: result.spilled,
+        });
+    }
+
+    let result = engine_result.unwrap_or_else(empty_result);
+    Ok(SheetCell {
+        cell,
+        contents: result.value.clone(),
+        displayed: result.displayed,
+        value_type: result.value_type,
+        error: result.error,
+        live: true,
+        spilled: result.spilled,
+    })
+}
+
+fn date_display(
+    date: SpreadsheetDate,
+    has_number_format: bool,
+    engine_result: Option<&EngineResult>,
+) -> (String, CellValueType) {
+    if has_number_format
+        && engine::spreadsheet_date_serial(date).is_some()
+        && let Some(result) = engine_result
+    {
+        return (result.displayed.clone(), CellValueType::Date);
+    }
+    (date.to_iso(), CellValueType::Date)
+}
+
+fn fallback_result(value: &CellValue) -> EngineResult {
+    match value {
+        CellValue::Text(text) => EngineResult {
+            displayed: text.clone(),
+            value_type: CellValueType::Text,
+            error: None,
+            value: CellValue::Text(text.clone()),
+            spilled: false,
+        },
+        CellValue::Number(number) => EngineResult {
+            displayed: format_number(*number),
+            value_type: CellValueType::Number,
+            error: None,
+            value: CellValue::Number(*number),
+            spilled: false,
+        },
+        CellValue::Bool(value) => EngineResult {
+            displayed: if *value { "TRUE" } else { "FALSE" }.to_owned(),
+            value_type: CellValueType::Boolean,
+            error: None,
+            value: CellValue::Bool(*value),
+            spilled: false,
+        },
+        CellValue::Date(date) => EngineResult {
+            displayed: date.to_iso(),
+            value_type: CellValueType::Date,
+            error: None,
+            value: CellValue::Date(*date),
+            spilled: false,
+        },
+        CellValue::Formula(_) => empty_result(),
+    }
+}
+
+fn empty_result() -> EngineResult {
+    EngineResult {
+        displayed: String::new(),
+        value_type: CellValueType::Empty,
+        error: None,
+        value: CellValue::Text(String::new()),
+        spilled: false,
+    }
 }
 
 pub(super) fn column_letters(mut column: u32) -> String {

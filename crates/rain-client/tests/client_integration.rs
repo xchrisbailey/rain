@@ -275,3 +275,61 @@ async fn client_lists_and_reads_invalid_utf8_sheet_as_damaged_text() {
     );
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_reports_engine_panic_as_problem_and_server_keeps_serving() {
+    let tmp = TempDir::new().unwrap();
+    let bad = "\
+# rain-spreadsheet 1
+
+@sheet Panic
+@rows 1
+=TEXT(LAMBDA(x,x),\"0\")\t=1+1
+";
+    let good = "\
+# rain-spreadsheet 1
+
+@sheet Good
+@rows 1
+=1+1\t=2+2
+";
+    std::fs::write(tmp.path().join("Panic.sheet"), bad).unwrap();
+    std::fs::write(tmp.path().join("Good.sheet"), good).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let bad_path = rain_core::SpreadsheetPath::new("Panic.sheet").unwrap();
+    let bad_cells = client
+        .read_spreadsheet_cells(&bad_path, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(bad_cells.cells.is_empty());
+    let problem = bad_cells.problem.as_ref().expect("problem reported");
+    assert_eq!(problem.line, 0);
+    assert!(
+        problem.message.contains("formula engine failed"),
+        "{}",
+        problem.message
+    );
+
+    // The server still serves health, listing and other spreadsheets.
+    assert_eq!(client.health().await.unwrap().status, "ok");
+    assert_eq!(client.list_spreadsheets().await.unwrap().len(), 2);
+    let good_path = rain_core::SpreadsheetPath::new("Good.sheet").unwrap();
+    let good_cells = client
+        .read_spreadsheet_cells(&good_path, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(good_cells.problem.is_none());
+    let values: Vec<&str> = good_cells
+        .cells
+        .iter()
+        .map(|cell| cell.displayed.as_str())
+        .collect();
+    assert_eq!(values, vec!["2", "4"]);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Panic.sheet")).unwrap(),
+        bad
+    );
+    handle.shutdown().await;
+}

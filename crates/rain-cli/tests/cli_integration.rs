@@ -545,3 +545,114 @@ async fn cli_sheet_list_info_read_live_server_json() {
 
     handle.shutdown().await;
 }
+
+#[test]
+fn cli_sheet_read_shows_results_formulas_both_and_formats() {
+    let tmp = TempDir::new().unwrap();
+    let input = "\
+# rain-spreadsheet 1
+
+@sheet View
+@format A2 \"$#,##0.00\"
+@kept C1 =WEBSERVICE(\"https://example.test/x\")
+@rows 1
+=1+1\t=1/0\t9\t=SEQUENCE(1,2)\t\t=SUM(1.5,2.5)
+-1450\thello
+";
+    fs::write(tmp.path().join("Views.sheet"), input).unwrap();
+    let vault = tmp.path().to_str().unwrap();
+
+    let run_human = |extra: &[&str]| -> String {
+        let mut cmd = rain_cmd();
+        cmd.env("LC_ALL", "de_DE.UTF-8").env("LANG", "de_DE.UTF-8");
+        cmd.args(["--vault", vault, "sheet", "read", "Views"]);
+        cmd.args(extra);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "rain failed: {:?}", out);
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let results = run_human(&[]);
+    for expected in [
+        "A1\t2",
+        "B1\t#DIV/0!",
+        "C1\t9\t(not live)",
+        "D1\t1",
+        "E1\t2\t(spilled)",
+        "F1\t4",
+        "A2\t-$1,450.00",
+        "B2\thello",
+    ] {
+        assert!(
+            results.lines().any(|line| line == expected),
+            "expected {expected:?} in:\n{results}"
+        );
+    }
+
+    let formulas = run_human(&["--formulas"]);
+    assert!(
+        formulas.lines().any(|line| line == "A1\t=1+1"),
+        "{formulas}"
+    );
+    assert!(
+        formulas
+            .lines()
+            .any(|line| line == "C1\t=WEBSERVICE(\"https://example.test/x\")\t(not live)"),
+        "{formulas}"
+    );
+    assert!(
+        formulas.lines().any(|line| line == "D1\t=SEQUENCE(1,2)"),
+        "{formulas}"
+    );
+
+    let both = run_human(&["--show", "both"]);
+    assert!(both.lines().any(|line| line == "A1\t=1+1\t2"), "{both}");
+    assert!(
+        both.lines()
+            .any(|line| line == "C1\t=WEBSERVICE(\"https://example.test/x\")\t9\t(not live)"),
+        "{both}"
+    );
+    let both_flags = run_human(&["--both"]);
+    assert_eq!(both, both_flags);
+
+    let (ok, val) = run_json(
+        &[
+            "--vault", vault, "--json", "sheet", "read", "Views", "--range", "A1:F2", "--show",
+            "formulas",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let cells = val["data"]["cells"].as_array().unwrap();
+    let cell = |a1: &str| {
+        cells
+            .iter()
+            .find(|cell| cell["cell"] == a1)
+            .unwrap_or_else(|| panic!("missing {a1} in {cells:?}"))
+    };
+    let a1 = cell("A1");
+    assert_eq!(a1["contents"]["type"], "formula");
+    assert_eq!(a1["contents"]["value"], "=1+1");
+    assert_eq!(a1["displayed"], "2");
+    assert_eq!(a1["type"], "number");
+    assert!(a1["error"].is_null());
+    assert_eq!(a1["live"], true);
+    let b1 = cell("B1");
+    assert_eq!(b1["displayed"], "#DIV/0!");
+    assert_eq!(b1["type"], "error");
+    assert_eq!(b1["error"], "#DIV/0!");
+    let c1 = cell("C1");
+    assert_eq!(c1["displayed"], "9");
+    assert_eq!(c1["live"], false);
+    assert_eq!(c1["contents"]["type"], "formula");
+    let e1 = cell("E1");
+    assert_eq!(e1["spilled"], true);
+    assert_eq!(e1["displayed"], "2");
+    let a2 = cell("A2");
+    assert_eq!(a2["displayed"], "-$1,450.00");
+    assert_eq!(a2["contents"]["value"], -1450.0);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Views.sheet")).unwrap(),
+        input
+    );
+}
