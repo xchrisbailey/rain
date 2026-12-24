@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use rain_client::{ClientError, RainClient};
 use rain_core::{
-    AppSettings, BlockKind, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp,
-    FolderPath, PagePath, SearchHit, SpreadsheetPath, TodoFilter,
+    AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue, ConnectionMode,
+    EditBatch, EditOp, FolderPath, PagePath, SearchHit, SpreadsheetPath, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
-use rune::{App, Chrome, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::{App, Chrome, Env, Ime, Key, KeyEvent, Mods, Runtime, TextEdit};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
@@ -26,12 +26,15 @@ use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
     indent_block, split_block_on_enter, sync_slash_menu, sync_wikilink_menu,
 };
+use crate::spreadsheet_edit::{
+    DateOrder, DecimalMark, EditMode, SHEET_CELL_EDITOR_KEY, SHEET_FORMULA_INPUT_KEY, SheetRegion,
+};
 use crate::ui::palette;
 
 const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
 const TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Runs all 9 end-to-end headless Rune smoke scenarios against an ephemeral `RainServer`.
+/// Runs all 7 end-to-end headless Rune smoke scenarios against an ephemeral `RainServer`.
 pub fn run_smoke_suite() -> Result<(), String> {
     let tmp = TempDir::new().map_err(|e| format!("failed to create temp vault: {e}"))?;
     let tokio_rt = Arc::new(
@@ -119,6 +122,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 9: Create, link, find and move a Spreadsheet; long names and deep Folders fit.
     scenario_9_organise_spreadsheets(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
+    // Scenario 10: Type, edit, save, undo/redo, conflicts, regional dates and Kept Values.
+    scenario_9_sheet_editing(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -564,6 +570,26 @@ fn scenario_7_live_websocket_reload(
     assert_no_overflows(rt, "scenario 7 (live WS reload)")
 }
 
+const EDIT_SHEET: &str = "\
+# rain-spreadsheet 1
+
+@sheet Data
+@kept D2 =WEBSERVICE(\"https://example.test/edit\")
+@rows 1
+Name\tValue\tDouble\tKept
+Alpha\t1\t=B2*2\tcached
+Beta\t2\t=B3*2\t
+Total\t=SUM(B2:B3)\t=SUM(C2:C3)\t
+
+@sheet Other
+@rows 1
+Other
+
+@sheet Spill
+@rows 1
+Spill\t=SEQUENCE(2,2)
+";
+
 const BUDGET_SHEET: &str = "\
 # rain-spreadsheet 1
 
@@ -620,6 +646,8 @@ pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), 
         "# rain-spreadsheet 1\n\n@sheet Bottom\n@columns A=160\n@rows 1048573\nRow one\nRow two\nRow three\nRow four\n@rows 1048576 B\nlast cell\n",
     )
     .map_err(|e| format!("scenario 8: write Bottom.sheet: {e}"))?;
+    fs::write(vault.join("Edit.sheet"), EDIT_SHEET)
+        .map_err(|e| format!("scenario 9: write Edit.sheet: {e}"))?;
     Ok(())
 }
 
@@ -816,9 +844,14 @@ fn scenario_8_spreadsheet(
         return Err(format!("scenario 8: Right+Tab moved to {:?}", anchor(rt)));
     }
     send_key(rt, Key::Enter, Mods::default());
-    if anchor(rt) != pos(1, 2) {
-        return Err(format!("scenario 8: Return moved to {:?}", anchor(rt)));
+    if rt.state.spreadsheet.edit.mode != crate::spreadsheet_edit::EditMode::Edit {
+        return Err(format!(
+            "scenario 8: Return started mode {:?}",
+            rt.state.spreadsheet.edit.mode
+        ));
     }
+    send_key(rt, Key::Escape, Mods::default());
+    set_sel(rt, 1, 2);
     send_key(rt, Key::Home, Mods::default());
     if anchor(rt) != pos(1, 0) {
         return Err(format!("scenario 8: Home moved to {:?}", anchor(rt)));
@@ -1036,6 +1069,7 @@ fn scenario_8_spreadsheet(
             }]),
         }],
         allow_changed_results: false,
+        own_revs: Vec::new(),
     };
     tokio_rt
         .block_on(client.edit_spreadsheet(&budget, &batch))
@@ -1074,6 +1108,7 @@ fn scenario_8_spreadsheet(
                     }]),
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             };
             let response = second
                 .edit_spreadsheet(&budget_for_task, &batch)
@@ -1161,6 +1196,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         ))
         .map_err(|e| format!("scenario 8: insert column failed: {e}"))?;
@@ -1206,6 +1242,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         ))
         .map_err(|e| format!("scenario 8: insert row failed: {e}"))?;
@@ -1236,6 +1273,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         ))
         .map_err(|e| format!("scenario 8: rename sheet failed: {e}"))?;
@@ -1288,6 +1326,7 @@ fn scenario_8_spreadsheet(
                     restore: None,
                 }],
                 allow_changed_results: false,
+                own_revs: Vec::new(),
             },
         ))
         .map_err(|e| format!("scenario 8: delete sheet failed: {e}"))?;
@@ -1523,6 +1562,703 @@ fn scenario_8_spreadsheet(
     Ok(())
 }
 
+fn scenario_9_sheet_editing(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    let edit_path = SpreadsheetPath::new("Edit.sheet").map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
+        app.open_spreadsheet(edit_path.clone());
+    });
+    pump_until(rt, "scenario 9: Edit open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app.spreadsheet.cell(0, 0).is_some()
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 9 (open)")?;
+
+    let select = |rt: &mut Runtime<RainApp>, row: usize, col: usize| {
+        rt.update(|app, _tx| {
+            app.spreadsheet
+                .set_selection(crate::ui::grid::GridSelection::single(row, col));
+        });
+        rt.frame(1.0 / 60.0);
+    };
+    let type_text = |rt: &mut Runtime<RainApp>, text: &str| {
+        for ch in text.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    // The editor announces the cell address and contents.
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(SHEET_CELL_EDITOR_KEY))
+        .and_then(|e| e.label)
+        .unwrap_or_default();
+    if !label.contains("A1") || !label.contains("Name") {
+        return Err(format!("scenario 9: editor label wrong: {label:?}"));
+    }
+
+    // Clicking the formula bar edits the same text and mirrors the cell editor.
+    rt.click(SHEET_FORMULA_INPUT_KEY);
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.edit.mode != EditMode::Edit {
+        return Err(format!(
+            "scenario 9: formula bar click mode {:?}",
+            rt.state.spreadsheet.edit.mode
+        ));
+    }
+    type_text(rt, "X");
+    if rt.state.spreadsheet.edit.formula_buffer.text != "NameX"
+        || rt.state.spreadsheet.edit.buffer.text != "NameX"
+    {
+        return Err("scenario 9: formula bar and cell editor text diverged".into());
+    }
+    send_key(rt, Key::Escape, Mods::default());
+    if rt.state.spreadsheet.formula_contents() != "Name" {
+        return Err("scenario 9: formula bar Escape did not cancel".into());
+    }
+
+    // Double-clicking a cell edits its existing contents.
+    let cell_rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-cell-1-1"))
+        .map(|e| e.rect)
+        .ok_or_else(|| "scenario 9: missing B2 cell rect".to_owned())?;
+    let cx = cell_rect[0] + cell_rect[2] * 0.5;
+    let cy = cell_rect[1] + cell_rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.edit.mode != EditMode::Edit
+        || rt.state.spreadsheet.edit.buffer.text != "1"
+    {
+        return Err(format!(
+            "scenario 9: double-click edit wrong mode={:?} text={:?}",
+            rt.state.spreadsheet.edit.mode, rt.state.spreadsheet.edit.buffer.text
+        ));
+    }
+    send_key(rt, Key::Escape, Mods::default());
+
+    // Typing replaces the selected cell, mirrors the formula bar, and Escape cancels.
+    select(rt, 0, 0);
+    type_text(rt, "Title");
+    if rt.state.spreadsheet.edit.mode != EditMode::Replace
+        || rt.state.spreadsheet.formula_contents() != "Title"
+        || rt.state.spreadsheet.edit.formula_buffer.text != "Title"
+    {
+        return Err(format!(
+            "scenario 9: replace typing wrong mode={:?} formula={:?} formula_buffer={:?}",
+            rt.state.spreadsheet.edit.mode,
+            rt.state.spreadsheet.formula_contents(),
+            rt.state.spreadsheet.edit.formula_buffer.text
+        ));
+    }
+    send_key(rt, Key::Escape, Mods::default());
+    if rt.state.spreadsheet.edit.mode != EditMode::Select
+        || rt.state.spreadsheet.formula_contents() != "Name"
+    {
+        return Err("scenario 9: Escape did not cancel replace typing".into());
+    }
+
+    // F2 edits contents and arrow keys move the caret.
+    send_key(rt, Key::Function(2), Mods::default());
+    if rt.state.spreadsheet.edit.mode != EditMode::Edit {
+        return Err("scenario 9: F2 did not enter Edit mode".into());
+    }
+    send_key(rt, Key::Left, Mods::default());
+    send_key(rt, Key::Left, Mods::default());
+    type_text(rt, "X");
+    if rt.state.spreadsheet.edit.buffer.text != "NaXme" {
+        return Err(format!(
+            "scenario 9: arrow keys moved caret wrong: {:?}",
+            rt.state.spreadsheet.edit.buffer.text
+        ));
+    }
+    send_key(rt, Key::Escape, Mods::default());
+    if rt.state.spreadsheet.formula_contents() != "Name" {
+        return Err("scenario 9: Escape did not restore edited text".into());
+    }
+
+    // Enter edits existing content; Escape leaves the cell selected.
+    select(rt, 1, 1);
+    send_key(rt, Key::Enter, Mods::default());
+    if rt.state.spreadsheet.edit.mode != EditMode::Edit
+        || rt.state.spreadsheet.edit.buffer.text != "1"
+    {
+        return Err(format!(
+            "scenario 9: Enter edit wrong mode={:?} text={:?}",
+            rt.state.spreadsheet.edit.mode, rt.state.spreadsheet.edit.buffer.text
+        ));
+    }
+    send_key(rt, Key::Escape, Mods::default());
+
+    // Type down a column quickly: batches save in order and results follow.
+    select(rt, 1, 1);
+    type_text(rt, "10");
+    send_key(rt, Key::Enter, Mods::default());
+    if rt.state.spreadsheet.selection.anchor != crate::ui::grid::GridCellPos::new(2, 1) {
+        return Err(format!(
+            "scenario 9: Enter did not move down: {:?}",
+            rt.state.spreadsheet.selection
+        ));
+    }
+    type_text(rt, "20");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: quick saves and results", |app| {
+        let b2 = app
+            .spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+            .is_some_and(|c| c.displayed == "10");
+        let b3 = app
+            .spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B3").unwrap())
+            .is_some_and(|c| c.displayed == "20");
+        let c2 = app
+            .spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("C2").unwrap())
+            .is_some_and(|c| c.displayed == "20");
+        let c4 = app
+            .spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("C4").unwrap())
+            .is_some_and(|c| c.displayed == "60");
+        let no_overlay = app
+            .spreadsheet
+            .edit
+            .overlays
+            .get(&edit_path)
+            .is_none_or(|sheets| sheets.values().all(|cells| cells.is_empty()));
+        b2 && b3 && c2 && c4 && no_overlay
+    })?;
+    let disk = fs::read_to_string(vault.join("Edit.sheet"))
+        .map_err(|e| format!("scenario 9: read Edit.sheet: {e}"))?;
+    if !disk.contains("Alpha\t10") || !disk.contains("Beta\t20") {
+        return Err(format!("scenario 9: saved file missing values:\n{disk}"));
+    }
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 9 (after edits)")?;
+
+    // Undo and redo use the server's reversing batches for this window only.
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 9: undo B3", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B3").unwrap())
+            .is_some_and(|c| c.displayed == "2")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B4").unwrap())
+                .is_some_and(|c| c.displayed == "12")
+    })?;
+    send_cmd(rt, 'z', true);
+    pump_until(rt, "scenario 9: redo B3", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B3").unwrap())
+            .is_some_and(|c| c.displayed == "20")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B4").unwrap())
+                .is_some_and(|c| c.displayed == "30")
+    })?;
+
+    // Undoing two edits to the same cell works and redo returns the later one.
+    select(rt, 11, 0);
+    type_text(rt, "one");
+    send_key(rt, Key::Enter, Mods::default());
+    select(rt, 11, 0);
+    type_text(rt, "two");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: repeated edits saved", |app| {
+        app.spreadsheet
+            .cell(11, 0)
+            .is_some_and(|cell| cell.displayed == "two")
+    })?;
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 9: undo same cell once", |app| {
+        app.spreadsheet
+            .cell(11, 0)
+            .is_some_and(|cell| cell.displayed == "one")
+    })?;
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 9: undo same cell twice", |app| {
+        app.spreadsheet
+            .cell(11, 0)
+            .is_none_or(|cell| cell.displayed.is_empty())
+    })?;
+    send_cmd(rt, 'z', true);
+    pump_until(rt, "scenario 9: redo same cell once", |app| {
+        app.spreadsheet
+            .cell(11, 0)
+            .is_some_and(|cell| cell.displayed == "one")
+    })?;
+    send_cmd(rt, 'z', true);
+    pump_until(rt, "scenario 9: redo same cell twice", |app| {
+        app.spreadsheet
+            .cell(11, 0)
+            .is_some_and(|cell| cell.displayed == "two")
+    })?;
+
+    // Cmd-Z while editing text belongs to the text field.
+    select(rt, 0, 0);
+    send_key(rt, Key::Enter, Mods::default());
+    type_text(rt, "X");
+    send_cmd(rt, 'z', false);
+    if rt.state.spreadsheet.edit.mode != EditMode::Edit
+        || rt.state.spreadsheet.edit.buffer.text != "Name"
+    {
+        return Err(format!(
+            "scenario 9: Cmd-Z in edit did not undo text: mode={:?} text={:?}",
+            rt.state.spreadsheet.edit.mode, rt.state.spreadsheet.edit.buffer.text
+        ));
+    }
+    send_key(rt, Key::Escape, Mods::default());
+
+    // Someone else changes B2 while our typed text is in the editor.
+    select(rt, 1, 1);
+    type_text(rt, "77");
+    let overview = tokio_rt
+        .block_on(client.read_spreadsheet(&edit_path))
+        .map_err(|e| format!("scenario 9: read overview: {e}"))?;
+    let external = EditBatch {
+        base_rev: overview.rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".to_owned(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("B2").unwrap(),
+                value: "999".into(),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&edit_path, &external))
+        .map_err(|e| format!("scenario 9: external edit failed: {e}"))?;
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: conflict kept", |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|c| {
+            c.path == edit_path && c.cell == CellRef::parse_a1("B2").unwrap() && c.raw == "77"
+        })
+    })?;
+    pump_until(rt, "scenario 9: newer value loaded", |app| {
+        app.spreadsheet
+            .cell(1, 1)
+            .is_some_and(|cell| cell.displayed == "999")
+    })?;
+    rt.frame(1.0 / 60.0);
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|c| c.path == edit_path)
+        .map(|c| c.id)
+        .ok_or_else(|| "scenario 9: missing conflict id".to_owned())?;
+    if rt.state.spreadsheet.edit.buffer.text != "77" {
+        return Err(format!(
+            "scenario 9: conflict editor text lost: {:?}",
+            rt.state.spreadsheet.edit.buffer.text
+        ));
+    }
+    let conflict_ok = rt.elements().iter().any(|e| {
+        e.key
+            .as_deref()
+            .is_some_and(|k| k == format!("sheet-conflict-text-{conflict_id}"))
+            && e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("77") && t.contains("999"))
+    });
+    if !conflict_ok {
+        return Err("scenario 9: conflict banner missing typed and newer text".into());
+    }
+    rt.click(&format!("sheet-conflict-keep-{conflict_id}"));
+    pump_until(rt, "scenario 9: keep mine saves", |app| {
+        app.spreadsheet.edit.conflicts.is_empty()
+            && app
+                .spreadsheet
+                .cell(1, 1)
+                .is_some_and(|cell| cell.displayed == "77")
+    })?;
+
+    // A second conflict can be resolved with the newer value.
+    select(rt, 1, 1);
+    type_text(rt, "88");
+    let overview = tokio_rt
+        .block_on(client.read_spreadsheet(&edit_path))
+        .map_err(|e| format!("scenario 9: read overview 2: {e}"))?;
+    let external = EditBatch {
+        base_rev: overview.rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".to_owned(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("B2").unwrap(),
+                value: "555".into(),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&edit_path, &external))
+        .map_err(|e| format!("scenario 9: external edit 2 failed: {e}"))?;
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: second conflict kept", |app| {
+        app.spreadsheet.edit.conflicts.iter().any(|c| {
+            c.path == edit_path && c.cell == CellRef::parse_a1("B2").unwrap() && c.raw == "88"
+        })
+    })?;
+    pump_until(rt, "scenario 9: newer 555 loaded", |app| {
+        app.spreadsheet
+            .cell(1, 1)
+            .is_some_and(|cell| cell.displayed == "555")
+    })?;
+    let conflict_id = rt
+        .state
+        .spreadsheet
+        .edit
+        .conflicts
+        .iter()
+        .find(|c| c.path == edit_path)
+        .map(|c| c.id)
+        .ok_or_else(|| "scenario 9: missing conflict id 2".to_owned())?;
+    rt.click(&format!("sheet-conflict-theirs-{conflict_id}"));
+    pump_until(rt, "scenario 9: use theirs restores newer", |app| {
+        app.spreadsheet.edit.conflicts.is_empty()
+            && app
+                .spreadsheet
+                .cell(1, 1)
+                .is_some_and(|cell| cell.displayed == "555")
+            && app.spreadsheet.formula_contents() == "555"
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 9 (conflicts)")?;
+
+    // Arrow keys while typing save and move; Delete clears the selection.
+    select(rt, 5, 0);
+    type_text(rt, "Arrow");
+    send_key(rt, Key::Right, Mods::default());
+    if rt.state.spreadsheet.selection.anchor != crate::ui::grid::GridCellPos::new(5, 1)
+        || rt.state.spreadsheet.edit.mode != EditMode::Select
+    {
+        return Err(format!(
+            "scenario 9: arrow in typing mode wrong sel={:?} mode={:?}",
+            rt.state.spreadsheet.selection, rt.state.spreadsheet.edit.mode
+        ));
+    }
+    pump_until(rt, "scenario 9: arrow saved", |app| {
+        app.spreadsheet
+            .cell(5, 0)
+            .is_some_and(|cell| cell.displayed == "Arrow")
+    })?;
+    select(rt, 5, 0);
+    send_key(rt, Key::Delete, Mods::default());
+    pump_until(rt, "scenario 9: Delete cleared", |_| {
+        !fs::read_to_string(vault.join("Edit.sheet"))
+            .unwrap_or_default()
+            .contains("Arrow")
+    })?;
+
+    // A composed first character from an input method is not lost.
+    select(rt, 5, 2);
+    rt.ime(Ime::Commit("é".into()));
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.edit.mode != EditMode::Replace
+        || rt.state.spreadsheet.edit.buffer.text != "é"
+        || rt.state.spreadsheet.formula_contents() != "é"
+    {
+        return Err(format!(
+            "scenario 9: IME first character wrong mode={:?} buffer={:?}",
+            rt.state.spreadsheet.edit.mode, rt.state.spreadsheet.edit.buffer.text
+        ));
+    }
+    send_key(rt, Key::Escape, Mods::default());
+
+    // Switching Sheets commits typed text before leaving the Sheet.
+    select(rt, 5, 0);
+    type_text(rt, "switch");
+    rt.click("sheet-tab-1");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 9: switch commits while leaving", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Other")
+            && fs::read_to_string(vault.join("Edit.sheet"))
+                .unwrap_or_default()
+                .contains("switch")
+    })?;
+    rt.click("sheet-tab-0");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 9: switch back shows saved text", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cell(5, 0)
+                .is_some_and(|cell| cell.displayed == "switch")
+    })?;
+
+    // A failed save keeps the typed text and can be retried.
+    select(rt, 5, 4);
+    let real_client = rt.state.client.clone();
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+    });
+    type_text(rt, "kept");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: failed save kept", |app| {
+        app.spreadsheet.edit.failure.is_some()
+            && app
+                .spreadsheet
+                .edit
+                .overlays
+                .get(&edit_path)
+                .and_then(|sheets| sheets.get("Data"))
+                .and_then(|cells| cells.get(&CellRef::parse_a1("E6").unwrap()))
+                .is_some_and(|overlay| overlay.raw == "kept")
+    })?;
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("sheet-save-failure"))
+    {
+        return Err("scenario 9: failed save banner missing".into());
+    }
+    rt.update(|app, _tx| {
+        app.client = real_client;
+    });
+    rt.click("sheet-save-retry");
+    pump_until(rt, "scenario 9: retry saved", |app| {
+        app.spreadsheet.edit.failure.is_none()
+            && app
+                .spreadsheet
+                .cell(5, 4)
+                .is_some_and(|cell| cell.displayed == "kept")
+    })?;
+
+    // Opening another file commits pending typing and saves it in the background.
+    select(rt, 6, 0);
+    type_text(rt, "across");
+    let other = SpreadsheetPath::new("Moved.sheet").map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| {
+        app.open_spreadsheet(other.clone());
+    });
+    pump_until(rt, "scenario 9: old edit saved after open", |app| {
+        app.spreadsheet.path.as_ref() == Some(&other)
+            && fs::read_to_string(vault.join("Edit.sheet"))
+                .unwrap_or_default()
+                .contains("across")
+    })?;
+    rt.update(|app, _tx| {
+        app.open_spreadsheet(edit_path.clone());
+    });
+    pump_until(rt, "scenario 9: Edit reopened", |app| {
+        app.spreadsheet.path.as_ref() == Some(&edit_path)
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app.spreadsheet.cell(0, 0).is_some()
+    })?;
+
+    // Undo scrolls to the cell it changed.
+    select(rt, 59, 0);
+    type_text(rt, "far");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: far cell saved", |app| {
+        app.spreadsheet
+            .cell(59, 0)
+            .is_some_and(|cell| cell.displayed == "far")
+    })?;
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("sheet-grid-viewport", 0.0, 0.0);
+    });
+    pump_until(rt, "scenario 9: scrolled top", |app| {
+        app.spreadsheet.grid.scroll_offset().1 <= 0.5
+    })?;
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 9: undo scrolls to change", |app| {
+        app.spreadsheet.grid.scroll_offset().1 > 100.0
+            && !fs::read_to_string(vault.join("Edit.sheet"))
+                .unwrap_or_default()
+                .contains("\tfar")
+    })?;
+
+    // Undo leaves a cell someone else changed alone and says so.
+    select(rt, 9, 0);
+    type_text(rt, "mine");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: undo target saved", |app| {
+        app.spreadsheet
+            .cell(9, 0)
+            .is_some_and(|cell| cell.displayed == "mine")
+    })?;
+    let overview = tokio_rt
+        .block_on(client.read_spreadsheet(&edit_path))
+        .map_err(|e| format!("scenario 9: read overview undo: {e}"))?;
+    let external = EditBatch {
+        base_rev: overview.rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".to_owned(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("A10").unwrap(),
+                value: "theirs".into(),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+        own_revs: Vec::new(),
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&edit_path, &external))
+        .map_err(|e| format!("scenario 9: external undo edit failed: {e}"))?;
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 9: undo conflict left alone", |app| {
+        app.spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("left alone"))
+            && app
+                .spreadsheet
+                .cell(9, 0)
+                .is_some_and(|cell| cell.displayed == "theirs")
+    })?;
+    rt.frame(1.0 / 60.0);
+    if !rt.elements().iter().any(|e| {
+        e.key.as_deref() == Some("sheet-edit-notice-text")
+            && e.text
+                .as_deref()
+                .is_some_and(|text| text.contains("left alone"))
+    }) {
+        return Err("scenario 9: undo conflict message not shown".into());
+    }
+
+    // Regional dates and decimal commas are converted before saving; formulas stay English.
+    rt.update(|app, _tx| {
+        app.sheet_region = SheetRegion::fixed(DateOrder::Dmy, DecimalMark::Comma);
+    });
+    select(rt, 8, 0);
+    type_text(rt, "24.12.2026");
+    send_key(rt, Key::Enter, Mods::default());
+    select(rt, 8, 1);
+    type_text(rt, "12,5");
+    send_key(rt, Key::Enter, Mods::default());
+    select(rt, 8, 2);
+    type_text(rt, "1/2");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 9: regional input stored", |app| {
+        let date_ok = matches!(
+            app.spreadsheet.cell(8, 0).map(|c| &c.contents),
+            Some(CellValue::Date(date)) if date.to_iso() == "2026-12-24"
+        );
+        let number_ok = matches!(
+            app.spreadsheet.cell(8, 1).map(|c| &c.contents),
+            Some(CellValue::Number(n)) if (n - 12.5).abs() < 1e-9
+        );
+        let text_ok = matches!(
+            app.spreadsheet.cell(8, 2).map(|c| &c.contents),
+            Some(CellValue::Text(text)) if text == "1/2"
+        );
+        date_ok && number_ok && text_ok
+    })?;
+
+    // Spilled cells cannot be edited by accident.
+    rt.click("sheet-tab-2");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 9: Spill sheet", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Spill")
+            && app
+                .spreadsheet
+                .cell(1, 1)
+                .is_some_and(|cell| cell.spilled && cell.displayed == "3")
+    })?;
+    select(rt, 1, 1);
+    send_key(rt, Key::Enter, Mods::default());
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.edit.mode != EditMode::Select
+        || !rt
+            .state
+            .spreadsheet
+            .edit
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("spilled result"))
+    {
+        return Err(format!(
+            "scenario 9: spilled cell edit not refused: mode={:?} notice={:?}",
+            rt.state.spreadsheet.edit.mode, rt.state.spreadsheet.edit.notice
+        ));
+    }
+    rt.click("sheet-tab-0");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 9: back to Data", |app| {
+        app.spreadsheet.active_sheet_name() == Some("Data") && app.spreadsheet.cell(0, 0).is_some()
+    })?;
+
+    // Kept Values warn before editing replaces them.
+    select(rt, 1, 3);
+    send_key(rt, Key::Enter, Mods::default());
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.edit.kept_warning.is_none()
+        || rt.state.spreadsheet.edit.mode != EditMode::Select
+    {
+        return Err("scenario 9: Kept Value did not warn before editing".into());
+    }
+    if !rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some("sheet-kept-warning"))
+    {
+        return Err("scenario 9: Kept Value warning not visible".into());
+    }
+    rt.click("sheet-kept-cancel");
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.edit.kept_warning.is_some()
+        || !rt
+            .state
+            .spreadsheet
+            .formula_contents()
+            .starts_with("=WEBSERVICE(")
+    {
+        return Err("scenario 9: Kept Value cancel did not restore".into());
+    }
+    // Closing/quit flush saves typed text synchronously.
+    select(rt, 10, 0);
+    type_text(rt, "flush");
+    let mut flush_result = Ok(());
+    rt.update(|app, _tx| {
+        flush_result = app.flush_all_sheet_edits_blocking();
+    });
+    flush_result.map_err(|e| format!("scenario 9: flush failed: {e}"))?;
+    pump_until(rt, "scenario 9: flushed edit on disk", |_| {
+        fs::read_to_string(vault.join("Edit.sheet"))
+            .unwrap_or_default()
+            .contains("flush")
+    })?;
+    assert_no_overflows(rt, "scenario 9 (done)")?;
+    Ok(())
+}
+
 fn scenario_9_organise_spreadsheets(
     rt: &mut Runtime<RainApp>,
     vault: &std::path::Path,
@@ -1702,6 +2438,10 @@ fn scenario_9_organise_spreadsheets(
                 .as_ref()
                 .is_some_and(|p| p.as_str() == "Palette Sheet.sheet")
     })?;
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| {
+        tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 600.0);
+    });
     rt.frame(1.0 / 60.0);
     rt.click("sidebar-move-btn-Palette Sheet.sheet");
     rt.frame(1.0 / 60.0);

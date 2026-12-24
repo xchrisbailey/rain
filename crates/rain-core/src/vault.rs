@@ -157,6 +157,7 @@ impl RevisionRecord {
         base_rev: SpreadsheetRevision,
         cells: &[SheetCellRef],
         regions: &[ConflictRegion],
+        own_revs: &[SpreadsheetRevision],
     ) -> Result<(), ConflictInfo> {
         let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
             return Err(ConflictInfo {
@@ -166,7 +167,12 @@ impl RevisionRecord {
         };
         let wanted: BTreeSet<&SheetCellRef> = cells.iter().collect();
         let mut conflicts = BTreeSet::new();
-        for (_, touched) in self.history.iter().skip(index + 1) {
+        for (changed_rev, touched) in self.history.iter().skip(index + 1) {
+            // Own cell edits from this window may be stepped over; outside edits and any
+            // structural change always conflict.
+            if matches!(touched, Touched::Cells(_)) && own_revs.contains(changed_rev) {
+                continue;
+            }
             match touched {
                 Touched::All => {
                     return Err(ConflictInfo {
@@ -1389,6 +1395,32 @@ impl Vault {
             ));
         }
         let spreadsheet = Spreadsheet::new(vec![Sheet::new(name)]);
+        self.install_new_spreadsheet(path, spreadsheet)
+    }
+
+    /// Creates a new Spreadsheet from imported `.sheet` text, refusing to overwrite.
+    pub fn import_spreadsheet(
+        &mut self,
+        path: &SpreadsheetPath,
+        text: &str,
+    ) -> Result<crate::spreadsheet::CreateSpreadsheetResponse, VaultError> {
+        let spreadsheet = Spreadsheet::parse(text).map_err(|error| {
+            VaultError::InvalidEdit(format!("imported spreadsheet is invalid: {error}"))
+        })?;
+        let _lock = self.acquire_lock()?;
+        self.prepare_revisions(true, true)?;
+        self.install_new_spreadsheet(path, spreadsheet)
+    }
+
+    fn install_new_spreadsheet(
+        &mut self,
+        path: &SpreadsheetPath,
+        spreadsheet: Spreadsheet,
+    ) -> Result<crate::spreadsheet::CreateSpreadsheetResponse, VaultError> {
+        let abs = self.root.join(path.to_relative_path());
+        if fs::symlink_metadata(&abs).is_ok() {
+            return Err(VaultError::SpreadsheetAlreadyExists(path.clone()));
+        }
         let sheet_names = spreadsheet.sheet_names();
         let bytes = spreadsheet.to_text().into_bytes();
         let digest: CalcDigest = Sha256::digest(&bytes).into();
@@ -1469,8 +1501,12 @@ impl Vault {
                 return Err(VaultError::NotFound(path.to_string()));
             };
             if !self.fault_skip_spreadsheet_conflict
-                && let Err(conflict) =
-                    record.check_conflict(batch.base_rev, &touched_raw, &conflict_regions)
+                && let Err(conflict) = record.check_conflict(
+                    batch.base_rev,
+                    &touched_raw,
+                    &conflict_regions,
+                    &batch.own_revs,
+                )
             {
                 return Err(VaultError::SpreadsheetConflict {
                     path: path.clone(),
@@ -2101,6 +2137,7 @@ impl Vault {
                             structure: Some(StructureChange {
                                 rows_or_columns_moved: moved,
                                 sheets_changed: true,
+                                moves: Vec::new(),
                             }),
                         });
                     }

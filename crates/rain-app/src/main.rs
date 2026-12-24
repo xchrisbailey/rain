@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use rain_app::app::{RainApp, app_spec, app_titlebar};
 use rain_app::commands::configure_app_menus;
 use rain_app::ui::theme::color_scheme_of;
-use rune::App;
+use rune::{App, CloseResponse, QuitResponse};
 
 fn placeholder_init() -> RainApp {
     unreachable!("App::init supplies runtime state")
@@ -14,6 +14,15 @@ fn placeholder_init() -> RainApp {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--sheet-bench") {
+        return match rain_app::sheet_bench::run_edit_bench() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("[rain-sheet-bench] FAIL: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args.iter().any(|a| a == "--grid-bench") {
         return match rain_app::grid_proof::run_bench() {
             Ok(()) => {
@@ -48,7 +57,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
-                println!("[rain-smoke] PASS (9/9 scenarios, 0 overflow warnings)");
+                println!("[rain-smoke] PASS (10/10 scenarios, 0 overflow warnings)");
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -102,9 +111,33 @@ fn main() -> ExitCode {
     }
     let app = App::new(app_spec(placeholder_init))
         .with_state(rain_app)
+        .titlebar(app_titlebar())
+        .on_close_request(|state: &mut RainApp, _tx| {
+            if state.handle_close_request() {
+                CloseResponse::Close
+            } else {
+                CloseResponse::Defer
+            }
+        })
+        .on_quit_request(|state: &mut RainApp, _tx| {
+            if state.handle_quit_request() {
+                QuitResponse::Quit
+            } else {
+                QuitResponse::Defer
+            }
+        })
+        .on_close(|state: &mut RainApp, _tx| {
+            if !state.quit_discarding_sheets {
+                let _ = state.flush_all_sheet_edits_blocking();
+            }
+        })
         // AppKit may end the process without dropping the state, so write queued settings here.
-        .on_quit(|state: &mut RainApp, _tx| state.flush_persistence())
-        .titlebar(app_titlebar());
+        .on_quit(|state: &mut RainApp, _tx| {
+            if !state.quit_discarding_sheets {
+                let _ = state.flush_all_sheet_edits_blocking();
+            }
+            state.flush_persistence();
+        });
     #[cfg(target_os = "macos")]
     let app = configure_app_menus(app);
     let handle = app.handle();

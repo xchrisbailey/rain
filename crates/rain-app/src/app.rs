@@ -75,17 +75,19 @@ use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
 use crate::recent;
 use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
+use crate::spreadsheet_edit::SheetRegion;
 use crate::ui::backlinks::BacklinksState;
 use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::home_view::{self, CaptureKind, HomeViewState};
 use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
+use crate::ui::quit_modal::QuitConfirmState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, delete_modal, editor_view, folder_modal, pair_modal,
-    palette, sidebar, spreadsheet_view, todos_view,
+    palette, quit_modal, sidebar, spreadsheet_view, todos_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -182,6 +184,12 @@ pub enum AppMsg {
         request: crate::spreadsheet::EdgeRequest,
         result: Result<rain_core::SpreadsheetEdge, ClientError>,
     },
+    SpreadsheetEditReply {
+        path: SpreadsheetPath,
+        id: u64,
+        result: Result<rain_core::EditSpreadsheetResponse, ClientError>,
+    },
+    SpreadsheetConflictChecked(crate::spreadsheet_edit::SheetConflictCheck),
     FoldersLoaded {
         request_id: u64,
         folders: Vec<FolderSummary>,
@@ -276,11 +284,14 @@ pub struct RainApp {
     pub move_modal: Option<MovePageModalState>,
     pub(crate) persistence: Persistence,
     pub delete_modal: Option<DeleteModalState>,
+    pub quit_confirm: Option<QuitConfirmState>,
+    pub quit_discarding_sheets: bool,
     pub drag_over_target: Option<DropTarget>,
     pub palette: PaletteState,
     pub home: HomeViewState,
     pub todos: TodosViewState,
     pub spreadsheet: SpreadsheetState,
+    pub sheet_region: SheetRegion,
     pub calendar: CalendarAppState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
@@ -493,11 +504,14 @@ impl RainApp {
             move_modal: None,
             persistence: Persistence::new(),
             delete_modal: None,
+            quit_confirm: None,
+            quit_discarding_sheets: false,
             drag_over_target: None,
             palette: PaletteState::default(),
             home,
             todos: TodosViewState::default(),
             spreadsheet: SpreadsheetState::default(),
+            sheet_region: SheetRegion::from_system(),
             calendar,
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
@@ -1814,6 +1828,12 @@ impl RainApp {
                 AppMsg::SpreadsheetEdge { request, result } => {
                     self.apply_spreadsheet_edge(request, result);
                 }
+                AppMsg::SpreadsheetEditReply { path, id, result } => {
+                    self.apply_sheet_edit_reply(path, id, result);
+                }
+                AppMsg::SpreadsheetConflictChecked(check) => {
+                    self.apply_sheet_conflict_checked(check);
+                }
                 AppMsg::FoldersLoaded {
                     request_id,
                     folders,
@@ -2127,6 +2147,7 @@ impl RainApp {
                     let was_connected = self.connection.ws_connected;
                     self.connection.ws_connected = connected;
                     if connected && !was_connected {
+                        self.retry_all_failed_sheet_edits();
                         self.handle_spreadsheet_reconnect();
                     }
                 }
@@ -2294,6 +2315,9 @@ impl RainApp {
                 true
             }
             ('z', false) => {
+                if self.active_view == ActiveView::Spreadsheet {
+                    return true;
+                }
                 if let Some(doc) = self.doc.as_mut() {
                     undo_doc(doc)
                 } else {
@@ -2301,6 +2325,9 @@ impl RainApp {
                 }
             }
             ('z', true) => {
+                if self.active_view == ActiveView::Spreadsheet {
+                    return true;
+                }
                 if let Some(doc) = self.doc.as_mut() {
                     redo_doc(doc)
                 } else {
@@ -2409,7 +2436,16 @@ fn setup(app: &mut RainApp, waker: Waker) {
 }
 
 fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
+    if app.spreadsheet.sheet_region != app.sheet_region {
+        app.spreadsheet.sheet_region = app.sheet_region;
+        if app.spreadsheet.path.is_some()
+            && app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
+        {
+            app.spreadsheet.sync_edit_to_selection();
+        }
+    }
     let mut changed = app.drain_messages();
+    app.pump_sheet_edits();
     if app.resolve_pending_spreadsheet_target() {
         changed = true;
     }
@@ -2528,7 +2564,9 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     }
     root = root.child(layout);
 
-    if state.palette_open {
+    if state.quit_confirm.is_some() {
+        root = root.child(quit_modal::view(state, &palette));
+    } else if state.palette_open {
         root = root.child(palette::view(state, &palette));
     } else if state.pair_modal_open {
         root = root.child(pair_modal::view(state, &palette));

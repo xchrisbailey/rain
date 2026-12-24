@@ -248,14 +248,9 @@ impl RainApp {
                 .as_ref()
                 .is_some_and(|p| p.as_str().starts_with(&prefix))
         {
-            let next_sheet = self.spreadsheets.first().map(|s| s.path.clone());
-            if let Some(sheet) = next_sheet {
-                self.open_spreadsheet(sheet);
-            } else {
-                self.spreadsheet.path = None;
-                self.spreadsheet.overview = None;
-                self.active_view = ActiveView::Home;
-            }
+            self.spreadsheet.missing_notice =
+                Some("This Spreadsheet's Folder was deleted elsewhere.".to_owned());
+            self.spreadsheet.pending_edge = None;
         }
         if let Some(modal) = self.delete_modal.as_ref()
             && modal.target == DeleteTarget::Folder(path.clone())
@@ -862,6 +857,19 @@ impl RainApp {
         token: String,
         device_id: Option<String>,
     ) {
+        if self.has_unsaved_sheet_edits() {
+            if let Err(reason) = self.flush_all_sheet_edits_blocking() {
+                self.spreadsheet.edit.notice = Some(format!(
+                    "Save or resolve Spreadsheet edits before changing server: {reason}"
+                ));
+                return;
+            }
+            if self.has_unsaved_sheet_edits() {
+                self.spreadsheet.edit.notice =
+                    Some("Save or resolve Spreadsheet edits before changing server.".to_owned());
+                return;
+            }
+        }
         let save_payload = if let Some(doc) = self.doc.as_mut()
             && (doc.dirty || doc.save_in_flight)
         {

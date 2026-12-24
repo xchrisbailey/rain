@@ -3,13 +3,14 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::spreadsheet_edit::{EditMode, OverlayKind, SheetEditState};
 use crate::spreadsheet_formats::PreparedFormats;
 use rain_client::ClientError;
 use rain_core::{
     Alignment, CellRange, CellRef, CellValue, CellValueType, ChangedRange, EdgeDirection,
-    FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, SheetCell, SheetOverview, SpreadsheetCells,
-    SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetStats, StructureChange, typed_cell_text,
+    EditSpreadsheetResponse, FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, SheetCell,
+    SheetOverview, SpreadsheetCells, SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats, StructureChange, typed_cell_text,
 };
 use rune::{Color, Tx};
 
@@ -173,6 +174,8 @@ pub struct SpreadsheetState {
     pub reset_scroll: bool,
     pub focus_pending: bool,
     pub prepared_formats: PreparedFormats,
+    pub sheet_region: crate::spreadsheet_edit::SheetRegion,
+    pub edit: SheetEditState,
     pub pending_edge: Option<EdgeRequest>,
     pub next_edge_request: u64,
     pub reveal_pending: bool,
@@ -216,6 +219,8 @@ impl Default for SpreadsheetState {
             reset_scroll: false,
             focus_pending: false,
             prepared_formats: PreparedFormats::default(),
+            sheet_region: crate::spreadsheet_edit::SheetRegion::default(),
+            edit: SheetEditState::default(),
             pending_edge: None,
             next_edge_request: 0,
             reveal_pending: false,
@@ -250,6 +255,7 @@ impl SpreadsheetState {
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.path = Some(path.clone());
         self.title = path.file_stem().to_owned();
+        self.edit.begin_open(&path);
         self.rev = None;
         self.overview = None;
         self.damaged_problem = None;
@@ -331,6 +337,7 @@ impl SpreadsheetState {
             .map(|sheet| sheet.format_rules.as_slice())
             .unwrap_or(&[]);
         self.prepared_formats = PreparedFormats::new(rules);
+        self.sync_edit_to_selection();
     }
 
     fn rebuild_col_offsets(&mut self) {
@@ -468,10 +475,21 @@ impl SpreadsheetState {
     /// Formula bar contents as typed, including formula and leading apostrophe text.
     #[must_use]
     pub fn formula_contents(&self) -> String {
+        if self.edit.mode != EditMode::Select {
+            return self.edit.buffer.text.clone();
+        }
+        let cell_ref = self.selected_cell_ref();
+        if let Some(path) = self.path.as_ref()
+            && let Some(sheet) = self.active_sheet_name()
+            && let Some(overlay) = self.edit.overlay(path, sheet, cell_ref)
+        {
+            return overlay.raw.clone();
+        }
         let Some(cell) = self.selected_cell() else {
             return String::new();
         };
-        typed_cell_text(&cell.contents)
+        // The formula bar shows the same regional text the cell editor uses.
+        crate::spreadsheet_edit::display_cell_text(&cell.contents, &self.sheet_region)
     }
 
     /// Reason shown beside the formula bar for the selected cell.
@@ -536,6 +554,40 @@ impl SpreadsheetState {
             fill: resolved.fill.map(|c| named_fill(palette, c)),
             mark: None,
         };
+        if self.edit.mode != EditMode::Select && self.selection.anchor == GridCellPos::new(row, col)
+        {
+            if style.align == GridAlign::Left && matches!(resolved.align, Alignment::Auto) {
+                let normalized = crate::spreadsheet_edit::normalize_cell_text(
+                    &self.edit.buffer.text,
+                    &self.sheet_region,
+                );
+                if matches!(
+                    rain_core::parse_typed_cell(&normalized),
+                    Some(rain_core::CellValue::Number(_) | rain_core::CellValue::Date(_))
+                ) {
+                    style.align = GridAlign::Right;
+                }
+            }
+            style.mark = Some(GridMark::Unsaved);
+            return GridCell::styled(self.edit.buffer.text.clone(), style);
+        }
+        if let Some(path) = self.path.as_ref()
+            && let Some(sheet) = self.active_sheet_name()
+            && let Some(overlay) = self.edit.overlay(path, sheet, cell_ref)
+        {
+            style.mark = Some(match overlay.kind {
+                OverlayKind::Unsaved => GridMark::Unsaved,
+                OverlayKind::Conflict => GridMark::Conflict,
+            });
+            if style.align == GridAlign::Left
+                && matches!(resolved.align, Alignment::Auto)
+                && let Some(rain_core::CellValue::Number(_) | rain_core::CellValue::Date(_)) =
+                    rain_core::parse_typed_cell(&overlay.typed)
+            {
+                style.align = GridAlign::Right;
+            }
+            return GridCell::styled(overlay.raw.clone(), style);
+        }
         let Some(cell) = self.cells.get(&cell_ref) else {
             return GridCell::styled(String::new(), style);
         };
@@ -568,6 +620,7 @@ impl SpreadsheetState {
             self.stats = None;
             self.stats_inflight = None;
             self.stats_pending_since = Some(Instant::now());
+            self.sync_edit_to_selection();
         }
     }
 
@@ -644,7 +697,7 @@ impl SpreadsheetState {
         }
     }
 
-    fn reveal_scroll_target(&self, cell: GridCellPos) -> Option<(f64, f64)> {
+    pub(crate) fn reveal_scroll_target(&self, cell: GridCellPos) -> Option<(f64, f64)> {
         let (vp_w, vp_h) = self.grid.viewport_size();
         if !(vp_w > 0.0 && vp_h > 0.0) {
             return None;
@@ -898,7 +951,59 @@ impl SpreadsheetState {
         self.stats_retry_at = None;
     }
 
-    fn apply_updated_event(
+    /// Applies an accepted Edit Batch reply directly and schedules any remaining reads.
+    pub(crate) fn apply_sheet_edit_response(&mut self, response: &EditSpreadsheetResponse) {
+        let old_rev = self.rev.map(|rev| rev.0).unwrap_or(0);
+        let apply_changed = response.rev.0 >= old_rev;
+        if self.rev.is_none_or(|rev| response.rev.0 > rev.0) {
+            self.rev = Some(response.rev);
+        }
+        if apply_changed && let Some(active) = self.active_sheet_name().map(str::to_owned) {
+            for changed in &response.changed {
+                if changed.sheet == active {
+                    self.cells.insert(
+                        changed.cell,
+                        SheetCell {
+                            cell: changed.cell,
+                            contents: changed.contents.clone(),
+                            displayed: changed.displayed.clone(),
+                            value_type: changed.value_type,
+                            error: changed.error.clone(),
+                            live: changed.live,
+                            calculated: changed.calculated,
+                            spilled: changed.spilled,
+                        },
+                    );
+                }
+            }
+        }
+        self.calculation_problem = response.calculation_problem.clone();
+        self.apply_updated_event(
+            response.rev,
+            &response.changed_ranges,
+            response.structure.as_ref(),
+        );
+        if self.edit.mode == EditMode::Select {
+            self.sync_edit_to_selection();
+        }
+    }
+
+    /// Marks cells changed by someone else so their newer values are fetched.
+    pub(crate) fn apply_sheet_edit_refresh(
+        &mut self,
+        rev: SpreadsheetRevision,
+        changed_ranges: &[ChangedRange],
+    ) {
+        if self.rev.is_none_or(|current| rev.0 > current.0) {
+            self.rev = Some(rev);
+        }
+        self.apply_updated_event(rev, changed_ranges, None);
+        if self.edit.mode == EditMode::Select {
+            self.sync_edit_to_selection();
+        }
+    }
+
+    pub(crate) fn apply_updated_event(
         &mut self,
         rev: SpreadsheetRevision,
         changed_ranges: &[ChangedRange],
@@ -1066,6 +1171,9 @@ impl SpreadsheetState {
                         }
                     }
                 }
+                if self.edit.mode == EditMode::Select {
+                    self.sync_edit_to_selection();
+                }
                 true
             }
         }
@@ -1178,7 +1286,11 @@ impl SpreadsheetState {
                     }
                     return false;
                 }
-                let previous_sheet = self.active_sheet_name().map(str::to_owned);
+                let editing_sheet = (self.edit.mode != EditMode::Select)
+                    .then(|| self.edit.edit_sheet.clone())
+                    .flatten();
+                let previous_sheet =
+                    editing_sheet.or_else(|| self.active_sheet_name().map(str::to_owned));
                 let previous_rules = self.format_rules().to_vec();
                 let new_rev = overview.rev;
                 let sheet_missing = previous_sheet
@@ -1199,7 +1311,16 @@ impl SpreadsheetState {
                     self.cells.clear();
                     self.blocks.clear();
                     self.lru.clear();
-                    self.selection = GridSelection::single(0, 0);
+                    if let Some(cell) = self.edit.edit_cell
+                        && self.edit.mode != EditMode::Select
+                    {
+                        self.selection = GridSelection::single(
+                            cell.row.saturating_sub(1) as usize,
+                            cell.column.saturating_sub(1) as usize,
+                        );
+                    } else {
+                        self.selection = GridSelection::single(0, 0);
+                    }
                     self.stats = None;
                     self.stats_inflight = None;
                     self.stats_pending_since = Some(Instant::now());
@@ -1220,10 +1341,16 @@ impl SpreadsheetState {
                 if self.rev.is_none_or(|current| new_rev >= current) {
                     self.rev = Some(new_rev);
                 }
+                let drafting =
+                    self.path.as_ref() == Some(&path) && self.edit.mode != EditMode::Select;
+                self.edit.observe_rev_idle(&path, new_rev, drafting);
                 self.missing_notice = None;
                 self.open_error = None;
                 self.overview_refresh_failed = false;
                 self.overview_retry_delay = Duration::ZERO;
+                if self.edit.mode == EditMode::Select {
+                    self.sync_edit_to_selection();
+                }
                 if self.overview_dirty {
                     self.schedule_overview_refresh(OVERVIEW_DEBOUNCE);
                 }
@@ -1300,8 +1427,20 @@ pub fn error_explanation(error: &str) -> String {
 
 /// Spreadsheet screen actions, background fetching and event handling on the app.
 impl RainApp {
+    pub(crate) fn reveal_sheet_selection(&mut self, tx: &mut Tx) {
+        if let Some((x, y)) = self
+            .spreadsheet
+            .reveal_scroll_target(self.spreadsheet.selection.focus)
+        {
+            tx.scroll_to_instant_f64(viewport_key(SHEET_GRID_KEY), x, y);
+        }
+    }
+
     /// Opens a Spreadsheet in the Spreadsheet screen.
     pub fn open_spreadsheet(&mut self, path: SpreadsheetPath) {
+        if self.spreadsheet.edit.mode != EditMode::Select {
+            self.commit_sheet_edit_no_sync();
+        }
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Spreadsheet;
         self.status_notice = None;
@@ -1313,6 +1452,15 @@ impl RainApp {
         if self.backlinks_open {
             self.refresh_backlinks();
         }
+    }
+
+    /// Switches to another Sheet after committing any edit in progress.
+    pub fn switch_sheet(&mut self, index: usize) {
+        if self.spreadsheet.edit.mode != EditMode::Select {
+            self.commit_sheet_edit_no_sync();
+        }
+        self.spreadsheet.set_active_sheet(index);
+        self.spreadsheet.sync_edit_to_selection();
     }
 
     /// Triggers a background refresh of the sidebar Spreadsheet summaries.
@@ -1433,6 +1581,9 @@ impl RainApp {
         changed_ranges: Vec<ChangedRange>,
         structure: Option<StructureChange>,
     ) {
+        if let Some(structure) = structure.as_ref() {
+            self.apply_sheet_structure_change(&path, rev, structure);
+        }
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
@@ -1492,6 +1643,7 @@ impl RainApp {
         if self.spreadsheet.path.as_ref() != Some(from) {
             return;
         }
+        self.spreadsheet.edit.rename_path(from, to);
         self.spreadsheet.path = Some(to.clone());
         self.spreadsheet.title = to.file_stem().to_owned();
         self.spreadsheet.missing_notice = None;
@@ -1531,6 +1683,7 @@ impl RainApp {
         if self.active_view != ActiveView::Spreadsheet || self.spreadsheet.path.is_none() {
             return;
         }
+        self.retry_all_failed_sheet_edits();
         self.refresh_spreadsheets();
         self.spreadsheet.mark_reload();
     }
@@ -1541,6 +1694,27 @@ impl RainApp {
             return false;
         }
         let mut changed = false;
+        if let Some((path, cells)) = self.spreadsheet.edit.pending_reveal.take()
+            && self.spreadsheet.path.as_ref() == Some(&path)
+            && let Some(first) = cells.first()
+        {
+            if let Some(index) = self.spreadsheet.overview.as_ref().and_then(|overview| {
+                overview
+                    .sheets
+                    .iter()
+                    .position(|sheet| sheet.name == first.sheet)
+            }) && index != self.spreadsheet.active_sheet
+            {
+                self.spreadsheet.set_active_sheet(index);
+            }
+            let row = first.cell.row.saturating_sub(1) as usize;
+            let col = first.cell.column.saturating_sub(1) as usize;
+            self.spreadsheet
+                .set_selection(GridSelection::single(row, col));
+            self.spreadsheet.sync_edit_to_selection();
+            self.spreadsheet.reveal_pending = true;
+            changed = true;
+        }
         if self.spreadsheet.reset_scroll && self.spreadsheet.path.is_some() {
             tx.scroll_to_instant_f64(viewport_key(SHEET_GRID_KEY), 0.0, 0.0);
             self.spreadsheet.reset_scroll = false;
@@ -1555,7 +1729,12 @@ impl RainApp {
             changed = true;
         }
         if self.spreadsheet.focus_pending && self.spreadsheet.active_sheet_overview().is_some() {
-            tx.focus_when_shown(SHEET_GRID_KEY, false);
+            let key = if self.spreadsheet.edit.mode == EditMode::Select {
+                SHEET_GRID_KEY
+            } else {
+                crate::spreadsheet_edit::SHEET_CELL_EDITOR_KEY
+            };
+            tx.focus_when_shown(key, false);
             self.spreadsheet.focus_pending = false;
             changed = true;
         }
@@ -1637,8 +1816,17 @@ impl RainApp {
             .col_width(|app: &RainApp, col| app.spreadsheet.column_width(col).max(1.0))
             .cell(move |app: &RainApp, row, col| app.spreadsheet.grid_cell(row, col, &palette_copy))
             .selection(|app: &RainApp| app.spreadsheet.selection)
-            .on_selection(|app: &mut RainApp, selection| {
-                app.spreadsheet.set_selection(selection);
+            .on_selection(|app: &mut RainApp, selection, tx| {
+                app.on_sheet_selection(selection, tx);
+            })
+            .on_cell_double_press(|app: &mut RainApp, _tx| {
+                app.handle_sheet_cell_double_press();
+            })
+            .keyboard_when(|app: &RainApp| {
+                app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
+            })
+            .overlay(move |app: &RainApp| {
+                crate::ui::spreadsheet_view::build_cell_editor(app, &palette_copy)
             })
             .used_bounds(|app: &RainApp| app.spreadsheet.used_bounds())
             .data_edge(|app: &mut RainApp, from, dir, extend| {

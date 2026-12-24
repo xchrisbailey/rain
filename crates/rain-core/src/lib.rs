@@ -30,6 +30,12 @@ pub use paths::{
     resolve_vault_path_from_env,
 };
 pub use seed::seed_starter_vault;
+pub use spreadsheet::import::{
+    ImportError, ImportFormat, ImportNotice, ImportOptions, ImportPlan, ImportReport,
+    KeptValueInfo, NoticeKind, ResultDifference, SheetRename, free_import_target,
+    plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
+    plan_import_file_with_options,
+};
 pub use spreadsheet::{
     Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,
     CellRange, CellRef, CellValue, CellValueType, ChangedRange, ChangedResult, ClearCell,
@@ -40,7 +46,8 @@ pub use spreadsheet::{
     ResolvedCellFormat, ResultChange, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
     SpreadsheetCells, SpreadsheetDate, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
     SpreadsheetOverview, SpreadsheetParseError, SpreadsheetStats, SpreadsheetSummary,
-    StructureChange, encode_typed_cell, parse_typed_cell, resolve_format, typed_cell_text,
+    StructureChange, StructureMove, encode_typed_cell, parse_typed_cell, resolve_format,
+    typed_cell_text,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

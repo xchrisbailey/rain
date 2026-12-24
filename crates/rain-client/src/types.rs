@@ -134,6 +134,11 @@ pub(crate) struct CreateSpreadsheetBody<'a> {
 }
 
 #[derive(Serialize)]
+pub(crate) struct ImportSpreadsheetBody<'a> {
+    pub(crate) text: &'a str,
+}
+
+#[derive(Serialize)]
 pub(crate) struct RenameSpreadsheetBody<'a> {
     pub(crate) to: &'a SpreadsheetPath,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -24,9 +24,12 @@ use crate::ui::theme::ThemePalette;
 type ColWidthFn<S> = Rc<dyn Fn(&S, usize) -> f32>;
 type CellFn<S> = Rc<dyn Fn(&S, usize, usize) -> GridCell>;
 type SelectionFn<S> = Rc<dyn Fn(&S) -> GridSelection>;
-type OnSelectionFn<S> = Rc<dyn Fn(&mut S, GridSelection)>;
+type OnSelectionFn<S> = Rc<dyn Fn(&mut S, GridSelection, &mut Tx)>;
 type UsedBoundsFn<S> = Rc<dyn Fn(&S) -> Option<(usize, usize)>>;
 type DataEdgeFn<S> = Rc<dyn Fn(&mut S, GridCellPos, GridDirection, bool) -> GridEdge>;
+type OverlayFn<S> = Rc<dyn Fn(&S) -> Option<El>>;
+type DoublePressFn<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
+type GateFn<S> = Rc<dyn Fn(&S) -> bool>;
 
 const INITIAL_VIEW_W: f32 = 1280.0;
 const INITIAL_VIEW_H: f32 = 600.0;
@@ -218,6 +221,8 @@ pub enum GridMark {
     Error,
     Kept,
     NotCalculated,
+    Unsaved,
+    Conflict,
 }
 
 impl GridMark {
@@ -226,6 +231,8 @@ impl GridMark {
             Self::Error => "▲",
             Self::Kept => "K",
             Self::NotCalculated => "…",
+            Self::Unsaved => "•",
+            Self::Conflict => "!",
         }
     }
 
@@ -234,6 +241,8 @@ impl GridMark {
             Self::Error => ", error",
             Self::Kept => ", Kept Value",
             Self::NotCalculated => ", not calculated",
+            Self::Unsaved => ", not saved yet",
+            Self::Conflict => ", changed by someone else",
         }
     }
 }
@@ -740,7 +749,7 @@ fn commit_selection<S>(
     state: &GridState,
     tx: &mut Tx,
 ) {
-    (on_selection)(s, selection);
+    (on_selection)(s, selection, tx);
     geom.reveal(state, selection.focus, tx);
 }
 
@@ -890,6 +899,8 @@ impl<S: 'static> RowRender<S> {
                 GridMark::Error => self.palette.danger,
                 GridMark::Kept => self.palette.warning,
                 GridMark::NotCalculated => self.palette.fg_muted,
+                GridMark::Unsaved => self.palette.accent,
+                GridMark::Conflict => self.palette.danger,
             };
             let mark_font = self.palette.ui_font(10.0, 700.0).features("'tnum' 1");
             el_cell = el_cell.child(
@@ -1127,6 +1138,9 @@ pub struct Grid<S: 'static> {
     on_selection: Option<OnSelectionFn<S>>,
     used_bounds: UsedBoundsFn<S>,
     data_edge: Option<DataEdgeFn<S>>,
+    overlay: Option<OverlayFn<S>>,
+    double_press: Option<DoublePressFn<S>>,
+    keyboard_when: Option<GateFn<S>>,
 }
 
 impl<S: 'static> Grid<S> {
@@ -1147,6 +1161,9 @@ impl<S: 'static> Grid<S> {
             on_selection: None,
             used_bounds: Rc::new(|_: &S| None),
             data_edge: None,
+            overlay: None,
+            double_press: None,
+            keyboard_when: None,
         }
     }
 
@@ -1199,8 +1216,29 @@ impl<S: 'static> Grid<S> {
     }
 
     #[must_use]
-    pub fn on_selection(mut self, f: impl Fn(&mut S, GridSelection) + 'static) -> Self {
+    pub fn on_selection(mut self, f: impl Fn(&mut S, GridSelection, &mut Tx) + 'static) -> Self {
         self.on_selection = Some(Rc::new(f));
+        self
+    }
+
+    /// Positions an absolutely laid-out editor over the active cell.
+    #[must_use]
+    pub fn overlay(mut self, f: impl Fn(&S) -> Option<El> + 'static) -> Self {
+        self.overlay = Some(Rc::new(f));
+        self
+    }
+
+    /// Called on a double press inside the grid (selection is already on the pressed cell).
+    #[must_use]
+    pub fn on_cell_double_press(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.double_press = Some(Rc::new(f));
+        self
+    }
+
+    /// Lets the caller disable keyboard navigation while an editor owns caret keys.
+    #[must_use]
+    pub fn keyboard_when(mut self, f: impl Fn(&S) -> bool + 'static) -> Self {
+        self.keyboard_when = Some(Rc::new(f));
         self
     }
 
@@ -1238,6 +1276,9 @@ impl<S: 'static> Grid<S> {
             on_selection: on_selection_fn,
             used_bounds,
             data_edge,
+            overlay,
+            double_press,
+            keyboard_when,
         } = self;
         let heading_width = finite_positive(heading_width, 48.0).max(heading_width_for_rows(rows));
         let heading_height = finite_positive(heading_height, 26.0);
@@ -1316,7 +1357,9 @@ impl<S: 'static> Grid<S> {
             .key(format!("{key}-rows"))
             .w_full()
             .growth(GrowthSpec::default())
-            .virtual_rows_key_with(body_rows, row_height, key_fn, build_row);
+            .virtual_rows_key_with(body_rows, row_height, key_fn, build_row)
+            .virtual_rows_version((rows, frozen_rows))
+            .virtual_overscan(0.25, 0.1);
 
         let total_width = plan.total_width;
         let content_w = total_width.max(view_w);
@@ -1380,6 +1423,7 @@ impl<S: 'static> Grid<S> {
 
         let st_bounds = grid_state.clone();
         let st_scroll = grid_state.clone();
+        let double_press_viewport = double_press.clone();
         let geom_drag = Rc::clone(&geom);
         let state_drag = grid_state.clone();
         let root_key_drag = key.clone();
@@ -1424,6 +1468,11 @@ impl<S: 'static> Grid<S> {
                 st_bounds.inner.viewport_h.set(h);
                 if !changed {
                     tx.live_only();
+                }
+            })
+            .on_double_press(move |s: &mut S, tx: &mut Tx| {
+                if let Some(cb) = &double_press_viewport {
+                    cb(s, tx);
                 }
             })
             .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
@@ -1553,21 +1602,12 @@ impl<S: 'static> Grid<S> {
             };
         let geom_key = Rc::clone(&geom);
         let state_key = grid_state.clone();
-        aria_table(
-            col()
-                .key(key)
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .clip_soft(0.0)
-                .fill(palette.bg),
-            TableRole::Grid,
-            Some("Sheet"),
-            Some(rows.saturating_add(1)),
-            Some(cols.saturating_add(1)),
-        )
-        .focusable(true)
-        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+        let nav = Rc::new(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| -> bool {
+            if let Some(gate) = &keyboard_when
+                && !gate(s)
+            {
+                return false;
+            }
             let Some(on_selection) = on_selection_key.as_ref() else {
                 return false;
             };
@@ -1690,7 +1730,30 @@ impl<S: 'static> Grid<S> {
             };
             apply_selection(s, next, on_selection, tx);
             true
-        })
-        .child(viewport)
+        });
+        let nav_key_preview = Rc::clone(&nav);
+        let mut root = aria_table(
+            col()
+                .key(key)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .clip_soft(0.0)
+                .fill(palette.bg),
+            TableRole::Grid,
+            Some("Sheet"),
+            Some(rows.saturating_add(1)),
+            Some(cols.saturating_add(1)),
+        )
+        .focusable(true)
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| nav_key_preview(s, ev, tx))
+        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| nav(s, ev, tx))
+        .child(viewport);
+        if let Some(overlay) = overlay
+            && let Some(extra) = overlay(s)
+        {
+            root = root.child(extra);
+        }
+        root
     }
 }
