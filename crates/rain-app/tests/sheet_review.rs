@@ -2575,3 +2575,37 @@ fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
     );
     stop(rt, &tokio_rt);
 }
+
+#[test]
+fn too_wide_number_aria_label_has_the_full_value_not_hashes() {
+    let initial =
+        "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=60\n@rows 1\n1234567890\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Wide.sheet", initial)]);
+    let path = SpreadsheetPath::new("Wide.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(&mut rt, "cell loaded", Duration::from_secs(4), |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("A1").unwrap())
+            .is_some()
+    });
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(GridSelection::single(0, 0));
+    });
+    rt.frame(1.0 / 60.0);
+    let cell = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("sheet-grid-cell-0-0"))
+        .expect("grid cell element");
+    let label = cell.label.clone().unwrap_or_default();
+    assert_eq!(label, "A1, 1234567890", "{cell:?}");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("###")),
+        "the drawn cell should still abbreviate the too-wide number"
+    );
+    stop(rt, &tokio_rt);
+}

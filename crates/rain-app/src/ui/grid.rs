@@ -296,6 +296,8 @@ pub struct GridCellStyle {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GridCell {
     pub text: String,
+    /// Full value for screen readers when the drawn text is abbreviated.
+    pub a11y_text: Option<String>,
     pub style: GridCellStyle,
 }
 
@@ -304,6 +306,7 @@ impl GridCell {
     pub fn text(value: impl Into<String>) -> Self {
         Self {
             text: value.into(),
+            a11y_text: None,
             style: GridCellStyle::default(),
         }
     }
@@ -312,6 +315,7 @@ impl GridCell {
     pub fn styled(value: impl Into<String>, style: GridCellStyle) -> Self {
         Self {
             text: value.into(),
+            a11y_text: None,
             style,
         }
     }
@@ -947,7 +951,9 @@ impl<S: 'static> RowRender<S> {
         }
         let real_row = self.row_label.as_ref().map_or(r, |label| label(s, r));
         let address = format!("{}{}", column_label(col), real_row + 1);
-        let displayed = if cell.text.is_empty() {
+        let displayed = if let Some(value) = cell.a11y_text.as_ref() {
+            value.clone()
+        } else if cell.text.is_empty() {
             "empty".to_owned()
         } else {
             cell.text.clone()

@@ -1137,13 +1137,19 @@ impl SpreadsheetState {
             } else {
                 cell.displayed.clone()
             };
+        let mut a11y_text = None;
         if cell.value_type == CellValueType::Number
             && !text.is_empty()
             && numeric_too_wide(&text, width, resolved.bold)
         {
+            a11y_text = Some(text.clone());
             text = "###".to_owned();
         }
-        GridCell::styled(text, style)
+        GridCell {
+            text,
+            a11y_text,
+            style,
+        }
     }
 
     /// Rectangle of one cell in grid-root coordinates, for overlays.
