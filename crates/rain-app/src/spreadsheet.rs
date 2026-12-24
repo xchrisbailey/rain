@@ -1072,6 +1072,17 @@ impl RainApp {
         }
     }
 
+    pub(crate) fn handle_spreadsheet_renamed(
+        &mut self,
+        from: &SpreadsheetPath,
+        to: &SpreadsheetPath,
+    ) {
+        if self.spreadsheet.path.as_ref() == Some(from) {
+            self.spreadsheet.missing_notice =
+                Some(format!("This Spreadsheet was renamed to {to}."));
+        }
+    }
+
     pub(crate) fn handle_spreadsheet_rescan(&mut self) {
         self.refresh_spreadsheets();
         if self.active_view != ActiveView::Spreadsheet || self.spreadsheet.path.is_none() {
@@ -1089,6 +1100,7 @@ impl RainApp {
         if self.active_view != ActiveView::Spreadsheet || self.spreadsheet.path.is_none() {
             return;
         }
+        self.refresh_spreadsheets();
         self.spreadsheet.mark_reload();
         if let Some(path) = self.spreadsheet.path.clone() {
             let epoch = self.spreadsheet.epoch;

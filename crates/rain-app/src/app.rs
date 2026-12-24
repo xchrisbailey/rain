@@ -1888,6 +1888,9 @@ impl RainApp {
                         VaultEvent::SpreadsheetDeleted { path } => {
                             self.handle_spreadsheet_deleted(&path);
                         }
+                        VaultEvent::SpreadsheetRenamed { from, to, .. } => {
+                            self.handle_spreadsheet_renamed(&from, &to);
+                        }
                     }
                 }
                 AppMsg::WsStatus(connected) => {

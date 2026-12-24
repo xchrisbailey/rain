@@ -19,9 +19,9 @@ use crate::types::{
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DeviceInfo,
     DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope,
     PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
-    SearchEnvelope, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TodoListEnvelope,
-    ToggleTodoBody, UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateFolderMetaBody,
-    UpdateMarkdownBody, VaultInfo,
+    RenameSpreadsheetBody, SearchEnvelope, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope,
+    TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody, UpdateCalendarPreferencesBody,
+    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -104,13 +104,22 @@ impl RainClient {
 
     /// `GET /v1/pages`
     pub async fn list_pages(&self, folder: Option<&str>) -> Result<Vec<PageSummary>, ClientError> {
+        let (pages, _) = self.list_pages_and_spreadsheets(folder).await?;
+        Ok(pages)
+    }
+
+    /// `GET /v1/pages` returning both Pages and Spreadsheets in the folder scope.
+    pub async fn list_pages_and_spreadsheets(
+        &self,
+        folder: Option<&str>,
+    ) -> Result<(Vec<PageSummary>, Vec<SpreadsheetSummary>), ClientError> {
         let mut url = self.endpoint(&["v1", "pages"])?;
         if let Some(f) = folder {
             url.query_pairs_mut().append_pair("folder", f);
         }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         let env: PageListEnvelope = decode_response(resp).await?;
-        Ok(env.pages)
+        Ok((env.pages, env.spreadsheets))
     }
 
     /// `GET /v1/pages/{*path}`
@@ -122,7 +131,18 @@ impl RainClient {
 
     /// `GET /v1/spreadsheets`
     pub async fn list_spreadsheets(&self) -> Result<Vec<SpreadsheetSummary>, ClientError> {
-        let url = self.endpoint(&["v1", "spreadsheets"])?;
+        self.list_spreadsheets_in(None).await
+    }
+
+    /// `GET /v1/spreadsheets` restricted to a folder and its descendants.
+    pub async fn list_spreadsheets_in(
+        &self,
+        folder: Option<&str>,
+    ) -> Result<Vec<SpreadsheetSummary>, ClientError> {
+        let mut url = self.endpoint(&["v1", "spreadsheets"])?;
+        if let Some(f) = folder {
+            url.query_pairs_mut().append_pair("folder", f);
+        }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         let env: SpreadsheetListEnvelope = decode_response(resp).await?;
         Ok(env.spreadsheets)
@@ -227,6 +247,48 @@ impl RainClient {
         batch: &EditBatch,
     ) -> Result<EditSpreadsheetResponse, ClientError> {
         self.edit_spreadsheet(path, batch).await
+    }
+
+    /// `POST /v1/spreadsheets/{*path}/rename`
+    pub async fn rename_spreadsheet(
+        &self,
+        from: &SpreadsheetPath,
+        to: &SpreadsheetPath,
+        base_rev: Option<rain_core::SpreadsheetRevision>,
+    ) -> Result<SpreadsheetSummary, ClientError> {
+        let url = self.path_endpoint(&["v1", "spreadsheets"], from.as_str(), Some("rename"))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&RenameSpreadsheetBody { to, base_rev })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `DELETE /v1/spreadsheets/{*path}`
+    pub async fn delete_spreadsheet(
+        &self,
+        path: &SpreadsheetPath,
+        permanent: bool,
+    ) -> Result<(), ClientError> {
+        let mut url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), None)?;
+        if permanent {
+            url.query_pairs_mut().append_pair("permanent", "true");
+        }
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(decode_error(status, resp).await)
+        }
     }
 
     /// `POST /v1/pages`

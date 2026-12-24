@@ -1152,3 +1152,211 @@ async fn cli_sheet_create_set_edit_live_server_and_two_writers() {
 
     handle.shutdown().await;
 }
+
+fn cli_file_ops(base: &[&str], tmp_path: &std::path::Path, live: bool) {
+    let run = |extra: &[&str]| {
+        let mut args: Vec<&str> = base.to_vec();
+        args.extend_from_slice(extra);
+        run_json(&args, None)
+    };
+
+    let (ok, val) = run(&["folder", "create", "Work"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    let (ok, val) = run(&["page", "create", "Work/Note.md", "--body", "hi"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    let (ok, val) = run(&["sheet", "create", "Work/Budget", "--sheet", "Data"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    fs::write(
+        tmp_path.join("Work/Broken.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Bad\n@rows 1\nbad\\q\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp_path.join("Bad.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Bad\n@rows 1\nbad\\q\n",
+    )
+    .unwrap();
+
+    // Counts and listings include Spreadsheets.
+    let (ok, val) = run(&["vault", "info"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["page_count"], 1);
+    assert_eq!(val["data"]["spreadsheet_count"], 3);
+    let (ok, val) = run(&["folder", "list"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    let work = val["data"]["folders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "Work")
+        .unwrap();
+    assert_eq!(work["page_count"], 1);
+    assert_eq!(work["spreadsheet_count"], 2);
+    let (ok, val) = run(&["page", "list", "--folder", "Work"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(val["data"]["spreadsheets"].as_array().unwrap().len(), 2);
+    let (ok, val) = run(&["sheet", "list", "--folder", "Work"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["spreadsheets"].as_array().unwrap().len(), 2);
+
+    // Sheet info gives the revision used for rename checks.
+    let (ok, val) = run(&["sheet", "info", "Work/Budget"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    let rev = val["data"]["rev"].as_u64().unwrap();
+    let wrong = if rev == 1 { 2 } else { rev - 1 };
+    let wrong_str = wrong.to_string();
+    let (ok, val) = run(&[
+        "sheet",
+        "rename",
+        "Work/Budget",
+        "Work/Renamed",
+        "--base-rev",
+        &wrong_str,
+    ]);
+    assert!(!ok && val["ok"] == false, "{val}");
+    assert!(val["error"].as_str().unwrap().contains("conflict"), "{val}");
+    assert!(tmp_path.join("Work/Budget.sheet").is_file());
+
+    let rev_str = rev.to_string();
+    let (ok, val) = if live {
+        run(&[
+            "sheet",
+            "rename",
+            "Work/Budget",
+            "Work/Renamed",
+            "--base-rev",
+            &rev_str,
+        ])
+    } else {
+        run(&["sheet", "rename", "Work/Budget", "Work/Renamed"])
+    };
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Work/Renamed.sheet");
+    if live {
+        assert_eq!(val["data"]["rev"], rev);
+    }
+    assert!(!tmp_path.join("Work/Budget.sheet").exists());
+    assert!(tmp_path.join("Work/Renamed.sheet").is_file());
+
+    // Renaming over an existing file is refused; damaged sheets can rename and delete.
+    let (ok, val) = run(&["sheet", "rename", "Work/Renamed", "Work/Broken"]);
+    assert!(!ok && val["ok"] == false, "{val}");
+    assert!(tmp_path.join("Work/Renamed.sheet").is_file());
+    assert!(tmp_path.join("Work/Broken.sheet").is_file());
+    let (ok, val) = run(&["sheet", "rename", "Bad", "Moved/Bad"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(val["data"]["problem"].is_object(), "{val}");
+    let (ok, val) = run(&["sheet", "delete", "Moved/Bad"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["deleted"], "Moved/Bad.sheet");
+    assert!(!tmp_path.join("Moved/Bad.sheet").exists());
+
+    // Delete moves the file to Trash by default.
+    let (ok, val) = run(&["sheet", "delete", "Work/Renamed"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(!tmp_path.join("Work/Renamed.sheet").exists());
+    let trash: Vec<_> = fs::read_dir(tmp_path.join(".rain/trash"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        trash.iter().any(|n| n.ends_with("Work__Renamed.sheet")),
+        "{trash:?}"
+    );
+    assert!(
+        trash.iter().any(|n| n.ends_with("Moved__Bad.sheet")),
+        "{trash:?}"
+    );
+
+    // Folder rename includes its Spreadsheet; counts still include it.
+    let (ok, val) = run(&["folder", "rename", "Work", "Studio", "--update-links"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["page_count"], 1);
+    assert_eq!(val["data"]["spreadsheet_count"], 1);
+    assert!(tmp_path.join("Studio/Broken.sheet").is_file());
+    assert!(tmp_path.join("Studio/Note.md").is_file());
+    let (ok, val) = run(&["sheet", "info", "Studio/Broken"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["problem"]["line"], 5);
+
+    // Folder delete refuses unmanaged files without moving anything.
+    fs::write(tmp_path.join("Studio/attachment.txt"), "keep").unwrap();
+    let (ok, val) = run(&["folder", "delete", "Work"]);
+    assert!(!ok && val["ok"] == false, "{val}");
+    // Renamed folder is Studio now; deleting Work is just not found.
+    let (ok, val) = run(&["folder", "delete", "Studio"]);
+    assert!(!ok && val["ok"] == false, "{val}");
+    assert!(
+        val["error"].as_str().unwrap().contains("does not manage"),
+        "{val}"
+    );
+    assert!(tmp_path.join("Studio/Note.md").is_file());
+    assert!(tmp_path.join("Studio/Broken.sheet").is_file());
+    fs::remove_file(tmp_path.join("Studio/attachment.txt")).unwrap();
+    let (ok, val) = run(&["folder", "delete", "Studio"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(!tmp_path.join("Studio").exists());
+    assert!(!tmp_path.join("Studio/Note.md").exists());
+    assert!(!tmp_path.join("Studio/Broken.sheet").exists());
+    let trash: Vec<_> = fs::read_dir(tmp_path.join(".rain/trash"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        trash.iter().any(|n| n.ends_with("Studio__Note.md")),
+        "{trash:?}"
+    );
+    assert!(
+        trash.iter().any(|n| n.ends_with("Studio__Broken.sheet")),
+        "{trash:?}"
+    );
+
+    // Permanent delete removes tracked contents without adding to Trash.
+    let (ok, _) = run(&["folder", "create", "Temp"]);
+    assert!(ok);
+    let (ok, _) = run(&["sheet", "create", "Temp/Scratch"]);
+    assert!(ok);
+    let (ok, val) = run(&["folder", "delete", "Temp", "--permanent"]);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(!tmp_path.join("Temp").exists());
+}
+
+#[test]
+fn cli_sheet_rename_delete_and_folder_counts_offline() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let base = ["--vault", v, "--json"];
+    cli_file_ops(&base, tmp.path(), false);
+
+    // Human-visible output names folders and trash clearly.
+    let out = rain_cmd()
+        .args(["--vault", v, "sheet", "list"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+}
+
+#[tokio::test]
+async fn cli_sheet_rename_delete_and_folder_counts_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().to_path_buf();
+    let mut cfg = ServerConfig::new(path.clone());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let token = handle.local_token().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let base = [
+            "--server",
+            url.as_str(),
+            "--token",
+            token.as_str(),
+            "--json",
+        ];
+        cli_file_ops(&base, &path, true);
+    })
+    .await
+    .unwrap();
+    handle.shutdown().await;
+}

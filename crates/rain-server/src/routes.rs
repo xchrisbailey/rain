@@ -24,11 +24,12 @@ use crate::protocol::{
     AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, CalendarEventsResponse,
     CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest,
     CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DeleteFolderResponse,
-    DeletePageResponse, DeviceListResponse, ErrorResponse, FolderListResponse, HealthResponse,
-    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest,
-    RenamePageRequest, RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse,
-    SpreadsheetListResponse, TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest,
-    UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
+    DeletePageResponse, DeleteSpreadsheetResponse, DeviceListResponse, ErrorResponse,
+    FolderListResponse, HealthResponse, PageListResponse, PairClaimRequest, PairClaimResponse,
+    PairStartRequest, RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest,
+    RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse,
+    TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest,
+    UpdatePageRequest, VaultInfoResponse,
 };
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -150,10 +151,14 @@ pub(crate) async fn health() -> impl IntoResponse {
 }
 
 pub(crate) async fn vault_info(State(state): State<Arc<AppState>>) -> Response {
-    let (vault_path, page_count, open_todos, total_todos) = {
+    let (vault_path, page_count, spreadsheet_count, open_todos, total_todos) = {
         let vault = state.vault.lock().await;
         let pages = match vault.list_pages(None) {
             Ok(p) => p,
+            Err(e) => return map_vault_error(e),
+        };
+        let spreadsheet_count = match vault.count_spreadsheets() {
+            Ok(count) => count,
             Err(e) => return map_vault_error(e),
         };
         let open: usize = pages.iter().map(|p| p.open_todos).sum();
@@ -161,6 +166,7 @@ pub(crate) async fn vault_info(State(state): State<Arc<AppState>>) -> Response {
         (
             vault.root().to_string_lossy().into_owned(),
             pages.len(),
+            spreadsheet_count,
             open,
             total,
         )
@@ -177,6 +183,7 @@ pub(crate) async fn vault_info(State(state): State<Arc<AppState>>) -> Response {
     Json(VaultInfoResponse {
         vault_path,
         page_count,
+        spreadsheet_count,
         open_todos,
         total_todos,
         bind_addr: state.bind_addr.to_string(),
@@ -195,15 +202,27 @@ pub(crate) async fn list_pages(
     Query(query): Query<ListPagesQuery>,
 ) -> Response {
     let vault = state.vault.lock().await;
-    match vault.list_pages(query.folder.as_deref()) {
-        Ok(pages) => Json(PageListResponse { pages }).into_response(),
-        Err(e) => map_vault_error(e),
-    }
+    let pages = match vault.list_pages(query.folder.as_deref()) {
+        Ok(pages) => pages,
+        Err(e) => return map_vault_error(e),
+    };
+    let spreadsheets = match vault.list_spreadsheets_in(query.folder.as_deref()) {
+        Ok(spreadsheets) => spreadsheets,
+        Err(e) => return map_vault_error(e),
+    };
+    Json(PageListResponse {
+        pages,
+        spreadsheets,
+    })
+    .into_response()
 }
 
-pub(crate) async fn list_spreadsheets(State(state): State<Arc<AppState>>) -> Response {
+pub(crate) async fn list_spreadsheets(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ListPagesQuery>,
+) -> Response {
     let vault = state.vault.lock().await;
-    match vault.list_spreadsheets() {
+    match vault.list_spreadsheets_in(query.folder.as_deref()) {
         Ok(spreadsheets) => Json(SpreadsheetListResponse { spreadsheets }).into_response(),
         Err(e) => map_vault_error(e),
     }
@@ -393,17 +412,23 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
         });
         committed
     };
-    let events_tx = state.events_tx.clone();
+    let state_for_task = Arc::clone(&state);
     let task = tokio::spawn(async move {
         let outcome = match tokio::task::spawn_blocking(move || committed.calculate()).await {
             Ok(outcome) => outcome,
             Err(_) => return None,
         };
-        let _ = events_tx.send(VaultEvent::SpreadsheetUpdated {
-            path: outcome.path.clone(),
-            rev: outcome.rev,
-            changed_ranges: outcome.changed_ranges.clone(),
-        });
+        let vault = state_for_task.vault.lock().await;
+        if vault.spreadsheet_rev_is_current(&outcome.path, outcome.rev) {
+            let _ = state_for_task
+                .events_tx
+                .send(VaultEvent::SpreadsheetUpdated {
+                    path: outcome.path.clone(),
+                    rev: outcome.rev,
+                    changed_ranges: outcome.changed_ranges.clone(),
+                });
+        }
+        drop(vault);
         Some(outcome)
     });
     match task.await {
@@ -415,19 +440,67 @@ async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Byte
     }
 }
 
+pub(crate) async fn delete_spreadsheet(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    Query(query): Query<DeleteQuery>,
+) -> Response {
+    let path = match SpreadsheetPath::new(&raw_path) {
+        Ok(path) => path,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let permanent = query.permanent.unwrap_or(false);
+    let mut vault = state.vault.lock().await;
+    match vault.delete_spreadsheet(&path, permanent) {
+        Ok(()) => {
+            let _ = state
+                .events_tx
+                .send(VaultEvent::SpreadsheetDeleted { path: path.clone() });
+            Json(DeleteSpreadsheetResponse { deleted: path }).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
 pub(crate) async fn post_spreadsheet_action(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
     body: Bytes,
 ) -> Response {
     if raw_path.ends_with("/edit") {
-        apply_spreadsheet_edit(state, &raw_path, body).await
-    } else {
-        json_error(
-            StatusCode::NOT_FOUND,
-            format!("unknown Spreadsheet action: {raw_path}"),
-        )
+        return apply_spreadsheet_edit(state, &raw_path, body).await;
     }
+    if let Some(sheet_raw) = raw_path.strip_suffix("/rename") {
+        let req: RenameSpreadsheetRequest = match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let from = match SpreadsheetPath::new(sheet_raw) {
+            Ok(path) => path,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let base_rev = if state.fault_injection.skip_rev_check {
+            None
+        } else {
+            req.base_rev
+        };
+        let mut vault = state.vault.lock().await;
+        return match vault.rename_spreadsheet(&from, &req.to, base_rev) {
+            Ok(summary) => {
+                let _ = state.events_tx.send(VaultEvent::SpreadsheetRenamed {
+                    from,
+                    to: req.to,
+                    rev: summary.rev,
+                });
+                Json(summary).into_response()
+            }
+            Err(e) => map_vault_error(e),
+        };
+    }
+    json_error(
+        StatusCode::NOT_FOUND,
+        format!("unknown Spreadsheet action: {raw_path}"),
+    )
 }
 
 pub(crate) async fn get_page(

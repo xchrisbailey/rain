@@ -230,6 +230,40 @@ impl SpreadsheetStore {
         }
         Ok(TouchOutcome { digest, rev })
     }
+
+    fn remove_path(&mut self, path: &SpreadsheetPath) {
+        self.contents.remove(path);
+        self.revisions.remove(path);
+        self.known_paths.remove(path);
+    }
+
+    fn rename_path(&mut self, from: &SpreadsheetPath, to: &SpreadsheetPath) {
+        let content = self.contents.remove(from);
+        let revisions = self.revisions.remove(from);
+        let known = self.known_paths.remove(from);
+        self.contents.remove(to);
+        self.revisions.remove(to);
+        self.known_paths.remove(to);
+        if let Some(content) = content {
+            self.contents.insert(to.clone(), content);
+        }
+        if let Some(revisions) = revisions {
+            self.revisions.insert(to.clone(), revisions);
+        }
+        if known {
+            self.known_paths.insert(to.clone());
+        }
+    }
+
+    fn remove_under_folder(&mut self, folder: &FolderPath) {
+        let prefix = format!("{}/", folder.as_str());
+        self.contents
+            .retain(|path, _| !path.as_str().starts_with(&prefix));
+        self.revisions
+            .retain(|path, _| !path.as_str().starts_with(&prefix));
+        self.known_paths
+            .retain(|path| !path.as_str().starts_with(&prefix));
+    }
 }
 
 fn decode_spreadsheet(bytes: Vec<u8>) -> LoadedSpreadsheet {
@@ -630,10 +664,25 @@ impl Vault {
 
     /// Lists all `.sheet` files in the vault (including malformed/newer ones) sorted by path.
     pub fn list_spreadsheets(&self) -> Result<Vec<SpreadsheetSummary>, VaultError> {
+        self.list_spreadsheets_in(None)
+    }
+
+    /// Lists `.sheet` files, optionally restricted to a folder and its descendants.
+    pub fn list_spreadsheets_in(
+        &self,
+        folder: Option<&str>,
+    ) -> Result<Vec<SpreadsheetSummary>, VaultError> {
+        let folder_prefix = folder.and_then(|f| {
+            let trimmed = f.trim().trim_matches('/');
+            (!trimmed.is_empty()).then(|| format!("{trimmed}/"))
+        });
         let mut paths = Vec::new();
         collect_spreadsheet_paths(&self.root, &self.root, &mut paths)?;
         paths.sort();
         paths.dedup();
+        if let Some(prefix) = &folder_prefix {
+            paths.retain(|path| path.as_str().starts_with(prefix));
+        }
         if paths.is_empty() {
             return Ok(Vec::new());
         }
@@ -667,6 +716,153 @@ impl Vault {
             summaries.push(summary);
         }
         Ok(summaries)
+    }
+
+    /// Counts `.sheet` files without parsing or allocating revisions.
+    pub fn count_spreadsheets(&self) -> Result<usize, VaultError> {
+        let mut paths = Vec::new();
+        collect_spreadsheet_paths(&self.root, &self.root, &mut paths)?;
+        paths.sort();
+        paths.dedup();
+        Ok(paths.len())
+    }
+
+    /// Returns whether `path` still holds `rev` in the revision store.
+    ///
+    /// Used after a calculation completes to avoid publishing an event for a
+    /// Spreadsheet that was renamed or deleted while the calculation ran.
+    #[must_use]
+    pub fn spreadsheet_rev_is_current(
+        &self,
+        path: &SpreadsheetPath,
+        rev: SpreadsheetRevision,
+    ) -> bool {
+        let store = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store
+            .revisions
+            .get(path)
+            .is_some_and(|record| record.rev == rev)
+    }
+
+    /// Renames or moves a Spreadsheet, preserving its revision and history at the new path.
+    pub fn rename_spreadsheet(
+        &mut self,
+        from: &SpreadsheetPath,
+        to: &SpreadsheetPath,
+        base_rev: Option<SpreadsheetRevision>,
+    ) -> Result<SpreadsheetSummary, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let from_abs = self.root.join(from.to_relative_path());
+        let to_abs = self.root.join(to.to_relative_path());
+        if !from_abs.is_file() {
+            return Err(VaultError::NotFound(from.to_string()));
+        }
+        let same_file = from == to || (to_abs.exists() && same_file_on_disk(&from_abs, &to_abs));
+        if to_abs.exists() && from != to && !same_file {
+            return Err(VaultError::SpreadsheetAlreadyExists(to.clone()));
+        }
+        self.prepare_revisions(true, true)?;
+        let bytes = fs::read(&from_abs)?;
+        let rev = {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = store.touch_and_update(from, &bytes)?;
+            if let Some(expected) = base_rev
+                && expected != outcome.rev
+            {
+                return Err(VaultError::SpreadsheetConflict {
+                    path: from.clone(),
+                    current_rev: outcome.rev,
+                    cells: Vec::new(),
+                });
+            }
+            outcome.rev
+        };
+
+        if from != to {
+            if let Some(parent) = to_abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let case_only = same_file;
+            // Keep the case-only rename out of the watcher as an outside delete/create.
+            let same_name_after = case_only && from_abs.exists();
+            fs::rename(&from_abs, &to_abs)?;
+            if let Ok(mut cache) = self.self_writes.lock() {
+                if same_name_after || from_abs.exists() {
+                    cache.record_spreadsheet_write(from, &bytes);
+                } else {
+                    cache.record_spreadsheet_delete(from);
+                }
+                cache.record_spreadsheet_write(to, &bytes);
+            }
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.rename_path(from, to);
+        }
+
+        let store = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(content) = store.contents.get(to) else {
+            return Err(VaultError::NotFound(to.to_string()));
+        };
+        let summary = match &content.state {
+            CachedSpreadsheetState::Valid { spreadsheet } => SpreadsheetSummary {
+                path: to.clone(),
+                rev,
+                sheets: spreadsheet.sheet_names(),
+                problem: None,
+            },
+            CachedSpreadsheetState::Invalid { error, .. } => SpreadsheetSummary {
+                path: to.clone(),
+                rev,
+                sheets: Vec::new(),
+                problem: Some(error.clone()),
+            },
+        };
+        Ok(summary)
+    }
+
+    /// Deletes a Spreadsheet. Moves the raw file (even a damaged one) to Trash by default.
+    pub fn delete_spreadsheet(
+        &mut self,
+        path: &SpreadsheetPath,
+        permanent: bool,
+    ) -> Result<(), VaultError> {
+        let _lock = self.acquire_lock()?;
+        let abs = self.root.join(path.to_relative_path());
+        if !abs.is_file() {
+            return Err(VaultError::NotFound(path.to_string()));
+        }
+        if permanent {
+            if let Ok(mut cache) = self.self_writes.lock() {
+                cache.record_spreadsheet_delete(path);
+            }
+            fs::remove_file(&abs)?;
+        } else {
+            let trash_dir = self.root.join(".rain").join("trash");
+            fs::create_dir_all(&trash_dir)?;
+            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let dest = trash_destination(&trash_dir, &stamp, path.as_str(), ".sheet");
+            if let Ok(mut cache) = self.self_writes.lock() {
+                cache.record_spreadsheet_delete(path);
+            }
+            fs::rename(&abs, &dest)?;
+        }
+        let mut store = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.remove_path(path);
+        Ok(())
     }
 
     /// Creates a new Spreadsheet with one empty Sheet, refusing to overwrite an existing file.
@@ -1430,14 +1626,7 @@ impl Vault {
             let trash_dir = self.root.join(".rain").join("trash");
             fs::create_dir_all(&trash_dir)?;
             let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-            let flat = path.as_str().replace('/', "__");
-            let mut dest = trash_dir.join(format!("{stamp}-{flat}"));
-            let mut n = 1usize;
-            while dest.exists() {
-                let stem = flat.strip_suffix(".md").unwrap_or(&flat);
-                dest = trash_dir.join(format!("{stamp}-{stem}-{n}.md"));
-                n += 1;
-            }
+            let dest = trash_destination(&trash_dir, &stamp, path.as_str(), ".md");
             fs::rename(&abs, &dest)?;
         }
 
@@ -1459,7 +1648,8 @@ impl Vault {
         if !from_abs.exists() {
             return Err(VaultError::NotFound(from.to_string()));
         }
-        if to_abs.exists() && from != to {
+        let same_file = from == to || (to_abs.exists() && same_file_on_disk(&from_abs, &to_abs));
+        if to_abs.exists() && from != to && !same_file {
             return Err(VaultError::AlreadyExists(to.clone()));
         }
         let next_rev = self.check_base_rev_existing(from, base_rev)?;
@@ -1475,9 +1665,29 @@ impl Vault {
         };
 
         let raw_bytes = fs::read(&from_abs)?;
-        self.record_self_delete(from);
-        self.write_atomic(to, &raw_bytes)?;
-        fs::remove_file(&from_abs)?;
+        if from != to {
+            if let Some(parent) = to_abs.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let case_only = same_file;
+            if case_only {
+                fs::rename(&from_abs, &to_abs)?;
+            } else {
+                self.record_self_delete(from);
+                self.write_atomic(to, &raw_bytes)?;
+                fs::remove_file(&from_abs)?;
+            }
+            if let Ok(mut cache) = self.self_writes.lock() {
+                if from_abs.exists() {
+                    if let Ok(bytes) = fs::read(&from_abs) {
+                        cache.record_write(from, &bytes);
+                    }
+                } else {
+                    cache.record_delete(from);
+                }
+                cache.record_write(to, &raw_bytes);
+            }
+        }
 
         self.index.remove_page(from)?;
         let renamed_page = self.index.reindex_file(&self.root, to, Some(next_rev))?;
@@ -1512,17 +1722,16 @@ impl Vault {
         found.sort();
         found.dedup();
         let meta = self.load_folder_meta();
-        Ok(found
-            .into_iter()
-            .map(|path| {
-                let entry = meta.get(&path);
-                FolderSummary {
-                    path,
-                    icon: entry.and_then(|m| m.icon.clone()),
-                    color: entry.and_then(|m| m.color.clone()),
-                }
-            })
-            .collect())
+        let mut out = Vec::with_capacity(found.len());
+        for path in found {
+            let entry = meta.get(&path);
+            out.push(self.folder_summary(
+                path,
+                entry.and_then(|m| m.icon.clone()),
+                entry.and_then(|m| m.color.clone()),
+            )?);
+        }
+        Ok(out)
     }
 
     /// Creates a real directory in the vault and optionally stores its icon/color metadata.
@@ -1555,11 +1764,7 @@ impl Vault {
         }
         self.save_folder_meta(&meta)?;
 
-        Ok(FolderSummary {
-            path,
-            icon: clean_icon,
-            color: clean_color,
-        })
+        self.folder_summary(path, clean_icon, clean_color)
     }
 
     /// Updates optional icon/color metadata for an existing folder in `.rain/folders.json`.
@@ -1589,10 +1794,34 @@ impl Vault {
         }
         self.save_folder_meta(&meta)?;
 
+        self.folder_summary(path.clone(), clean_icon, clean_color)
+    }
+
+    /// Returns a folder summary with descendant Page and Spreadsheet counts.
+    fn folder_summary(
+        &self,
+        path: FolderPath,
+        icon: Option<String>,
+        color: Option<String>,
+    ) -> Result<FolderSummary, VaultError> {
+        let page_count = self.index.list_pages(Some(path.as_str()))?.len();
+        let prefix = format!("{}/", path.as_str());
+        let mut sheet_paths = Vec::new();
+        collect_spreadsheet_paths(
+            &self.root,
+            &self.root.join(path.to_relative_path()),
+            &mut sheet_paths,
+        )?;
+        let spreadsheet_count = sheet_paths
+            .iter()
+            .filter(|sheet| sheet.as_str().starts_with(&prefix))
+            .count();
         Ok(FolderSummary {
-            path: path.clone(),
-            icon: clean_icon,
-            color: clean_color,
+            path,
+            icon,
+            color,
+            page_count,
+            spreadsheet_count,
         })
     }
 
@@ -1613,11 +1842,11 @@ impl Vault {
         if from == to {
             let meta = self.load_folder_meta();
             let entry = meta.get(from);
-            return Ok(FolderSummary {
-                path: from.clone(),
-                icon: entry.and_then(|m| m.icon.clone()),
-                color: entry.and_then(|m| m.color.clone()),
-            });
+            return self.folder_summary(
+                from.clone(),
+                entry.and_then(|m| m.icon.clone()),
+                entry.and_then(|m| m.color.clone()),
+            );
         }
         let from_prefix = format!("{}/", from.as_str());
         if to.as_str().starts_with(&from_prefix) {
@@ -1625,42 +1854,94 @@ impl Vault {
                 "cannot move folder '{from}' into its own descendant '{to}'"
             )));
         }
-        if to_abs.exists() {
+        let same_folder = to_abs.exists() && same_file_on_disk(&from_abs, &to_abs);
+        if to_abs.exists() && !same_folder {
             return Err(VaultError::FolderAlreadyExists(to.clone()));
         }
 
-        // Collect all indexed pages living under `from` before moving the directory.
-        let affected_pages: Vec<PagePath> = self
-            .index
-            .list_pages(Some(from.as_str()))?
-            .into_iter()
-            .map(|p| p.path)
-            .collect();
+        let contents = inspect_folder_contents(&self.root, &from_abs)?;
         let mut moves: Vec<(PagePath, PagePath, HashSet<PagePath>)> = Vec::new();
-        for old_page in affected_pages {
+        for old_page in &contents.pages {
             if let Some(rel) = old_page.as_str().strip_prefix(&from_prefix) {
                 let new_page = PagePath::new(format!("{}/{rel}", to.as_str()))?;
                 let sources: HashSet<PagePath> = if update_links {
                     self.index
-                        .backlinks(&old_page)?
+                        .backlinks(old_page)?
                         .into_iter()
                         .map(|b| b.source_path)
                         .collect()
                 } else {
                     HashSet::new()
                 };
-                moves.push((old_page, new_page, sources));
+                moves.push((old_page.clone(), new_page, sources));
             }
         }
+        let sheet_moves: Vec<(SpreadsheetPath, SpreadsheetPath)> = contents
+            .sheets
+            .iter()
+            .filter_map(|old_sheet| {
+                old_sheet
+                    .as_str()
+                    .strip_prefix(&from_prefix)
+                    .and_then(|rel| {
+                        SpreadsheetPath::new(format!("{}/{rel}", to.as_str()))
+                            .ok()
+                            .map(|new_sheet| (old_sheet.clone(), new_sheet))
+                    })
+            })
+            .collect();
 
         if let Some(parent) = to_abs.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::rename(&from_abs, &to_abs)?;
 
+        // Record every moved managed file in the self-write cache so the watcher
+        // does not report Rain's folder rename as external deletes and creates.
+        if let Ok(mut cache) = self.self_writes.lock() {
+            for (old_page, new_page, _) in &moves {
+                let old_abs = self.root.join(old_page.to_relative_path());
+                let new_abs = self.root.join(new_page.to_relative_path());
+                if let Ok(bytes) = fs::read(&new_abs) {
+                    cache.record_write(new_page, &bytes);
+                }
+                if old_abs.exists() {
+                    if let Ok(bytes) = fs::read(&old_abs) {
+                        cache.record_write(old_page, &bytes);
+                    }
+                } else {
+                    cache.record_delete(old_page);
+                }
+            }
+            for (old_sheet, new_sheet) in &sheet_moves {
+                let old_abs = self.root.join(old_sheet.to_relative_path());
+                let new_abs = self.root.join(new_sheet.to_relative_path());
+                if let Ok(bytes) = fs::read(&new_abs) {
+                    cache.record_spreadsheet_write(new_sheet, &bytes);
+                }
+                if old_abs.exists() {
+                    if let Ok(bytes) = fs::read(&old_abs) {
+                        cache.record_spreadsheet_write(old_sheet, &bytes);
+                    }
+                } else {
+                    cache.record_spreadsheet_delete(old_sheet);
+                }
+            }
+        }
+
+        // Carry Spreadsheet revisions and cached contents to their new paths.
+        {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (old_sheet, new_sheet) in &sheet_moves {
+                store.rename_path(old_sheet, new_sheet);
+            }
+        }
+
         // Update index entries for moved pages.
         for (old_page, new_page, _) in &moves {
-            self.record_self_delete(old_page);
             self.index.remove_page(old_page)?;
             let _ = self.index.reindex_file(&self.root, new_page, None)?;
         }
@@ -1706,15 +1987,16 @@ impl Vault {
         self.save_folder_meta(&new_meta)?;
 
         let entry = new_meta.get(to);
-        Ok(FolderSummary {
-            path: to.clone(),
-            icon: entry.and_then(|m| m.icon.clone()),
-            color: entry.and_then(|m| m.color.clone()),
-        })
+        self.folder_summary(
+            to.clone(),
+            entry.and_then(|m| m.icon.clone()),
+            entry.and_then(|m| m.color.clone()),
+        )
     }
 
-    /// Deletes a folder. By default moves all contained `.md` pages safely into
-    /// `.rain/trash/<timestamp>-<name>.md` and removes the directory tree.
+    /// Deletes a folder. By default moves contained Pages and Spreadsheets (including
+    /// damaged ones) into `.rain/trash/` and removes the directory tree. Refuses
+    /// before changing anything when the folder holds files Rain does not manage.
     pub fn delete_folder(&mut self, path: &FolderPath, permanent: bool) -> Result<(), VaultError> {
         let _lock = self.acquire_lock()?;
         let abs = self.root.join(path.to_relative_path());
@@ -1722,7 +2004,14 @@ impl Vault {
             return Err(VaultError::NotFound(path.to_string()));
         }
 
-        let affected_pages: Vec<PagePath> = self
+        let contents = inspect_folder_contents(&self.root, &abs)?;
+        if !permanent && !contents.unmanaged.is_empty() {
+            return Err(VaultError::InvalidFolderOp(format!(
+                "folder '{path}' contains files Rain does not manage: {}",
+                contents.unmanaged.join(", ")
+            )));
+        }
+        let indexed_pages: Vec<PagePath> = self
             .index
             .list_pages(Some(path.as_str()))?
             .into_iter()
@@ -1730,33 +2019,67 @@ impl Vault {
             .collect();
 
         if permanent {
-            for p in &affected_pages {
-                self.record_self_delete(p);
+            if let Ok(mut cache) = self.self_writes.lock() {
+                for p in &contents.pages {
+                    cache.record_delete(p);
+                }
+                for s in &contents.sheets {
+                    cache.record_spreadsheet_delete(s);
+                }
+            }
+            for p in &indexed_pages {
                 let _ = self.index.remove_page(p);
+            }
+            for p in &contents.pages {
+                let _ = self.index.remove_page(p);
+            }
+            {
+                let mut store = self
+                    .spreadsheets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.remove_under_folder(path);
             }
             fs::remove_dir_all(&abs)?;
         } else {
             let trash_dir = self.root.join(".rain").join("trash");
+            fs::create_dir_all(&trash_dir)?;
             let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
-            for p in &affected_pages {
-                let page_abs = self.abs_path(p);
-                if page_abs.exists() {
-                    fs::create_dir_all(&trash_dir)?;
-                    let flat = p.as_str().replace('/', "__");
-                    let mut dest = trash_dir.join(format!("{stamp}-{flat}"));
-                    let mut n = 1usize;
-                    while dest.exists() {
-                        let stem = flat.strip_suffix(".md").unwrap_or(&flat);
-                        dest = trash_dir.join(format!("{stamp}-{stem}-{n}.md"));
-                        n += 1;
-                    }
-                    self.record_self_delete(p);
-                    fs::rename(&page_abs, &dest)?;
+            for p in &contents.pages {
+                let source = self.abs_path(p);
+                let dest = trash_destination(&trash_dir, &stamp, p.as_str(), ".md");
+                if let Ok(mut cache) = self.self_writes.lock() {
+                    cache.record_delete(p);
                 }
-                self.index.remove_page(p)?;
+                fs::rename(&source, &dest)?;
             }
-            // Also move any stray unindexed `.md` files before removing directories.
+            for s in &contents.sheets {
+                let source = self.root.join(s.to_relative_path());
+                let dest = trash_destination(&trash_dir, &stamp, s.as_str(), ".sheet");
+                if let Ok(mut cache) = self.self_writes.lock() {
+                    cache.record_spreadsheet_delete(s);
+                }
+                fs::rename(&source, &dest)?;
+            }
+            for p in &indexed_pages {
+                let _ = self.index.remove_page(p);
+            }
+            for p in &contents.pages {
+                let _ = self.index.remove_page(p);
+            }
+            {
+                let mut store = self
+                    .spreadsheets
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                store.remove_under_folder(path);
+            }
             remove_folder_tree_safely(&self.root, &abs)?;
+            if abs.exists() {
+                return Err(VaultError::InvalidFolderOp(format!(
+                    "folder '{path}' could not be completely removed"
+                )));
+            }
         }
 
         let prefix = format!("{}/", path.as_str());
@@ -2255,6 +2578,88 @@ fn collect_vault_folders(
         collect_vault_folders(root, &full, out)?;
     }
     Ok(())
+}
+
+fn same_file_on_disk(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+fn trash_destination(trash_dir: &Path, stamp: &str, vault_rel: &str, extension: &str) -> PathBuf {
+    let flat = vault_rel.replace('/', "__");
+    let mut dest = trash_dir.join(format!("{stamp}-{flat}"));
+    let mut n = 1usize;
+    while dest.exists() {
+        let stem = flat.strip_suffix(extension).unwrap_or(&flat);
+        dest = trash_dir.join(format!("{stamp}-{stem}-{n}{extension}"));
+        n += 1;
+    }
+    dest
+}
+
+#[derive(Default)]
+struct FolderContents {
+    pages: Vec<PagePath>,
+    sheets: Vec<SpreadsheetPath>,
+    unmanaged: Vec<String>,
+}
+
+fn inspect_folder_contents(root: &Path, dir: &Path) -> Result<FolderContents, VaultError> {
+    fn rec(root: &Path, dir: &Path, out: &mut FolderContents) -> Result<(), VaultError> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if ft.is_dir() {
+                if name_str.starts_with('.') {
+                    out.unmanaged.push(rel);
+                    continue;
+                }
+                rec(root, &path, out)?;
+            } else if name_str == ".DS_Store" || name_str.starts_with(".rain-tmp-") {
+                continue;
+            } else if ft.is_file()
+                && rel.ends_with(".md")
+                && let Ok(page) = PagePath::new(&rel)
+            {
+                out.pages.push(page);
+            } else if ft.is_file()
+                && rel.ends_with(".sheet")
+                && let Ok(sheet) = SpreadsheetPath::new(&rel)
+            {
+                out.sheets.push(sheet);
+            } else {
+                out.unmanaged.push(rel);
+            }
+        }
+        Ok(())
+    }
+    let mut contents = FolderContents::default();
+    rec(root, dir, &mut contents)?;
+    contents.pages.sort();
+    contents.sheets.sort();
+    contents.unmanaged.sort();
+    Ok(contents)
 }
 
 fn remove_folder_tree_safely(root: &Path, dir: &Path) -> Result<(), VaultError> {
