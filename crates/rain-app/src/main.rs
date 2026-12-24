@@ -134,8 +134,7 @@ fn main() -> ExitCode {
             } else {
                 QuitResponse::Defer
             }
-        })
-        ;
+        });
     #[cfg(target_os = "macos")]
     let app = configure_app_menus(app);
     let handle = app.handle();

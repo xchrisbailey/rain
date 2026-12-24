@@ -16,6 +16,7 @@ pub mod sheet_bench;
 pub mod sheet_clipboard;
 pub mod sheet_files;
 pub mod sheet_filter;
+pub mod sheet_map;
 pub mod sheet_picking;
 pub mod sheet_sort;
 pub mod smoke;

@@ -886,10 +886,7 @@ impl RainApp {
             .doc
             .as_ref()
             .is_some_and(|doc| doc.dirty || doc.save_in_flight);
-        if !self.has_unsaved_sheet_edits()
-            && !page_busy
-            && self.persistence.is_idle()
-        {
+        if !self.has_unsaved_sheet_edits() && !page_busy && self.persistence.is_idle() {
             self.apply_remote_switch(url, token, device_id);
             return;
         }

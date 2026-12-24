@@ -1394,23 +1394,8 @@ pub fn filter_value_label(key: &str) -> String {
 }
 
 fn shift_col(col0: u32, column1: u32, count: u32, insert: bool) -> Option<u32> {
-    let col1 = col0 + 1;
-    if insert {
-        if col1 >= column1 {
-            Some((col1 + count).saturating_sub(1))
-        } else {
-            Some(col0)
-        }
-    } else {
-        let end = column1.saturating_add(count - 1);
-        if col1 >= column1 && col1 <= end {
-            None
-        } else if col1 > end {
-            Some((col1 - count).saturating_sub(1))
-        } else {
-            Some(col0)
-        }
-    }
+    crate::sheet_map::shift_axis(col0 + 1, column1, count, insert, rain_core::MAX_COLUMNS)
+        .map(|column| column - 1)
 }
 
 fn remap_filter_columns(

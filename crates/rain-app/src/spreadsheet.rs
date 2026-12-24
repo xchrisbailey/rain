@@ -1713,11 +1713,7 @@ impl SpreadsheetState {
                 self.chrome.tab_scroll_target = Some(self.active_sheet);
             }
             if let Some(name) = active_sheet.as_deref() {
-                let mapped = crate::sheet_actions::map_selection_through_structure(
-                    name,
-                    self.selection,
-                    change,
-                );
+                let mapped = crate::sheet_map::map_selection(name, self.selection, change);
                 if mapped != self.selection {
                     self.selection = mapped;
                     self.reveal_pending = true;

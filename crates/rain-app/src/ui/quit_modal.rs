@@ -68,11 +68,7 @@ pub fn saving_view(message: &str, palette: &ThemePalette) -> El {
         .modal_tx(true, |app: &mut RainApp, tx: &mut Tx| {
             app.cancel_pending_leave(tx);
         })
-        .child(
-            text("Saving changes")
-                .font(title_style)
-                .color(palette.fg),
-        )
+        .child(text("Saving changes").font(title_style).color(palette.fg))
         .child(
             text(message.to_owned())
                 .key("saving-modal-text")
@@ -82,24 +78,21 @@ pub fn saving_view(message: &str, palette: &ThemePalette) -> El {
                 .wrap(),
         )
         .child(
-            row()
-                .w_full()
-                .justify_end()
-                .child(
-                    el().key("saving-modal-cancel")
-                        .role("button")
-                        .label("Cancel")
-                        .px(12.0)
-                        .py(7.0)
-                        .radius(7.0)
-                        .fill(palette.accent_soft)
-                        .border(1.0, palette.accent)
-                        .hover(palette.surface_hover)
-                        .on_press(|app: &mut RainApp, tx: &mut Tx| {
-                            app.cancel_pending_leave(tx);
-                        })
-                        .child(text("Cancel").font(body_style).color(palette.accent)),
-                ),
+            row().w_full().justify_end().child(
+                el().key("saving-modal-cancel")
+                    .role("button")
+                    .label("Cancel")
+                    .px(12.0)
+                    .py(7.0)
+                    .radius(7.0)
+                    .fill(palette.accent_soft)
+                    .border(1.0, palette.accent)
+                    .hover(palette.surface_hover)
+                    .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                        app.cancel_pending_leave(tx);
+                    })
+                    .child(text("Cancel").font(body_style).color(palette.accent)),
+            ),
         );
     el().key("saving-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -167,11 +160,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                         .gap(8.0)
                         .center_y()
                         .child(icon(&icons::SHEET, 16.0).color(palette.warning))
-                        .child(
-                            text(title)
-                                .font(title_style)
-                                .color(palette.fg),
-                        ),
+                        .child(text(title).font(title_style).color(palette.fg)),
                 )
                 .child(
                     el().key("quit-modal-close")
@@ -237,11 +226,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                         .on_press(|app: &mut RainApp, tx: &mut Tx| {
                             app.confirm_quit_without_saving(tx);
                         })
-                        .child(
-                            text(discard_label)
-                                .font(small_style)
-                                .color(palette.cta_fg),
-                        ),
+                        .child(text(discard_label).font(small_style).color(palette.cta_fg)),
                 ),
         );
 

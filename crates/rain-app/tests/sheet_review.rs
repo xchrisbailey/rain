@@ -569,7 +569,8 @@ fn quit_confirm_defers_once_names_items_and_cancel_is_default() {
     rt.frame(1.0 / 60.0);
     let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
     assert!(
-        keys.iter().any(|k| k == "saving-modal" || k == "quit-modal"),
+        keys.iter()
+            .any(|k| k == "saving-modal" || k == "quit-modal"),
         "{keys:?}"
     );
     let deadline = Instant::now() + Duration::from_secs(4);
@@ -581,7 +582,10 @@ fn quit_confirm_defers_once_names_items_and_cancel_is_default() {
         if rt.state.quit_confirm.is_some() {
             break;
         }
-        assert!(Instant::now() < deadline, "quit failure choice never appeared");
+        assert!(
+            Instant::now() < deadline,
+            "quit failure choice never appeared"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let modal = rt.state.quit_confirm.as_ref().expect("quit confirmation");
@@ -2701,7 +2705,10 @@ fn unreachable_server_switch_does_not_freeze_and_lets_the_person_stay_or_switch(
         if rt.state.quit_confirm.is_some() {
             break;
         }
-        assert!(Instant::now() < deadline, "switch failure choice never appeared");
+        assert!(
+            Instant::now() < deadline,
+            "switch failure choice never appeared"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let modal = rt.state.quit_confirm.as_ref().expect("switch confirmation");
@@ -2755,7 +2762,10 @@ fn unreachable_server_switch_does_not_freeze_and_lets_the_person_stay_or_switch(
         if rt.state.quit_confirm.is_some() {
             break;
         }
-        assert!(Instant::now() < deadline, "second switch failure choice never appeared");
+        assert!(
+            Instant::now() < deadline,
+            "second switch failure choice never appeared"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     rt.update(|app, tx| app.confirm_quit_without_saving(tx));

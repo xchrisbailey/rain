@@ -8,8 +8,7 @@ use rain_client::ClientError;
 use rain_core::{
     CellAssignment, CellAssignments, CellInput, CellRange, CellRef, CellValue, ChangedRange,
     EditBatch, EditOp, EditSpreadsheetResponse, MAX_COLUMNS, MAX_ROWS, SheetCellRef,
-    SpreadsheetPath, SpreadsheetRevision, StructureChange, StructureMove, parse_typed_cell,
-    typed_cell_text,
+    SpreadsheetPath, SpreadsheetRevision, StructureChange, parse_typed_cell, typed_cell_text,
 };
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
@@ -1471,7 +1470,7 @@ impl RainApp {
             && &pending.path == path
             && let Some(target_sheet) = pending.sheet.as_mut()
         {
-            match crate::sheet_actions::map_sheet_name_through_structure(target_sheet, structure) {
+            match crate::sheet_map::map_sheet(target_sheet, structure) {
                 Some(mapped) => *target_sheet = mapped,
                 None => clear_pending_target = true,
             }
@@ -1951,9 +1950,7 @@ impl RainApp {
                     token: token.clone(),
                     device_id: device_id.clone(),
                 },
-                crate::app::LeaveIntent::Close => {
-                    crate::ui::quit_modal::QuitConfirmAction::Close
-                }
+                crate::app::LeaveIntent::Close => crate::ui::quit_modal::QuitConfirmAction::Close,
                 crate::app::LeaveIntent::Quit => crate::ui::quit_modal::QuitConfirmAction::Quit,
             };
             self.show_quit_confirm(action, Some(reason.to_owned()));
@@ -1974,7 +1971,10 @@ impl RainApp {
         self.pump_sheet_edits();
     }
 
-    fn handle_sheet_close_or_quit(&mut self, action: crate::ui::quit_modal::QuitConfirmAction) -> bool {
+    fn handle_sheet_close_or_quit(
+        &mut self,
+        action: crate::ui::quit_modal::QuitConfirmAction,
+    ) -> bool {
         if self.quit_discarding_sheets {
             return true;
         }
@@ -1999,10 +1999,7 @@ impl RainApp {
             .doc
             .as_ref()
             .is_some_and(|doc| doc.dirty || doc.save_in_flight);
-        if !self.has_unsaved_sheet_edits()
-            && !page_busy
-            && self.persistence.is_idle()
-        {
+        if !self.has_unsaved_sheet_edits() && !page_busy && self.persistence.is_idle() {
             return true;
         }
         let intent = match action {
@@ -2056,9 +2053,7 @@ impl RainApp {
                     crate::ui::quit_modal::QuitConfirmAction::Close => {
                         crate::app::LeaveIntent::Close
                     }
-                    crate::ui::quit_modal::QuitConfirmAction::Quit => {
-                        crate::app::LeaveIntent::Quit
-                    }
+                    crate::ui::quit_modal::QuitConfirmAction::Quit => crate::app::LeaveIntent::Quit,
                     crate::ui::quit_modal::QuitConfirmAction::Switch { .. } => unreachable!(),
                 };
                 self.pending_leave = Some(crate::app::PendingLeave {
@@ -2125,9 +2120,7 @@ impl RainApp {
                     crate::app::LeaveIntent::Close => {
                         crate::ui::quit_modal::QuitConfirmAction::Close
                     }
-                    crate::app::LeaveIntent::Quit => {
-                        crate::ui::quit_modal::QuitConfirmAction::Quit
-                    }
+                    crate::app::LeaveIntent::Quit => crate::ui::quit_modal::QuitConfirmAction::Quit,
                 };
                 self.show_quit_confirm(action, Some(reason));
                 return true;
@@ -2148,9 +2141,7 @@ impl RainApp {
                     crate::app::LeaveIntent::Close => {
                         crate::ui::quit_modal::QuitConfirmAction::Close
                     }
-                    crate::app::LeaveIntent::Quit => {
-                        crate::ui::quit_modal::QuitConfirmAction::Quit
-                    }
+                    crate::app::LeaveIntent::Quit => crate::ui::quit_modal::QuitConfirmAction::Quit,
                 };
                 self.show_quit_confirm(action, Some("Saving took too long.".to_owned()));
                 return true;
@@ -2233,92 +2224,9 @@ pub(crate) fn map_cell_through_structure(
     cell: CellRef,
     structure: &StructureChange,
 ) -> StructureCellMap {
-    if structure.moves.is_empty() {
-        if structure
-            .rows_or_columns_moved
-            .iter()
-            .any(|name| name == sheet)
-            || structure.sheets_changed
-        {
-            return StructureCellMap::Deleted;
-        }
-        return StructureCellMap::Kept {
-            sheet: sheet.to_owned(),
-            cell,
-        };
-    }
-    let mut current_sheet = sheet.to_owned();
-    let mut current_cell = cell;
-    for movement in &structure.moves {
-        match movement {
-            StructureMove::InsertRows {
-                sheet: moved_sheet,
-                row,
-                count,
-            } if &current_sheet == moved_sheet => {
-                if current_cell.row >= *row {
-                    let Some(new_row) = current_cell.row.checked_add(*count) else {
-                        return StructureCellMap::Deleted;
-                    };
-                    if new_row > MAX_ROWS {
-                        return StructureCellMap::Deleted;
-                    }
-                    current_cell = CellRef::new(new_row, current_cell.column);
-                }
-            }
-            StructureMove::DeleteRows {
-                sheet: moved_sheet,
-                row,
-                count,
-            } if &current_sheet == moved_sheet => {
-                let end = row.saturating_add(*count).saturating_sub(1);
-                if current_cell.row >= *row && current_cell.row <= end {
-                    return StructureCellMap::Deleted;
-                }
-                if current_cell.row > end {
-                    current_cell = CellRef::new(current_cell.row - *count, current_cell.column);
-                }
-            }
-            StructureMove::InsertColumns {
-                sheet: moved_sheet,
-                column,
-                count,
-            } if &current_sheet == moved_sheet => {
-                if current_cell.column >= *column {
-                    let Some(new_col) = current_cell.column.checked_add(*count) else {
-                        return StructureCellMap::Deleted;
-                    };
-                    if new_col > MAX_COLUMNS {
-                        return StructureCellMap::Deleted;
-                    }
-                    current_cell = CellRef::new(current_cell.row, new_col);
-                }
-            }
-            StructureMove::DeleteColumns {
-                sheet: moved_sheet,
-                column,
-                count,
-            } if &current_sheet == moved_sheet => {
-                let end = column.saturating_add(*count).saturating_sub(1);
-                if current_cell.column >= *column && current_cell.column <= end {
-                    return StructureCellMap::Deleted;
-                }
-                if current_cell.column > end {
-                    current_cell = CellRef::new(current_cell.row, current_cell.column - *count);
-                }
-            }
-            StructureMove::RenameSheet { sheet: old, name } if &current_sheet == old => {
-                current_sheet = name.clone();
-            }
-            StructureMove::DeleteSheet { sheet: deleted } if &current_sheet == deleted => {
-                return StructureCellMap::Deleted;
-            }
-            _ => {}
-        }
-    }
-    StructureCellMap::Kept {
-        sheet: current_sheet,
-        cell: current_cell,
+    match crate::sheet_map::map_cell(sheet, cell, structure) {
+        Some((sheet, cell)) => StructureCellMap::Kept { sheet, cell },
+        None => StructureCellMap::Deleted,
     }
 }
 
