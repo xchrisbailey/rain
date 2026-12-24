@@ -1,3 +1,4 @@
+mod common;
 use std::collections::BTreeSet;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -5,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rain_app::app::{ActiveView, AppMsg, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::app::{ActiveView, AppMsg, RainApp};
 use rain_app::sheet_files::{ImportModalState, import_summary_line};
 use rain_client::RainClient;
 use rain_core::{
@@ -13,9 +14,8 @@ use rain_core::{
 };
 
 use rain_server::{RainServer, ServerConfig, ServerHandle};
-use rune::{App, Env, FileDialogKind, Key, KeyEvent, Mods, Runtime, SaveFileChoice};
+use rune::{FileDialogKind, Key, KeyEvent, Mods, Runtime, SaveFileChoice};
 use tempfile::TempDir;
-use tokio::runtime::Builder;
 
 const GROUPS_XLSX: &[u8] = include_bytes!("fixtures/import_groups.xlsx");
 const REPORT_GROUPS_XLSX: &[u8] = include_bytes!("fixtures/report_groups.xlsx");
@@ -64,80 +64,30 @@ impl Harness {
     ) -> Self {
         let root = TempDir::new().unwrap();
         let vault = root.path().join("vault");
-        fs::create_dir_all(&vault).unwrap();
-        for (rel, contents) in files {
-            let path = vault.join(rel);
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(path, contents).unwrap();
-        }
-        let tokio_rt = Arc::new(
-            Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .build()
-                .unwrap(),
-        );
-        let mut cfg = ServerConfig::new(vault.clone());
-        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        cfg.advertise_host = Some("127.0.0.1".into());
-        cfg.seed_if_empty = false;
-        cfg.enable_watcher = true;
-        cfg.enable_calendar = false;
-        let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
-        let client = RainClient::new(handle.base_url(), handle.local_token());
-        for folder in folders {
-            let path = FolderPath::new(*folder).unwrap();
-            tokio_rt
-                .block_on(client.create_folder(&path, None, None))
-                .unwrap();
-        }
-        let conn = ConnectionInfo {
-            mode: if remote {
-                ConnectionMode::Remote
-            } else {
-                ConnectionMode::Local
-            },
-            server_url: handle.base_url().to_owned(),
-            ws_connected: false,
-            embedded_server: None,
-        };
-        let settings_path = vault.join(".rain/settings.json");
-        let app_state = RainApp::from_existing_client(
-            Arc::clone(&tokio_rt),
-            client.clone(),
-            conn,
+        let started = common::start_at(
+            &vault,
+            files,
+            folders,
             settings,
-            settings_path,
-        )
-        .unwrap();
-        let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
-            .with_state(app_state)
-            .titlebar(app_titlebar())
-            .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
-        rt.frame(1.0 / 60.0);
-        std::thread::sleep(Duration::from_millis(80));
+            common::TestOptions {
+                remote,
+                embedded_server: false,
+                enable_calendar: false,
+                ..common::TestOptions::default()
+            },
+        );
         Self {
             root,
             vault,
-            tokio_rt,
-            client,
-            rt,
-            server: Some(handle),
+            tokio_rt: started.tokio_rt,
+            client: started.client,
+            rt: started.rt,
+            server: started.server,
         }
     }
 
-    fn stop(mut self) {
-        if let Some(task) = self.rt.state.ws_task.take() {
-            task.abort();
-        }
-        let server = self.server.take();
-        let tokio_rt = Arc::clone(&self.tokio_rt);
-        drop(self.rt);
-        if let Some(server) = server {
-            tokio_rt.block_on(server.shutdown());
-        }
+    fn stop(self) {
+        common::stop_with(self.rt, &self.tokio_rt, self.server);
     }
 
     fn incoming_file(&self, name: &str, bytes: &[u8]) -> PathBuf {
@@ -149,16 +99,8 @@ impl Harness {
     }
 }
 
-fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&RainApp) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(12);
-    loop {
-        rt.frame(1.0 / 60.0);
-        if pred(&rt.state) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for {label}");
-        std::thread::sleep(Duration::from_millis(12));
-    }
+fn pump_until(rt: &mut Runtime<RainApp>, label: &str, pred: impl FnMut(&RainApp) -> bool) {
+    common::pump_until_with(rt, label, Duration::from_secs(12), pred);
 }
 
 fn wait_dialog(rt: &mut Runtime<RainApp>, expected: FileDialogKind) -> rune::FileDialogOptions {

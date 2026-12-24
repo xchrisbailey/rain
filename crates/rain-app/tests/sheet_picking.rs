@@ -1,17 +1,15 @@
+mod common;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::app::RainApp;
 use rain_app::spreadsheet_edit::{EditMode, SHEET_FORMULA_INPUT_KEY};
 use rain_app::ui::grid::{GridCellPos, GridSelection};
 use rain_client::RainClient;
-use rain_core::{AppSettings, CellRef, CellValue, ConnectionMode, SpreadsheetPath};
-use rain_server::{RainServer, ServerConfig};
-use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+use rain_core::{CellRef, CellValue, SpreadsheetPath};
+use rune::{Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
-use tokio::runtime::Builder;
 
 fn start_app(
     files: &[(&str, &str)],
@@ -33,96 +31,27 @@ fn start_app_sized(
     RainClient,
     Runtime<RainApp>,
 ) {
-    let tmp = TempDir::new().unwrap();
-    for (path, contents) in files {
-        fs::write(tmp.path().join(path), contents).unwrap();
-    }
-    let tokio_rt = Arc::new(
-        Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap(),
+    let app = common::start_app_with(
+        files,
+        common::TestOptions {
+            size,
+            ..common::TestOptions::default()
+        },
     );
-    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
-    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    cfg.advertise_host = Some("127.0.0.1".into());
-    cfg.seed_if_empty = false;
-    cfg.enable_watcher = true;
-    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
-    let client = RainClient::new(handle.base_url(), handle.local_token());
-    let conn = ConnectionInfo {
-        mode: ConnectionMode::Local,
-        server_url: handle.base_url().to_owned(),
-        ws_connected: false,
-        embedded_server: Some(handle),
-    };
-    let app_state = RainApp::from_existing_client(
-        Arc::clone(&tokio_rt),
-        client.clone(),
-        conn,
-        AppSettings::default(),
-        tmp.path().join(".rain/settings.json"),
-    )
-    .unwrap();
-    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
-        .with_state(app_state)
-        .titlebar(app_titlebar())
-        .headless_runtime(size, Env::new(true, 2.0));
-    rt.frame(1.0 / 60.0);
-    std::thread::sleep(Duration::from_millis(120));
-    (tmp, tokio_rt, client, rt)
+    (app.tmp, app.tokio_rt, app.client, app.rt)
 }
 
-fn stop(mut rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
-    if let Some(task) = rt.state.ws_task.take() {
-        task.abort();
-    }
-    let server = rt.state.connection.embedded_server.take();
-    drop(rt);
-    if let Some(server) = server {
-        tokio_rt.block_on(server.shutdown());
-    }
+fn stop(rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
+    common::stop_app(rt, tokio_rt);
 }
 
-fn pump_until(rt: &mut Runtime<RainApp>, label: &str, mut pred: impl FnMut(&RainApp) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        rt.update(|state, _tx| {
-            state.drain_messages();
-            state.pump_sheet_edits();
-        });
-        rt.frame(1.0 / 60.0);
-        if pred(&rt.state) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {label}: mode={:?} formula={:?} notice={:?} failure={:?} failed={} conflicts={} inflight={} queue={} pending={:?}",
-            rt.state.spreadsheet.edit.mode,
-            rt.state.spreadsheet.formula_contents(),
-            rt.state.spreadsheet.edit.notice,
-            rt.state.spreadsheet.edit.failure,
-            rt.state.spreadsheet.edit.failed_edits.len(),
-            rt.state.spreadsheet.edit.conflicts.len(),
-            rt.state.spreadsheet.edit.in_flight.is_some(),
-            rt.state.spreadsheet.edit.queue.len(),
-            rt.state.spreadsheet.edit.pending_conflict_check
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+fn pump_until(rt: &mut Runtime<RainApp>, label: &str, pred: impl FnMut(&RainApp) -> bool) {
+    common::pump_until_with(rt, label, Duration::from_secs(8), pred);
 }
 
 fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
-    let p = path.clone();
-    rt.update(move |app, _tx| app.open_spreadsheet(p));
-    pump_until(rt, "sheet open", |app| {
-        app.active_view == ActiveView::Spreadsheet
-            && app.spreadsheet.path.as_ref() == Some(path)
-            && app.spreadsheet.overview.is_some()
-            && app.spreadsheet.active_sheet_name().is_some()
-    });
-    for _ in 0..3 {
+    common::open_sheet(rt, path);
+    for _ in 0..2 {
         rt.frame(1.0 / 60.0);
     }
 }

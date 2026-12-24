@@ -1,3 +1,4 @@
+mod common;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -24,104 +25,25 @@ fn start_app(
     RainClient,
     Runtime<RainApp>,
 ) {
-    let tmp = TempDir::new().unwrap();
-    for (path, contents) in files {
-        let abs = tmp.path().join(path);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(abs, contents).unwrap();
-    }
-    let tokio_rt = Arc::new(
-        Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
-    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
-    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    cfg.advertise_host = Some("127.0.0.1".into());
-    cfg.seed_if_empty = false;
-    cfg.enable_watcher = true;
-    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
-    let client = RainClient::new(handle.base_url(), handle.local_token());
-    let conn = ConnectionInfo {
-        mode: ConnectionMode::Local,
-        server_url: handle.base_url().to_owned(),
-        ws_connected: false,
-        embedded_server: Some(handle),
-    };
-    let app_state = RainApp::from_existing_client(
-        Arc::clone(&tokio_rt),
-        client.clone(),
-        conn,
-        AppSettings::default(),
-        tmp.path().join(".rain/settings.json"),
-    )
-    .unwrap();
-    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
-        .with_state(app_state)
-        .titlebar(app_titlebar())
-        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
-    rt.frame(1.0 / 60.0);
-    std::thread::sleep(Duration::from_millis(120));
-    (tmp, tokio_rt, client, rt)
+    let app = common::start_app_with(files, common::TestOptions::default());
+    (app.tmp, app.tokio_rt, app.client, app.rt)
 }
 
-fn stop(mut rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
-    if let Some(task) = rt.state.ws_task.take() {
-        task.abort();
-    }
-    let server = rt.state.connection.embedded_server.take();
-    drop(rt);
-    if let Some(server) = server {
-        tokio_rt.block_on(server.shutdown());
-    }
+fn stop(rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
+    common::stop_app(rt, tokio_rt);
 }
 
 fn pump_until(
     rt: &mut Runtime<RainApp>,
     label: &str,
     timeout: Duration,
-    mut pred: impl FnMut(&RainApp) -> bool,
+    pred: impl FnMut(&RainApp) -> bool,
 ) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        rt.update(|state, _tx| {
-            state.drain_messages();
-            state.pump_sheet_edits();
-        });
-        rt.frame(1.0 / 60.0);
-        if pred(&rt.state) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {label}: path={:?} rev={:?} cell={:?} sheet={:?} buffer={:?} mode={:?} notice={:?} conflicts={:?}",
-            rt.state.spreadsheet.path,
-            rt.state.spreadsheet.rev,
-            rt.state.spreadsheet.edit.edit_cell,
-            rt.state.spreadsheet.edit.edit_sheet,
-            rt.state.spreadsheet.edit.buffer.text,
-            rt.state.spreadsheet.edit.mode,
-            rt.state.spreadsheet.edit.notice,
-            rt.state.spreadsheet.edit.conflicts.len(),
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    common::pump_until_with(rt, label, timeout, pred);
 }
 
 fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
-    let p = path.clone();
-    rt.update(move |app, _tx| app.open_spreadsheet(p));
-    pump_until(rt, "sheet open", Duration::from_secs(4), |app| {
-        app.active_view == ActiveView::Spreadsheet
-            && app.spreadsheet.path.as_ref() == Some(path)
-            && app.spreadsheet.overview.is_some()
-            && app.spreadsheet.active_sheet_name().is_some()
-    });
-    rt.frame(1.0 / 60.0);
+    common::open_sheet(rt, path);
 }
 
 fn select(rt: &mut Runtime<RainApp>, row: usize, col: usize) {
