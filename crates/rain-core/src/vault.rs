@@ -132,7 +132,7 @@ fn push_restored_formula_regions(
     regions: &mut Vec<ConflictRegion>,
     formulas: &BTreeMap<SheetCellRef, crate::spreadsheet::FormulaOverride>,
 ) {
-    push_restored_formula_regions_mapped(regions, formulas, |cell| Some(cell));
+    push_restored_formula_regions_mapped(regions, formulas, Some);
 }
 
 fn push_restored_formula_regions_mapped(
