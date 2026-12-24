@@ -59,6 +59,7 @@ mod engine;
 pub mod export;
 mod format;
 mod formula;
+mod sort;
 pub mod import;
 pub use export::{
     ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
@@ -82,6 +83,7 @@ pub use edit::{
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
+pub use sort::{SortColumn, SortDirection, SortRestore};
 pub use structure::{
     ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
     StructureChange, StructureMove,

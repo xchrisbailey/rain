@@ -768,6 +768,32 @@ fn edit_ops_schema() -> Value {
                 },
                 {
                     "type": "object",
+                    "description": "Sort a cell range by one or more columns using calculated results from the same revision. Numbers and dates come first, then text case-insensitively (accents folded and digits compared numerically), then FALSE and TRUE, then errors, with empty cells last in both directions. Stable. Formats, Kept Values and references from a moved row to its own row follow it; formulas in the range that refer to another row of the range, or a range that cuts through a spilled result, refuse the sort with a reason.",
+                    "properties": {
+                        "op": { "const": "sort" },
+                        "sheet": { "type": "string", "description": "Sheet name." },
+                        "range": { "type": "string", "minLength": 1, "description": "Cell range to sort, such as A1:C10." },
+                        "columns": {
+                            "type": "array",
+                            "minItems": 1,
+                            "description": "Sort key columns in priority order, each with a 1-based column number inside the range.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "column": { "type": "integer", "minimum": 1, "maximum": 16384, "description": "1-based column number inside the range." },
+                                    "direction": { "type": "string", "enum": ["asc", "desc"], "description": "asc sorts smallest first; desc reverses, keeping empty cells last." }
+                                },
+                                "required": ["column", "direction"],
+                                "additionalProperties": false
+                            }
+                        },
+                        "heading_row": { "type": "boolean", "default": false, "description": "Leave the first row of the range in place as a heading row." }
+                    },
+                    "required": ["op", "sheet", "range", "columns"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
                     "description": "Freeze rows and columns at the top-left of one Sheet; zero unfreezes an axis.",
                     "properties": {
                         "op": { "const": "set_frozen" },
@@ -1104,7 +1130,7 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "edit_spreadsheet",
-            "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total; spilled cells show their own number format, or the formula's cell format when they have none) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet and delete_sheet. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
+            "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total; spilled cells show their own number format, or the formula's cell format when they have none) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, sort, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet and delete_sheet. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
             "inputSchema": {
                 "type": "object",
                 "properties": {

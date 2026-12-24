@@ -21,12 +21,15 @@ use thiserror::Error;
 
 use crate::domain::SpreadsheetRevision;
 
+use super::sort::{
+    SortColumn, SortPlan, SortRestore, apply_sort, plan_sort_sync, validate_sort_op,
+};
 use super::structure::{
     StructuralCheck, reference_move_for_op, validate_formats, validate_preserved,
     verify_structural_checks_sync,
 };
 use super::{
-    CELL_TEXT_LIMIT, CellFormat, CellRef, CellValue, ChangedRange, ColumnsRestore, FormatRange,
+    CELL_TEXT_LIMIT, CellFormat, CellRange, CellRef, CellValue, ChangedRange, ColumnsRestore, FormatRange,
     FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
     MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet,
     SpreadsheetDate, StructureChange, apply_format_rule, apply_structural, format_number,
@@ -518,6 +521,21 @@ pub enum EditOp {
         /// Frozen panes.
         frozen: FrozenPanes,
     },
+    /// Sort a range by one or more columns using calculated results.
+    Sort {
+        /// Sheet name.
+        sheet: String,
+        /// Cell range to sort.
+        range: CellRange,
+        /// Sort key columns in priority order.
+        columns: Vec<SortColumn>,
+        /// Leave the first row of the range in place as a heading row.
+        #[serde(default, alias = "heading", alias = "has_header", alias = "header")]
+        heading_row: bool,
+        /// Exact earlier Sheet state restored by a reversing operation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restore: Option<Box<SortRestore>>,
+    },
 }
 
 impl EditOp {
@@ -541,7 +559,8 @@ impl EditOp {
             | Self::ClearCells { sheet, .. }
             | Self::Format { sheet, .. }
             | Self::SetColumnWidths { sheet, .. }
-            | Self::SetFrozen { sheet, .. } => sheet,
+            | Self::SetFrozen { sheet, .. }
+            | Self::Sort { sheet, .. } => sheet,
             _ => unreachable!("structural handled above"),
         };
         validate_sheet_name(sheet_name)?;
@@ -611,6 +630,22 @@ impl EditOp {
                     "frozen panes are outside spreadsheet limits".to_owned(),
                 ));
             }
+            Self::Sort {
+                sheet,
+                range,
+                columns,
+                heading_row,
+                restore,
+            } => {
+                validate_sort_op(
+                    spreadsheet,
+                    sheet,
+                    *range,
+                    columns,
+                    *heading_row,
+                    restore.as_deref(),
+                )?;
+            }
             _ => {}
         }
         Ok(())
@@ -638,6 +673,29 @@ impl EditOp {
             verify_structural_checks_sync(&[check], false)?;
             *spreadsheet = working;
             return Ok(outcome.reverse);
+        }
+        if let Self::Sort {
+            sheet,
+            range,
+            columns,
+            heading_row,
+            restore,
+        } = self
+        {
+            let plan = if restore.is_none() {
+                Some(plan_sort_sync(spreadsheet, self)?)
+            } else {
+                None
+            };
+            return apply_sort(
+                spreadsheet,
+                sheet,
+                *range,
+                columns,
+                *heading_row,
+                restore.as_deref(),
+                plan.as_ref(),
+            );
         }
         self.apply_cells_only(spreadsheet)
     }
@@ -935,7 +993,8 @@ impl Spreadsheet {
     ) -> Result<AppliedEdit, EditError> {
         validate_batch(ops)?;
         let mut working = self.clone();
-        let applied = working.apply_edit_in_place(ops)?;
+        let mut planner = |spreadsheet: &Spreadsheet, op: &EditOp| plan_sort_sync(spreadsheet, op);
+        let applied = working.apply_edit_in_place_with(ops, &mut planner)?;
         verify_structural_checks_sync(&applied.structural_checks, allow_changed_results)?;
         *self = working;
         Ok(applied)
@@ -943,6 +1002,17 @@ impl Spreadsheet {
 
     /// Applies an Edit Batch in place; callers must discard the Spreadsheet on error.
     pub(crate) fn apply_edit_in_place(&mut self, ops: &[EditOp]) -> Result<AppliedEdit, EditError> {
+        let mut planner = |spreadsheet: &Spreadsheet, op: &EditOp| plan_sort_sync(spreadsheet, op);
+        self.apply_edit_in_place_with(ops, &mut planner)
+    }
+
+    /// Applies an Edit Batch in place, planning sorts through `planner` so
+    /// server callers can run the calculation with its time limit.
+    pub(crate) fn apply_edit_in_place_with(
+        &mut self,
+        ops: &[EditOp],
+        planner: &mut dyn FnMut(&Spreadsheet, &EditOp) -> Result<SortPlan, EditError>,
+    ) -> Result<AppliedEdit, EditError> {
         validate_batch(ops)?;
         let mut touched = BTreeSet::new();
         let mut reversals: Vec<Vec<EditOp>> = Vec::with_capacity(ops.len());
@@ -974,8 +1044,37 @@ impl Spreadsheet {
                 }
             }
             op.validate(self)?;
-            let touched_here = op.touched_cells();
-            if is_structural(op) {
+            let mut touched_here = op.touched_cells();
+            if let EditOp::Sort {
+                sheet,
+                range,
+                columns,
+                heading_row,
+                restore,
+            } = op
+            {
+                let before_cells = sort_cells_in_range(self, sheet, *range);
+                let plan = if restore.is_none() {
+                    Some(planner(self, op)?)
+                } else {
+                    None
+                };
+                let reverse = apply_sort(
+                    self,
+                    sheet,
+                    *range,
+                    columns,
+                    *heading_row,
+                    restore.as_deref(),
+                    plan.as_ref(),
+                )?;
+                let after_cells = sort_cells_in_range(self, sheet, *range);
+                touched_here.extend(before_cells);
+                touched_here.extend(after_cells);
+                touched_here.sort();
+                touched_here.dedup();
+                reversals.push(reverse);
+            } else if is_structural(op) {
                 let before = self.clone();
                 let movement = reference_move_for_op(op);
                 let outcome = apply_structural(op, self)?;
@@ -1035,6 +1134,36 @@ impl Spreadsheet {
             number_format_ranges,
         })
     }
+}
+
+fn sort_cells_in_range(
+    spreadsheet: &Spreadsheet,
+    sheet_name: &str,
+    range: CellRange,
+) -> Vec<SheetCellRef> {
+    let Some(sheet) = spreadsheet
+        .sheets
+        .iter()
+        .find(|sheet| sheet.name == sheet_name)
+    else {
+        return Vec::new();
+    };
+    let mut cells: Vec<CellRef> = sheet
+        .cells
+        .keys()
+        .chain(sheet.kept_values.keys())
+        .copied()
+        .filter(|cell| range.contains(*cell))
+        .collect();
+    cells.sort();
+    cells.dedup();
+    cells
+        .into_iter()
+        .map(|cell| SheetCellRef {
+            sheet: sheet_name.to_owned(),
+            cell,
+        })
+        .collect()
 }
 
 fn deserialize_column_widths<'de, D>(deserializer: D) -> Result<Vec<ColumnWidth>, D::Error>

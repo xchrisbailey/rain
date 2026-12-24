@@ -1602,6 +1602,44 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                 frozen: *frozen,
             })
         }
+        EditOp::Sort {
+            sheet,
+            range,
+            columns,
+            heading_row,
+            restore,
+        } => {
+            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
+            let map_pos = |row: u32, col: u32| {
+                map_cell_for_sheet(sheet, row, col, structure)
+                    .map(|(_, r, c)| (r, c))
+                    .unwrap_or((row, col))
+            };
+            let (r1, c1) = map_pos(range.start.row, range.start.column);
+            let (r2, c2) = map_pos(range.end.row, range.end.column);
+            let columns = columns
+                .iter()
+                .map(|column| {
+                    let mapped = map_cell_for_sheet(sheet, 1, column.column, structure)
+                        .map(|(_, _, col)| col)
+                        .unwrap_or(column.column);
+                    rain_core::SortColumn {
+                        column: mapped,
+                        direction: column.direction,
+                    }
+                })
+                .collect();
+            Some(EditOp::Sort {
+                sheet: new_sheet,
+                range: CellRange {
+                    start: CellRef::new(r1.min(r2), c1.min(c2)),
+                    end: CellRef::new(r1.max(r2), c1.max(c2)),
+                },
+                columns,
+                heading_row: *heading_row,
+                restore: restore.clone(),
+            })
+        }
     }
 }
 

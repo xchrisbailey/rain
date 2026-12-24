@@ -281,6 +281,7 @@ Examples:
   {"ops": [{"op": "format", "sheet": "Sheet1", "range": "*", "format": {"italic": true}}]}
   {"ops": [{"op": "set_column_widths", "sheet": "Sheet1", "widths": {"B": 90, "D": null}}]}
   {"ops": [{"op": "set_frozen", "sheet": "Sheet1", "frozen": {"rows": 1, "columns": 1}}]}
+  {"ops": [{"op": "sort", "sheet": "Sheet1", "range": "A1:C10", "columns": [{"column": 2, "direction": "asc"}], "heading_row": true}]}
 
 Colours: rose, amber, green, blue, violet, grey, none, auto. Align: auto, left, center, right."#)]
     Edit {

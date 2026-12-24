@@ -3919,6 +3919,7 @@ fn history_focus_sheet(ops: &[EditOp]) -> Option<String> {
             | EditOp::Format { sheet, .. }
             | EditOp::SetColumnWidths { sheet, .. }
             | EditOp::SetFrozen { sheet, .. }
+            | EditOp::Sort { sheet, .. }
             | EditOp::SetCells { sheet, .. }
             | EditOp::ClearCells { sheet, .. } => return Some(sheet.clone()),
             EditOp::DeleteSheet { .. } => {}

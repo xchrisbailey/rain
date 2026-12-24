@@ -1119,6 +1119,7 @@ async fn mcp_spreadsheet_schemas_describe_every_operation_and_examples_work() {
             "set_cells",
             "set_column_widths",
             "set_frozen",
+            "sort",
         ]
     );
     for branch in branches {
@@ -1273,6 +1274,10 @@ async fn mcp_spreadsheet_schemas_describe_every_operation_and_examples_work() {
         (
             "set_frozen",
             json!({ "op": "set_frozen", "sheet": "Sheet1", "frozen": { "rows": 1, "columns": 1 } }),
+        ),
+        (
+            "sort",
+            json!({ "op": "sort", "sheet": "Sheet1", "range": "A1:B1", "columns": [{ "column": 1, "direction": "asc" }], "heading_row": false }),
         ),
     ];
     for (name, example) in &op_examples {
