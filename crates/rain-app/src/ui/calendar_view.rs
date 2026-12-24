@@ -14,12 +14,10 @@ const TABULAR: &str = "'tnum' 1";
 
 /// Renders the dedicated 14-day Calendar agenda view beneath a unified draggable top bar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
-    let title_style = TextStyle::new(24.0, 700.0).family(Family::Sans);
-    let body_style = TextStyle::new(13.5, 460.0).family(Family::Sans);
-    let small_style = TextStyle::new(11.5, 500.0).family(Family::Sans);
-    let day_style = TextStyle::new(11.5, 620.0)
-        .family(Family::Sans)
-        .tracking(0.6);
+    let title_style = palette.display_font(24.0, 700.0);
+    let body_style = palette.ui_font(13.5, 460.0);
+    let small_style = palette.ui_font(11.5, 500.0);
+    let day_style = palette.ui_font(11.5, 620.0).tracking(0.6);
     let time_style = TextStyle::new(12.0, 500.0)
         .family(Family::Mono)
         .features(TABULAR);
@@ -32,15 +30,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let mut top_left = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
     if !state.sidebar_open {
         top_left = top_left.child(
-            el().key("topbar-sidebar-btn")
-                .role("button")
-                .label("Show Sidebar")
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
+            palette
+                .style_control(
+                    el().key("topbar-sidebar-btn")
+                        .role("button")
+                        .label("Show Sidebar")
+                        .px(8.0)
+                        .py(3.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.sidebar_open = true;
                     app.settings.sidebar_open = true;
@@ -63,6 +63,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .key("calendar-topbar")
         .w_full()
         .h(chrome.bar_height)
+        .pt(chrome.content_top_pad)
         .pl(leading_pad)
         .pr(16.0)
         .gap(12.0)
@@ -74,18 +75,20 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let mut header_actions = row().gap(8.0).center_y();
     if state.calendar.status.permission == CalendarPermission::Authorized {
         header_actions = header_actions.child(
-            row()
-                .key("calendar-view-sync-btn")
-                .role("button")
-                .label("Sync calendars")
-                .px(9.0)
-                .py(5.0)
-                .gap(5.0)
-                .radius(6.0)
-                .fill(palette.well)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
-                .center_y()
+            palette
+                .style_control(
+                    row()
+                        .key("calendar-view-sync-btn")
+                        .role("button")
+                        .label("Sync calendars")
+                        .px(9.0)
+                        .py(5.0)
+                        .gap(5.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .center_y(),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.sync_calendar();
                 })
@@ -102,15 +105,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         );
     }
     header_actions = header_actions.child(
-        el().key("calendar-view-manage-btn")
-            .role("button")
-            .label("Manage calendars")
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(palette.surface)
-            .border(1.0, palette.border)
-            .hover(palette.surface_hover)
+        palette
+            .style_control(
+                el().key("calendar-view-manage-btn")
+                    .role("button")
+                    .label("Manage calendars")
+                    .px(10.0)
+                    .py(5.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover),
+            )
             .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                 app.open_calendar_modal();
             })
@@ -134,17 +139,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     match state.calendar.status.permission {
         CalendarPermission::NotDetermined | CalendarPermission::Unknown => {
             column = column.child(
-                col()
-                    .key("calendar-permission-prompt")
-                    .w_full()
-                    .padding(20.0)
-                    .gap(10.0)
-                    .radius(12.0)
-                    .fill(palette.surface)
-                    .border(1.0, palette.border)
+                palette
+                    .style_card(
+                        col()
+                            .key("calendar-permission-prompt")
+                            .w_full()
+                            .padding(20.0)
+                            .gap(10.0),
+                    )
                     .child(
                         text("Connect Apple Calendar")
-                            .font(TextStyle::new(15.0, 620.0).family(Family::Sans))
+                            .font(palette.ui_font(15.0, 620.0))
                             .color(palette.fg),
                     )
                     .child(
@@ -153,14 +158,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                             .color(palette.fg_muted),
                     )
                     .child(
-                        el().key("calendar-view-connect-btn")
-                            .role("button")
-                            .label("Connect Apple Calendar")
-                            .px(12.0)
-                            .py(7.0)
-                            .radius(7.0)
-                            .fill(palette.cta_bg)
-                            .hover(palette.cta_bg_hover)
+                        palette
+                            .style_cta(
+                                el().key("calendar-view-connect-btn")
+                                    .role("button")
+                                    .label("Connect Apple Calendar")
+                                    .px(12.0)
+                                    .py(7.0),
+                            )
                             .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                                 app.request_calendar_access();
                             })
@@ -174,17 +179,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         }
         CalendarPermission::Denied | CalendarPermission::Restricted => {
             column = column.child(
-                col()
-                    .key("calendar-permission-denied")
-                    .w_full()
-                    .padding(20.0)
-                    .gap(10.0)
-                    .radius(12.0)
-                    .fill(palette.surface)
-                    .border(1.0, palette.border)
+                palette
+                    .style_card(
+                        col()
+                            .key("calendar-permission-denied")
+                            .w_full()
+                            .padding(20.0)
+                            .gap(10.0),
+                    )
                     .child(
                         text("Calendar access is turned off")
-                            .font(TextStyle::new(15.0, 620.0).family(Family::Sans))
+                            .font(palette.ui_font(15.0, 620.0))
                             .color(palette.fg),
                     )
                     .child(
@@ -196,14 +201,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         row()
                             .gap(8.0)
                             .child(
-                                el().key("calendar-view-os-settings")
-                                    .role("button")
-                                    .label("Open System Settings")
-                                    .px(12.0)
-                                    .py(7.0)
-                                    .radius(7.0)
-                                    .fill(palette.cta_bg)
-                                    .hover(palette.cta_bg_hover)
+                                palette
+                                    .style_cta(
+                                        el().key("calendar-view-os-settings")
+                                            .role("button")
+                                            .label("Open System Settings")
+                                            .px(12.0)
+                                            .py(7.0),
+                                    )
                                     .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                                         app.open_calendar_privacy_settings();
                                     })
@@ -214,15 +219,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                                     ),
                             )
                             .child(
-                                el().key("calendar-view-recheck")
-                                    .role("button")
-                                    .label("Recheck permission")
-                                    .px(11.0)
-                                    .py(7.0)
-                                    .radius(7.0)
-                                    .fill(palette.well)
-                                    .border(1.0, palette.border)
-                                    .hover(palette.surface_hover)
+                                palette
+                                    .style_control(
+                                        el().key("calendar-view-recheck")
+                                            .role("button")
+                                            .label("Recheck permission")
+                                            .px(11.0)
+                                            .py(7.0)
+                                            .fill(palette.well)
+                                            .border(1.0, palette.border)
+                                            .hover(palette.surface_hover),
+                                    )
                                     .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                                         app.refresh_calendar();
                                     })
@@ -233,12 +240,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         }
         CalendarPermission::Unavailable => {
             column = column.child(
-                el().key("calendar-unavailable")
-                    .w_full()
-                    .padding(20.0)
-                    .radius(12.0)
-                    .fill(palette.surface)
-                    .border(1.0, palette.border)
+                palette
+                    .style_card(el().key("calendar-unavailable").w_full().padding(20.0))
                     .child(
                         text("Apple EventKit calendar sync is unavailable on this server.")
                             .font(body_style)
@@ -248,15 +251,15 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         }
         CalendarPermission::Authorized => {
             column = column.child(
-                text_input(&state.calendar.search, body_style)
-                    .key("calendar-search-input")
-                    .label("Filter calendar events")
-                    .w_full()
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(7.0)
-                    .fill(palette.well)
-                    .border(1.0, palette.border)
+                palette
+                    .style_well(
+                        text_input(&state.calendar.search, body_style)
+                            .key("calendar-search-input")
+                            .label("Filter calendar events")
+                            .w_full()
+                            .px(10.0)
+                            .py(7.0),
+                    )
                     .color(palette.fg)
                     .placeholder(
                         "Filter events, locations, or calendars...",
@@ -303,14 +306,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 let today = Local::now().date_naive();
                 for (day, events) in by_day {
                     let heading = day_label(today, day);
-                    let mut group = col()
-                        .key(format!("calendar-day-{day}"))
-                        .w_full()
-                        .padding(12.0)
-                        .gap(6.0)
-                        .radius(10.0)
-                        .fill(palette.surface)
-                        .border(1.0, palette.border)
+                    let mut group = palette
+                        .style_card(
+                            col()
+                                .key(format!("calendar-day-{day}"))
+                                .w_full()
+                                .padding(12.0)
+                                .gap(6.0),
+                        )
                         .child(text(heading).font(day_style).color(palette.fg_subtle));
 
                     for ev in events {

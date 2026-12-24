@@ -49,18 +49,12 @@ impl Default for HomeViewState {
 
 /// Renders the Home landing dashboard beneath a unified draggable top bar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
-    let eyebrow_style = TextStyle::new(10.5, 620.0)
-        .family(Family::Sans)
-        .tracking(0.9);
-    let greeting_style = TextStyle::new(26.0, 650.0)
-        .family(Family::Named("New York, Georgia, serif"))
-        .tracking(-0.3);
-    let card_title_style = TextStyle::new(13.5, 620.0).family(Family::Sans);
-    let body_style = TextStyle::new(13.0, 450.0).family(Family::Sans);
-    let small_style = TextStyle::new(11.5, 500.0).family(Family::Sans);
-    let count_style = TextStyle::new(11.0, 500.0)
-        .family(Family::Sans)
-        .features(TABULAR);
+    let eyebrow_style = palette.ui_font(10.5, 620.0).tracking(0.9);
+    let greeting_style = palette.display_font(26.0, 650.0).tracking(-0.3);
+    let card_title_style = palette.ui_font(13.5, 620.0);
+    let body_style = palette.ui_font(13.0, 450.0);
+    let small_style = palette.ui_font(11.5, 500.0);
+    let count_style = palette.ui_font(11.0, 500.0).features(TABULAR);
     let mono_num = TextStyle::new(10.5, 500.0)
         .family(Family::Mono)
         .features(TABULAR);
@@ -105,19 +99,21 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             label
         };
         header = header.child(
-            row()
-                .key("home-continue-btn")
-                .role("button")
-                .label(display.clone())
-                .max_w(220.0)
-                .px(11.0)
-                .py(6.5)
-                .gap(6.0)
-                .radius(8.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
-                .center_y()
+            palette
+                .style_control(
+                    row()
+                        .key("home-continue-btn")
+                        .role("button")
+                        .label(display.clone())
+                        .max_w(220.0)
+                        .px(11.0)
+                        .py(6.5)
+                        .gap(6.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .center_y(),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.active_view = ActiveView::Editor;
                 })
@@ -235,15 +231,17 @@ fn build_topbar(
     let mut left_group = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
     if !state.sidebar_open {
         left_group = left_group.child(
-            el().key("topbar-sidebar-btn")
-                .role("button")
-                .label("Show Sidebar")
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
+            palette
+                .style_control(
+                    el().key("topbar-sidebar-btn")
+                        .role("button")
+                        .label("Show Sidebar")
+                        .px(8.0)
+                        .py(3.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.sidebar_open = true;
                     app.settings.sidebar_open = true;
@@ -267,18 +265,20 @@ fn build_topbar(
         .gap(8.0)
         .center_y()
         .child(
-            row()
-                .key("home-topbar-search")
-                .role("button")
-                .label("Quick Switcher")
-                .px(8.0)
-                .py(3.0)
-                .gap(5.0)
-                .radius(6.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
-                .center_y()
+            palette
+                .style_control(
+                    row()
+                        .key("home-topbar-search")
+                        .role("button")
+                        .label("Quick Switcher")
+                        .px(8.0)
+                        .py(3.0)
+                        .gap(5.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .center_y(),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.open_palette();
                 })
@@ -291,17 +291,17 @@ fn build_topbar(
                 ),
         )
         .child(
-            row()
-                .key("home-topbar-new-page")
-                .role("button")
-                .label("New Page")
-                .px(8.0)
-                .py(3.0)
-                .gap(4.0)
-                .radius(6.0)
-                .fill(palette.cta_bg)
-                .hover(palette.cta_bg_hover)
-                .center_y()
+            palette
+                .style_cta(
+                    row()
+                        .key("home-topbar-new-page")
+                        .role("button")
+                        .label("New Page")
+                        .px(9.0)
+                        .py(3.5)
+                        .gap(4.0)
+                        .center_y(),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.create_untitled_page();
                 })
@@ -313,6 +313,7 @@ fn build_topbar(
         .key("home-topbar")
         .w_full()
         .h(chrome.bar_height)
+        .pt(chrome.content_top_pad)
         .pl(leading_pad)
         .pr(16.0)
         .gap(12.0)
@@ -324,16 +325,7 @@ fn build_topbar(
 }
 
 fn card_shell(key: &'static str, palette: &ThemePalette) -> El {
-    col()
-        .key(key)
-        .w_full()
-        .min_w(0.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border)
-        .shadow(1.0, 4.0, palette.card_shadow)
+    palette.style_card(col().key(key).w_full().min_w(0.0).padding(14.0).gap(10.0))
 }
 
 fn build_capture_card(
@@ -345,30 +337,15 @@ fn build_capture_card(
 ) -> El {
     let mode_btn = |label: &'static str, kind: CaptureKind, key: &'static str| {
         let active = state.home.capture_kind == kind;
-        el().key(key)
-            .role("button")
-            .label(format!("Capture as {label}"))
-            .px(8.0)
-            .py(3.0)
-            .radius(5.0)
-            .fill(if active {
-                palette.surface
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if active {
-                    palette.border
-                } else {
-                    Color::TRANSPARENT
-                },
+        palette
+            .style_segmented_item(
+                el().key(key)
+                    .role("button")
+                    .label(format!("Capture as {label}"))
+                    .px(10.0)
+                    .py(3.5),
+                active,
             )
-            .hover(if active {
-                palette.surface
-            } else {
-                palette.surface_hover
-            })
             .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                 app.home.capture_kind = kind;
                 app.home.capture_feedback = None;
@@ -420,12 +397,8 @@ fn build_capture_card(
                         .gap(6.0)
                         .center_y()
                         .child(
-                            row()
-                                .padding(2.0)
-                                .gap(2.0)
-                                .radius(7.0)
-                                .fill(palette.well)
-                                .border(1.0, palette.border)
+                            palette
+                                .style_segmented_track(row())
                                 .child(mode_btn(
                                     "Note",
                                     CaptureKind::Note,
@@ -438,13 +411,15 @@ fn build_capture_card(
                                 )),
                         )
                         .child(
-                            el().key("home-open-inbox-btn")
-                                .role("button")
-                                .label("Open Inbox")
-                                .px(7.0)
-                                .py(3.5)
-                                .radius(6.0)
-                                .hover(palette.surface_hover)
+                            palette
+                                .style_control(
+                                    el().key("home-open-inbox-btn")
+                                        .role("button")
+                                        .label("Open Inbox")
+                                        .px(7.0)
+                                        .py(3.5)
+                                        .hover(palette.surface_hover),
+                                )
                                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                                     app.open_or_create_wikilink("Inbox");
                                 })
@@ -458,16 +433,16 @@ fn build_capture_card(
                 .gap(8.0)
                 .center_y()
                 .child(
-                    text_input(&state.home.capture_input, body_style)
-                        .key("home-capture-input")
-                        .label("Quick capture to Inbox")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(10.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(palette.well)
-                        .border(1.0, palette.border)
+                    palette
+                        .style_well(
+                            text_input(&state.home.capture_input, body_style)
+                                .key("home-capture-input")
+                                .label("Quick capture to Inbox")
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .px(10.0)
+                                .py(8.0),
+                        )
                         .color(palette.fg)
                         .placeholder(placeholder, palette.fg_subtle)
                         .caret(palette.accent, palette.sel)
@@ -478,14 +453,14 @@ fn build_capture_card(
                         }),
                 )
                 .child(
-                    el().key("home-capture-submit")
-                        .role("button")
-                        .label("Capture to Inbox")
-                        .px(13.0)
-                        .py(8.0)
-                        .radius(8.0)
-                        .fill(palette.cta_bg)
-                        .hover(palette.cta_bg_hover)
+                    palette
+                        .style_cta(
+                            el().key("home-capture-submit")
+                                .role("button")
+                                .label("Capture to Inbox")
+                                .px(13.0)
+                                .py(8.0),
+                        )
                         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                             app.quick_capture_to_inbox();
                         })
@@ -589,21 +564,21 @@ fn build_pinned_card(
                 page.path.file_name().to_owned()
             };
 
-            let tile = row()
-                .key(format!("home-pinned-{}", page.path))
-                .role("button")
-                .label(format!("Open pinned page {}", page.title))
-                .grow(1.0)
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .radius(8.0)
-                .fill(palette.well)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
-                .justify_between()
-                .center_y()
+            let tile = palette
+                .style_well(
+                    row()
+                        .key(format!("home-pinned-{}", page.path))
+                        .role("button")
+                        .label(format!("Open pinned page {}", page.title))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .hover(palette.surface_hover)
+                        .justify_between()
+                        .center_y(),
+                )
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                     app.open_page(&p_open);
                 })
@@ -678,16 +653,15 @@ fn build_todos_card(
     count_style: TextStyle,
 ) -> El {
     let total_open = state.home.open_todos.len();
-    let mut card = col()
-        .key("home-todos-card")
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(14.0)
-        .gap(8.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border)
-        .shadow(1.0, 4.0, palette.card_shadow)
+    let mut card = palette
+        .style_card(
+            col()
+                .key("home-todos-card")
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(14.0)
+                .gap(8.0),
+        )
         .child(
             row()
                 .w_full()
@@ -702,7 +676,7 @@ fn build_todos_card(
                         .child(
                             el().px(6.0)
                                 .py(1.0)
-                                .radius(6.0)
+                                .radius(palette.badge_radius)
                                 .fill(palette.accent_soft)
                                 .child(
                                     text(total_open.to_string())
@@ -763,7 +737,7 @@ fn build_todos_card(
                         .label("Complete todo")
                         .w(17.0)
                         .h(17.0)
-                        .radius(4.0)
+                        .radius(palette.checkbox_radius)
                         .fill(palette.surface)
                         .border(1.0, palette.border_strong)
                         .hover(palette.accent_soft)
@@ -851,16 +825,15 @@ fn build_recent_card(
     recent.sort_by(|(pa, ta), (pb, tb)| tb.cmp(ta).then_with(|| pa.path.cmp(&pb.path)));
     recent.truncate(MAX_RECENT_PAGES);
 
-    let mut card = col()
-        .key("home-recent-card")
-        .grow(1.0)
-        .min_w(0.0)
-        .padding(14.0)
-        .gap(8.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border)
-        .shadow(1.0, 4.0, palette.card_shadow)
+    let mut card = palette
+        .style_card(
+            col()
+                .key("home-recent-card")
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(14.0)
+                .gap(8.0),
+        )
         .child(
             row()
                 .w_full()
@@ -1124,21 +1097,21 @@ fn build_folders_card(
             let f_open = folder.path.clone();
             let f_add = folder.path.clone();
 
-            let tile = row()
-                .key(format!("home-folder-{}", folder.path))
-                .role("button")
-                .label(format!("Folder {}", folder.path.as_str()))
-                .grow(1.0)
-                .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .radius(8.0)
-                .fill(palette.well)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
-                .justify_between()
-                .center_y()
+            let tile = palette
+                .style_well(
+                    row()
+                        .key(format!("home-folder-{}", folder.path))
+                        .role("button")
+                        .label(format!("Folder {}", folder.path.as_str()))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .hover(palette.surface_hover)
+                        .justify_between()
+                        .center_y(),
+                )
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                     app.open_folder_from_home(&f_open);
                 })
@@ -1281,7 +1254,7 @@ fn build_schedule_card(
         title_group = title_group.child(
             el().px(6.0)
                 .py(1.0)
-                .radius(6.0)
+                .radius(palette.badge_radius)
                 .fill(palette.accent_soft)
                 .child(
                     text(today_count.to_string())
@@ -1317,14 +1290,14 @@ fn build_schedule_card(
                         ),
                     )
                     .child(
-                        el().key("home-calendar-connect-btn")
-                            .role("button")
-                            .label("Connect Apple Calendar")
-                            .px(11.0)
-                            .py(5.5)
-                            .radius(7.0)
-                            .fill(palette.cta_bg)
-                            .hover(palette.cta_bg_hover)
+                        palette
+                            .style_cta(
+                                el().key("home-calendar-connect-btn")
+                                    .role("button")
+                                    .label("Connect Apple Calendar")
+                                    .px(11.0)
+                                    .py(5.5),
+                            )
                             .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                                 app.request_calendar_access();
                             })
@@ -1355,14 +1328,14 @@ fn build_schedule_card(
                         row()
                             .gap(6.0)
                             .child(
-                                el().key("home-calendar-settings-os-btn")
-                                    .role("button")
-                                    .label("Open System Settings")
-                                    .px(9.0)
-                                    .py(5.0)
-                                    .radius(6.0)
-                                    .fill(palette.cta_bg)
-                                    .hover(palette.cta_bg_hover)
+                                palette
+                                    .style_cta(
+                                        el().key("home-calendar-settings-os-btn")
+                                            .role("button")
+                                            .label("Open System Settings")
+                                            .px(9.0)
+                                            .py(5.0),
+                                    )
                                     .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                                         app.open_calendar_privacy_settings();
                                     })

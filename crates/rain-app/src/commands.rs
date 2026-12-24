@@ -5,6 +5,8 @@ use rune::{AboutPanel, App, MenuItem, Shortcut};
 
 #[cfg(target_os = "macos")]
 use crate::app::{ActiveView, RainApp};
+#[cfg(target_os = "macos")]
+use rain_core::ThemePreset;
 
 /// Installs standard macOS menus plus Rain's shortcuts (`Cmd+N`, `Cmd+K`, `Cmd+S`,
 /// `Cmd+\`, `Cmd+Shift+B`, `Cmd+1`, `Cmd+2`, `Cmd+Shift+P`).
@@ -123,8 +125,58 @@ pub fn configure_app_menus(mut app: App<RainApp>) -> App<RainApp> {
             s.open_calendar_view();
         },
     );
-    app = add_item(app, "view.theme", "View", "Cycle Theme", None, |s| {
+    app = add_item(app, "view.theme", "View", "Cycle Light / Dark", None, |s| {
         s.cycle_theme();
     });
+    app = add_item(
+        app,
+        "view.theme_preset.next",
+        "View",
+        "Next Theme",
+        Some("mod+shift+t"),
+        |s| {
+            s.cycle_theme_preset();
+        },
+    );
+    app = add_item(
+        app,
+        "view.theme_preset.atelier",
+        "View",
+        "Theme: Atelier (Studio)",
+        None,
+        |s| {
+            s.set_theme_preset(ThemePreset::Atelier);
+        },
+    );
+    app = add_item(
+        app,
+        "view.theme_preset.sunshower",
+        "View",
+        "Theme: Sunshower Glass",
+        None,
+        |s| {
+            s.set_theme_preset(ThemePreset::Sunshower);
+        },
+    );
+    app = add_item(
+        app,
+        "view.theme_preset.cloudberry",
+        "View",
+        "Theme: Cloudberry Plush",
+        None,
+        |s| {
+            s.set_theme_preset(ThemePreset::Cloudberry);
+        },
+    );
+    app = add_item(
+        app,
+        "view.theme_preset.greenhouse",
+        "View",
+        "Theme: Prism Greenhouse",
+        None,
+        |s| {
+            s.set_theme_preset(ThemePreset::Greenhouse);
+        },
+    );
     app
 }

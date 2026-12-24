@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
 use rain_app::ui::palette::{self, PaletteEntry};
 use rain_client::{ClientError, RainClient};
-use rain_core::{AppSettings, ConnectionMode, PagePath, TodoFilter};
+use rain_core::{AppSettings, ConnectionMode, PagePath, ThemeMode, ThemePreset, TodoFilter};
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Env, Runtime};
 use tempfile::TempDir;
@@ -732,4 +732,125 @@ fn calendar_home_card_modal_agenda_and_meeting_notes() {
     pump_until(&mut rt, |app| {
         app.doc.as_ref().is_some_and(|d| d.path == created_path)
     });
+}
+
+#[test]
+fn all_theme_presets_render_light_and_dark_without_overflows_or_overlaps() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let settings_path = tmp.path().join(".rain/settings.json");
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+                app.close_overlays();
+                app.sidebar_open = true;
+                app.backlinks_open = false;
+                app.active_view = ActiveView::Home;
+            });
+            // Pump two frames so Cx::set_titlebar updates chrome_insets.
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let tb = rain_app::app::titlebar_for_state(&rt.state, mode == ThemeMode::Dark);
+            let pal =
+                rain_app::ui::theme::ThemePalette::for_theme(preset, mode, mode == ThemeMode::Dark);
+            if pal.floating_sidebar {
+                assert_eq!(
+                    tb.traffic_lights_origin(),
+                    Some((pal.sidebar_inset + 16.0, pal.sidebar_inset + 13.0)),
+                    "floating sidebar traffic light origin for ({preset:?}, {mode:?})"
+                );
+            } else {
+                assert_eq!(tb.traffic_lights_origin(), None);
+            }
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Home ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps in Home ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+
+            // Collapsed sidebar restores standard titlebar origin & clears traffic lights.
+            rt.update(|app, _tx| {
+                app.sidebar_open = false;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rain_app::app::titlebar_for_state(&rt.state, mode == ThemeMode::Dark)
+                    .traffic_lights_origin(),
+                None
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps in collapsed Home ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+            rt.update(|app, _tx| {
+                app.sidebar_open = true;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+
+            // Editor + Backlinks
+            rt.update(|app, _tx| {
+                app.active_view = ActiveView::Editor;
+                app.backlinks_open = true;
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Editor+Backlinks ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps in Editor+Backlinks ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+
+            // Todos
+            rt.update(|app, _tx| {
+                app.backlinks_open = false;
+                app.open_todos_view();
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Todos ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Calendar
+            rt.update(|app, _tx| {
+                app.open_calendar_view();
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Calendar ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+
+            // Command Palette
+            rt.update(|app, _tx| {
+                app.open_palette();
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Palette ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+
+            let loaded = AppSettings::load(&settings_path).unwrap();
+            assert_eq!(loaded.theme_preset, preset);
+        }
+    }
 }

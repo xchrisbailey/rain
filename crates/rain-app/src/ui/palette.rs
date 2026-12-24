@@ -1,9 +1,8 @@
 //! `Cmd+K` Quick Switcher & Command Palette modal overlay backed by server FTS5 search.
 
-use rain_core::{PagePath, SearchHit};
+use rain_core::{PagePath, SearchHit, ThemePreset};
 use rune::{
-    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
-    text_input,
+    El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text, text_input,
 };
 
 use crate::app::RainApp;
@@ -42,6 +41,10 @@ pub enum PaletteAction {
     ToggleSidebar,
     ToggleBacklinks,
     ToggleTheme,
+    ThemeAtelier,
+    ThemeSunshower,
+    ThemeCloudberry,
+    ThemeGreenhouse,
     ConnectDevice,
     RevealVault,
 }
@@ -60,6 +63,10 @@ impl PaletteAction {
         Self::ToggleSidebar,
         Self::ToggleBacklinks,
         Self::ToggleTheme,
+        Self::ThemeAtelier,
+        Self::ThemeSunshower,
+        Self::ThemeCloudberry,
+        Self::ThemeGreenhouse,
         Self::ConnectDevice,
         Self::RevealVault,
     ];
@@ -78,7 +85,11 @@ impl PaletteAction {
             Self::SyncCalendars => "Sync Calendars",
             Self::ToggleSidebar => "Toggle Sidebar",
             Self::ToggleBacklinks => "Toggle Backlinks",
-            Self::ToggleTheme => "Toggle Theme",
+            Self::ToggleTheme => "Cycle Light / Dark",
+            Self::ThemeAtelier => "Theme: Atelier (Studio)",
+            Self::ThemeSunshower => "Theme: Sunshower Glass",
+            Self::ThemeCloudberry => "Theme: Cloudberry Plush",
+            Self::ThemeGreenhouse => "Theme: Prism Greenhouse",
             Self::ConnectDevice => "Connect Device...",
             Self::RevealVault => "Reveal Vault in Finder",
         }
@@ -99,6 +110,10 @@ impl PaletteAction {
             Self::ToggleSidebar => "⌘\\",
             Self::ToggleBacklinks => "⌘⇧B",
             Self::ToggleTheme => "",
+            Self::ThemeAtelier => "",
+            Self::ThemeSunshower => "",
+            Self::ThemeCloudberry => "",
+            Self::ThemeGreenhouse => "",
             Self::ConnectDevice => "⌘⇧P",
             Self::RevealVault => "",
         }
@@ -194,6 +209,10 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
             }
             PaletteAction::ToggleBacklinks => app.toggle_backlinks(),
             PaletteAction::ToggleTheme => app.cycle_theme(),
+            PaletteAction::ThemeAtelier => app.set_theme_preset(ThemePreset::Atelier),
+            PaletteAction::ThemeSunshower => app.set_theme_preset(ThemePreset::Sunshower),
+            PaletteAction::ThemeCloudberry => app.set_theme_preset(ThemePreset::Cloudberry),
+            PaletteAction::ThemeGreenhouse => app.set_theme_preset(ThemePreset::Greenhouse),
             PaletteAction::ConnectDevice => app.open_pair_modal(),
             PaletteAction::RevealVault => app.reveal_vault_in_finder(),
         },
@@ -226,9 +245,9 @@ fn handle_key(app: &mut RainApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
 
 /// Renders the `Cmd+K` Quick Switcher & Command Palette overlay.
 pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
-    let body_style = TextStyle::new(13.5, 450.0).family(Family::Sans);
-    let title_style = TextStyle::new(13.5, 600.0).family(Family::Sans);
-    let snippet_style = TextStyle::new(11.5, 400.0).family(Family::Sans);
+    let body_style = palette.ui_font(13.5, 450.0);
+    let title_style = palette.ui_font(13.5, 600.0);
+    let snippet_style = palette.ui_font(11.5, 400.0);
     let kbd_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
 
     let entries = build_entries(state);
@@ -238,15 +257,15 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         state.palette.selected.min(entries.len() - 1)
     };
 
-    let input = text_input(&state.palette.query, body_style)
-        .key("palette-input")
-        .label("Search pages or run a command")
-        .w_full()
-        .px(12.0)
-        .py(10.0)
-        .radius(8.0)
-        .fill(palette.well)
-        .border(1.0, palette.border_strong)
+    let input = palette
+        .style_well(
+            text_input(&state.palette.query, body_style)
+                .key("palette-input")
+                .label("Search pages or run a command")
+                .w_full()
+                .px(12.0)
+                .py(10.0),
+        )
         .color(palette.fg)
         .placeholder("Search pages or run a command...", palette.fg_subtle)
         .caret(palette.accent, palette.sel)
@@ -282,22 +301,20 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         for (i, entry) in entries.into_iter().enumerate() {
             let is_sel = i == selected;
             let e_clone = entry.clone();
-            let mut item_row = row()
-                .key(format!("palette-entry-{i}"))
-                .role("option")
-                .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .gap(8.0)
-                .radius(6.0)
-                .fill(if is_sel {
-                    palette.surface_active
-                } else {
-                    Color::TRANSPARENT
-                })
-                .justify_between()
-                .center_y()
+            let mut item_row = palette
+                .style_nav_item(
+                    row()
+                        .key(format!("palette-entry-{i}"))
+                        .role("option")
+                        .w_full()
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(7.0)
+                        .gap(8.0)
+                        .justify_between()
+                        .center_y(),
+                    is_sel,
+                )
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                     execute_entry(app, e_clone.clone());
                 });
@@ -355,17 +372,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         }
     }
 
-    let dialog = col()
-        .key("palette-modal")
-        .role("dialog")
-        .label("Quick Switcher")
-        .w(560.0)
-        .max_h(460.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_strong)
+    let dialog = palette
+        .style_modal(
+            col()
+                .key("palette-modal")
+                .role("dialog")
+                .label("Quick Switcher")
+                .w(560.0)
+                .max_h(460.0)
+                .padding(14.0)
+                .gap(10.0),
+        )
         .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
             app.palette_open = false;
         })
@@ -376,11 +393,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
     el().key("palette-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.42,
-        })
+        .fill(palette.modal_backdrop)
         .child(dialog)
 }

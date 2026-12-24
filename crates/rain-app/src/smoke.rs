@@ -16,7 +16,7 @@ use rune::{App, Chrome, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
-use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, titlebar_for_state};
 use crate::editor::model::{EditorBlockKind, SlashCommand};
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
@@ -68,7 +68,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
         .with_state(app_state)
-        .titlebar(app_titlebar())
+        .titlebar(crate::app::app_titlebar())
         .headless_runtime(WINDOW_SIZE, Env::new(true, 2.0));
     rt.frame(1.0 / 60.0);
 
@@ -590,10 +590,10 @@ fn pump_until(
 }
 
 /// Returns visible text, icon, button, or textbox elements intersecting Rune's 4 pt clearance box
-/// around the macOS traffic lights configured by [`app_titlebar`].
+/// around the macOS traffic lights configured by [`titlebar_for_state`].
 #[must_use]
 pub fn traffic_light_overlaps(rt: &Runtime<RainApp>) -> Vec<(String, [f32; 4])> {
-    let Some(lights) = app_titlebar()
+    let Some(lights) = titlebar_for_state(&rt.state, true)
         .mac_chrome(Chrome::DEFAULT)
         .traffic_light_rects()
     else {

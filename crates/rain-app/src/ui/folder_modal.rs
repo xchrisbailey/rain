@@ -132,12 +132,10 @@ pub fn view_folder_modal(state: &RainApp, palette: &ThemePalette) -> El {
         return el();
     };
 
-    let title_style = TextStyle::new(15.5, 650.0).family(Family::Sans);
-    let label_style = TextStyle::new(11.0, 620.0)
-        .family(Family::Sans)
-        .tracking(0.6);
-    let body_style = TextStyle::new(13.5, 450.0).family(Family::Sans);
-    let small_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
+    let title_style = palette.display_font(16.5, 650.0);
+    let label_style = palette.ui_font(11.0, 620.0).tracking(0.6);
+    let body_style = palette.ui_font(13.5, 450.0);
+    let small_style = palette.ui_font(12.0, 500.0);
 
     let is_edit = matches!(modal.mode, FolderModalMode::Edit { .. });
     let heading = match &modal.mode {
@@ -375,18 +373,18 @@ pub fn view_folder_modal(state: &RainApp, palette: &ThemePalette) -> El {
                 .child(text("Cancel").font(small_style).color(palette.fg_muted)),
         )
         .child(
-            el().key("folder-modal-submit")
-                .role("button")
-                .label(if is_edit {
-                    "Save Folder"
-                } else {
-                    "Create Folder"
-                })
-                .px(14.0)
-                .py(7.0)
-                .radius(7.0)
-                .fill(palette.cta_bg)
-                .hover(palette.cta_bg_hover)
+            palette
+                .style_cta(
+                    el().key("folder-modal-submit")
+                        .role("button")
+                        .label(if is_edit {
+                            "Save Folder"
+                        } else {
+                            "Create Folder"
+                        })
+                        .px(14.0)
+                        .py(7.0),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     submit_folder_modal(app);
                 })
@@ -562,17 +560,16 @@ pub fn view_folder_modal(state: &RainApp, palette: &ThemePalette) -> El {
                 .child(color_row),
         );
 
-    let mut dialog = col()
-        .key("folder-modal")
-        .role("dialog")
-        .label(heading.clone())
-        .w(420.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_strong)
-        .shadow(10.0, 28.0, Color::BLACK.alpha(0.28))
+    let mut dialog = palette
+        .style_modal(
+            col()
+                .key("folder-modal")
+                .role("dialog")
+                .label(heading.clone())
+                .w(420.0)
+                .padding(16.0)
+                .gap(12.0),
+        )
         .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
             app.folder_modal = None;
         })
@@ -618,12 +615,7 @@ pub fn view_folder_modal(state: &RainApp, palette: &ThemePalette) -> El {
     el().key("folder-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.42,
-        })
+        .fill(palette.modal_backdrop)
         .child(dialog)
 }
 
@@ -749,17 +741,16 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
         );
     }
 
-    let dialog = col()
-        .key("move-modal")
-        .role("dialog")
-        .label("Move page")
-        .w(380.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_strong)
-        .shadow(10.0, 28.0, Color::BLACK.alpha(0.28))
+    let dialog = palette
+        .style_modal(
+            col()
+                .key("move-modal")
+                .role("dialog")
+                .label("Move page")
+                .w(380.0)
+                .padding(14.0)
+                .gap(10.0),
+        )
         .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
             app.move_modal = None;
         })
@@ -809,11 +800,6 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
     el().key("move-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.42,
-        })
+        .fill(palette.modal_backdrop)
         .child(dialog)
 }

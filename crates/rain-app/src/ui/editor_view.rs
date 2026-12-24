@@ -21,9 +21,9 @@ use crate::ui::theme::ThemePalette;
 
 /// Renders the main scrollable block editor column beneath a unified draggable top bar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
-    let small_style = TextStyle::new(12.0, 450.0).family(Family::Sans);
+    let small_style = palette.ui_font(12.0, 450.0);
     let mono_small = TextStyle::new(12.0, 450.0).family(Family::Mono);
-    let title_style = TextStyle::new(28.0, 700.0).family(Family::Sans);
+    let title_style = palette.display_font(28.0, 700.0);
 
     let leading_pad = if !state.sidebar_open && chrome.leading_inset > 0.0 {
         chrome.leading_inset + 16.0
@@ -34,15 +34,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let mut left_group = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
     if !state.sidebar_open {
         left_group = left_group.child(
-            el().key("topbar-sidebar-btn")
-                .role("button")
-                .label("Show Sidebar")
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
+            palette
+                .style_control(
+                    el().key("topbar-sidebar-btn")
+                        .role("button")
+                        .label("Show Sidebar")
+                        .px(8.0)
+                        .py(3.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.sidebar_open = true;
                     app.settings.sidebar_open = true;
@@ -62,6 +64,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .key("editor-topbar")
             .w_full()
             .h(chrome.bar_height)
+            .pt(chrome.content_top_pad)
             .pl(leading_pad)
             .pr(16.0)
             .gap(12.0)
@@ -193,19 +196,21 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .color(palette.fg_subtle),
         )
         .child(
-            el().key("editor-pin-btn")
-                .role("button")
-                .label(if is_pinned { "Unpin Page" } else { "Pin Page" })
-                .px(7.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(if is_pinned {
-                    palette.accent_soft
-                } else {
-                    palette.surface
-                })
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
+            palette
+                .style_control(
+                    el().key("editor-pin-btn")
+                        .role("button")
+                        .label(if is_pinned { "Unpin Page" } else { "Pin Page" })
+                        .px(7.0)
+                        .py(3.0)
+                        .fill(if is_pinned {
+                            palette.accent_soft
+                        } else {
+                            palette.surface
+                        })
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
                 .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                     app.toggle_pin_page(&pin_target_page);
                 })
@@ -240,18 +245,20 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         )
         .child(
-            el().key("editor-backlinks-btn")
-                .role("button")
-                .label("Toggle Backlinks")
-                .px(8.0)
-                .py(3.0)
-                .radius(5.0)
-                .fill(if state.backlinks_open {
-                    palette.accent_soft
-                } else {
-                    palette.surface
-                })
-                .border(1.0, palette.border)
+            palette
+                .style_control(
+                    el().key("editor-backlinks-btn")
+                        .role("button")
+                        .label("Toggle Backlinks")
+                        .px(8.0)
+                        .py(3.0)
+                        .fill(if state.backlinks_open {
+                            palette.accent_soft
+                        } else {
+                            palette.surface
+                        })
+                        .border(1.0, palette.border),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.toggle_backlinks();
                 })
@@ -261,6 +268,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .key("editor-topbar")
         .w_full()
         .h(chrome.bar_height)
+        .pt(chrome.content_top_pad)
         .pl(leading_pad)
         .pr(16.0)
         .gap(12.0)
@@ -432,16 +440,16 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
             .pl(indent_px)
             .py(10.0)
             .child(el().w_full().h(1.0).fill(palette.border_strong)),
-        EditorBlockKind::RawExtension { kind, body } => col()
-            .key(format!("editor-row-{id}"))
-            .w_full()
-            .pl(indent_px)
-            .px(12.0)
-            .py(8.0)
-            .gap(4.0)
-            .radius(8.0)
-            .fill(palette.well)
-            .border(1.0, palette.border)
+        EditorBlockKind::RawExtension { kind, body } => palette
+            .style_well(
+                col()
+                    .key(format!("editor-row-{id}"))
+                    .w_full()
+                    .pl(indent_px)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(4.0),
+            )
             .child(
                 text(kind)
                     .font(TextStyle::new(11.0, 600.0).family(Family::Mono))
@@ -457,16 +465,17 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
             let id_edit = id.clone();
             let id_key = id.clone();
             let id_chg = id.clone();
-            col()
-                .key(format!("editor-row-{id}"))
-                .w_full()
-                .pl(indent_px)
-                .px(12.0)
-                .py(8.0)
-                .gap(4.0)
-                .radius(8.0)
+            palette
+                .style_well(
+                    col()
+                        .key(format!("editor-row-{id}"))
+                        .w_full()
+                        .pl(indent_px)
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(4.0),
+                )
                 .fill(palette.rich_style.code_block_bg)
-                .border(1.0, palette.border)
                 .child(
                     text(lang_label)
                         .font(TextStyle::new(10.5, 600.0).family(Family::Mono))
@@ -503,20 +512,15 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
         }
         _ => {
             let (style, placeholder) = match &block.kind {
-                EditorBlockKind::Heading { level: 1 } => (
-                    TextStyle::new(22.0, 700.0).family(Family::Sans),
-                    "Heading 1",
-                ),
-                EditorBlockKind::Heading { level: 2 } => (
-                    TextStyle::new(18.0, 650.0).family(Family::Sans),
-                    "Heading 2",
-                ),
-                EditorBlockKind::Heading { .. } => (
-                    TextStyle::new(15.5, 650.0).family(Family::Sans),
-                    "Heading 3",
-                ),
+                EditorBlockKind::Heading { level: 1 } => {
+                    (palette.display_font(22.0, 700.0), "Heading 1")
+                }
+                EditorBlockKind::Heading { level: 2 } => {
+                    (palette.display_font(18.0, 650.0), "Heading 2")
+                }
+                EditorBlockKind::Heading { .. } => (palette.ui_font(15.5, 650.0), "Heading 3"),
                 _ => (
-                    TextStyle::new(14.5, 400.0).family(Family::Sans),
+                    palette.ui_font(14.5, 400.0),
                     if idx == 0 {
                         "Type '/' for commands, '[[' to link..."
                     } else {
@@ -605,16 +609,16 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
                             .w(18.0)
                             .h(18.0)
                             .mt(2.0)
-                            .radius(4.0)
+                            .radius(palette.checkbox_radius)
                             .fill(if *checked {
-                                palette.accent
+                                palette.checkbox_checked_bg
                             } else {
                                 palette.surface
                             })
                             .border(
                                 1.0,
                                 if *checked {
-                                    palette.accent
+                                    palette.checkbox_checked_bg
                                 } else {
                                     palette.border_strong
                                 },
@@ -655,14 +659,22 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
                     );
                 }
                 EditorBlockKind::Quote => {
-                    r = r
-                        .child(
-                            el().w(3.0)
-                                .min_h(20.0)
-                                .radius(2.0)
-                                .fill(palette.rich_style.quote_bar),
-                        )
-                        .pl(indent_px + 4.0);
+                    let mut bar = el()
+                        .w(3.0)
+                        .min_h(20.0)
+                        .radius(2.0)
+                        .fill(palette.rich_style.quote_bar);
+                    if let Some(bot) = palette.quote_bar_bottom {
+                        bar = bar.gradient(palette.rich_style.quote_bar, bot);
+                    }
+                    r = r.child(bar).pl(indent_px + 8.0);
+                    if palette.quote_bg.a > 0.0 {
+                        r = r
+                            .pr(10.0)
+                            .py(6.0)
+                            .radius(palette.well_radius)
+                            .fill(palette.quote_bg);
+                    }
                 }
                 _ => {}
             }
@@ -677,14 +689,7 @@ fn render_slash_menu(query: &str, selected: usize, palette: &ThemePalette) -> El
     let label_style = TextStyle::new(13.0, 500.0).family(Family::Sans);
     let hint_style = TextStyle::new(11.5, 450.0).family(Family::Mono);
 
-    let mut menu = col()
-        .key("slash-menu")
-        .w(280.0)
-        .padding(6.0)
-        .gap(2.0)
-        .radius(8.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_strong);
+    let mut menu = palette.style_modal(col().key("slash-menu").w(280.0).padding(6.0).gap(2.0));
 
     if cmds.is_empty() {
         menu = menu.child(
@@ -699,20 +704,18 @@ fn render_slash_menu(query: &str, selected: usize, palette: &ThemePalette) -> El
             let is_sel = i == selected.min(cmds.len() - 1);
             let chosen = *cmd;
             menu = menu.child(
-                row()
-                    .key(format!("slash-item-{}", cmd.label()))
-                    .role("button")
-                    .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .fill(if is_sel {
-                        palette.surface_active
-                    } else {
-                        Color::TRANSPARENT
-                    })
-                    .justify_between()
-                    .center_y()
+                palette
+                    .style_nav_item(
+                        row()
+                            .key(format!("slash-item-{}", cmd.label()))
+                            .role("button")
+                            .w_full()
+                            .px(8.0)
+                            .py(5.0)
+                            .justify_between()
+                            .center_y(),
+                        is_sel,
+                    )
                     .on_press(move |app: &mut RainApp, tx: &mut Tx| {
                         if let Some(doc) = app.doc.as_mut()
                             && apply_slash_command(doc, chosen)
@@ -750,14 +753,7 @@ fn wikilink_candidates(state: &RainApp, query: &str) -> Vec<String> {
 
 fn render_wikilink_menu(candidates: &[String], selected: usize, palette: &ThemePalette) -> El {
     let label_style = TextStyle::new(13.0, 500.0).family(Family::Sans);
-    let mut menu = col()
-        .key("wikilink-menu")
-        .w(280.0)
-        .padding(6.0)
-        .gap(2.0)
-        .radius(8.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_strong);
+    let mut menu = palette.style_modal(col().key("wikilink-menu").w(280.0).padding(6.0).gap(2.0));
 
     if candidates.is_empty() {
         menu = menu.child(
@@ -770,18 +766,16 @@ fn render_wikilink_menu(candidates: &[String], selected: usize, palette: &ThemeP
             let is_sel = i == selected.min(candidates.len() - 1);
             let t = target.clone();
             menu = menu.child(
-                row()
-                    .key(format!("wikilink-item-{i}"))
-                    .role("button")
-                    .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .fill(if is_sel {
-                        palette.surface_active
-                    } else {
-                        Color::TRANSPARENT
-                    })
+                palette
+                    .style_nav_item(
+                        row()
+                            .key(format!("wikilink-item-{i}"))
+                            .role("button")
+                            .w_full()
+                            .px(8.0)
+                            .py(5.0),
+                        is_sel,
+                    )
                     .on_press(move |app: &mut RainApp, tx: &mut Tx| {
                         if let Some(doc) = app.doc.as_mut()
                             && apply_wikilink_selection(doc, &t)

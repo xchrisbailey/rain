@@ -11,8 +11,8 @@ use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainC
 use rain_core::{
     AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, ConnectionMode, FolderPath, FolderSummary, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, ThemeMode, TodoFilter, TodoItem, VaultEvent, default_settings_path,
-    resolve_vault_path_from_env,
+    PageSummary, SearchHit, ThemeMode, ThemePreset, TodoFilter, TodoItem, VaultEvent,
+    default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -29,6 +29,7 @@ pub struct WindowChrome {
     pub bar_height: f32,
     pub leading_inset: f32,
     pub top_inset: f32,
+    pub content_top_pad: f32,
 }
 
 impl Default for WindowChrome {
@@ -37,6 +38,7 @@ impl Default for WindowChrome {
             bar_height: TITLEBAR_HEIGHT,
             leading_inset: 0.0,
             top_inset: 0.0,
+            content_top_pad: 0.0,
         }
     }
 }
@@ -45,6 +47,23 @@ impl Default for WindowChrome {
 #[must_use]
 pub const fn app_titlebar() -> Titlebar {
     Titlebar::new(TITLEBAR_HEIGHT)
+}
+
+/// Dynamic [`Titlebar`] matching the active theme preset and sidebar state.
+///
+/// On floating-sidebar themes (`Sunshower`, `Cloudberry`, `Greenhouse`), shifts the macOS traffic
+/// lights inside the floating glass sidebar card so they stay concentrically padded and level with
+/// the sidebar collapse button and main topbar.
+#[must_use]
+pub fn titlebar_for_state(state: &RainApp, env_dark: bool) -> Titlebar {
+    let palette =
+        ThemePalette::for_theme(state.settings.theme_preset, state.settings.theme, env_dark);
+    if palette.floating_sidebar && state.sidebar_open {
+        let inset = palette.sidebar_inset;
+        Titlebar::new(TITLEBAR_HEIGHT + inset).traffic_lights(inset + 16.0, inset + 13.0)
+    } else {
+        app_titlebar()
+    }
 }
 use tokio::runtime::{Builder, Runtime};
 
@@ -1538,6 +1557,17 @@ impl RainApp {
         let _ = self.settings.save(&self.settings_path);
     }
 
+    /// Selects an aesthetic theme preset and persists it to settings.
+    pub fn set_theme_preset(&mut self, preset: ThemePreset) {
+        self.settings.theme_preset = preset;
+        let _ = self.settings.save(&self.settings_path);
+    }
+
+    /// Cycles through all built-in aesthetic theme presets (`Atelier -> Sunshower -> Cloudberry -> Greenhouse`).
+    pub fn cycle_theme_preset(&mut self) {
+        self.set_theme_preset(self.settings.theme_preset.next());
+    }
+
     /// Closes transient menus and overlays.
     pub fn close_overlays(&mut self) {
         self.palette_open = false;
@@ -2004,6 +2034,10 @@ impl RainApp {
                 }
                 true
             }
+            ('t', true) => {
+                self.cycle_theme_preset();
+                true
+            }
             _ => false,
         }
     }
@@ -2097,27 +2131,46 @@ fn on_key(app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
-    let palette = ThemePalette::for_mode(state.settings.theme, cx.env().system_dark);
+    let palette = ThemePalette::for_theme(
+        state.settings.theme_preset,
+        state.settings.theme,
+        cx.env().system_dark,
+    );
+    let titlebar = titlebar_for_state(state, cx.env().system_dark);
+    cx.set_titlebar(titlebar);
+    let backdrop = palette.backdrop_layer();
     let insets = cx.chrome_insets();
+    let content_top_pad = if palette.floating_sidebar && state.sidebar_open {
+        palette.sidebar_inset
+    } else {
+        0.0
+    };
     let chrome = WindowChrome {
         bar_height: if insets.height > 0.0 {
             insets.height
         } else {
-            TITLEBAR_HEIGHT
+            titlebar.height()
         },
         leading_inset: cx.titlebar_inset().max(insets.leading),
         top_inset: insets.top,
+        content_top_pad,
     };
     let mut layout = row()
         .key("layout")
         .w_full()
         .h_full()
         .pt(chrome.top_inset)
-        .fill(palette.bg);
+        .fill(if backdrop.is_some() {
+            Color::TRANSPARENT
+        } else {
+            palette.bg
+        });
 
     if state.sidebar_open {
         layout = layout.child(sidebar::view(state, &palette, chrome));
-        layout = layout.child(el().w(1.0).h_full().fill(palette.border));
+        if !palette.floating_sidebar {
+            layout = layout.child(el().w(1.0).h_full().fill(palette.border));
+        }
     }
 
     let main_pane = match state.active_view {
@@ -2129,11 +2182,17 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     layout = layout.child(main_pane);
 
     if state.backlinks_open && state.active_view == ActiveView::Editor {
-        layout = layout.child(el().w(1.0).h_full().fill(palette.border));
+        if !palette.floating_sidebar {
+            layout = layout.child(el().w(1.0).h_full().fill(palette.border));
+        }
         layout = layout.child(backlinks::view(state, &palette, chrome));
     }
 
-    let mut root = el().key("root").w_full().h_full().child(layout);
+    let mut root = el().key("root").w_full().h_full();
+    if let Some(bg) = backdrop {
+        root = root.child(bg);
+    }
+    root = root.child(layout);
 
     if state.palette_open {
         root = root.child(palette::view(state, &palette));

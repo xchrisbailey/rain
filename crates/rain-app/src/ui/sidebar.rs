@@ -5,13 +5,15 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use rain_core::{ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, ThemeMode};
+use rain_core::{
+    ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, ThemeMode, ThemePreset,
+};
 use rune::{
     Color, El, Family, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx, col,
     edit_access_opt, el, icon, row, text, text_input,
 };
 
-use crate::app::{ActiveView, DropTarget, RainApp, WindowChrome};
+use crate::app::{ActiveView, DropTarget, RainApp, TITLEBAR_HEIGHT, WindowChrome};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
@@ -38,18 +40,12 @@ impl<'a> FolderTreeNode<'a> {
 
 /// Renders the collapsible 260 px sidebar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
-    let brand_style = TextStyle::new(17.5, 650.0)
-        .family(Family::Named("New York, Georgia, serif"))
-        .tracking(-0.2);
-    let body_style = TextStyle::new(13.0, 460.0).family(Family::Sans);
-    let active_style = TextStyle::new(13.0, 600.0).family(Family::Sans);
-    let small_style = TextStyle::new(11.5, 500.0).family(Family::Sans);
-    let count_style = TextStyle::new(11.0, 500.0)
-        .family(Family::Sans)
-        .features(TABULAR);
-    let section_style = TextStyle::new(10.5, 620.0)
-        .family(Family::Sans)
-        .tracking(0.8);
+    let brand_style = palette.display_font(17.5, 650.0).tracking(-0.2);
+    let body_style = palette.ui_font(13.0, 460.0);
+    let active_style = palette.ui_font(13.0, 600.0);
+    let small_style = palette.ui_font(11.5, 500.0);
+    let count_style = palette.ui_font(11.0, 500.0).features(TABULAR);
+    let section_style = palette.ui_font(10.5, 620.0).tracking(0.8);
     let kbd_style = TextStyle::new(10.5, 500.0).family(Family::Mono);
     let mono_num = TextStyle::new(10.5, 500.0)
         .family(Family::Mono)
@@ -117,11 +113,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     app.open_home_view();
                 })
                 .child(
-                    el().w(26.0)
-                        .h(26.0)
-                        .radius(7.0)
-                        .fill(palette.cta_bg)
-                        .center()
+                    palette
+                        .style_cta(el().w(26.0).h(26.0).center())
                         .child(icon(&icons::RAIN_MARK, 16.0).color(palette.cta_fg)),
                 )
                 .child(text("Rain").font(brand_style).color(palette.fg)),
@@ -129,19 +122,18 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(header_actions);
 
     // Primary high-contrast CTA button
-    let new_page_btn = row()
-        .key("sidebar-new-page")
-        .role("button")
-        .label("New Page")
-        .w_full()
-        .px(12.0)
-        .py(8.5)
-        .radius(9.0)
-        .fill(palette.cta_bg)
-        .hover(palette.cta_bg_hover)
-        .shadow(1.0, 3.0, palette.card_shadow)
-        .justify_between()
-        .center_y()
+    let new_page_btn = palette
+        .style_cta(
+            row()
+                .key("sidebar-new-page")
+                .role("button")
+                .label("New Page")
+                .w_full()
+                .px(12.0)
+                .py(8.5)
+                .justify_between()
+                .center_y(),
+        )
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
             app.create_untitled_page();
         })
@@ -152,26 +144,26 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .child(icon(&icons::PLUS, 14.0).color(palette.cta_fg))
                 .child(
                     text("New page")
-                        .font(TextStyle::new(13.0, 560.0).family(Family::Sans))
+                        .font(palette.ui_font(13.0, 560.0))
                         .color(palette.cta_fg),
                 ),
         )
         .child(text("⌘N").font(kbd_style).color(palette.cta_fg_muted));
 
     // Sleek search trigger bar (Cmd+K)
-    let search_btn = row()
-        .key("sidebar-search-btn")
-        .role("button")
-        .label("Quick Switcher")
-        .w_full()
-        .px(10.0)
-        .py(6.5)
-        .radius(8.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border)
-        .hover(palette.surface_hover)
-        .justify_between()
-        .center_y()
+    let search_btn = palette
+        .style_well(
+            row()
+                .key("sidebar-search-btn")
+                .role("button")
+                .label("Quick Switcher")
+                .w_full()
+                .px(10.0)
+                .py(6.5)
+                .hover(palette.surface_hover)
+                .justify_between()
+                .center_y(),
+        )
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
             app.open_palette();
         })
@@ -182,41 +174,40 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .child(icon(&icons::SEARCH, 13.0).color(palette.fg_subtle))
                 .child(
                     text("Search vault...")
-                        .font(TextStyle::new(12.5, 450.0).family(Family::Sans))
+                        .font(palette.ui_font(12.5, 450.0))
                         .color(palette.fg_subtle),
                 ),
         )
-        .child(
-            el().px(5.0)
+        .child({
+            let kbd_r = (palette.well_radius - 5.0).max(4.0);
+            let mut kbd = el()
+                .px(5.0)
                 .py(1.5)
-                .radius(4.0)
-                .fill(palette.well)
+                .radius(kbd_r)
+                .fill(palette.surface)
                 .border(1.0, palette.border)
-                .child(text("⌘K").font(kbd_style).color(palette.fg_subtle)),
-        );
+                .child(text("⌘K").font(kbd_style).color(palette.fg_subtle));
+            if palette.continuous_corners {
+                kbd = kbd.continuous_corners();
+            }
+            kbd
+        });
 
     // Smart navigation: Home + Inbox + Todos
     let home_active = state.active_view == ActiveView::Home;
-    let home_row = row()
-        .key("sidebar-home-btn")
-        .role("button")
-        .label("Home")
-        .w_full()
-        .px(9.0)
-        .py(6.0)
-        .radius(7.0)
-        .fill(if home_active {
-            palette.surface_active
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(if home_active {
-            palette.surface_active
-        } else {
-            palette.surface_hover
-        })
-        .justify_between()
-        .center_y()
+    let home_row = palette
+        .style_nav_item(
+            row()
+                .key("sidebar-home-btn")
+                .role("button")
+                .label("Home")
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .justify_between()
+                .center_y(),
+            home_active,
+        )
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
             app.open_home_view();
         })
@@ -253,26 +244,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .find(|p| p.path.as_str().eq_ignore_ascii_case("inbox.md"))
         .map_or(0, |p| p.open_todos);
 
-    let mut inbox_row = row()
-        .key("sidebar-inbox-btn")
-        .role("button")
-        .label("Inbox")
-        .w_full()
-        .px(9.0)
-        .py(6.0)
-        .radius(7.0)
-        .fill(if inbox_active {
-            palette.surface_active
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(if inbox_active {
-            palette.surface_active
-        } else {
-            palette.surface_hover
-        })
-        .justify_between()
-        .center_y()
+    let mut inbox_row = palette
+        .style_nav_item(
+            row()
+                .key("sidebar-inbox-btn")
+                .role("button")
+                .label("Inbox")
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .justify_between()
+                .center_y(),
+            inbox_active,
+        )
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
             app.open_or_create_wikilink("Inbox");
         })
@@ -303,7 +287,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         inbox_row = inbox_row.child(
             el().px(6.0)
                 .py(1.0)
-                .radius(6.0)
+                .radius(palette.badge_radius)
                 .fill(palette.well)
                 .border(1.0, palette.border)
                 .child(
@@ -316,26 +300,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
 
     let open_count = state.open_todo_count();
     let todos_active = state.active_view == ActiveView::Todos;
-    let mut todos_row = row()
-        .key("sidebar-todos-btn")
-        .role("button")
-        .label("Todos")
-        .w_full()
-        .px(9.0)
-        .py(6.0)
-        .radius(7.0)
-        .fill(if todos_active {
-            palette.surface_active
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(if todos_active {
-            palette.surface_active
-        } else {
-            palette.surface_hover
-        })
-        .justify_between()
-        .center_y()
+    let mut todos_row = palette
+        .style_nav_item(
+            row()
+                .key("sidebar-todos-btn")
+                .role("button")
+                .label("Todos")
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .justify_between()
+                .center_y(),
+            todos_active,
+        )
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
             app.open_todos_view();
         })
@@ -367,7 +344,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             el().key("sidebar-todos-badge")
                 .px(6.0)
                 .py(1.0)
-                .radius(6.0)
+                .radius(palette.badge_radius)
                 .fill(if todos_active {
                     palette.cta_bg
                 } else {
@@ -387,26 +364,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
 
     let calendar_today_count = state.today_calendar_event_count();
     let calendar_active = state.active_view == ActiveView::Calendar;
-    let mut calendar_row = row()
-        .key("sidebar-calendar-btn")
-        .role("button")
-        .label("Calendar")
-        .w_full()
-        .px(9.0)
-        .py(6.0)
-        .radius(7.0)
-        .fill(if calendar_active {
-            palette.surface_active
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(if calendar_active {
-            palette.surface_active
-        } else {
-            palette.surface_hover
-        })
-        .justify_between()
-        .center_y()
+    let mut calendar_row = palette
+        .style_nav_item(
+            row()
+                .key("sidebar-calendar-btn")
+                .role("button")
+                .label("Calendar")
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .justify_between()
+                .center_y(),
+            calendar_active,
+        )
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
             app.open_calendar_view();
         })
@@ -438,7 +408,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             el().key("sidebar-calendar-badge")
                 .px(6.0)
                 .py(1.0)
-                .radius(6.0)
+                .radius(palette.badge_radius)
                 .fill(palette.well)
                 .border(1.0, palette.border)
                 .child(
@@ -750,19 +720,24 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     // Elevated bottom Vault Status card + utility strip
     let footer = vault_footer(state, palette, small_style, mono_num);
 
-    let mut sidebar = col()
-        .key("sidebar")
-        .w(SIDEBAR_WIDTH)
-        .min_w(SIDEBAR_WIDTH)
-        .h_full()
-        .fill(palette.sidebar_bg);
+    let inset = if palette.floating_sidebar {
+        palette.sidebar_inset
+    } else {
+        0.0
+    };
+    let mut sidebar = palette.style_sidebar(col().key("sidebar").w_full().h_full());
     if chrome.leading_inset > 0.0 {
+        let drag_h = if palette.floating_sidebar {
+            TITLEBAR_HEIGHT
+        } else {
+            chrome.bar_height
+        };
         sidebar = sidebar.child(
             row()
                 .key("sidebar-titlebar-drag")
                 .w_full()
-                .h(chrome.bar_height)
-                .pl(chrome.leading_inset + 8.0)
+                .h(drag_h)
+                .pl((chrome.leading_inset - inset).max(0.0) + 8.0)
                 .pr(10.0)
                 .justify_end()
                 .center_y()
@@ -770,11 +745,27 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .child(collapse_btn),
         );
     }
-    sidebar
+    let panel = sidebar
         .child(header)
         .child(top_controls)
         .child(scroll_area)
-        .child(footer)
+        .child(footer);
+
+    if palette.floating_sidebar {
+        el().key("sidebar-frame")
+            .w(SIDEBAR_WIDTH + inset)
+            .min_w(SIDEBAR_WIDTH + inset)
+            .h_full()
+            .pl(inset)
+            .py(inset)
+            .child(panel)
+    } else {
+        el().key("sidebar-frame")
+            .w(SIDEBAR_WIDTH)
+            .min_w(SIDEBAR_WIDTH)
+            .h_full()
+            .child(panel)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1026,26 +1017,19 @@ fn page_row(
     let path_for_move = page.path.clone();
     let path_for_rename = page.path.clone();
     let path_for_delete = page.path.clone();
-    let mut r = row()
-        .key(format!("sidebar-page-{}", page.path))
-        .role("button")
-        .label(page.title.clone())
-        .w_full()
-        .min_w(0.0)
-        .px(7.0)
-        .py(5.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(if is_active {
-            palette.surface_active
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(if is_active {
-            palette.surface_active
-        } else {
-            palette.surface_hover
-        })
+    let mut r = palette
+        .style_nav_item(
+            row()
+                .key(format!("sidebar-page-{}", page.path))
+                .role("button")
+                .label(page.title.clone())
+                .w_full()
+                .min_w(0.0)
+                .px(7.0)
+                .py(5.0)
+                .gap(6.0),
+            is_active,
+        )
         .press(palette.surface_active)
         .center_y()
         .drag_payload(DraggedPage(page.path.clone()))
@@ -1200,27 +1184,31 @@ fn vault_footer(
         progress_track = progress_track.child(el().grow(1.0).h(4.0).fill(palette.accent_soft));
     } else {
         if done_todos > 0 {
-            progress_track = progress_track.child(el().grow(done_todos as f32).h(4.0).fill(
-                if open_todos == 0 {
+            let mut filled = el()
+                .grow(done_todos as f32)
+                .h(4.0)
+                .fill(if open_todos == 0 {
                     palette.success
                 } else {
                     palette.accent
-                },
-            ));
+                });
+            if open_todos > 0
+                && let Some((c0, c1, c2)) = palette.progress_gradient
+            {
+                filled = filled.linear_gradient(
+                    std::f32::consts::FRAC_PI_2,
+                    [(0.0, c0), (0.5, c1), (1.0, c2)],
+                );
+            }
+            progress_track = progress_track.child(filled);
         }
         if open_todos > 0 {
             progress_track = progress_track.child(el().grow(open_todos as f32).h(4.0));
         }
     }
 
-    let card = col()
-        .w_full()
-        .padding(10.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border)
-        .shadow(1.0, 4.0, palette.card_shadow)
+    let card = palette
+        .style_card(col().w_full().padding(10.0).gap(8.0))
         .child(
             row()
                 .w_full()
@@ -1300,6 +1288,79 @@ fn vault_footer(
         ThemeMode::Dark => (&icons::MOON, "Dark"),
         ThemeMode::System => (&icons::MONITOR, "System"),
     };
+    let preset = state.settings.theme_preset;
+    let preset_icon = if preset == ThemePreset::Atelier {
+        &icons::LAYERS
+    } else {
+        &icons::SPARKLES
+    };
+    let mut swatches = row().gap(4.0).center_y();
+    for &p in ThemePreset::ALL {
+        let active = p == preset;
+        let (top, bot) = ThemePalette::preset_swatch(p, palette.is_dark);
+        let slug = match p {
+            ThemePreset::Atelier => "atelier",
+            ThemePreset::Sunshower => "sunshower",
+            ThemePreset::Cloudberry => "cloudberry",
+            ThemePreset::Greenhouse => "greenhouse",
+        };
+        swatches = swatches.child(
+            el().key(format!("sidebar-preset-{slug}"))
+                .role("button")
+                .label(format!("Theme {}", p.display_name()))
+                .w(18.0)
+                .h(18.0)
+                .radius(9.0)
+                .fill(top)
+                .gradient(top, bot)
+                .border(
+                    if active { 2.0 } else { 1.0 },
+                    if active {
+                        palette.fg
+                    } else {
+                        palette.border_strong
+                    },
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.set_theme_preset(p);
+                }),
+        );
+    }
+    let preset_row = row()
+        .key("sidebar-theme-presets")
+        .w_full()
+        .px(2.0)
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .key("sidebar-style-cycle-btn")
+                .role("button")
+                .label("Cycle Theme Preset")
+                .px(6.0)
+                .py(3.5)
+                .gap(5.0)
+                .radius(palette.badge_radius)
+                .hover(palette.surface_hover)
+                .center_y()
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.cycle_theme_preset();
+                })
+                .child(
+                    icon(preset_icon, 12.5).color(if preset == ThemePreset::Atelier {
+                        palette.fg_subtle
+                    } else {
+                        palette.accent
+                    }),
+                )
+                .child(
+                    text(preset.label())
+                        .font(small_style)
+                        .color(palette.fg_muted),
+                ),
+        )
+        .child(swatches);
+
     let utility = row()
         .w_full()
         .px(2.0)
@@ -1348,6 +1409,7 @@ fn vault_footer(
         .pb(10.0)
         .gap(6.0)
         .child(card)
+        .child(preset_row)
         .child(utility)
 }
 

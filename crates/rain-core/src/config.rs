@@ -25,6 +25,64 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// Visual aesthetic preset for the desktop client, orthogonal to [`ThemeMode`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    /// Default studio / industrial warm paper and crisp dark theme.
+    #[default]
+    Atelier,
+    /// Dreamy frosted glass over pastel sky/peach/lavender/mint orbs.
+    Sunshower,
+    /// Tactile frosted acrylic with glossy jelly accents and pillowy shadows.
+    Cloudberry,
+    /// Botanical conservatory glass over soft sage/honey/rose watercolor washes.
+    Greenhouse,
+}
+
+impl ThemePreset {
+    /// Ordered list of all built-in theme presets.
+    pub const ALL: &'static [Self] = &[
+        Self::Atelier,
+        Self::Sunshower,
+        Self::Cloudberry,
+        Self::Greenhouse,
+    ];
+
+    /// Short compact label for sidebar chrome.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Atelier => "Atelier",
+            Self::Sunshower => "Sunshower",
+            Self::Cloudberry => "Cloudberry",
+            Self::Greenhouse => "Greenhouse",
+        }
+    }
+
+    /// Descriptive display name for menus and command palette entries.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Atelier => "Atelier (Studio)",
+            Self::Sunshower => "Sunshower Glass",
+            Self::Cloudberry => "Cloudberry Plush",
+            Self::Greenhouse => "Prism Greenhouse",
+        }
+    }
+
+    /// Advances to the next preset in [`Self::ALL`], wrapping around.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Atelier => Self::Sunshower,
+            Self::Sunshower => Self::Cloudberry,
+            Self::Cloudberry => Self::Greenhouse,
+            Self::Greenhouse => Self::Atelier,
+        }
+    }
+}
+
 /// Server connection mode for `rain-app`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +103,9 @@ pub struct AppSettings {
     pub vault_path: Option<PathBuf>,
     /// Selected color theme mode.
     pub theme: ThemeMode,
+    /// Selected visual aesthetic preset.
+    #[serde(default)]
+    pub theme_preset: ThemePreset,
     /// Whether the left sidebar is open.
     pub sidebar_open: bool,
     /// Whether the right backlinks panel is open.
@@ -76,6 +137,7 @@ impl Default for AppSettings {
         Self {
             vault_path: None,
             theme: ThemeMode::System,
+            theme_preset: ThemePreset::Atelier,
             sidebar_open: true,
             backlinks_open: false,
             connection_mode: ConnectionMode::Local,

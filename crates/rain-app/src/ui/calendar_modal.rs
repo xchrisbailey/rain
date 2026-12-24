@@ -15,12 +15,10 @@ use crate::ui::theme::{ThemePalette, parse_hex_color};
 
 /// Renders the Calendar Settings modal overlay.
 pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
-    let heading_style = TextStyle::new(16.0, 650.0).family(Family::Sans);
-    let section_style = TextStyle::new(10.5, 620.0)
-        .family(Family::Sans)
-        .tracking(0.8);
-    let body_style = TextStyle::new(13.0, 460.0).family(Family::Sans);
-    let small_style = TextStyle::new(11.5, 500.0).family(Family::Sans);
+    let heading_style = palette.display_font(17.0, 650.0);
+    let section_style = palette.ui_font(10.5, 620.0).tracking(0.8);
+    let body_style = palette.ui_font(13.0, 460.0);
+    let small_style = palette.ui_font(11.5, 500.0);
 
     let (perm_label, perm_color, perm_bg) = match state.calendar.status.permission {
         CalendarPermission::Authorized => ("Connected", palette.success, palette.well),
@@ -51,14 +49,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
     match state.calendar.status.permission {
         CalendarPermission::NotDetermined | CalendarPermission::Unknown => {
             actions = actions.child(
-                el().key("calendar-modal-connect-btn")
-                    .role("button")
-                    .label("Connect Apple Calendar")
-                    .px(11.0)
-                    .py(6.0)
-                    .radius(7.0)
-                    .fill(palette.cta_bg)
-                    .hover(palette.cta_bg_hover)
+                palette
+                    .style_cta(
+                        el().key("calendar-modal-connect-btn")
+                            .role("button")
+                            .label("Connect Apple Calendar")
+                            .px(11.0)
+                            .py(6.0),
+                    )
                     .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                         app.request_calendar_access();
                     })
@@ -72,14 +70,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         CalendarPermission::Denied | CalendarPermission::Restricted => {
             actions = actions
                 .child(
-                    el().key("calendar-modal-os-settings-btn")
-                        .role("button")
-                        .label("Open System Settings")
-                        .px(11.0)
-                        .py(6.0)
-                        .radius(7.0)
-                        .fill(palette.cta_bg)
-                        .hover(palette.cta_bg_hover)
+                    palette
+                        .style_cta(
+                            el().key("calendar-modal-os-settings-btn")
+                                .role("button")
+                                .label("Open System Settings")
+                                .px(11.0)
+                                .py(6.0),
+                        )
                         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                             app.open_calendar_privacy_settings();
                         })
@@ -283,7 +281,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                                 .child(
                                     el().w(16.0)
                                         .h(16.0)
-                                        .radius(4.0)
+                                        .radius(palette.checkbox_radius)
                                         .fill(if enabled { dot_color } else { palette.surface })
                                         .border(
                                             1.0,
@@ -327,18 +325,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         }
     }
 
-    let dialog = col()
-        .key("calendar-modal")
-        .role("dialog")
-        .label("Calendar Settings")
-        .w(500.0)
-        .max_h(600.0)
-        .padding(18.0)
-        .gap(14.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_strong)
-        .shadow(8.0, 28.0, Color::BLACK.alpha(0.24))
+    let dialog = palette
+        .style_modal(
+            col()
+                .key("calendar-modal")
+                .role("dialog")
+                .label("Calendar Settings")
+                .w(500.0)
+                .max_h(600.0)
+                .padding(18.0)
+                .gap(14.0),
+        )
         .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
             app.calendar.modal_open = false;
         })
@@ -393,11 +390,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
     el().key("calendar-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.42,
-        })
+        .fill(palette.modal_backdrop)
         .child(dialog)
 }

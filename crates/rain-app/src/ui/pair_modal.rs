@@ -43,29 +43,31 @@ impl Default for PairModalState {
 
 /// Renders the Connect Device modal overlay.
 pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
-    let title_style = TextStyle::new(16.0, 650.0).family(Family::Sans);
-    let body_style = TextStyle::new(13.0, 450.0).family(Family::Sans);
-    let small_style = TextStyle::new(11.5, 500.0).family(Family::Sans);
+    let title_style = palette.display_font(17.0, 650.0);
+    let body_style = palette.ui_font(13.0, 450.0);
+    let small_style = palette.ui_font(11.5, 500.0);
     let mono_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
 
     let tab_btn = |label: &'static str, active: bool, is_remote: bool, key: &'static str| {
-        el().key(key)
-            .role("tab")
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(if active {
-                palette.surface_active
-            } else {
-                palette.well
-            })
-            .border(
-                1.0,
-                if active {
-                    palette.accent
-                } else {
-                    palette.border
-                },
+        palette
+            .style_control(
+                el().key(key)
+                    .role("tab")
+                    .px(10.0)
+                    .py(5.0)
+                    .fill(if active {
+                        palette.surface_active
+                    } else {
+                        palette.well
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                    ),
             )
             .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                 app.pair_modal.connect_tab = is_remote;
@@ -113,17 +115,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
         remote_tab_view(state, palette, body_style, small_style)
     };
 
-    let mut dialog = col()
-        .key("pair-modal")
-        .role("dialog")
-        .label("Connect Device")
-        .w(520.0)
-        .max_h(620.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(12.0)
-        .fill(palette.surface)
-        .border(1.0, palette.border_strong)
+    let mut dialog = palette
+        .style_modal(
+            col()
+                .key("pair-modal")
+                .role("dialog")
+                .label("Connect Device")
+                .w(520.0)
+                .max_h(620.0)
+                .padding(16.0)
+                .gap(12.0),
+        )
         .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
             app.pair_modal_open = false;
         })
@@ -152,12 +154,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
     el().key("pair-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
-        .fill(Color {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.42,
-        })
+        .fill(palette.modal_backdrop)
         .child(dialog)
 }
 
@@ -190,16 +187,17 @@ fn share_tab_view(
                 .on_edit(|app: &mut RainApp| &mut app.pair_modal.host_override),
         )
         .child(
-            el().key("pair-generate-btn")
-                .role("button")
-                .px(10.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(palette.accent)
+            palette
+                .style_cta(
+                    el().key("pair-generate-btn")
+                        .role("button")
+                        .px(10.0)
+                        .py(6.0),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.start_pairing();
                 })
-                .child(text("Refresh QR").font(small_style).color(Color::WHITE)),
+                .child(text("Refresh QR").font(small_style).color(palette.cta_fg)),
         );
 
     let mut content = col().w_full().gap(12.0).child(controls);
@@ -363,17 +361,13 @@ fn remote_tab_view(
                         .on_edit(|app: &mut RainApp| &mut app.pair_modal.remote_uri_input),
                 )
                 .child(
-                    el().key("pair-claim-btn")
-                        .role("button")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(6.0)
-                        .fill(palette.accent)
+                    palette
+                        .style_cta(el().key("pair-claim-btn").role("button").px(10.0).py(6.0))
                         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                             let uri = app.pair_modal.remote_uri_input.text.clone();
                             app.connect_remote_via_uri(&uri);
                         })
-                        .child(text("Pair").font(small_style).color(Color::WHITE)),
+                        .child(text("Pair").font(small_style).color(palette.cta_fg)),
                 ),
         )
         .child(el().w_full().h(1.0).fill(palette.border))

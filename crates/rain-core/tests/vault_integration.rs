@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use rain_core::{
     AppSettings, Block, BlockKind, ConnectionMode, FolderPath, PagePath, PageRevision, ThemeMode,
-    TodoFilter, Vault, VaultError, VaultWatchEvent, VaultWatcher, resolve_vault_path,
+    ThemePreset, TodoFilter, Vault, VaultError, VaultWatchEvent, VaultWatcher, resolve_vault_path,
     seed_starter_vault,
 };
 use rusqlite::Connection;
@@ -348,6 +348,7 @@ fn paths_config_and_seed_behavior() {
     let settings = AppSettings {
         vault_path: Some(Path::new("/from/settings").to_path_buf()),
         theme: ThemeMode::Dark,
+        theme_preset: ThemePreset::Sunshower,
         sidebar_open: false,
         backlinks_open: true,
         connection_mode: ConnectionMode::Remote,
@@ -377,6 +378,25 @@ fn paths_config_and_seed_behavior() {
     settings.save(&cfg_path).unwrap();
     let loaded = AppSettings::load(&cfg_path).unwrap();
     assert_eq!(loaded, settings);
+
+    // Legacy settings JSON without theme_preset defaults to Atelier.
+    let legacy_path = tmp.path().join("legacy_settings.json");
+    std::fs::write(&legacy_path, r#"{"theme":"light","sidebar_open":true}"#).unwrap();
+    let legacy = AppSettings::load(&legacy_path).unwrap();
+    assert_eq!(legacy.theme, ThemeMode::Light);
+    assert_eq!(legacy.theme_preset, ThemePreset::Atelier);
+
+    // Round-trip all ThemePreset variants.
+    for &preset in ThemePreset::ALL {
+        let s = AppSettings {
+            theme_preset: preset,
+            ..Default::default()
+        };
+        let p = tmp.path().join(format!("preset_{}.json", preset.label()));
+        s.save(&p).unwrap();
+        let got = AppSettings::load(&p).unwrap();
+        assert_eq!(got.theme_preset, preset);
+    }
 
     let vault_dir = tmp.path().join("vault");
     assert!(seed_starter_vault(&vault_dir).unwrap());

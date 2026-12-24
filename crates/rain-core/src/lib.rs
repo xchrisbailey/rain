@@ -10,7 +10,7 @@ pub mod seed;
 pub mod vault;
 pub mod watcher;
 
-pub use config::{AppSettings, ConnectionMode, ThemeMode};
+pub use config::{AppSettings, ConnectionMode, ThemeMode, ThemePreset};
 pub use domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarPermission,
     CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus, DomainError,

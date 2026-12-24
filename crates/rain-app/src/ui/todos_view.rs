@@ -33,10 +33,10 @@ impl Default for TodosViewState {
 
 /// Renders the Aggregated Todos view beneath a unified draggable top bar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
-    let title_style = TextStyle::new(24.0, 700.0).family(Family::Sans);
-    let body_style = TextStyle::new(13.5, 450.0).family(Family::Sans);
-    let bold_style = TextStyle::new(13.0, 600.0).family(Family::Sans);
-    let small_style = TextStyle::new(12.0, 500.0).family(Family::Sans);
+    let title_style = palette.display_font(24.0, 700.0);
+    let body_style = palette.ui_font(13.5, 450.0);
+    let bold_style = palette.ui_font(13.0, 600.0);
+    let small_style = palette.ui_font(12.0, 500.0);
 
     let leading_pad = if !state.sidebar_open && chrome.leading_inset > 0.0 {
         chrome.leading_inset + 16.0
@@ -46,15 +46,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let mut top_left = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
     if !state.sidebar_open {
         top_left = top_left.child(
-            el().key("topbar-sidebar-btn")
-                .role("button")
-                .label("Show Sidebar")
-                .px(8.0)
-                .py(3.0)
-                .radius(6.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
-                .hover(palette.surface_hover)
+            palette
+                .style_control(
+                    el().key("topbar-sidebar-btn")
+                        .role("button")
+                        .label("Show Sidebar")
+                        .px(8.0)
+                        .py(3.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.sidebar_open = true;
                     app.settings.sidebar_open = true;
@@ -77,6 +79,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .key("todos-topbar")
         .w_full()
         .h(chrome.bar_height)
+        .pt(chrome.content_top_pad)
         .pl(leading_pad)
         .pr(16.0)
         .gap(12.0)
@@ -88,23 +91,25 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     // Filter tabs
     let tab = |label: &'static str, f: TodoFilter, key: &'static str| {
         let active = state.todos.filter == f;
-        el().key(key)
-            .role("tab")
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(if active {
-                palette.surface_active
-            } else {
-                palette.well
-            })
-            .border(
-                1.0,
-                if active {
-                    palette.accent
-                } else {
-                    palette.border
-                },
+        palette
+            .style_control(
+                el().key(key)
+                    .role("tab")
+                    .px(10.0)
+                    .py(5.0)
+                    .fill(if active {
+                        palette.surface_active
+                    } else {
+                        palette.well
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                    ),
             )
             .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                 app.todos.filter = f;
@@ -131,15 +136,15 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         );
 
     // Inline text filter
-    let search_input = text_input(&state.todos.search, body_style)
-        .key("todos-search-input")
-        .label("Filter todos")
-        .w_full()
-        .px(10.0)
-        .py(7.0)
-        .radius(6.0)
-        .fill(palette.well)
-        .border(1.0, palette.border)
+    let search_input = palette
+        .style_well(
+            text_input(&state.todos.search, body_style)
+                .key("todos-search-input")
+                .label("Filter todos")
+                .w_full()
+                .px(10.0)
+                .py(7.0),
+        )
         .color(palette.fg)
         .placeholder("Filter todos...", palette.fg_subtle)
         .caret(palette.accent, palette.sel)
@@ -152,16 +157,16 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .gap(8.0)
         .center_y()
         .child(
-            text_input(&state.todos.quick_add, body_style)
-                .key("todos-quick-add")
-                .label("Add todo to Inbox")
-                .grow(1.0)
-                .min_w(0.0)
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border_strong)
+            palette
+                .style_well(
+                    text_input(&state.todos.quick_add, body_style)
+                        .key("todos-quick-add")
+                        .label("Add todo to Inbox")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(7.0),
+                )
                 .color(palette.fg)
                 .placeholder("+ Add todo to Inbox...", palette.fg_subtle)
                 .caret(palette.accent, palette.sel)
@@ -172,16 +177,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 }),
         )
         .child(
-            el().key("todos-quick-add-btn")
-                .role("button")
-                .px(12.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(palette.accent)
+            palette
+                .style_cta(
+                    el().key("todos-quick-add-btn")
+                        .role("button")
+                        .px(13.0)
+                        .py(7.0),
+                )
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.quick_add_todo();
                 })
-                .child(text("Add").font(small_style).color(Color::WHITE)),
+                .child(text("Add").font(small_style).color(palette.cta_fg)),
         );
 
     // Group matching todos by page
@@ -221,14 +227,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     } else {
         for (page_path, (page_title, items)) in grouped {
             let p_open = page_path.as_str().to_owned();
-            let mut group = col()
-                .key(format!("todos-group-{page_path}"))
-                .w_full()
-                .gap(4.0)
-                .padding(10.0)
-                .radius(8.0)
-                .fill(palette.surface)
-                .border(1.0, palette.border)
+            let mut group = palette
+                .style_card(
+                    col()
+                        .key(format!("todos-group-{page_path}"))
+                        .w_full()
+                        .gap(4.0)
+                        .padding(12.0),
+                )
                 .child(
                     row()
                         .key(format!("todos-page-jump-{page_path}"))
@@ -267,16 +273,16 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                                 .label("Toggle todo")
                                 .w(18.0)
                                 .h(18.0)
-                                .radius(4.0)
+                                .radius(palette.checkbox_radius)
                                 .fill(if checked {
-                                    palette.accent
+                                    palette.checkbox_checked_bg
                                 } else {
                                     palette.surface
                                 })
                                 .border(
                                     1.0,
                                     if checked {
-                                        palette.accent
+                                        palette.checkbox_checked_bg
                                     } else {
                                         palette.border_strong
                                     },

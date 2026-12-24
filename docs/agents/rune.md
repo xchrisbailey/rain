@@ -4,7 +4,7 @@ Rain pins `anomalyco/rune` and `rune-markdown` to revision `5139366a59856140d570
 
 ## UI and Theme
 
-- Use OKLCH color tokens (`rune::oklch` / `rune::oklcha`) for warm paper Light mode and crisp neutral Dark mode with `System | Light | Dark` selection.
+- Use OKLCH color tokens (`rune::oklch` / `rune::oklcha`) across four selectable aesthetic presets (`Atelier`, `Sunshower`, `Cloudberry`, `Greenhouse`) paired with `System | Light | Dark` selection.
 - Keep views free of layout overflow warnings; the headless smoke suite asserts zero overflow warnings.
 - Render QR matrices natively in Rune using `el()` grid cells (no external image assets).
 

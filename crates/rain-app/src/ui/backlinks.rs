@@ -1,9 +1,9 @@
 //! Collapsible right-hand Backlinks and Outgoing Links panel (`Cmd+Shift+B`).
 
 use rain_core::{Backlink, OutgoingLink, PagePath};
-use rune::{El, Family, ScrollSpec, TextStyle, Tx, col, el, row, text};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
 
-use crate::app::{RainApp, WindowChrome};
+use crate::app::{RainApp, TITLEBAR_HEIGHT, WindowChrome};
 use crate::ui::theme::ThemePalette;
 
 /// Cached backlinks and outgoing links for the active page.
@@ -16,9 +16,9 @@ pub struct BacklinksState {
 
 /// Renders the 270 px right-hand Backlinks panel aligned to the unified top bar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
-    let header_style = TextStyle::new(12.0, 650.0).family(Family::Sans);
-    let title_style = TextStyle::new(13.0, 550.0).family(Family::Sans);
-    let snippet_style = TextStyle::new(11.5, 400.0).family(Family::Sans);
+    let header_style = palette.ui_font(12.0, 650.0);
+    let title_style = palette.ui_font(13.0, 550.0);
+    let snippet_style = palette.ui_font(11.5, 400.0);
 
     let mut content = col().w_full().gap(14.0);
 
@@ -39,15 +39,15 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             let src = bl.source_path.as_str().to_owned();
             let block_idx = bl.block_index;
             incoming_col = incoming_col.child(
-                col()
-                    .key(format!("backlink-item-{i}"))
-                    .role("button")
-                    .w_full()
-                    .padding(8.0)
-                    .gap(3.0)
-                    .radius(6.0)
-                    .fill(palette.surface)
-                    .border(1.0, palette.border)
+                palette
+                    .style_well(
+                        col()
+                            .key(format!("backlink-item-{i}"))
+                            .role("button")
+                            .w_full()
+                            .padding(8.0)
+                            .gap(3.0),
+                    )
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                         app.open_page_at_block(&src, block_idx);
                     })
@@ -85,18 +85,18 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             let resolved = link.resolved_path.clone();
             let is_resolved = resolved.is_some();
             outgoing_col = outgoing_col.child(
-                row()
-                    .key(format!("outgoing-item-{i}"))
-                    .role("button")
-                    .w_full()
-                    .min_w(0.0)
-                    .padding(7.0)
-                    .gap(6.0)
-                    .radius(6.0)
-                    .fill(palette.surface)
-                    .border(1.0, palette.border)
-                    .justify_between()
-                    .center_y()
+                palette
+                    .style_well(
+                        row()
+                            .key(format!("outgoing-item-{i}"))
+                            .role("button")
+                            .w_full()
+                            .min_w(0.0)
+                            .padding(7.0)
+                            .gap(6.0)
+                            .justify_between()
+                            .center_y(),
+                    )
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                         if let Some(ref p) = resolved {
                             app.open_page(p.as_str());
@@ -131,17 +131,23 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
 
     content = content.child(incoming_col).child(outgoing_col);
 
-    col()
-        .key("backlinks-panel")
-        .w(270.0)
-        .min_w(270.0)
-        .h_full()
-        .fill(palette.sidebar_bg)
+    let inset = if palette.floating_sidebar {
+        palette.sidebar_inset
+    } else {
+        0.0
+    };
+    let bar_h = if palette.floating_sidebar {
+        TITLEBAR_HEIGHT
+    } else {
+        chrome.bar_height
+    };
+    let panel = palette
+        .style_sidebar(col().key("backlinks-panel").w_full().h_full())
         .child(
             row()
                 .key("backlinks-topbar")
                 .w_full()
-                .h(chrome.bar_height)
+                .h(bar_h)
                 .px(12.0)
                 .justify_between()
                 .center_y()
@@ -169,5 +175,21 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .padding(12.0)
                 .scroll(ScrollSpec::default())
                 .child(content),
-        )
+        );
+
+    if palette.floating_sidebar {
+        el().key("backlinks-frame")
+            .w(270.0 + inset)
+            .min_w(270.0 + inset)
+            .h_full()
+            .pr(inset)
+            .py(inset)
+            .child(panel)
+    } else {
+        el().key("backlinks-frame")
+            .w(270.0)
+            .min_w(270.0)
+            .h_full()
+            .child(panel)
+    }
 }

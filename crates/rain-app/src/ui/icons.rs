@@ -5,11 +5,11 @@
 
 use rune::Icon;
 
-/// Rain brand mark: three crisp diagonal raindrop pills (`viewBox 0 0 20 20`).
+/// Rain brand mark: a teardrop hovering above an open book (`viewBox 0 0 20 20`).
 pub static RAIN_MARK: Icon = Icon {
     name: "rain-mark",
     view: 20.0,
-    body: r#"<path d="M7.2 4.2L5.1 10.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" fill="none"/><path d="M12.1 3.6L8.4 14.4" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" fill="none"/><path d="M15.6 8.2L12.8 16.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" fill="none"/>"#,
+    body: r#"<path d="M10 2.1C10 2.1 13.1 5.6 13.1 7.6A3.1 3.1 0 0 1 6.9 7.6C6.9 5.6 10 2.1 10 2.1Z" fill="currentColor"/><path d="M2.6 12.2C5.2 11.4 7.7 12.2 10 14.2C12.3 12.2 14.8 11.4 17.4 12.2V16.6C14.8 15.8 12.3 16.5 10 18.1C7.7 16.5 5.2 15.8 2.6 16.6Z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" fill="none"/><path d="M10 14.2V18.0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
 };
 
 /// Plus sign for primary creation actions.
