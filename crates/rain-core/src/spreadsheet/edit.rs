@@ -26,7 +26,7 @@ use super::structure::{
     verify_structural_checks_sync,
 };
 use super::{
-    CELL_TEXT_LIMIT, CellFormat, CellRef, CellValue, ChangedRange, ColumnsRestore, FormatRange,
+    CELL_TEXT_LIMIT, CellFormat, CellRange, CellRef, CellValue, ChangedRange, ColumnsRestore, FormatRange,
     FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
     MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet,
     SpreadsheetDate, StructureChange, apply_format_rule, apply_structural, format_number,
@@ -34,7 +34,7 @@ use super::{
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
-pub const MAX_EDIT_CELLS: usize = 10_000;
+pub const MAX_EDIT_CELLS: usize = 100_000;
 
 /// Exact earlier formatting restored by a reversing Format operation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -518,6 +518,39 @@ pub enum EditOp {
         /// Frozen panes.
         frozen: FrozenPanes,
     },
+    /// Paste a clipboard block at `at`, optionally tiling it across a selection.
+    Paste {
+        /// Target Sheet name.
+        sheet: String,
+        /// Top-left destination cell.
+        at: CellRef,
+        /// Snapshot of the copied or cut range.
+        block: super::ClipboardBlock,
+        /// Horizontal block repetitions (1 when not tiling).
+        #[serde(default = "one_tile")]
+        tiles_rows: u32,
+        /// Vertical block repetitions (1 when not tiling).
+        #[serde(default = "one_tile")]
+        tiles_cols: u32,
+    },
+    /// Fill a range from an adjacent source range, continuing series and formulas.
+    Fill {
+        /// Sheet name.
+        sheet: String,
+        /// Source range holding the pattern or series.
+        source: CellRange,
+        /// Target range adjacent to the source.
+        target: CellRange,
+    },
+    /// Restore cells and formatting from a captured snapshot (undo/redo of paste/fill).
+    RestoreCells {
+        /// Snapshot to restore.
+        restore: Box<super::CellEditRestore>,
+    },
+}
+
+fn one_tile() -> u32 {
+    1
 }
 
 impl EditOp {
@@ -527,6 +560,17 @@ impl EditOp {
         match self {
             Self::SetCells { cells, .. } => cells.0.len(),
             Self::ClearCells { cells, .. } => cells.0.len(),
+            Self::Paste {
+                block,
+                tiles_rows,
+                tiles_cols,
+                ..
+            } => block
+                .cell_count()
+                .saturating_mul(*tiles_rows as usize)
+                .saturating_mul(*tiles_cols as usize),
+            Self::Fill { target, .. } => super::fill::fill_cell_count(*target),
+            Self::RestoreCells { restore } => restore.cell_count(),
             _ => 0,
         }
     }
@@ -535,6 +579,35 @@ impl EditOp {
     pub fn validate(&self, spreadsheet: &Spreadsheet) -> Result<(), EditError> {
         if is_structural(self) {
             return validate_structural(self, spreadsheet);
+        }
+        match self {
+            Self::Paste {
+                sheet,
+                at,
+                block,
+                tiles_rows,
+                tiles_cols,
+            } => {
+                return super::clipboard::validate_paste(
+                    spreadsheet,
+                    sheet,
+                    *at,
+                    block,
+                    *tiles_rows,
+                    *tiles_cols,
+                );
+            }
+            Self::Fill {
+                sheet,
+                source,
+                target,
+            } => {
+                return super::fill::validate_fill(spreadsheet, sheet, *source, *target);
+            }
+            Self::RestoreCells { restore } => {
+                return super::clipboard::validate_restore(spreadsheet, restore);
+            }
+            _ => {}
         }
         let sheet_name = match self {
             Self::SetCells { sheet, .. }
@@ -643,6 +716,35 @@ impl EditOp {
     }
 
     fn apply_cells_only(&self, spreadsheet: &mut Spreadsheet) -> Result<Vec<EditOp>, EditError> {
+        match self {
+            Self::Paste {
+                sheet,
+                at,
+                block,
+                tiles_rows,
+                tiles_cols,
+            } => {
+                return super::clipboard::apply_paste(
+                    spreadsheet,
+                    sheet,
+                    *at,
+                    block,
+                    *tiles_rows,
+                    *tiles_cols,
+                );
+            }
+            Self::Fill {
+                sheet,
+                source,
+                target,
+            } => {
+                return super::fill::apply_fill(spreadsheet, sheet, *source, *target);
+            }
+            Self::RestoreCells { restore } => {
+                return super::clipboard::apply_restore(spreadsheet, restore);
+            }
+            _ => {}
+        }
         let sheet_name = match self {
             Self::SetCells { sheet, .. }
             | Self::ClearCells { sheet, .. }
@@ -758,6 +860,82 @@ impl EditOp {
     /// Cells this operation touches (deduplicated within the operation).
     #[must_use]
     pub fn touched_cells(&self) -> Vec<SheetCellRef> {
+        match self {
+            Self::Paste {
+                sheet,
+                at,
+                block,
+                tiles_rows,
+                tiles_cols,
+            } => {
+                let mut out = Vec::new();
+                let tiles = [(tiles_rows, tiles_cols)];
+                for (tr, tc) in tiles {
+                    for tile_row in 0..*tr {
+                        for tile_col in 0..*tc {
+                            if block.cells.is_empty() {
+                                out.push(SheetCellRef {
+                                    sheet: sheet.clone(),
+                                    cell: *at,
+                                });
+                            }
+                            for cell in &block.cells {
+                                out.push(SheetCellRef {
+                                    sheet: sheet.clone(),
+                                    cell: CellRef::new(
+                                        at.row + tile_row * block.rows + cell.row,
+                                        at.column + tile_col * block.columns + cell.column,
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(source) = &block.source
+                    && source.cut
+                {
+                    for cell in &block.cells {
+                        out.push(SheetCellRef {
+                            sheet: source.sheet.clone(),
+                            cell: CellRef::new(
+                                source.range.start.row + cell.row,
+                                source.range.start.column + cell.column,
+                            ),
+                        });
+                    }
+                }
+                out.sort();
+                out.dedup();
+                return out;
+            }
+            Self::Fill { sheet, target, .. } => {
+                let mut out = Vec::new();
+                for row in target.start.row..=target.end.row {
+                    for col in target.start.column..=target.end.column {
+                        out.push(SheetCellRef {
+                            sheet: sheet.clone(),
+                            cell: CellRef::new(row, col),
+                        });
+                    }
+                }
+                return out;
+            }
+            Self::RestoreCells { restore } => {
+                let mut out = Vec::new();
+                for entry in &restore.sheets {
+                    for cell in &entry.cells {
+                        out.push(SheetCellRef {
+                            sheet: entry.sheet.clone(),
+                            cell: cell.cell,
+                        });
+                    }
+                }
+                out.sort();
+                out.dedup();
+                return out;
+            }
+            _ => {}
+        }
         let sheet = match self {
             Self::SetCells { sheet, .. } | Self::ClearCells { sheet, .. } => sheet.clone(),
             _ => return Vec::new(),

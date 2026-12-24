@@ -23,7 +23,7 @@ use crate::index::{
 };
 use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
-    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult,
+    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ChangedResult, ClipboardBlock, copy_block,
     CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
     EditOp, ExportFormat, ExportOptions, ExportResults, ExportedSpreadsheet, IndexCalcMode,
     IndexCalcOutcome, MAX_EDIT_BODY_BYTES, PrecomputedStructural, PreparedSpreadsheetRead,
@@ -831,7 +831,7 @@ impl PreparedEditSnapshot {
                 &check.movement,
                 &check.restored_formulas,
             )
-            .map_err(VaultError::InvalidEdit)?;
+            .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
         }
         let checks = std::mem::take(&mut applied.structural_checks);
         let mut results_compared = true;
@@ -1905,6 +1905,38 @@ impl Vault {
                 problem: Some(error.clone()),
                 text: Some(text.clone()),
             }),
+        }
+    }
+
+    /// Captures a copied range as a compact clipboard block.
+    pub fn read_spreadsheet_clipboard(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: &str,
+        range: CellRange,
+    ) -> Result<ClipboardBlock, VaultError> {
+        self.prepare_revisions(false, false)?;
+        let bytes = self.read_spreadsheet_bytes(path)?;
+        let mut store = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store.touch_and_update(path, &bytes)?;
+        let Some(content) = store.contents.get(path) else {
+            return Err(VaultError::NotFound(path.to_string()));
+        };
+        match &content.state {
+            CachedSpreadsheetState::Valid { spreadsheet } => {
+                let mut block = copy_block(spreadsheet, sheet_name, range)
+                    .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
+                if let Some(source) = &mut block.source {
+                    source.path = Some(path.to_string());
+                }
+                Ok(block)
+            }
+            CachedSpreadsheetState::Invalid { error, .. } => Err(VaultError::InvalidEdit(format!(
+                "cannot copy from a damaged Spreadsheet: {error}"
+            ))),
         }
     }
 

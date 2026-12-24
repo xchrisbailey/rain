@@ -53,10 +53,12 @@
 //!   are returned as damaged plain text naming the problem.
 
 mod calc;
+mod clipboard;
 mod codec;
 mod edit;
 mod engine;
 pub mod export;
+mod fill;
 mod format;
 mod formula;
 pub mod import;
@@ -75,11 +77,18 @@ pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, IndexCalcMode, IndexCalcOutcome,
     SpreadsheetCalculations, Validator, file_validator,
 };
+pub use clipboard::{
+    CellEditRestore, CellRestoreEntry, ClipboardBlock, ClipboardCell, ClipboardFormatRule,
+    ClipboardSource, RAIN_SHEET_CLIPBOARD_MIME, SheetCellRestore, block_from_tsv, copy_block,
+    decode_tsv, encode_tsv,
+};
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
     ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, MAX_EDIT_CELLS,
     SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
 };
+pub use fill::fill_preview_value;
+pub use formula::adjust_formula;
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use format::{apply_format_rule, simplify_format_rules, whole_sheet_target};
 pub use structure::{

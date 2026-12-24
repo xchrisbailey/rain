@@ -680,7 +680,7 @@ fn validate_sheet_restore(
     })
 }
 
-fn validate_cell_value(value: &CellValue) -> Result<(), EditError> {
+pub(crate) fn validate_cell_value(value: &CellValue) -> Result<(), EditError> {
     match value {
         CellValue::Text(text) | CellValue::Formula(text) => validate_cell_text(text),
         CellValue::Number(number) if !number.is_finite() => {

@@ -465,6 +465,28 @@ pub(crate) async fn get_spreadsheet(
         );
     }
 
+    if let Some(raw) = raw_path.strip_suffix("/clipboard") {
+        let path = match SpreadsheetPath::new(raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let Some(sheet) = query.sheet.as_deref() else {
+            return json_error(StatusCode::BAD_REQUEST, "missing sheet");
+        };
+        let Some(range) = query.range.as_deref() else {
+            return json_error(StatusCode::BAD_REQUEST, "missing range");
+        };
+        let range = match CellRange::parse_a1(range) {
+            Ok(range) => range,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        };
+        let vault = state.vault.lock().await;
+        return match vault.read_spreadsheet_clipboard(&path, sheet, range) {
+            Ok(block) => Json(block).into_response(),
+            Err(e) => map_vault_error(e),
+        };
+    }
+
     if let Some(raw) = raw_path.strip_suffix("/read") {
         let path = match SpreadsheetPath::new(raw) {
             Ok(p) => p,

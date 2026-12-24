@@ -160,6 +160,23 @@ impl RainClient {
         decode_response(resp).await
     }
 
+    /// `GET /v1/spreadsheets/{*path}/clipboard` compact copy snapshot of a range.
+    pub async fn read_spreadsheet_clipboard(
+        &self,
+        path: &SpreadsheetPath,
+        sheet: &str,
+        range: CellRange,
+    ) -> Result<rain_core::ClipboardBlock, ClientError> {
+        let mut url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("clipboard"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("sheet", sheet);
+            q.append_pair("range", &range.to_string());
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
     /// `GET /v1/spreadsheets/{*path}/read` range cells (at most 2,000).
     pub async fn read_spreadsheet_cells(
         &self,

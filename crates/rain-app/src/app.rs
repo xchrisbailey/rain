@@ -196,6 +196,21 @@ pub enum AppMsg {
         sheet: String,
         widths: Result<Vec<(u32, u32)>, ClientError>,
     },
+    SheetClipboardCopied {
+        request_id: u64,
+        path: SpreadsheetPath,
+        sheet: String,
+        range: rain_core::CellRange,
+        cut: bool,
+        result: Result<(rain_core::ClipboardBlock, String), ClientError>,
+    },
+    SheetFillToData {
+        request_id: u64,
+        path: SpreadsheetPath,
+        sheet: String,
+        source: rain_core::CellRange,
+        result: Result<Option<u32>, ClientError>,
+    },
     FoldersLoaded {
         request_id: u64,
         folders: Vec<FolderSummary>,
@@ -1858,6 +1873,29 @@ impl RainApp {
                     widths,
                 } => {
                     self.apply_spreadsheet_fit(path, epoch, sheet, widths);
+                }
+                AppMsg::SheetClipboardCopied {
+                    request_id,
+                    path,
+                    sheet,
+                    range,
+                    cut,
+                    result,
+                } => {
+                    changed |= self.apply_sheet_clipboard_copied(
+                        request_id, path, sheet, range, cut, result,
+                    );
+                }
+                AppMsg::SheetFillToData {
+                    request_id,
+                    path,
+                    sheet,
+                    source,
+                    result,
+                } => {
+                    changed |= self.apply_sheet_fill_to_data(
+                        request_id, path, sheet, source, result,
+                    );
                 }
                 AppMsg::FoldersLoaded {
                     request_id,

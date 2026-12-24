@@ -1602,6 +1602,8 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                 frozen: *frozen,
             })
         }
+        EditOp::Paste { .. } | EditOp::Fill { .. } => None,
+        EditOp::RestoreCells { .. } => Some(op.clone()),
     }
 }
 

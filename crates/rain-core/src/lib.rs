@@ -41,7 +41,9 @@ pub use spreadsheet::import::{
     plan_import_file_with_options,
 };
 pub use spreadsheet::{
-    Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,
+    Alignment, AppliedEdit, CellEditRestore, CellRestoreEntry, ClipboardBlock, ClipboardCell,
+    ClipboardFormatRule, ClipboardSource, RAIN_SHEET_CLIPBOARD_MIME, SheetCellRestore,
+    adjust_formula, block_from_tsv, copy_block, decode_tsv, encode_tsv, fill_preview_value, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,
     CellRange, CellRef, CellValue, CellValueType, ChangedRange, ChangedResult, ClearCell,
     ClearTargets, ColorChoice, ColumnWidth, ColumnWidthsRestore, CommittedSpreadsheetEdit,
     CreateSpreadsheetResponse, EdgeDirection, EditBatch, EditError, EditOp,

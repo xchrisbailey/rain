@@ -46,6 +46,10 @@ enum Shot {
     RenameInPlace,
     InsertAnyway,
     ManyTabsNarrow,
+    CopyOutline,
+    FillPreviewDrag,
+    FillResult,
+    PasteRefused,
 }
 
 /// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
@@ -82,6 +86,18 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
                 Shot::ManyTabsNarrow,
                 Some("ManyTabs.sheet"),
                 "many-tabs-narrow",
+            ),
+            (Shot::CopyOutline, Some("Clipboard.sheet"), "copy-outline"),
+            (
+                Shot::FillPreviewDrag,
+                Some("Clipboard.sheet"),
+                "fill-preview",
+            ),
+            (Shot::FillResult, Some("Clipboard.sheet"), "fill-result"),
+            (
+                Shot::PasteRefused,
+                Some("Clipboard.sheet"),
+                "refused-paste",
             ),
         ] {
             capture(out, mode, label, file, name, shot)
@@ -152,6 +168,16 @@ fn capture(
             | Shot::ManyTabsNarrow
     ) {
         write_sheet_menu_fixtures(tmp.path())?;
+    }
+    if matches!(
+        shot,
+        Shot::CopyOutline | Shot::FillPreviewDrag | Shot::FillResult | Shot::PasteRefused
+    ) {
+        fs::write(
+            tmp.path().join("Clipboard.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:C1 bold\n@rows 1\n1\t10\t=A1*B1\t=SUM(A1:A2)\t\t=SEQUENCE(2,2)\n2\t20\n3\t30\n",
+        )
+        .map_err(|e| format!("screenshot fixture Clipboard.sheet: {e}"))?;
     }
     if matches!(
         shot,
@@ -451,6 +477,107 @@ fn capture(
             })?;
             stepper.update(|app, _tx| app.switch_sheet(1));
             for _ in 0..5 {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+        }
+        Shot::CopyOutline | Shot::FillPreviewDrag | Shot::FillResult | Shot::PasteRefused => {
+            wait_for(&mut stepper, "clipboard sheet loaded", |app| {
+                app.spreadsheet.active_sheet_name() == Some("Data")
+                    && app
+                        .spreadsheet
+                        .cells
+                        .get(&CellRef::parse_a1("C1").unwrap())
+                        .is_some_and(|cell| cell.displayed == "10")
+                    && app.spreadsheet.chrome.grid_rect.is_some()
+            })?;
+            for _ in 0..2 {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+            match shot {
+                Shot::CopyOutline => {
+                    stepper.update(|app, _tx| {
+                        let range = rain_core::CellRange::parse_a1("A1:B2").unwrap();
+                        app.spreadsheet.set_selection(GridSelection::cells(
+                            GridCellPos::new(0, 0),
+                            GridCellPos::new(1, 1),
+                        ));
+                        app.spreadsheet.clipboard.active = Some(
+                            crate::sheet_clipboard::ActiveSheetClipboard {
+                                path: SpreadsheetPath::new("Clipboard.sheet").unwrap(),
+                                sheet: "Data".to_owned(),
+                                range,
+                                cut: false,
+                            },
+                        );
+                    });
+                }
+                Shot::FillPreviewDrag => {
+                    stepper.update(|app, _tx| {
+                        let path = SpreadsheetPath::new("Clipboard.sheet").unwrap();
+                        let source = rain_core::CellRange::parse_a1("A1:A2").unwrap();
+                        let target = rain_core::CellRange::parse_a1("A3:A4").unwrap();
+                        app.spreadsheet.set_selection(GridSelection::cells(
+                            GridCellPos::new(0, 0),
+                            GridCellPos::new(1, 0),
+                        ));
+                        app.spreadsheet.clipboard.fill_drag = Some(
+                            crate::sheet_clipboard::FillDragState {
+                                path: path.clone(),
+                                sheet: "Data".to_owned(),
+                                source,
+                                pointer: (500.0, 400.0),
+                            },
+                        );
+                        app.spreadsheet.clipboard.fill_preview = Some(
+                            crate::sheet_clipboard::FillPreview {
+                                path,
+                                sheet: "Data".to_owned(),
+                                source,
+                                target,
+                                label: "4".to_owned(),
+                            },
+                        );
+                    });
+                }
+                Shot::FillResult => {
+                    stepper.update(|app, _tx| {
+                        let path = SpreadsheetPath::new("Clipboard.sheet").unwrap();
+                        app.enqueue_clipboard_ops(
+                            path,
+                            vec![rain_core::EditOp::Fill {
+                                sheet: "Data".to_owned(),
+                                source: rain_core::CellRange::parse_a1("A1:A2").unwrap(),
+                                target: rain_core::CellRange::parse_a1("A3:A5").unwrap(),
+                            }],
+                        );
+                    });
+                    wait_for(&mut stepper, "fill result", |app| {
+                        app.spreadsheet.edit.in_flight.is_none()
+                            && app.spreadsheet.edit.queue.is_empty()
+                            && app
+                                .spreadsheet
+                                .cells
+                                .get(&CellRef::parse_a1("A5").unwrap())
+                                .is_some_and(|cell| cell.displayed == "5")
+                    })?;
+                }
+                Shot::PasteRefused => {
+                    stepper.update(|app, _tx| {
+                        app.spreadsheet
+                            .set_selection(GridSelection::single(1, 5));
+                        let block = rain_core::block_from_tsv(
+                            &[vec!["x".to_owned()]],
+                            |field| Some(rain_core::CellValue::Text(field.to_owned())),
+                        );
+                        app.start_paste_block(block);
+                    });
+                    wait_for(&mut stepper, "paste refusal notice", |app| {
+                        app.spreadsheet.edit.notice.is_some()
+                    })?;
+                }
+                _ => {}
+            }
+            for _ in 0..2 {
                 stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
             }
         }

@@ -10,6 +10,7 @@ pub mod persistence;
 pub mod recent;
 pub mod screenshots;
 pub mod sheet_actions;
+pub mod sheet_clipboard;
 pub mod sheet_bench;
 pub mod smoke;
 pub mod spreadsheet;

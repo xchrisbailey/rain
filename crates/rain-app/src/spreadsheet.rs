@@ -47,8 +47,8 @@ const OVERVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
 const OVERVIEW_RETRY_BASE: Duration = Duration::from_millis(500);
 const OVERVIEW_RETRY_MAX: Duration = Duration::from_secs(8);
 
-const MAX_ROWS_USIZE: usize = MAX_ROWS as usize;
-const MAX_COLS_USIZE: usize = MAX_COLUMNS as usize;
+pub(crate) const MAX_ROWS_USIZE: usize = MAX_ROWS as usize;
+pub(crate) const MAX_COLS_USIZE: usize = MAX_COLUMNS as usize;
 
 /// One fixed-size block of a Sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,6 +186,7 @@ pub struct SpreadsheetState {
     pub toolbar: crate::ui::spreadsheet_toolbar::ToolbarState,
     pub column_resize: Option<ColumnResizeSession>,
     pub edit: SheetEditState,
+    pub clipboard: crate::sheet_clipboard::SheetClipboardState,
     pub chrome: crate::sheet_actions::SheetChromeState,
     applied_structure_selection_rev: Option<rain_core::SpreadsheetRevision>,
     pub pending_edge: Option<EdgeRequest>,
@@ -235,6 +236,7 @@ impl Default for SpreadsheetState {
             toolbar: crate::ui::spreadsheet_toolbar::ToolbarState::default(),
             column_resize: None,
             edit: SheetEditState::default(),
+            clipboard: crate::sheet_clipboard::SheetClipboardState::default(),
             chrome: crate::sheet_actions::SheetChromeState::default(),
             applied_structure_selection_rev: None,
             pending_edge: None,
@@ -299,6 +301,9 @@ impl SpreadsheetState {
         self.toolbar.menu = None;
         self.toolbar.focused = false;
         self.chrome = crate::sheet_actions::SheetChromeState::default();
+        self.clipboard.clear_gestures();
+        self.clipboard.copy_request = None;
+        self.clipboard.fill_to_data_request = None;
         self.applied_structure_selection_rev = None;
         self.column_resize = None;
         self.pending_edge = None;
@@ -802,6 +807,87 @@ impl SpreadsheetState {
             text = "###".to_owned();
         }
         GridCell::styled(text, style)
+    }
+
+    /// Rectangle of one cell in grid-root coordinates, for overlays.
+    #[must_use]
+    pub fn grid_cell_rect(&self, cell: CellRef) -> (f32, f32, f32, f32) {
+        let row = cell.row.saturating_sub(1) as usize;
+        let col = cell.column.saturating_sub(1) as usize;
+        let frozen = self.frozen();
+        let frozen_rows = frozen.rows as usize;
+        let frozen_cols = frozen.columns as usize;
+        let (sx, sy) = self.grid.scroll_offset();
+        let col_left = self.col_offsets.get(col).copied().unwrap_or(0.0);
+        let x = if col < frozen_cols {
+            HEADING_WIDTH + col_left
+        } else {
+            (HEADING_WIDTH + col_left - sx).max(HEADING_WIDTH)
+        };
+        let y = if row < frozen_rows {
+            HEADING_HEIGHT + row as f32 * ROW_HEIGHT
+        } else {
+            (HEADING_HEIGHT + row as f32 * ROW_HEIGHT - sy).max(HEADING_HEIGHT)
+        };
+        (x, y, self.column_width(col), ROW_HEIGHT)
+    }
+
+    /// Rectangle covering a range in grid-root coordinates, for overlays.
+    #[must_use]
+    pub fn grid_range_rect(&self, range: CellRange) -> (f32, f32, f32, f32) {
+        let (x1, y1, _, _) = self.grid_cell_rect(range.start);
+        let (x2, y2, w2, h2) = self.grid_cell_rect(range.end);
+        (
+            x1,
+            y1,
+            (x2 + w2 - x1).max(1.0),
+            (y2 + h2 - y1).max(1.0),
+        )
+    }
+
+    /// Cell under a grid-root pointer position.
+    #[must_use]
+    pub fn grid_cell_pos_at(&self, x: f32, y: f32) -> GridCellPos {
+        let frozen = self.frozen();
+        let frozen_rows = frozen.rows as usize;
+        let frozen_cols = frozen.columns as usize;
+        let (sx, sy) = self.grid.scroll_offset_f64();
+        let frozen_w = f64::from(HEADING_WIDTH)
+            + f64::from(
+                self.col_offsets
+                    .get(frozen_cols)
+                    .copied()
+                    .unwrap_or(0.0),
+            );
+        let frozen_h = f64::from(HEADING_HEIGHT) + frozen_rows as f64 * f64::from(ROW_HEIGHT);
+        let x64 = f64::from(x);
+        let y64 = f64::from(y);
+        let content_x = if x64 < f64::from(HEADING_WIDTH) {
+            0.0
+        } else if frozen_cols > 0 && x64 < frozen_w {
+            x64 - f64::from(HEADING_WIDTH)
+        } else {
+            (x64 - f64::from(HEADING_WIDTH) + sx).max(0.0)
+        };
+        let col = self
+            .col_offsets
+            .partition_point(|offset| f64::from(*offset) <= content_x)
+            .saturating_sub(1)
+            .min(MAX_COLS_USIZE - 1);
+        let content_y = if y64 < f64::from(HEADING_HEIGHT) {
+            f64::from(HEADING_HEIGHT)
+        } else if frozen_rows > 0 && y64 < frozen_h {
+            y64
+        } else {
+            y64 + sy
+        };
+        let raw_row = ((content_y - f64::from(HEADING_HEIGHT)) / f64::from(ROW_HEIGHT)).floor();
+        let row = if raw_row < 0.0 {
+            0
+        } else {
+            (raw_row as usize).min(MAX_ROWS_USIZE - 1)
+        };
+        GridCellPos::new(row, col)
     }
 
     pub fn set_selection(&mut self, selection: GridSelection) {
@@ -1945,10 +2031,10 @@ impl RainApp {
 
     /// Runs each frame on the UI thread to schedule visible block and stats reads.
     pub(crate) fn tick_spreadsheet(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = self.tick_sheet_clipboard(tx);
         if self.active_view != ActiveView::Spreadsheet {
-            return false;
+            return changed;
         }
-        let mut changed = false;
         if let Some(index) = self.spreadsheet.chrome.tab_scroll_target {
             let ready = self
                 .spreadsheet
@@ -2125,7 +2211,7 @@ impl RainApp {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
             })
             .overlay(move |app: &RainApp| {
-                crate::ui::spreadsheet_view::build_cell_editor(app, &palette_copy)
+                crate::ui::spreadsheet_view::build_grid_overlays(app, &palette_copy)
             })
             .used_bounds(|app: &RainApp| app.spreadsheet.used_bounds())
             .data_edge(|app: &mut RainApp, from, dir, extend| {

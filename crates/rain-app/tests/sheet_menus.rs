@@ -1548,6 +1548,9 @@ fn settle(rt: &mut Runtime<RainApp>, label: &str) {
                     .as_ref()
                     .is_some_and(|overview| app.spreadsheet.rev == Some(overview.rev))
                 && !spread.loading_overview
+                && spread.clipboard.copy_request.is_none()
+                && spread.clipboard.pending_write.is_none()
+                && spread.clipboard.fill_drag.is_none()
         };
         if idle {
             for _ in 0..2 {
@@ -1588,13 +1591,15 @@ fn run_random_round(seed: u64) {
     let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=130 B=96\n@frozen rows=1\n@format A1:B1 bold\n@rows 1\nh1\th2\n1\t2\n3\t4\n5\t6\n\n@sheet Other\n@rows 1\nhello\tworld\n";
     let original = rain_core::Spreadsheet::parse(raw).unwrap().to_text();
     let (tmp, tokio_rt, client, mut rt) = start_app(&[("Random.sheet", original.as_str())]);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
     let path = SpreadsheetPath::new("Random.sheet").unwrap();
     open_sheet(&mut rt, &path);
     let mut rng = Rng(seed);
     let mut step = 0usize;
     for _ in 0..36 {
         step += 1;
-        let kind = rng.range(100);
+        let kind = rng.range(132);
         if kind < 14 {
             let sheet_count = rt
                 .state
@@ -1808,7 +1813,87 @@ fn run_random_round(seed: u64) {
                 });
                 settle(&mut rt, &format!("step {step} delete sheet {name}"));
             }
-        } else if kind < 97 {
+        } else if kind < 100 || (kind >= 104 && kind < 108) {
+            let cut = kind >= 104;
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target = rng.range(sheet_count);
+            let r1 = rng.range(5);
+            let c1 = rng.range(4);
+            let r2 = (r1 + rng.range(2)).min(6);
+            let c2 = (c1 + rng.range(2)).min(4);
+            let dr = rng.range(7);
+            let dc = rng.range(5);
+            rt.update(move |app, _tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet.set_selection(GridSelection::cells(
+                    GridCellPos::new(r1, c1),
+                    GridCellPos::new(r2, c2),
+                ));
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            send_cmd(&mut rt, if cut { 'x' } else { 'c' }, false);
+            settle(&mut rt, &format!("step {step} copy"));
+            rt.update(move |app, _tx| {
+                app.spreadsheet
+                    .set_selection(GridSelection::single(dr, dc));
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            send_cmd(&mut rt, 'v', false);
+            settle(&mut rt, &format!("step {step} paste"));
+        } else if kind < 116 {
+            let target = rt.state.spreadsheet.active_sheet;
+            let candidate = rt
+                .state
+                .spreadsheet
+                .cells
+                .iter()
+                .find(|(cell, cell_value)| {
+                    cell.row <= 7
+                        && cell.column <= 2
+                        && !matches!(cell_value.contents, rain_core::CellValue::Text(ref t) if t.is_empty())
+                })
+                .map(|(cell, _)| (cell.row as usize - 1, cell.column as usize - 1));
+            if let Some((row, col)) = candidate {
+                let down = rng.range(2) == 0;
+                rt.update(move |app, _tx| {
+                    if app.spreadsheet.active_sheet != target {
+                        app.switch_sheet(target);
+                    }
+                    let selection = if down {
+                        if row <= 5 {
+                            GridSelection::cells(
+                                GridCellPos::new(row, col),
+                                GridCellPos::new((row + 1 + 1).min(7), col),
+                            )
+                        } else {
+                            GridSelection::single((row + 1).min(7), col)
+                        }
+                    } else if col <= 2 {
+                        GridSelection::cells(
+                            GridCellPos::new(row, col),
+                            GridCellPos::new(row, (col + 2).min(3)),
+                        )
+                    } else {
+                        GridSelection::single(row, (col + 1).min(3))
+                    };
+                    app.spreadsheet.set_selection(selection);
+                    app.spreadsheet.sync_edit_to_selection();
+                });
+                rt.frame(1.0 / 60.0);
+                send_cmd(&mut rt, if down { 'd' } else { 'r' }, false);
+                settle(&mut rt, &format!("step {step} fill"));
+            }
+        } else if kind < 122 {
             rt.update(|app, _tx| app.request_sheet_history(false));
             settle(&mut rt, &format!("step {step} undo"));
         } else {

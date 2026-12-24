@@ -31,11 +31,20 @@
 //! its time limit and large stack; if it cannot finish, check (a) still saves
 //! the edit and the reply says results were not compared.
 
-use super::{MAX_COLUMNS, MAX_ROWS};
+use super::{CellRange, CellRef, MAX_COLUMNS, MAX_ROWS};
 
 /// One structural reference edit applied to formulas.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReferenceEdit {
+    /// Shift every relative reference by a row and column delta (copy and paste/fill).
+    Shift { rows: i64, cols: i64 },
+    /// Follow cells moved by cut and paste to their new location.
+    MoveCells {
+        source_sheet: String,
+        source_range: CellRange,
+        dest_sheet: String,
+        dest_anchor: CellRef,
+    },
     InsertRows { sheet: String, at: u32, count: u32 },
     DeleteRows { sheet: String, at: u32, count: u32 },
     InsertColumns { sheet: String, at: u32, count: u32 },
@@ -199,6 +208,25 @@ pub(crate) fn formula_result_may_change(text: &str) -> bool {
     false
 }
 
+/// Adjusts relative references in a formula by a row and column offset, as
+/// copy and paste do. `$` parts stay fixed; references leaving the Sheet
+/// become `#REF!`. Text in quotes and Sheet names are never touched.
+#[must_use]
+pub fn adjust_formula(formula: &str, row_delta: i64, col_delta: i64) -> String {
+    if row_delta == 0 && col_delta == 0 {
+        return formula.to_owned();
+    }
+    rewrite_formula(
+        formula,
+        "",
+        &ReferenceEdit::Shift {
+            rows: row_delta,
+            cols: col_delta,
+        },
+    )
+    .text
+}
+
 /// Rewrites reference tokens in `text` according to `edit`.
 pub(crate) fn rewrite_formula(
     text: &str,
@@ -336,6 +364,33 @@ fn handle_token(
         .first()
         .map_or(context_sheet, |prefix| prefix.name.as_str());
     match edit {
+        ReferenceEdit::Shift { rows, cols } => {
+            shift_token(
+                chars,
+                token,
+                *rows,
+                *cols,
+                replacements,
+                introduced_ref_error,
+            );
+        }
+        ReferenceEdit::MoveCells {
+            source_sheet,
+            source_range,
+            dest_sheet,
+            dest_anchor,
+        } => {
+            move_cell_token(
+                chars,
+                token,
+                context_sheet,
+                source_sheet,
+                *source_range,
+                dest_sheet,
+                *dest_anchor,
+                replacements,
+            );
+        }
         ReferenceEdit::InsertRows { sheet, at, count } => {
             if sheet_names_equal(target, sheet) {
                 if !token.is_canonical() {
@@ -448,6 +503,266 @@ fn handle_token(
                 *introduced_ref_error = true;
             }
         }
+    }
+}
+
+fn shift_cell_endpoint(ep: &CellEndpoint, rows: i64, cols: i64) -> Option<(u32, u32)> {
+    let row = if ep.abs_row {
+        i64::from(ep.row)
+    } else {
+        i64::from(ep.row).checked_add(rows)?
+    };
+    let col = if ep.abs_col {
+        i64::from(ep.col)
+    } else {
+        i64::from(ep.col).checked_add(cols)?
+    };
+    if row < 1 || col < 1 || row > i64::from(MAX_ROWS) || col > i64::from(MAX_COLUMNS) {
+        return None;
+    }
+    Some((row as u32, col as u32))
+}
+
+fn shift_col_endpoint(ep: &ColEndpoint, cols: i64) -> Option<u32> {
+    let col = if ep.abs {
+        i64::from(ep.col)
+    } else {
+        i64::from(ep.col).checked_add(cols)?
+    };
+    (1..=i64::from(MAX_COLUMNS)).contains(&col).then_some(col as u32)
+}
+
+fn shift_row_endpoint(ep: &RowEndpoint, rows: i64) -> Option<u32> {
+    let row = if ep.abs {
+        i64::from(ep.row)
+    } else {
+        i64::from(ep.row).checked_add(rows)?
+    };
+    (1..=i64::from(MAX_ROWS)).contains(&row).then_some(row as u32)
+}
+
+fn shift_token(
+    chars: &[char],
+    token: &RefToken,
+    rows: i64,
+    cols: i64,
+    replacements: &mut Vec<Replacement>,
+    introduced_ref_error: &mut bool,
+) {
+    let ref_whole = |replacements: &mut Vec<Replacement>, introduced_ref_error: &mut bool| {
+        replacements.push(Replacement {
+            start: token.span_start,
+            end: token.span_end,
+            text: "#REF!".to_owned(),
+        });
+        *introduced_ref_error = true;
+    };
+    match &token.kind {
+        RefKind::Cell(ep) => match shift_cell_endpoint(ep, rows, cols) {
+            Some((new_row, new_col)) => {
+                if new_row != ep.row || new_col != ep.col {
+                    replacements.push(Replacement {
+                        start: ep.start,
+                        end: ep.end,
+                        text: render_cell_endpoint(chars, ep, new_row, new_col),
+                    });
+                }
+            }
+            None => ref_whole(replacements, introduced_ref_error),
+        },
+        RefKind::CellRange(first, second) => {
+            let a = shift_cell_endpoint(first, rows, cols);
+            let b = shift_cell_endpoint(second, rows, cols);
+            match (a, b) {
+                (Some((r1, c1)), Some((r2, c2))) => {
+                    if r1 != first.row || c1 != first.col {
+                        replacements.push(Replacement {
+                            start: first.start,
+                            end: first.end,
+                            text: render_cell_endpoint(chars, first, r1, c1),
+                        });
+                    }
+                    if r2 != second.row || c2 != second.col {
+                        replacements.push(Replacement {
+                            start: second.start,
+                            end: second.end,
+                            text: render_cell_endpoint(chars, second, r2, c2),
+                        });
+                    }
+                }
+                _ => ref_whole(replacements, introduced_ref_error),
+            }
+        }
+        RefKind::WholeColumns(first, second) => {
+            let a = shift_col_endpoint(first, cols);
+            let b = shift_col_endpoint(second, cols);
+            match (a, b) {
+                (Some(c1), Some(c2)) => {
+                    if c1 != first.col {
+                        replacements.push(Replacement {
+                            start: first.start,
+                            end: first.end,
+                            text: render_col_endpoint(chars, first, c1),
+                        });
+                    }
+                    if c2 != second.col {
+                        replacements.push(Replacement {
+                            start: second.start,
+                            end: second.end,
+                            text: render_col_endpoint(chars, second, c2),
+                        });
+                    }
+                }
+                _ => ref_whole(replacements, introduced_ref_error),
+            }
+        }
+        RefKind::WholeRows(first, second) => {
+            let a = shift_row_endpoint(first, rows);
+            let b = shift_row_endpoint(second, rows);
+            match (a, b) {
+                (Some(r1), Some(r2)) => {
+                    if r1 != first.row {
+                        replacements.push(Replacement {
+                            start: first.start,
+                            end: first.end,
+                            text: render_row_endpoint(chars, first, r1),
+                        });
+                    }
+                    if r2 != second.row {
+                        replacements.push(Replacement {
+                            start: second.start,
+                            end: second.end,
+                            text: render_row_endpoint(chars, second, r2),
+                        });
+                    }
+                }
+                _ => ref_whole(replacements, introduced_ref_error),
+            }
+        }
+    }
+}
+
+fn mapped_cell(source_range: CellRange, dest_anchor: CellRef, cell: CellRef) -> Option<CellRef> {
+    if !source_range.contains(cell) {
+        return None;
+    }
+    let row = dest_anchor.row + (cell.row - source_range.start.row);
+    let column = dest_anchor.column + (cell.column - source_range.start.column);
+    (row <= MAX_ROWS && column <= MAX_COLUMNS).then_some(CellRef::new(row, column))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn move_cell_token(
+    chars: &[char],
+    token: &RefToken,
+    context_sheet: &str,
+    source_sheet: &str,
+    source_range: CellRange,
+    dest_sheet: &str,
+    dest_anchor: CellRef,
+    replacements: &mut Vec<Replacement>,
+) {
+    let referenced_sheet = token
+        .prefixes
+        .first()
+        .map_or(context_sheet, |prefix| prefix.name.as_str());
+    if !sheet_names_equal(referenced_sheet, source_sheet) {
+        return;
+    }
+    let prefix_changed = !sheet_names_equal(dest_sheet, referenced_sheet);
+    let needs_prefix = token.prefixes.is_empty() && !sheet_names_equal(dest_sheet, context_sheet);
+    match &token.kind {
+        RefKind::Cell(ep) => {
+            let Some(new_cell) = mapped_cell(source_range, dest_anchor, CellRef::new(ep.row, ep.col)) else { return; };
+            if !prefix_changed && !needs_prefix {
+                if new_cell.row != ep.row || new_cell.column != ep.col {
+                    replacements.push(Replacement {
+                        start: ep.start,
+                        end: ep.end,
+                        text: render_cell_endpoint(chars, ep, new_cell.row, new_cell.column),
+                    });
+                }
+                return;
+            }
+            let prefix = if token.prefixes.is_empty() {
+                format!("{}!", quote_sheet_name(dest_sheet))
+            } else {
+                let prefix = &token.prefixes[0];
+                let mut rendered = chars[prefix.start..prefix.name_end].iter().collect::<String>();
+                if prefix_changed {
+                    rendered = quote_sheet_name(dest_sheet);
+                }
+                let bang: String = chars[prefix.name_end..prefix.bang_end].iter().collect();
+                format!("{rendered}{bang}")
+            };
+            let mut text = prefix;
+            text.extend(chars[token.prefixes.first().map_or(ep.start, |p| p.bang_end)..ep.start].iter());
+            text.push_str(&render_cell_endpoint(chars, ep, new_cell.row, new_cell.column));
+            replacements.push(Replacement {
+                start: token.span_start,
+                end: ep.end,
+                text,
+            });
+        }
+        RefKind::CellRange(first, second) => {
+            let map1 = mapped_cell(source_range, dest_anchor, CellRef::new(first.row, first.col));
+            let map2 = mapped_cell(source_range, dest_anchor, CellRef::new(second.row, second.col));
+            if map1.is_none() && map2.is_none() {
+                return;
+            }
+            let (r1, c1) = map1.map_or((first.row, first.col), |c| (c.row, c.column));
+            let (r2, c2) = map2.map_or((second.row, second.col), |c| (c.row, c.column));
+            let alt1 = render_cell_endpoint(chars, first, r1, c1);
+            let alt2 = render_cell_endpoint(chars, second, r2, c2);
+            if !prefix_changed && !needs_prefix {
+                if r1 != first.row || c1 != first.col {
+                    replacements.push(Replacement {
+                        start: first.start,
+                        end: first.end,
+                        text: alt1,
+                    });
+                }
+                if r2 != second.row || c2 != second.col {
+                    replacements.push(Replacement {
+                        start: second.start,
+                        end: second.end,
+                        text: alt2,
+                    });
+                }
+                return;
+            }
+            // Rewrite the whole token when the Sheet qualifier changes.
+            let mut whole = String::new();
+            let prefix_end = token.prefixes.first().map_or(first.start, |p| p.bang_end);
+            if needs_prefix {
+                whole.push_str(&quote_sheet_name(dest_sheet));
+                whole.push('!');
+            } else if prefix_changed {
+                whole.push_str(&quote_sheet_name(dest_sheet));
+                let prefix = &token.prefixes[0];
+                whole.extend(chars[prefix.name_end..prefix.bang_end].iter());
+            } else {
+                whole.extend(chars[token.span_start..prefix_end].iter());
+            }
+            whole.extend(chars[prefix_end..first.start].iter());
+            whole.push_str(&alt1);
+            whole.extend(chars[first.end..second.start].iter());
+            if let Some(second_prefix) = token.prefixes.get(1) {
+                if sheet_names_equal(&second_prefix.name, dest_sheet) {
+                    whole.extend(chars[second_prefix.start..second_prefix.name_end].iter());
+                } else {
+                    whole.push_str(&quote_sheet_name(dest_sheet));
+                }
+                whole.extend(chars[second_prefix.name_end..second_prefix.bang_end].iter());
+            }
+            whole.push_str(&alt2);
+            replacements.push(Replacement {
+                start: token.span_start,
+                end: token.span_end,
+                text: whole,
+            });
+        }
+        RefKind::WholeColumns(_, _) | RefKind::WholeRows(_, _) => {}
     }
 }
 
@@ -744,6 +1059,10 @@ fn parse_prefixed_cell_endpoint(
 
 fn parse_cell_or_range(chars: &[char], start: usize) -> Option<(RefKind, Vec<Prefix>, usize)> {
     let first = parse_cell_endpoint(chars, start)?;
+    if chars.get(first.end) == Some(&'#') && is_ref_boundary_after(chars, first.end + 1) {
+        let end = first.end + 1;
+        return Some((RefKind::Cell(first), Vec::new(), end));
+    }
     let after_first = skip_spaces(chars, first.end);
     if chars.get(after_first) == Some(&':') {
         let second_start = skip_spaces(chars, after_first + 1);
