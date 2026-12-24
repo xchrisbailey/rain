@@ -948,6 +948,7 @@ impl RainApp {
         self.backlinks = crate::ui::backlinks::BacklinksState::default();
         self.pair_modal_open = false;
         self.pair_modal.status_msg = None;
+        self.reset_file_transfer_for_switch();
 
         self.pages_list_next_request = 0;
         self.pages_list_applied_request = 0;

@@ -7,8 +7,8 @@ use super::super::{
     Sheet, Spreadsheet, SpreadsheetDate, parse_number,
 };
 use super::{
-    ImportError, ImportFormat, ImportOptions, ImportPlan, ImportReport, MAX_IMPORT_CELLS,
-    MAX_IMPORT_TEXT_BYTES, SheetRename, sheet_name_from_stem,
+    CsvColumnOutcome, ImportError, ImportFormat, ImportOptions, ImportPlan, ImportReport,
+    MAX_IMPORT_CELLS, MAX_IMPORT_TEXT_BYTES, SheetRename, sheet_name_from_stem,
 };
 
 const MAX_CSV_FIELDS: usize = 5_000_000;
@@ -67,6 +67,7 @@ pub(crate) fn plan(
         _ => "comma",
     };
     let mut report = ImportReport::new(source, ImportFormat::Csv);
+    report.csv_all_text = options.csv_all_text;
     report.note(format!("CSV encoding: {encoding}"));
     report.note(format!("CSV delimiter: {delimiter_name}"));
     report.note(
@@ -127,6 +128,14 @@ pub(crate) fn plan(
                 report.note(format!(
                     "CSV column {column_letter} ({header:?}) was kept as text because its header looks like an identifier column"
                 ));
+                report.csv_column(
+                    column_letter,
+                    header,
+                    CsvColumnOutcome::KeptText {
+                        reason: "its heading looks like an ID, so numbers with leading zeros stay as written"
+                            .to_owned(),
+                    },
+                );
                 continue;
             }
             let mut ambiguous_amount_note: Option<String> = None;
@@ -134,6 +143,15 @@ pub(crate) fn plan(
                 match plan {
                     Some(plan) => {
                         report.note(note);
+                        let outcome = match &plan {
+                            ColumnPlan::Amount(style) => CsvColumnOutcome::Numbers {
+                                decimal_comma: style.convention == AmountConvention::CommaDecimal,
+                            },
+                            _ => CsvColumnOutcome::KeptText {
+                                reason: "Rain couldn't read this column as numbers".to_owned(),
+                            },
+                        };
+                        report.csv_column(column_letter, header, outcome);
                         *column_plan = Some(plan);
                         continue;
                     }
@@ -144,13 +162,30 @@ pub(crate) fn plan(
                 match plan {
                     Some(plan) => {
                         report.note(note);
+                        report.csv_column(column_letter, header, CsvColumnOutcome::Dates);
                         *column_plan = Some(plan);
                     }
-                    None => report.note(note),
+                    None => {
+                        report.csv_column(
+                            column_letter,
+                            header,
+                            CsvColumnOutcome::KeptText {
+                                reason: csv_kept_text_reason(&note),
+                            },
+                        );
+                        report.note(note);
+                    }
                 }
                 continue;
             }
             if let Some(note) = ambiguous_amount_note {
+                report.csv_column(
+                    column_letter,
+                    header,
+                    CsvColumnOutcome::KeptText {
+                        reason: csv_kept_text_reason(&note),
+                    },
+                );
                 report.note(note);
             }
         }
@@ -245,6 +280,23 @@ pub(crate) fn plan(
         report,
         spreadsheet: Spreadsheet::new(vec![sheet]),
     })
+}
+
+fn csv_kept_text_reason(note: &str) -> String {
+    if note.contains("amount formats are ambiguous or inconsistent") {
+        "its amounts are written in different ways, so Rain couldn't read them all as numbers"
+            .to_owned()
+    } else if note.contains("amount format is ambiguous") {
+        "its amounts could be read as either a decimal point or a decimal comma".to_owned()
+    } else if note.contains("mixed currency symbols") {
+        "it has more than one currency symbol".to_owned()
+    } else if note.contains("date order is ambiguous") {
+        "its dates could be read as day-first or month-first".to_owned()
+    } else if note.contains("date order is inconsistent") {
+        "its dates are not all written in the same order".to_owned()
+    } else {
+        "Rain couldn't tell whether its values are numbers or text".to_owned()
+    }
 }
 
 fn decode_text(bytes: &[u8]) -> Result<(String, &'static str), ImportError> {
