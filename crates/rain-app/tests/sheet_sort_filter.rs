@@ -2004,9 +2004,7 @@ fn external_spreadsheet_set(
     a1: &str,
     value: &str,
 ) {
-    use rain_core::{
-        CellAssignment, CellAssignments, EditBatch, EditOp,
-    };
+    use rain_core::{CellAssignment, CellAssignments, EditBatch, EditOp};
     let overview = tokio_rt.block_on(client.read_spreadsheet(path)).unwrap();
     tokio_rt
         .block_on(client.edit_spreadsheet(
@@ -2042,8 +2040,7 @@ fn select_a2_to_a4(rt: &mut Runtime<RainApp>) {
 
 #[test]
 fn hidden_clear_confirmation_keeps_its_range_after_the_selection_moves() {
-    let initial =
-        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tNote\nA\t10\tkeep2\nB\t20\tkeep3\nC\t30\tkeep4\nD\t40\tkeep5\nE\t50\tkeep6\nF\t60\tkeep7\n";
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tNote\nA\t10\tkeep2\nB\t20\tkeep3\nC\t30\tkeep4\nD\t40\tkeep5\nE\t50\tkeep6\nF\t60\tkeep7\n";
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -2089,9 +2086,11 @@ fn hidden_confirmation_uses_the_revision_it_was_asked_at() {
     // Another writer changes one of the target cells while the question is open.
     external_spreadsheet_set(&client, &tokio_rt, &path, "Data", "A3", "other");
     pump_until(&mut rt, "outside edit arrived", |app| {
-        app.spreadsheet.edit.seen_revs.get(&path).is_some_and(|seen| {
-            app.spreadsheet.rev.is_some_and(|rev| *seen >= rev)
-        })
+        app.spreadsheet
+            .edit
+            .seen_revs
+            .get(&path)
+            .is_some_and(|seen| app.spreadsheet.rev.is_some_and(|rev| *seen >= rev))
     });
     rt.click("sheet-hidden-confirm");
     pump_until(&mut rt, "hidden clear conflict", |app| {
@@ -2106,8 +2105,7 @@ fn hidden_confirmation_uses_the_revision_it_was_asked_at() {
 
 #[test]
 fn hidden_confirmation_closes_with_a_message_on_sheet_switch_or_structure_change() {
-    let initial =
-        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n\n@sheet Other\n@rows 1\nx\n";
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\nA\t10\nB\t20\nC\t30\n\n@sheet Other\n@rows 1\nx\n";
     let (tmp, tokio_rt, client, mut rt) = start_app(&[("S.sheet", initial)]);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_sheet(&mut rt, &path);

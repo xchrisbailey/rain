@@ -119,9 +119,10 @@ impl ConflictRegion {
             }
             Self::Rect { sheet, range } => cell.sheet == *sheet && range.contains(cell.cell),
             Self::Sheet { sheet } => cell.sheet == *sheet,
-            Self::Cell { sheet, cell: region_cell } => {
-                cell.sheet == *sheet && cell.cell == *region_cell
-            }
+            Self::Cell {
+                sheet,
+                cell: region_cell,
+            } => cell.sheet == *sheet && cell.cell == *region_cell,
         }
     }
 }
@@ -234,9 +235,7 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                     push_restored_formula_regions(&mut regions, &restore.formulas);
                 }
             }
-            EditOp::AddSheet {
-                name, restore, ..
-            } => {
+            EditOp::AddSheet { name, restore, .. } => {
                 regions.push(ConflictRegion::Sheet {
                     sheet: name.trim().to_owned(),
                 });
@@ -249,9 +248,7 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
                     push_restored_formula_regions(&mut regions, &restore.formulas);
                 }
             }
-            EditOp::Sort {
-                sheet, range, ..
-            } => {
+            EditOp::Sort { sheet, range, .. } => {
                 regions.push(ConflictRegion::Rect {
                     sheet: sheet.clone(),
                     range: *range,
@@ -267,16 +264,22 @@ struct RevisionRecord {
     digest: [u8; 32],
     rev: SpreadsheetRevision,
     history: VecDeque<(SpreadsheetRevision, Touched, Option<String>)>,
+    /// Latest revision written by each origin, kept even after history trims so
+    /// a window's old base can still be checked against other writers.
+    origin_latest: HashMap<Option<String>, SpreadsheetRevision>,
     reported_outside_rev: Option<SpreadsheetRevision>,
 }
 
 impl RevisionRecord {
-    fn push_history(
-        &mut self,
-        rev: SpreadsheetRevision,
-        touched: Touched,
-        origin: Option<String>,
-    ) {
+    fn note_origin(&mut self, origin: &Option<String>, rev: SpreadsheetRevision) {
+        let entry = self.origin_latest.entry(origin.clone()).or_insert(rev);
+        if rev > *entry {
+            *entry = rev;
+        }
+    }
+
+    fn push_history(&mut self, rev: SpreadsheetRevision, touched: Touched, origin: Option<String>) {
+        self.note_origin(&origin, rev);
         self.history.push_back((rev, touched, origin));
         while self.history.len() > MAX_REVISION_HISTORY {
             self.history.pop_front();
@@ -291,6 +294,16 @@ impl RevisionRecord {
         origin: Option<&str>,
     ) -> Result<(), ConflictInfo> {
         let Some(index) = self.history.iter().position(|(rev, _, _)| *rev == base_rev) else {
+            let oldest = self.history.front().map(|(rev, _, _)| *rev);
+            let only_own_later = origin.is_some()
+                && oldest.is_some_and(|oldest| base_rev < oldest)
+                && !self
+                    .origin_latest
+                    .iter()
+                    .any(|(rev_origin, rev)| rev_origin.as_deref() != origin && rev.0 > base_rev.0);
+            if only_own_later {
+                return Ok(());
+            }
             return Err(ConflictInfo {
                 cells: cells.to_vec(),
                 reason: "the base revision is older than the server's recorded history".to_owned(),
@@ -446,6 +459,7 @@ impl SpreadsheetStore {
                         digest,
                         rev,
                         history,
+                        origin_latest: HashMap::from([(None, rev)]),
                         reported_outside_rev: None,
                     },
                 );
@@ -1685,6 +1699,7 @@ impl Vault {
                     digest,
                     rev,
                     history,
+                    origin_latest: HashMap::from([(None, rev)]),
                     reported_outside_rev: None,
                 },
             );
@@ -1817,14 +1832,17 @@ impl Vault {
                 record.rev = rev;
                 record.push_history(rev, history_entry, checked.origin);
             } else {
+                let origin = checked.origin;
                 let mut history = VecDeque::new();
-                history.push_back((rev, history_entry, checked.origin));
+                history.push_back((rev, history_entry, origin.clone()));
+                let origin_latest = HashMap::from([(origin, rev)]);
                 store.revisions.insert(
                     checked.path.clone(),
                     RevisionRecord {
                         digest: checked.new_digest,
                         rev,
                         history,
+                        origin_latest,
                         reported_outside_rev: Some(rev),
                     },
                 );

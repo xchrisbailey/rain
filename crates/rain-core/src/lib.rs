@@ -61,8 +61,8 @@ pub use spreadsheet::{
     SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError, SpreadsheetStats,
     SpreadsheetSummary, StructureChange, StructureMove, adjust_formula, apply_format_rule,
     block_from_tsv, copy_block, decode_tsv, encode_tsv, encode_typed_cell, fill_preview_value,
-    formula_references, move_decimal_point, new_edit_origin, parse_typed_cell, quote_sheet_name, resolve_format,
-    simplify_format_rules, typed_cell_text, whole_sheet_target,
+    formula_references, move_decimal_point, new_edit_origin, parse_typed_cell, quote_sheet_name,
+    resolve_format, simplify_format_rules, typed_cell_text, whole_sheet_target,
 };
 pub use vault::{
     PreparedSpreadsheetExport, PreparedSpreadsheetExportOutcome, SelfWriteCache,

@@ -722,7 +722,9 @@ impl EditOp {
                     }
                 }
             }
-            Self::SetFrozen { frozen, restore, .. } => {
+            Self::SetFrozen {
+                frozen, restore, ..
+            } => {
                 if frozen.rows > MAX_ROWS || frozen.columns > MAX_COLUMNS {
                     return Err(EditError(
                         "frozen panes are outside spreadsheet limits".to_owned(),

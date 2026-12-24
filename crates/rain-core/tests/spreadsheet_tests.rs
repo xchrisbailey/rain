@@ -3951,10 +3951,13 @@ fn origin_skips_only_its_own_cell_revisions_never_other_origins_outside_or_struc
             .unwrap_err();
         match conflict {
             VaultError::SpreadsheetConflict { cells, .. } => {
-                assert_eq!(cells, vec![rain_core::SheetCellRef {
-                    sheet: "Data".into(),
-                    cell: CellRef::parse_a1("A1").unwrap(),
-                }]);
+                assert_eq!(
+                    cells,
+                    vec![rain_core::SheetCellRef {
+                        sheet: "Data".into(),
+                        cell: CellRef::parse_a1("A1").unwrap(),
+                    }]
+                );
             }
             other => panic!("expected conflict, got {other:?}"),
         }
@@ -4655,12 +4658,12 @@ fn reversals_keep_later_cells_formats_widths_frozen_and_preserved_lines() {
     ss.apply_batch(&undo).unwrap();
     let sheet = ss.sheet("S").unwrap();
     assert_eq!(sheet.cells.get(&cell("A1")), Some(&CellValue::Number(2.0)));
-    assert_eq!(sheet.cells.get(&cell("C1")), Some(&CellValue::Number(123.0)));
-    assert!(sheet.cell_format(cell("B1")).italic);
     assert_eq!(
-        sheet.cell_format(cell("C1")).fill,
-        Some(NamedColor::Blue)
+        sheet.cells.get(&cell("C1")),
+        Some(&CellValue::Number(123.0))
     );
+    assert!(sheet.cell_format(cell("B1")).italic);
+    assert_eq!(sheet.cell_format(cell("C1")).fill, Some(NamedColor::Blue));
     assert_eq!(sheet.column_widths.get(&4), Some(&200));
     assert_eq!(sheet.frozen.rows, 1);
 
@@ -4729,10 +4732,7 @@ third
         Some(&CellValue::Text("later".into()))
     );
     assert!(sheet.cell_format(cell("A1")).bold);
-    assert_eq!(
-        sheet.cell_format(cell("C1")).fill,
-        Some(NamedColor::Blue)
-    );
+    assert_eq!(sheet.cell_format(cell("C1")).fill, Some(NamedColor::Blue));
     assert_eq!(sheet.column_widths.get(&4), Some(&210));
     assert_eq!(sheet.frozen.rows, 2);
     assert_eq!(sheet.cells.get(&cell("A2")), None);
@@ -4743,12 +4743,14 @@ third
     assert!(ss.to_text().contains("@unknown note"));
 
     // Formatting, widths and frozen panes: later changes win without conflicting.
-    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
 
 @sheet S
 @rows 1
 1	2
-");
+",
+    );
     let formatted = ss
         .apply_edit(&[EditOp::Format {
             sheet: "S".into(),
@@ -4776,12 +4778,14 @@ third
     assert!(!format.bold);
     assert_eq!(format.fill, Some(NamedColor::Blue));
 
-    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
 
 @sheet S
 @rows 1
 1	2
-");
+",
+    );
     let widths = ss
         .apply_edit(&[EditOp::SetColumnWidths {
             sheet: "S".into(),
@@ -4813,12 +4817,14 @@ third
     assert_eq!(sheet.column_widths.get(&1), Some(&180));
     assert_eq!(sheet.column_widths.get(&2), Some(&120));
 
-    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
 
 @sheet S
 @rows 1
 1	2
-");
+",
+    );
     let frozen = ss
         .apply_edit(&[EditOp::SetFrozen {
             sheet: "S".into(),
@@ -4849,12 +4855,14 @@ third
     );
 
     // Undoing a fill keeps later cells and formats outside the filled cells.
-    let mut ss = parse_sheet_fixture("# rain-spreadsheet 1
+    let mut ss = parse_sheet_fixture(
+        "# rain-spreadsheet 1
 
 @sheet S
 @rows 1
 1	2
-");
+",
+    );
     let filled = ss
         .apply_edit(&[EditOp::Fill {
             sheet: "S".into(),
@@ -4889,10 +4897,7 @@ third
     assert_eq!(sheet.cells.get(&cell("A2")), None);
     assert_eq!(sheet.cells.get(&cell("A3")), None);
     assert_eq!(sheet.cells.get(&cell("C1")), Some(&CellValue::Number(5.0)));
-    assert_eq!(
-        sheet.cell_format(cell("C1")).fill,
-        Some(NamedColor::Blue)
-    );
+    assert_eq!(sheet.cell_format(cell("C1")).fill, Some(NamedColor::Blue));
 }
 
 #[test]
@@ -4948,9 +4953,7 @@ fn reverse_conflicts_name_later_changed_cells_inside_the_restored_area() {
     let _ = vault
         .edit_spreadsheet(&path, &set(sorted.rev, "A1", "99"))
         .unwrap();
-    let error = vault
-        .edit_spreadsheet(&path, &sorted.reverse)
-        .unwrap_err();
+    let error = vault.edit_spreadsheet(&path, &sorted.reverse).unwrap_err();
     let VaultError::SpreadsheetConflict { cells, .. } = error else {
         panic!("expected conflict, got {error:?}");
     };
@@ -5005,7 +5008,10 @@ fn structural_result_checks_cover_range_size_and_position_functions() {
             .read_spreadsheet_cells(
                 path,
                 Some("Data"),
-                Some(CellRange { start: cell, end: cell }),
+                Some(CellRange {
+                    start: cell,
+                    end: cell,
+                }),
                 None,
                 5,
             )
@@ -5046,16 +5052,19 @@ fn structural_result_checks_cover_range_size_and_position_functions() {
     else {
         panic!("expected changed-result refusal, got {error:?}");
     };
-    let named: Vec<String> = changes
-        .iter()
-        .map(|change| change.cell.to_a1())
-        .collect();
+    let named: Vec<String> = changes.iter().map(|change| change.cell.to_a1()).collect();
     assert!(named.contains(&"C1".to_owned()), "{named:?}");
     assert!(named.contains(&"D1".to_owned()), "{named:?}");
     assert!(named.contains(&"E1".to_owned()), "{named:?}");
     assert!(named.contains(&"F1".to_owned()), "{named:?}");
-    assert!(!named.contains(&"B1".to_owned()), "SUM must not be named: {named:?}");
-    assert!(message.contains("INDEX") || message.contains("OFFSET"), "{message}");
+    assert!(
+        !named.contains(&"B1".to_owned()),
+        "SUM must not be named: {named:?}"
+    );
+    assert!(
+        message.contains("INDEX") || message.contains("OFFSET"),
+        "{message}"
+    );
     let accepted = vault
         .edit_spreadsheet(
             &path,

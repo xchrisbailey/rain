@@ -915,7 +915,9 @@ async fn spreadsheet_spill_formats_update_through_server_and_csv_export() {
 
 #[tokio::test]
 async fn a_client_cannot_list_revisions_as_own_to_skip_another_writers_edit() {
-    use rain_core::{CellAssignment, CellAssignments, CellRef, EditBatch, EditOp, SpreadsheetRevision};
+    use rain_core::{
+        CellAssignment, CellAssignments, CellRef, EditBatch, EditOp, SpreadsheetRevision,
+    };
     let tmp = TempDir::new().unwrap();
     let path = "co.sheet";
     fs::write(
@@ -996,7 +998,10 @@ async fn a_client_cannot_list_revisions_as_own_to_skip_another_writers_edit() {
         .unwrap();
     assert_eq!(reply.status(), StatusCode::OK);
     let text = reply.text().await.unwrap();
-    assert!(!text.contains("window-a") && !text.contains("origin"), "{text}");
+    assert!(
+        !text.contains("window-a") && !text.contains("origin"),
+        "{text}"
+    );
     let cells = fs::read_to_string(tmp.path().join(path)).unwrap();
     assert!(cells.contains("20"), "{cells}");
 }
@@ -1097,7 +1102,9 @@ async fn reversing_a_sort_keeps_later_changes_and_cached_results_match_the_file(
         .unwrap();
     assert_eq!(reversed.status(), StatusCode::OK);
     let cells: rain_core::spreadsheet::SpreadsheetCells = client
-        .get(format!("{base}/v1/spreadsheets/{path}/read?sheet=S&range=C1:C1"))
+        .get(format!(
+            "{base}/v1/spreadsheets/{path}/read?sheet=S&range=C1:C1"
+        ))
         .bearer_auth(tok)
         .send()
         .await
@@ -1124,8 +1131,7 @@ async fn reversing_a_sort_keeps_later_changes_and_cached_results_match_the_file(
         .await
         .unwrap();
     assert_eq!(
-        overview_body["sheets"][0]["format_rules"][0]["format"]["fill"]["named"],
-        "blue",
+        overview_body["sheets"][0]["format_rules"][0]["format"]["fill"]["named"], "blue",
         "{overview_body}"
     );
 }

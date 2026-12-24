@@ -1582,13 +1582,7 @@ impl VaultIndex {
                  SET title = ?1, digest = ?2, mtime_ns = ?3, size_bytes = ?4,
                      stored_indexed = 0, displayed_indexed = 0, file_fts_rowid = NULL
                  WHERE path = ?5",
-                params![
-                    title,
-                    digest,
-                    mtime_ns,
-                    size_bytes,
-                    path.as_str()
-                ],
+                params![title, digest, mtime_ns, size_bytes, path.as_str()],
             )?;
         } else {
             tx.execute(

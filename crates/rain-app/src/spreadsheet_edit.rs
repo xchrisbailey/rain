@@ -1010,9 +1010,10 @@ impl SheetEditState {
             let delta = rev.value().saturating_sub(last.value());
             rev > last && delta > 1 && delta < 1_000_000
         });
-        if self.last_vault_rev.is_none_or(|last| {
-            rev > last || rev.value().saturating_add(1_000_000) < last.value()
-        }) {
+        if self
+            .last_vault_rev
+            .is_none_or(|last| rev > last || rev.value().saturating_add(1_000_000) < last.value())
+        {
             self.last_vault_rev = Some(rev);
         }
         gap
@@ -1480,10 +1481,11 @@ impl RainApp {
         }
         let map = |sheet: &str, cell: CellRef| map_cell_through_structure(sheet, cell, structure);
         let rewritten = &structure.rewritten_ranges;
-        let cell_changed = |old_sheet: &str, old_cell: CellRef, new_sheet: &str, new_cell: CellRef| {
-            range_covers_cell(rewritten, new_sheet, new_cell)
-                || range_covers_cell(rewritten, old_sheet, old_cell)
-        };
+        let cell_changed =
+            |old_sheet: &str, old_cell: CellRef, new_sheet: &str, new_cell: CellRef| {
+                range_covers_cell(rewritten, new_sheet, new_cell)
+                    || range_covers_cell(rewritten, old_sheet, old_cell)
+            };
 
         // Move overlays first so pending cells and their marks stay aligned.
         if let Some(old_sheets) = self.spreadsheet.edit.overlays.remove(path) {
@@ -1539,9 +1541,7 @@ impl RainApp {
                     let changed = cell_changed(&old_sheet, old_cell, &new_sheet, new_cell);
                     self.spreadsheet.edit.edit_sheet = Some(new_sheet);
                     self.spreadsheet.edit.edit_cell = Some(new_cell);
-                    if allow_advance
-                        && !changed
-                        && self.spreadsheet.edit.edit_base_rev == prev_seen
+                    if allow_advance && !changed && self.spreadsheet.edit.edit_base_rev == prev_seen
                     {
                         self.spreadsheet.edit.edit_base_rev = Some(rev);
                     }
@@ -1578,7 +1578,8 @@ impl RainApp {
                                 sheet: new_sheet,
                                 cell: new_cell,
                             } => {
-                                changed |= cell_changed(&cell.sheet, cell.cell, &new_sheet, new_cell);
+                                changed |=
+                                    cell_changed(&cell.sheet, cell.cell, &new_sheet, new_cell);
                                 kept_cells.push(PendingCell {
                                     sheet: new_sheet,
                                     cell: new_cell,
@@ -2031,10 +2032,7 @@ fn range_covers_cell(ranges: &[ChangedRange], sheet: &str, cell: CellRef) -> boo
         .any(|range| range.sheet == sheet && range.range.contains(cell))
 }
 
-fn map_pending_ops(
-    ops: &[EditOp],
-    structure: &StructureChange,
-) -> (Vec<EditOp>, Vec<String>) {
+fn map_pending_ops(ops: &[EditOp], structure: &StructureChange) -> (Vec<EditOp>, Vec<String>) {
     let mut mapped = Vec::new();
     let mut refused = Vec::new();
     for op in ops {
@@ -2869,7 +2867,14 @@ impl RainApp {
             .take()
             .or_else(|| self.sheet_base_rev(&path));
         self.clear_sheet_range(
-            path, sheet, top, bottom, left, right, allow_hidden, base_rev,
+            path,
+            sheet,
+            top,
+            bottom,
+            left,
+            right,
+            allow_hidden,
+            base_rev,
         );
     }
 
@@ -2901,14 +2906,8 @@ impl RainApp {
                         ),
                         action: crate::sheet_filter::HiddenEditAction::ClearSelection {
                             range: CellRange {
-                                start: CellRef::new(
-                                    top as u32 + 1,
-                                    left as u32 + 1,
-                                ),
-                                end: CellRef::new(
-                                    bottom as u32 + 1,
-                                    right as u32 + 1,
-                                ),
+                                start: CellRef::new(top as u32 + 1, left as u32 + 1),
+                                end: CellRef::new(bottom as u32 + 1, right as u32 + 1),
                             },
                         },
                         base_rev,
@@ -3814,8 +3813,7 @@ impl RainApp {
         let Some(in_flight) = self.spreadsheet.edit.in_flight.take() else {
             return;
         };
-        if in_flight.entry.id != id
-            || (in_flight.entry.path != path && in_flight.sent_path != path)
+        if in_flight.entry.id != id || (in_flight.entry.path != path && in_flight.sent_path != path)
         {
             self.spreadsheet.edit.in_flight = Some(in_flight);
             return;
@@ -4251,7 +4249,12 @@ impl RainApp {
         if let Some(entries) = self.spreadsheet.edit.failed_edits.get_mut(path) {
             let mut kept = Vec::new();
             for mut entry in std::mem::take(entries) {
-                if self.spreadsheet.edit.retry_failed_on_rename.remove(&entry.id) {
+                if self
+                    .spreadsheet
+                    .edit
+                    .retry_failed_on_rename
+                    .remove(&entry.id)
+                {
                     entry.path = path.clone();
                     to_retry.push(entry);
                 } else {

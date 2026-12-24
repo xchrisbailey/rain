@@ -2149,10 +2149,15 @@ fn revisions_that_change_pending_cells_never_rebase_drafts_queued_or_failed_edit
             restore: None,
         },
     );
-    pump_until(&mut rt, "draft shifted without rebase", Duration::from_secs(4), |app| {
-        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
-            && app.spreadsheet.edit.edit_cell == Some(CellRef::parse_a1("B3").unwrap())
-    });
+    pump_until(
+        &mut rt,
+        "draft shifted without rebase",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+                && app.spreadsheet.edit.edit_cell == Some(CellRef::parse_a1("B3").unwrap())
+        },
+    );
     assert_eq!(rt.state.spreadsheet.edit.edit_base_rev, Some(first_rev));
     commit_edit(&mut rt);
     pump_until(&mut rt, "draft conflict", Duration::from_secs(4), |app| {
@@ -2218,14 +2223,19 @@ fn revisions_that_change_pending_cells_never_rebase_drafts_queued_or_failed_edit
             restore: None,
         },
     );
-    pump_until(&mut rt, "queued shifted without rebase", Duration::from_secs(4), |app| {
-        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+    pump_until(
+        &mut rt,
+        "queued shifted without rebase",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
             && app.spreadsheet.edit.queue.iter().any(|item| {
                 matches!(item, QueueItem::Edit(entry)
                     if entry.cells.first().is_some_and(|cell| cell.cell == CellRef::parse_a1("B4").unwrap())
                         && entry.base_rev == Some(base))
             })
-    });
+        },
+    );
     rt.update(|app, _tx| {
         app.spreadsheet.edit.pending_conflict_check = None;
         app.pump_sheet_edits();
@@ -2285,20 +2295,28 @@ fn revisions_that_change_pending_cells_never_rebase_drafts_queued_or_failed_edit
             restore: None,
         },
     );
-    pump_until(&mut rt, "failed shifted without rebase", Duration::from_secs(4), |app| {
-        app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
-            && app
-                .spreadsheet
-                .edit
-                .failed_edits
-                .get(&path)
-                .is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry.cells.first().is_some_and(|cell| cell.cell == CellRef::parse_a1("B5").unwrap())
-                            && entry.base_rev == Some(base)
+    pump_until(
+        &mut rt,
+        "failed shifted without rebase",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.rev.is_some_and(|rev| rev >= shifted)
+                && app
+                    .spreadsheet
+                    .edit
+                    .failed_edits
+                    .get(&path)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry
+                                .cells
+                                .first()
+                                .is_some_and(|cell| cell.cell == CellRef::parse_a1("B5").unwrap())
+                                && entry.base_rev == Some(base)
+                        })
                     })
-                })
-    });
+        },
+    );
     rt.update(|app, tx| app.retry_failed_sheet_save(tx));
     pump_until(&mut rt, "failed conflict", Duration::from_secs(4), |app| {
         app.spreadsheet.edit.conflicts.iter().any(|conflict| {
@@ -2339,22 +2357,24 @@ fn undo_keeps_each_entry_base_and_refuses_cells_others_changed() {
         read_display(&client, &tokio_rt, &path, "Data", "A1"),
         "other"
     );
-    assert_eq!(
-        read_display(&client, &tokio_rt, &path, "Data", "B1"),
-        "2"
-    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "B1"), "2");
     // Second undo tries A1 at its original base and is refused, saying so, keeping both texts.
     rt.update(|app, _tx| app.request_sheet_history(false));
-    pump_until(&mut rt, "second undo refused", Duration::from_secs(4), |app| {
-        app.spreadsheet.edit.in_flight.is_none()
-            && app.spreadsheet.edit.queue.is_empty()
-            && app
-                .spreadsheet
-                .edit
-                .notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("A1") && notice.contains("left alone"))
-    });
+    pump_until(
+        &mut rt,
+        "second undo refused",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.in_flight.is_none()
+                && app.spreadsheet.edit.queue.is_empty()
+                && app
+                    .spreadsheet
+                    .edit
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("A1") && notice.contains("left alone"))
+        },
+    );
     assert_eq!(
         read_display(&client, &tokio_rt, &path, "Data", "A1"),
         "other"
@@ -2388,10 +2408,7 @@ fn undo_after_own_structure_edits_restores_cells_without_others_in_the_way() {
         read_display(&client, &tokio_rt, &path, "Data", "A1"),
         "mine"
     );
-    assert_eq!(
-        read_display(&client, &tokio_rt, &path, "Data", "A3"),
-        "r2"
-    );
+    assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A3"), "r2");
     // Undo the insert, then undo the earlier cell edit; own later revisions stay out of the way.
     rt.update(|app, _tx| app.request_sheet_history(false));
     wait_idle(&mut rt, "insert undone");
@@ -2406,9 +2423,7 @@ fn undo_after_own_structure_edits_restores_cells_without_others_in_the_way() {
 #[test]
 fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
     use rain_app::spreadsheet_edit::{EditPurpose, PendingEdit, QueueItem};
-    use rain_core::{
-        CellFormat, CellRange, CellValue, ClipboardBlock, ClipboardCell, FormatRange,
-    };
+    use rain_core::{CellFormat, CellRange, CellValue, ClipboardBlock, ClipboardCell, FormatRange};
     let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na1\na2\na3\na4\na5\na6\n";
     let (_tmp, tokio_rt, client, mut rt) = start_app(&[("Ops.sheet", initial)]);
     let path = SpreadsheetPath::new("Ops.sheet").unwrap();
@@ -2489,10 +2504,12 @@ fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
         app.spreadsheet.edit.pending_conflict_check = None;
         app.pump_sheet_edits();
     });
-    pump_until(&mut rt, "mapped paste saved", Duration::from_secs(4), |app| {
-        app.spreadsheet.edit.queue.is_empty()
-            && app.spreadsheet.edit.in_flight.is_none()
-    });
+    pump_until(
+        &mut rt,
+        "mapped paste saved",
+        Duration::from_secs(4),
+        |app| app.spreadsheet.edit.queue.is_empty() && app.spreadsheet.edit.in_flight.is_none(),
+    );
     assert_eq!(
         read_display(&client, &tokio_rt, &path, "Data", "B3"),
         "pasted"
@@ -2520,15 +2537,20 @@ fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
             restore: None,
         },
     );
-    pump_until(&mut rt, "row delete refused", Duration::from_secs(4), |app| {
-        app.spreadsheet.edit.queue.is_empty()
-            && app
-                .spreadsheet
-                .edit
-                .notice
-                .as_deref()
-                .is_some_and(|notice| notice.contains("not applied"))
-    });
+    pump_until(
+        &mut rt,
+        "row delete refused",
+        Duration::from_secs(4),
+        |app| {
+            app.spreadsheet.edit.queue.is_empty()
+                && app
+                    .spreadsheet
+                    .edit
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("not applied"))
+        },
+    );
     // Rows a5 and a6 survived; the old fallback would have deleted a5 at row 5.
     assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A4"), "a5");
     assert_eq!(read_display(&client, &tokio_rt, &path, "Data", "A5"), "a6");
@@ -2578,8 +2600,7 @@ fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
 
 #[test]
 fn too_wide_number_aria_label_has_the_full_value_not_hashes() {
-    let initial =
-        "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=60\n@rows 1\n1234567890\n";
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@columns A=60\n@rows 1\n1234567890\n";
     let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Wide.sheet", initial)]);
     let path = SpreadsheetPath::new("Wide.sheet").unwrap();
     open_sheet(&mut rt, &path);
@@ -2590,8 +2611,7 @@ fn too_wide_number_aria_label_has_the_full_value_not_hashes() {
             .is_some()
     });
     rt.update(|app, _tx| {
-        app.spreadsheet
-            .set_selection(GridSelection::single(0, 0));
+        app.spreadsheet.set_selection(GridSelection::single(0, 0));
     });
     rt.frame(1.0 / 60.0);
     let cell = rt

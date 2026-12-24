@@ -626,9 +626,8 @@ impl SpreadsheetState {
             .is_some_and(|pending| pending.sheet != new_sheet_name);
         if had_hidden_warning {
             self.filters.pending_hidden = None;
-            self.edit.notice = Some(
-                "The Sheet changed, so the hidden-row change was not applied.".to_owned(),
-            );
+            self.edit.notice =
+                Some("The Sheet changed, so the hidden-row change was not applied.".to_owned());
         }
         self.active_sheet = index;
         self.chrome.tab_scroll_target = Some(index);
@@ -1737,8 +1736,7 @@ impl SpreadsheetState {
             self.filters.apply_structure(change);
             if self.filters.pending_hidden.take().is_some() {
                 self.edit.notice = Some(
-                    "The Spreadsheet changed, so the hidden-row change was not applied."
-                        .to_owned(),
+                    "The Spreadsheet changed, so the hidden-row change was not applied.".to_owned(),
                 );
             }
             self.sort_dialog = None;

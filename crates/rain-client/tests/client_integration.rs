@@ -3635,7 +3635,10 @@ async fn client_imported_and_dropped_spreadsheets_are_indexed_for_search() {
             "imported Spreadsheet cells missing while indexing is false: {:?}",
             results.hits
         );
-        assert!(std::time::Instant::now() < deadline, "imported cells never indexed");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "imported cells never indexed"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let settled = search_settled(&client, "Widgetxyz", 10).await;

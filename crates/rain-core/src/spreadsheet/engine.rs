@@ -3047,14 +3047,14 @@ pub(crate) fn check_structural_results(
                         }
                         FormulaRef::Range { sheet, start, end } => {
                             if let Some(set) = changed.get(&sheet.to_lowercase()) {
-                                let hit =
-                                    set.range(start..=CellRef::new(end.row, MAX_COLUMNS))
-                                        .any(|cell| {
-                                            cell.row >= start.row
-                                                && cell.row <= end.row
-                                                && cell.column >= start.column
-                                                && cell.column <= end.column
-                                        });
+                                let hit = set
+                                    .range(start..=CellRef::new(end.row, MAX_COLUMNS))
+                                    .any(|cell| {
+                                        cell.row >= start.row
+                                            && cell.row <= end.row
+                                            && cell.column >= start.column
+                                            && cell.column <= end.column
+                                    });
                                 if hit {
                                     explained = true;
                                     break;

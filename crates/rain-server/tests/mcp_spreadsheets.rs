@@ -2071,9 +2071,7 @@ async fn mcp_edit_refuses_restore_origins_and_unknown_fields_by_name_at_every_le
             ("bogus_extra", json!(1)),
         ] {
             let mut op = minimal_documented_op(op_name);
-            op.as_object_mut()
-                .unwrap()
-                .insert(field.to_owned(), value);
+            op.as_object_mut().unwrap().insert(field.to_owned(), value);
             let refused = err_json(
                 &call_tool(
                     &client,
@@ -2084,7 +2082,10 @@ async fn mcp_edit_refuses_restore_origins_and_unknown_fields_by_name_at_every_le
                 )
                 .await,
             );
-            assert_eq!(refused["kind"], "invalid_edit", "{op_name}.{field}: {refused}");
+            assert_eq!(
+                refused["kind"], "invalid_edit",
+                "{op_name}.{field}: {refused}"
+            );
             let message = refused["message"].as_str().unwrap();
             assert!(
                 message.contains(field) && message.contains("unknown field"),

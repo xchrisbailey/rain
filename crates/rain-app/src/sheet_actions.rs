@@ -1487,9 +1487,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
     if structure.moves.is_empty() {
         return EditOpMap::Mapped(op.clone());
     }
-    let map = |sheet: &str, row: u32, col: u32| {
-        map_cell_for_sheet(sheet, row, col, structure)
-    };
+    let map = |sheet: &str, row: u32, col: u32| map_cell_for_sheet(sheet, row, col, structure);
     let refuse_range = || {
         EditOpMap::Refused(
             "A queued change was not applied because its cells were deleted or changed elsewhere."
@@ -1536,7 +1534,8 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             };
             let mut kept = Vec::new();
             for target in &cells.0 {
-                if let Some((mapped_sheet, row, col)) = map(sheet, target.cell.row, target.cell.column)
+                if let Some((mapped_sheet, row, col)) =
+                    map(sheet, target.cell.row, target.cell.column)
                     && mapped_sheet == new_sheet
                 {
                     let mut target = target.clone();
@@ -1624,20 +1623,22 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                 restore: restore.clone(),
             }),
             None => EditOpMap::Refused(
-                "A queued rename was not applied because its Sheet was deleted elsewhere.".to_owned(),
-            ),
-        },
-        EditOp::MoveSheet { sheet, index } => match map_sheet_name_through_structure(sheet, structure)
-        {
-            Some(new_sheet) => EditOpMap::Mapped(EditOp::MoveSheet {
-                sheet: new_sheet,
-                index: *index,
-            }),
-            None => EditOpMap::Refused(
-                "A queued Sheet move was not applied because its Sheet was deleted elsewhere."
+                "A queued rename was not applied because its Sheet was deleted elsewhere."
                     .to_owned(),
             ),
         },
+        EditOp::MoveSheet { sheet, index } => {
+            match map_sheet_name_through_structure(sheet, structure) {
+                Some(new_sheet) => EditOpMap::Mapped(EditOp::MoveSheet {
+                    sheet: new_sheet,
+                    index: *index,
+                }),
+                None => EditOpMap::Refused(
+                    "A queued Sheet move was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                ),
+            }
+        }
         EditOp::DeleteSheet { sheet, restore } => {
             match map_sheet_name_through_structure(sheet, structure) {
                 Some(new_sheet) => EditOpMap::Mapped(EditOp::DeleteSheet {
@@ -1956,8 +1957,7 @@ fn map_row_op(
     };
     let Some((_, start, _)) = map_cell_for_sheet(sheet, row, 1, structure) else {
         return EditOpMap::Refused(
-            "A queued row change was not applied because its row was deleted elsewhere."
-                .to_owned(),
+            "A queued row change was not applied because its row was deleted elsewhere.".to_owned(),
         );
     };
     let end = row.saturating_add(count.saturating_sub(1));

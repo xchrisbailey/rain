@@ -561,10 +561,9 @@ fn validate_documented_fields(value: &Value, schema: &Value, path: &str) -> Resu
             for tag in ["op", "kind"] {
                 if let Some(actual) = object.get(tag).and_then(Value::as_str) {
                     let pointer = format!("/properties/{tag}/const");
-                    if let Some(branch) = branches
-                        .iter()
-                        .find(|branch| branch.pointer(&pointer).and_then(Value::as_str) == Some(actual))
-                    {
+                    if let Some(branch) = branches.iter().find(|branch| {
+                        branch.pointer(&pointer).and_then(Value::as_str) == Some(actual)
+                    }) {
                         return validate_documented_fields(value, branch, path);
                     }
                 }
@@ -592,7 +591,10 @@ fn validate_documented_fields(value: &Value, schema: &Value, path: &str) -> Resu
     if !schema_type_matches(schema, value) {
         return Err(format!(
             "expected {} at {path}",
-            schema.get("type").and_then(Value::as_str).unwrap_or("value")
+            schema
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("value")
         ));
     }
     if let Some(expected) = schema.get("const")

@@ -11,10 +11,9 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
     CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, ExportOptions, FolderPath,
-    Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES,
-    MAX_READ_CELLS, PagePath, PageRevision,
-    PreparedSpreadsheetExportOutcome, PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter,
-    VaultError, VaultEvent, VaultItemPath, parse_markdown,
+    Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS,
+    PagePath, PageRevision, PreparedSpreadsheetExportOutcome, PreparedSpreadsheetReadOutcome,
+    SpreadsheetPath, TodoFilter, VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -607,11 +606,7 @@ pub(crate) async fn create_spreadsheet(
     }
 }
 
-async fn apply_spreadsheet_edit(
-    state: Arc<AppState>,
-    raw_path: &str,
-    body: Bytes,
-) -> Response {
+async fn apply_spreadsheet_edit(state: Arc<AppState>, raw_path: &str, body: Bytes) -> Response {
     let path_str = raw_path.strip_suffix("/edit").unwrap_or(raw_path);
     let path = match SpreadsheetPath::new(path_str) {
         Ok(path) => path,

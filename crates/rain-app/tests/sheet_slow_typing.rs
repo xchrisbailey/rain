@@ -422,10 +422,7 @@ fn type_cell_and_enter(rt: &mut Runtime<RainApp>, text: &str) {
             tx,
         );
         app.spreadsheet.edit.buffer.replace_text(text.clone());
-        app.spreadsheet
-            .edit
-            .formula_buffer
-            .replace_text(text);
+        app.spreadsheet.edit.formula_buffer.replace_text(text);
         app.handle_sheet_editor_changed_from(rain_app::spreadsheet_edit::EditOrigin::Cell);
         app.handle_sheet_key_preview(
             &KeyEvent {
@@ -465,7 +462,10 @@ fn rename_while_saving_never_wedges_the_queue_and_saves_once() {
     let (tmp, tokio_rt, _direct, mut rt) = start_slow_app(
         &[
             ("Old.sheet", initial),
-            ("Taken.sheet", "# rain-spreadsheet 1\n\n@sheet Grid\n@rows 1\nx\n"),
+            (
+                "Taken.sheet",
+                "# rain-spreadsheet 1\n\n@sheet Grid\n@rows 1\nx\n",
+            ),
         ],
         Duration::from_millis(180),
     );
@@ -491,20 +491,17 @@ fn rename_while_saving_never_wedges_the_queue_and_saves_once() {
         {
             break;
         }
-        assert!(Instant::now() < deadline, "rename while saving wedged the queue");
+        assert!(
+            Instant::now() < deadline,
+            "rename while saving wedged the queue"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     // The queued edit follows the rename and arrives once.
     let text = fs::read_to_string(tmp.path().join("New.sheet")).unwrap();
     assert!(text.contains("saved"), "{text}");
     assert!(!tmp.path().join("Old.sheet").exists());
-    let history = rt
-        .state
-        .spreadsheet
-        .edit
-        .histories
-        .get(&new)
-        .unwrap();
+    let history = rt.state.spreadsheet.edit.histories.get(&new).unwrap();
     assert_eq!(history.undo.len(), 1);
     let _ = tokio_rt;
 
@@ -512,7 +509,10 @@ fn rename_while_saving_never_wedges_the_queue_and_saves_once() {
     let (tmp, tokio_rt, _direct, mut rt) = start_slow_app(
         &[
             ("Stay.sheet", initial),
-            ("Busy.sheet", "# rain-spreadsheet 1\n\n@sheet Grid\n@rows 1\nx\n"),
+            (
+                "Busy.sheet",
+                "# rain-spreadsheet 1\n\n@sheet Grid\n@rows 1\nx\n",
+            ),
         ],
         Duration::from_millis(120),
     );
@@ -541,10 +541,8 @@ fn rename_while_saving_never_wedges_the_queue_and_saves_once() {
     let _ = tokio_rt;
 
     // Somebody else renames the file: the edit reaches the new path once.
-    let (tmp, tokio_rt, direct, mut rt) = start_slow_app(
-        &[("Mine.sheet", initial)],
-        Duration::from_millis(180),
-    );
+    let (tmp, tokio_rt, direct, mut rt) =
+        start_slow_app(&[("Mine.sheet", initial)], Duration::from_millis(180));
     let mine = SpreadsheetPath::new("Mine.sheet").unwrap();
     let theirs = SpreadsheetPath::new("Theirs.sheet").unwrap();
     open_slow_sheet(&mut rt, &mine);
@@ -566,7 +564,10 @@ fn rename_while_saving_never_wedges_the_queue_and_saves_once() {
         {
             break;
         }
-        assert!(Instant::now() < deadline, "external rename while saving wedged the queue");
+        assert!(
+            Instant::now() < deadline,
+            "external rename while saving wedged the queue"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     let text = fs::read_to_string(tmp.path().join("Theirs.sheet")).unwrap();

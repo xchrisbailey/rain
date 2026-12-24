@@ -2449,4 +2449,261 @@ mod tests {
         assert!(ranges.len() <= 256, "too many ranges: {}", ranges.len());
         assert!(!ranges.is_empty());
     }
+    #[test]
+    fn warm_and_fresh_engines_match_after_each_step_of_a_random_run() {
+        use crate::SpreadsheetRevision;
+        use crate::spreadsheet::{
+            CellFormat, ColumnWidth, EditBatch, EditOp, FormatRange, FrozenPanes, SortColumn,
+            SortDirection, engine::Engine,
+        };
+        use std::collections::BTreeMap;
+        let mut sheet = Sheet::new("Data");
+        for row in 1..=5u32 {
+            sheet
+                .cells
+                .insert(CellRef::new(row, 1), CellValue::Number(row as f64));
+        }
+        let mut calc = Sheet::new("Calc");
+        calc.cells.insert(
+            CellRef::parse_a1("B1").unwrap(),
+            CellValue::Formula("=SUM(Data!A1:A5)".into()),
+        );
+        calc.cells.insert(
+            CellRef::parse_a1("B2").unwrap(),
+            CellValue::Formula("=AVERAGE(Data!A1:A5)".into()),
+        );
+        calc.cells.insert(
+            CellRef::parse_a1("B3").unwrap(),
+            CellValue::Formula("=Data!A1+1".into()),
+        );
+        let mut spreadsheet = Spreadsheet::new(vec![sheet, calc]);
+        let calculations = SpreadsheetCalculations::new(DEFAULT_TIMEOUT, "UTC".into());
+        let current_digest = Arc::new(std::sync::Mutex::new([0u8; 32]));
+        let digest_slot = Arc::clone(&current_digest);
+        let validator: Validator = Arc::new(move || Some(*digest_slot.lock().expect("digest")));
+        let mut digest = [0u8; 32];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for step in 0..120u32 {
+            let pick = next() % 12;
+            let sheet_name = if pick < 3 { "Calc" } else { "Data" };
+            let op = match pick {
+                0..=3 => {
+                    let row = (next() % 5) as u32 + 1;
+                    let col = if sheet_name == "Calc" {
+                        (next() % 3) as u32 + 2
+                    } else {
+                        1
+                    };
+                    let value: crate::CellInput = if sheet_name == "Calc" {
+                        match next() % 3 {
+                            0 => ((next() % 20) as f64).into(),
+                            1 => "=Data!A1+2".into(),
+                            _ => "=SUM(Data!A1:A3)".into(),
+                        }
+                    } else {
+                        ((next() % 30) as f64).into()
+                    };
+                    EditOp::SetCells {
+                        sheet: sheet_name.to_owned(),
+                        cells: crate::CellAssignments(vec![crate::CellAssignment {
+                            cell: CellRef::new(row, col),
+                            value,
+                            kept: None,
+                        }]),
+                    }
+                }
+                4 => EditOp::InsertRows {
+                    sheet: "Data".into(),
+                    row: (next() % 5) as u32 + 1,
+                    count: 1,
+                    restore: None,
+                },
+                5 => EditOp::DeleteRows {
+                    sheet: "Data".into(),
+                    row: (next() % 5) as u32 + 1,
+                    count: 1,
+                    restore: None,
+                },
+                6 => EditOp::Sort {
+                    sheet: "Data".into(),
+                    range: crate::CellRange::parse_a1("A1:A5").unwrap(),
+                    columns: vec![SortColumn {
+                        column: 1,
+                        direction: if next() % 2 == 0 {
+                            SortDirection::Asc
+                        } else {
+                            SortDirection::Desc
+                        },
+                    }],
+                    heading_row: false,
+                    restore: None,
+                },
+                7 => EditOp::Format {
+                    sheet: "Calc".into(),
+                    range: FormatRange::Cells(crate::CellRange::single(
+                        CellRef::parse_a1("B1").unwrap(),
+                    )),
+                    format: CellFormat {
+                        number_format: Some(if next() % 2 == 0 {
+                            "0.00".into()
+                        } else {
+                            "$#,##0".into()
+                        }),
+                        ..CellFormat::default()
+                    },
+                    restore: None,
+                },
+                8 => EditOp::SetColumnWidths {
+                    sheet: "Data".into(),
+                    widths: vec![ColumnWidth {
+                        column: 1,
+                        width: Some(40 + (next() as u32 % 100)),
+                    }],
+                    restore: None,
+                },
+                9 => EditOp::SetFrozen {
+                    sheet: "Data".into(),
+                    frozen: FrozenPanes {
+                        rows: (next() % 3) as u32,
+                        columns: 0,
+                    },
+                    restore: None,
+                },
+                10 => EditOp::ClearCells {
+                    sheet: "Calc".into(),
+                    cells: crate::ClearTargets(vec![crate::ClearCell {
+                        cell: CellRef::parse_a1("B2").unwrap(),
+                        kept: None,
+                    }]),
+                },
+                _ => {
+                    let row = (next() % 5) as u32 + 1;
+                    EditOp::SetCells {
+                        sheet: "Data".into(),
+                        cells: crate::CellAssignments(vec![crate::CellAssignment {
+                            cell: CellRef::new(row, 2),
+                            value: format!("note {step}").into(),
+                            kept: None,
+                        }]),
+                    }
+                }
+            };
+            let old_spreadsheet = Arc::new(spreadsheet.clone());
+            let mut updated = spreadsheet.clone();
+            let Ok(applied) = updated.apply_batch(&EditBatch {
+                base_rev: SpreadsheetRevision::new(0),
+                ops: vec![op],
+                allow_changed_results: true,
+                origin: None,
+            }) else {
+                continue;
+            };
+            let old_digest = digest;
+            digest[0] = digest[0].wrapping_add(1);
+            digest[1] = step as u8;
+            *current_digest.lock().expect("digest") = digest;
+            let new_spreadsheet = Arc::new(updated.clone());
+            let outcome = calculations.calculate_edit(EditCalculationRequest {
+                old_digest,
+                new_digest: digest,
+                old_spreadsheet,
+                new_spreadsheet: Arc::clone(&new_spreadsheet),
+                touched: applied.touched.clone(),
+                changes: applied
+                    .touched
+                    .iter()
+                    .map(|item| EditCellChange {
+                        sheet: item.sheet.clone(),
+                        cell: item.cell,
+                        value: updated
+                            .sheets
+                            .iter()
+                            .find(|sheet| sheet.name == item.sheet)
+                            .and_then(|sheet| sheet.cells.get(&item.cell))
+                            .cloned(),
+                    })
+                    .collect(),
+                validator: Arc::clone(&validator),
+                structural: applied.structure.is_some(),
+                precomputed: None,
+                skip_calculation_reason: None,
+                style_only: applied.style_only,
+                number_format_ranges: applied.number_format_ranges.clone(),
+            });
+            assert!(
+                outcome.calculated && outcome.problem.is_none(),
+                "step {step}: calculation failed: {:?}",
+                outcome.problem
+            );
+            // Warm engine: read every Sheet through the cached pool.
+            let mut warm: BTreeMap<
+                (String, CellRef),
+                (String, crate::CellValueType, Option<String>, bool),
+            > = BTreeMap::new();
+            for (index, sheet) in new_spreadsheet.sheets.iter().enumerate() {
+                let path = SpreadsheetPath::new("Warm.sheet").expect("path");
+                let outcome = calculations.read(CalcRequest {
+                    path,
+                    digest,
+                    spreadsheet: Arc::clone(&new_spreadsheet),
+                    sheet_index: index as u32,
+                    query: CalcQuery::Cells {
+                        range: None,
+                        from: None,
+                        limit: 2000,
+                    },
+                    validator: Arc::clone(&validator),
+                });
+                let CalcReadOutcome::Cells(cells) = outcome else {
+                    panic!("step {step}: unexpected warm read outcome");
+                };
+                assert!(cells.problem.is_none(), "step {step}: {:?}", cells.problem);
+                for cell in cells.cells {
+                    if cell.displayed.is_empty() && cell.error.is_none() && !cell.spilled {
+                        continue;
+                    }
+                    warm.insert(
+                        (sheet.name.clone(), cell.cell),
+                        (cell.displayed, cell.value_type, cell.error, cell.spilled),
+                    );
+                }
+            }
+            // Fresh engine built from the same file contents.
+            let fresh = Engine::new(Arc::clone(&new_spreadsheet), "UTC").expect("fresh engine");
+            let mut fresh_cells: BTreeMap<
+                (String, CellRef),
+                (String, crate::CellValueType, Option<String>, bool),
+            > = BTreeMap::new();
+            for (index, sheet) in new_spreadsheet.sheets.iter().enumerate() {
+                for cell in fresh.all_occupied_cells(index as u32).expect("occupied") {
+                    if let Some(result) = fresh.result_at(index as u32, cell).expect("result") {
+                        if result.displayed.is_empty() && result.error.is_none() && !result.spilled
+                        {
+                            continue;
+                        }
+                        fresh_cells.insert(
+                            (sheet.name.clone(), cell),
+                            (
+                                result.displayed,
+                                result.value_type,
+                                result.error,
+                                result.spilled,
+                            ),
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                warm, fresh_cells,
+                "step {step}: warm engine differs from fresh after op #{pick}"
+            );
+            spreadsheet = updated;
+        }
+    }
 }

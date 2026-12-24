@@ -1741,10 +1741,7 @@ fn transform_format_target(target: &FormatRange, movement: AxisMove) -> Option<F
     }
 }
 
-fn transform_widths_only(
-    widths: &BTreeMap<u32, u32>,
-    movement: AxisMove,
-) -> BTreeMap<u32, u32> {
+fn transform_widths_only(widths: &BTreeMap<u32, u32>, movement: AxisMove) -> BTreeMap<u32, u32> {
     let mut out = BTreeMap::new();
     if movement.axis != Axis::Columns {
         return widths.clone();
