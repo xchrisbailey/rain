@@ -202,6 +202,7 @@ fn undoing_a_random_paste_cut_or_fill_restores_bytes() {
                         sheet: "S".into(),
                         source: src,
                         target,
+                        skip_rows: Vec::new(),
                     }
                 }
             };

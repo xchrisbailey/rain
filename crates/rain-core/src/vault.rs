@@ -85,9 +85,23 @@ fn structure_reason(structure: &StructureChange) -> String {
 
 #[derive(Clone, Debug)]
 enum ConflictRegion {
-    Rows { sheet: String, start: u32, end: u32 },
-    Columns { sheet: String, start: u32, end: u32 },
-    Sheet { sheet: String },
+    Rows {
+        sheet: String,
+        start: u32,
+        end: u32,
+    },
+    Columns {
+        sheet: String,
+        start: u32,
+        end: u32,
+    },
+    Rect {
+        sheet: String,
+        range: crate::spreadsheet::CellRange,
+    },
+    Sheet {
+        sheet: String,
+    },
 }
 
 impl ConflictRegion {
@@ -99,6 +113,7 @@ impl ConflictRegion {
             Self::Columns { sheet, start, end } => {
                 cell.sheet == *sheet && cell.cell.column >= *start && cell.cell.column <= *end
             }
+            Self::Rect { sheet, range } => cell.sheet == *sheet && range.contains(cell.cell),
             Self::Sheet { sheet } => cell.sheet == *sheet,
         }
     }
@@ -132,6 +147,17 @@ fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
             EditOp::DeleteSheet { sheet, .. } => {
                 regions.push(ConflictRegion::Sheet {
                     sheet: sheet.clone(),
+                });
+            }
+            EditOp::Sort {
+                sheet,
+                range,
+                restore: None,
+                ..
+            } => {
+                regions.push(ConflictRegion::Rect {
+                    sheet: sheet.clone(),
+                    range: *range,
                 });
             }
             _ => {}
@@ -796,8 +822,12 @@ impl PreparedEditSnapshot {
         batch: &EditBatch,
     ) -> Result<CheckedSpreadsheetEdit, VaultError> {
         let mut updated = (*self.old_spreadsheet).clone();
+        let calculations = Arc::clone(&self.calculations);
+        let mut planner = |spreadsheet: &crate::spreadsheet::Spreadsheet, op: &EditOp| {
+            calculations.plan_sort_with_timeout(spreadsheet, op)
+        };
         let mut applied = updated
-            .apply_edit_in_place(&batch.ops)
+            .apply_edit_in_place_with(&batch.ops, &mut planner)
             .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
         #[derive(serde::Serialize)]
         struct ReversePreview<'a> {
@@ -2066,6 +2096,7 @@ impl Vault {
                             sum: 0.0,
                             average: None,
                             count: 0,
+                            numeric_count: 0,
                             problem: Some(error.clone()),
                             text: Some(text.clone()),
                             calculation_problem: None,

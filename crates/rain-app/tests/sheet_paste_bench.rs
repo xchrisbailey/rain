@@ -216,6 +216,7 @@ fn fill_100k_formulas_release_bench() {
             sheet: "S".into(),
             source: CellRange::parse_a1("A1").unwrap(),
             target: CellRange::parse_a1("A2:A100001").unwrap(),
+            skip_rows: Vec::new(),
         }],
         allow_changed_results: false,
         own_revs: Vec::new(),

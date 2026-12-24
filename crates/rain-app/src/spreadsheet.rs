@@ -3,6 +3,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use crate::sheet_filter::{
+    FilterState, FilterValuesRequest, FilteredStatsRequest, FilteredValue, SheetFilter,
+    selection_from_display, selection_to_display, stats_run_range,
+};
 use crate::spreadsheet_edit::{EditMode, OverlayKind, SheetEditState};
 use crate::spreadsheet_formats::PreparedFormats;
 use rain_client::ClientError;
@@ -188,6 +192,9 @@ pub struct SpreadsheetState {
     pub edit: SheetEditState,
     pub clipboard: crate::sheet_clipboard::SheetClipboardState,
     pub chrome: crate::sheet_actions::SheetChromeState,
+    pub filters: FilterState,
+    pub sort_dialog: Option<crate::sheet_sort::SortDialogState>,
+    pub filtered_stats_inflight: Option<FilteredStatsRequest>,
     applied_structure_selection_rev: Option<rain_core::SpreadsheetRevision>,
     pub pending_edge: Option<EdgeRequest>,
     pub next_edge_request: u64,
@@ -238,6 +245,9 @@ impl Default for SpreadsheetState {
             edit: SheetEditState::default(),
             clipboard: crate::sheet_clipboard::SheetClipboardState::default(),
             chrome: crate::sheet_actions::SheetChromeState::default(),
+            filters: FilterState::default(),
+            sort_dialog: None,
+            filtered_stats_inflight: None,
             applied_structure_selection_rev: None,
             pending_edge: None,
             next_edge_request: 0,
@@ -304,6 +314,9 @@ impl SpreadsheetState {
         self.clipboard.clear_gestures();
         self.clipboard.copy_request = None;
         self.clipboard.fill_to_data_request = None;
+        self.filters.reset();
+        self.sort_dialog = None;
+        self.filtered_stats_inflight = None;
         self.applied_structure_selection_rev = None;
         self.column_resize = None;
         self.pending_edge = None;
@@ -314,6 +327,266 @@ impl SpreadsheetState {
         self.overview_refresh_at = None;
         self.overview_retry_delay = Duration::ZERO;
         self.epoch
+    }
+
+    /// Filter for the active Sheet, when one is defined.
+    #[must_use]
+    pub fn active_sheet_filter(&self) -> Option<&SheetFilter> {
+        let sheet = self.active_sheet_name()?;
+        self.filters.active_filter(sheet)
+    }
+
+    #[must_use]
+    pub fn has_active_filter(&self) -> bool {
+        self.active_sheet_filter().is_some()
+    }
+
+    #[must_use]
+    pub fn display_row_count(&self) -> usize {
+        match self.active_sheet_filter() {
+            Some(filter) => filter.display_row_count(MAX_ROWS_USIZE),
+            None => MAX_ROWS_USIZE,
+        }
+    }
+
+    #[must_use]
+    pub fn display_to_sheet_row(&self, display_row: usize) -> usize {
+        match self.active_sheet_filter() {
+            Some(filter) => filter.to_sheet_row(display_row, MAX_ROWS_USIZE),
+            None => display_row.min(MAX_ROWS_USIZE - 1),
+        }
+    }
+
+    #[must_use]
+    pub fn sheet_to_display_row(&self, sheet_row: usize) -> Option<usize> {
+        match self.active_sheet_filter() {
+            Some(filter) => filter.to_display_row(sheet_row),
+            None => (sheet_row < MAX_ROWS_USIZE).then_some(sheet_row),
+        }
+    }
+
+    #[must_use]
+    pub fn row_is_hidden(&self, row0: usize) -> bool {
+        self.active_sheet_filter()
+            .is_some_and(|filter| filter.is_hidden(row0))
+    }
+
+    #[must_use]
+    pub fn grid_row_label(&self, display_row: usize) -> usize {
+        self.display_to_sheet_row(display_row)
+    }
+
+    #[must_use]
+    pub fn filter_column_badge(&self, col0: usize) -> Option<String> {
+        let filter = self.active_sheet_filter()?;
+        if filter.columns.contains_key(&(col0 as u32)) {
+            Some("▾".to_owned())
+        } else {
+            None
+        }
+    }
+
+    pub fn display_selection(&self, selection: GridSelection) -> GridSelection {
+        match self.active_sheet_filter() {
+            Some(filter) => selection_to_display(filter, selection),
+            None => selection,
+        }
+    }
+
+    /// Moves a 1-based Sheet row by displayed rows, skipping hidden rows when filtered.
+    #[must_use]
+    pub fn shift_visible_row(&self, sheet: &str, row1: u32, delta: i64) -> u32 {
+        let Some(filter) = self.filters.active_filter(sheet) else {
+            return (i64::from(row1) + delta).clamp(1, i64::from(MAX_ROWS)) as u32;
+        };
+        let row0 = row1.saturating_sub(1) as usize;
+        let display_row = filter.to_display_row(row0).unwrap_or(0);
+        let display_rows = filter.display_row_count(MAX_ROWS_USIZE).max(1);
+        let next = (display_row as i64 + delta).clamp(0, display_rows as i64 - 1) as usize;
+        (filter.to_sheet_row(next, MAX_ROWS_USIZE) + 1) as u32
+    }
+
+    pub fn selection_from_display(&self, selection: GridSelection) -> GridSelection {
+        match self.active_sheet_filter() {
+            Some(filter) => selection_from_display(filter, MAX_ROWS_USIZE, selection),
+            None => selection,
+        }
+    }
+
+    pub fn normalize_selection_for_filter(&mut self) {
+        let Some(filter) = self.active_sheet_filter() else {
+            return;
+        };
+        if filter.is_hidden(self.selection.anchor.row) || filter.is_hidden(self.selection.focus.row)
+        {
+            let table = filter.table;
+            let mut row = table.start_row as usize;
+            while filter.is_hidden(row) && row < MAX_ROWS_USIZE - 1 {
+                row += 1;
+            }
+            self.selection = GridSelection::single(row, self.selection.anchor.col);
+            self.sync_edit_to_selection();
+        }
+    }
+
+    /// Keeps the row being edited visible even when its value stops matching.
+    pub fn refresh_filter_pins(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        let overlays: Vec<CellRef> = self
+            .edit
+            .overlays
+            .get(&path)
+            .and_then(|sheets| sheets.get(&sheet))
+            .map(|cells| cells.keys().copied().collect())
+            .unwrap_or_default();
+        let mut rows = std::collections::BTreeSet::new();
+        if self.edit.mode != EditMode::Select {
+            let cell = self.edit.edit_cell.unwrap_or_else(|| {
+                CellRef::new(
+                    self.selection.anchor.row as u32 + 1,
+                    self.selection.anchor.col as u32 + 1,
+                )
+            });
+            rows.insert(cell.row.saturating_sub(1) as usize);
+        }
+        for cell in overlays {
+            rows.insert(cell.row.saturating_sub(1) as usize);
+        }
+        if let Some(filter) = self.filters.sheets.get_mut(&sheet) {
+            filter.set_pinned(rows);
+        }
+    }
+
+    /// Visible row runs inside the current selection, as 0-based inclusive spans.
+    pub fn filter_stats_runs(&self) -> Vec<(u32, u32)> {
+        let Some(filter) = self.active_sheet_filter() else {
+            return Vec::new();
+        };
+        let Some(range) = self.selection_range() else {
+            return Vec::new();
+        };
+        let top = range.start.row - 1;
+        let bottom = range.end.row - 1;
+        filter.visible_runs(top, bottom)
+    }
+
+    pub fn plan_filtered_stats(&mut self) -> Option<FilteredStatsRequest> {
+        self.active_sheet_filter()?;
+        let path = self.path.clone()?;
+        let sheet = self.active_sheet_name()?.to_owned();
+        let rev = self.rev.map(|r| r.0).unwrap_or(0);
+        let range = self.selection_range()?;
+        let since = self.stats_pending_since?;
+        if since.elapsed() < STATS_DEBOUNCE {
+            return None;
+        }
+        if self
+            .stats_retry_at
+            .is_some_and(|retry_at| Instant::now() < retry_at)
+        {
+            return None;
+        }
+        if self
+            .filtered_stats_inflight
+            .as_ref()
+            .is_some_and(|request| {
+                request.path == path
+                    && request.epoch == self.epoch
+                    && request.sheet == sheet
+                    && request.rev == rev
+                    && request.selection == range
+            })
+        {
+            self.stats_pending_since = None;
+            return None;
+        }
+        if self
+            .stats
+            .as_ref()
+            .is_some_and(|stats| stats.range == range && stats.sheet == sheet)
+        {
+            self.stats_pending_since = None;
+            self.stats_failed = false;
+            self.stats_retry_delay = Duration::ZERO;
+            self.stats_retry_at = None;
+            return None;
+        }
+        let runs: Vec<CellRange> = self
+            .filter_stats_runs()
+            .into_iter()
+            .filter_map(|(top, bottom)| stats_run_range(range, top, bottom))
+            .collect();
+        let request = FilteredStatsRequest {
+            path,
+            sheet,
+            epoch: self.epoch,
+            rev,
+            selection: range,
+            runs,
+        };
+        self.filtered_stats_inflight = Some(request.clone());
+        self.stats_pending_since = None;
+        self.stats_retry_at = None;
+        Some(request)
+    }
+
+    pub fn apply_filtered_stats(
+        &mut self,
+        request: &FilteredStatsRequest,
+        result: Result<SpreadsheetStats, ClientError>,
+    ) -> bool {
+        if self.path.as_ref() != Some(&request.path)
+            || self.epoch != request.epoch
+            || self.active_sheet_name() != Some(request.sheet.as_str())
+            || self.rev.map(|r| r.0).unwrap_or(0) != request.rev
+            || self.selection_range() != Some(request.selection)
+            || self.filtered_stats_inflight.as_ref() != Some(request)
+        {
+            return false;
+        }
+        self.filtered_stats_inflight = None;
+        match result {
+            Ok(stats) => {
+                self.stats = Some(stats);
+                self.stats_failed = false;
+                self.stats_retry_delay = Duration::ZERO;
+                self.stats_retry_at = None;
+            }
+            Err(_) => {
+                self.stats = None;
+                self.stats_failed = true;
+                self.stats_retry_delay = if self.stats_retry_delay.is_zero() {
+                    STATS_RETRY_BASE
+                } else {
+                    (self.stats_retry_delay * 2).min(STATS_RETRY_MAX)
+                };
+                self.stats_pending_since = Some(Instant::now());
+                self.stats_retry_at = Some(Instant::now() + self.stats_retry_delay);
+            }
+        }
+        true
+    }
+
+    pub fn apply_filter_values(
+        &mut self,
+        request: &FilterValuesRequest,
+        result: Result<crate::sheet_filter::FilterValueTable, String>,
+    ) -> bool {
+        if self.path.as_ref() != Some(&request.path) || self.epoch != request.epoch {
+            return false;
+        }
+        let Some(sheet) = self.filters.apply_values(request, result) else {
+            return false;
+        };
+        if self.active_sheet_name() == Some(sheet.as_str()) {
+            self.normalize_selection_for_filter();
+        }
+        true
     }
 
     /// Active Sheet name, when the overview has loaded.
@@ -368,6 +641,9 @@ impl SpreadsheetState {
         self.stats_failed = false;
         self.stats_retry_delay = Duration::ZERO;
         self.stats_retry_at = None;
+        self.sort_dialog = None;
+        self.filters.clear_panel();
+        self.filtered_stats_inflight = None;
         self.rebuild_col_offsets();
         let rules = self
             .active_sheet_overview()
@@ -640,6 +916,18 @@ impl SpreadsheetState {
         ))
     }
 
+    /// Bottom-right used cell in displayed grid coordinates.
+    #[must_use]
+    pub fn display_used_bounds(&self) -> Option<(usize, usize)> {
+        let (row0, col0) = self.used_bounds()?;
+        let mut row = row0;
+        while self.row_is_hidden(row) && row > 0 {
+            row -= 1;
+        }
+        let display_row = self.sheet_to_display_row(row).unwrap_or(0);
+        Some((display_row, col0))
+    }
+
     #[must_use]
     pub fn selection_range(&self) -> Option<CellRange> {
         let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
@@ -843,7 +1131,8 @@ impl SpreadsheetState {
     /// Rectangle of one cell in grid-root coordinates, for overlays.
     #[must_use]
     pub fn grid_cell_rect(&self, cell: CellRef) -> (f32, f32, f32, f32) {
-        let row = cell.row.saturating_sub(1) as usize;
+        let sheet_row = cell.row.saturating_sub(1) as usize;
+        let row = self.sheet_to_display_row(sheet_row).unwrap_or(sheet_row);
         let col = cell.column.saturating_sub(1) as usize;
         let frozen = self.frozen();
         let frozen_rows = frozen.rows as usize;
@@ -903,11 +1192,13 @@ impl SpreadsheetState {
             y64 + sy
         };
         let raw_row = ((content_y - f64::from(HEADING_HEIGHT)) / f64::from(ROW_HEIGHT)).floor();
-        let row = if raw_row < 0.0 {
+        let display_rows = self.display_row_count().max(1);
+        let display_row = if raw_row < 0.0 {
             0
         } else {
-            (raw_row as usize).min(MAX_ROWS_USIZE - 1)
+            (raw_row as usize).min(display_rows - 1)
         };
+        let row = self.display_to_sheet_row(display_row);
         GridCellPos::new(row, col)
     }
 
@@ -934,6 +1225,65 @@ impl SpreadsheetState {
     fn cell_filled_at(&self, row: usize, col: usize) -> bool {
         self.cells
             .contains_key(&CellRef::new(row as u32 + 1, col as u32 + 1))
+    }
+
+    /// Answers Cmd-arrow over visible displayed rows when a filter is on.
+    pub fn loaded_edge_target_filtered(
+        &self,
+        from: GridCellPos,
+        dir: GridDirection,
+    ) -> Option<GridCellPos> {
+        let filter = self.active_sheet_filter()?;
+        let display_rows = self.display_row_count().max(1);
+        let from_display = filter.to_display_row(from.row)?;
+        let step = |display: usize| -> Option<usize> {
+            match dir {
+                GridDirection::Up => display.checked_sub(1),
+                GridDirection::Down => (display + 1 < display_rows).then_some(display + 1),
+                GridDirection::Left | GridDirection::Right => Some(display),
+            }
+        };
+        let cell_at = |display: usize, col: usize| -> Option<bool> {
+            let sheet_row = filter.to_sheet_row(display, MAX_ROWS_USIZE);
+            if !self.block_loaded_at(sheet_row, col) {
+                return None;
+            }
+            Some(self.cell_filled_at(sheet_row, col))
+        };
+        if matches!(dir, GridDirection::Left | GridDirection::Right) {
+            let target = self.loaded_edge_target(from, dir)?;
+            return Some(GridCellPos::new(from.row, target.col));
+        }
+        let Some(adjacent) = step(from_display) else {
+            return Some(from);
+        };
+        match cell_at(adjacent, from.col)? {
+            true => {
+                let mut pos = adjacent;
+                while let Some(next) = step(pos) {
+                    match cell_at(next, from.col)? {
+                        true => pos = next,
+                        false => break,
+                    }
+                }
+                let sheet_row = filter.to_sheet_row(pos, MAX_ROWS_USIZE);
+                Some(GridCellPos::new(sheet_row, from.col))
+            }
+            false => {
+                let mut pos = adjacent;
+                loop {
+                    if cell_at(pos, from.col)? {
+                        let sheet_row = filter.to_sheet_row(pos, MAX_ROWS_USIZE);
+                        return Some(GridCellPos::new(sheet_row, from.col));
+                    }
+                    let Some(next) = step(pos) else {
+                        let sheet_row = filter.to_sheet_row(pos, MAX_ROWS_USIZE);
+                        return Some(GridCellPos::new(sheet_row, from.col));
+                    };
+                    pos = next;
+                }
+            }
+        }
     }
 
     /// Answers Cmd-arrow from loaded blocks when the result is certain.
@@ -1011,6 +1361,7 @@ impl SpreadsheetState {
             .col_offsets
             .last()
             .map_or(0.0, |value| f64::from(*value));
+        let display_row = self.sheet_to_display_row(cell.row)?;
         let total_height =
             f64::from(HEADING_HEIGHT) + MAX_ROWS_USIZE as f64 * f64::from(ROW_HEIGHT);
         let mut nx = ox;
@@ -1029,8 +1380,8 @@ impl SpreadsheetState {
                 (total_width + f64::from(HEADING_WIDTH) - vp_w).max(0.0),
             );
         }
-        if cell.row >= frozen_rows {
-            let top = f64::from(HEADING_HEIGHT) + cell.row as f64 * f64::from(ROW_HEIGHT);
+        if display_row >= frozen_rows {
+            let top = f64::from(HEADING_HEIGHT) + display_row as f64 * f64::from(ROW_HEIGHT);
             let bottom = top + f64::from(ROW_HEIGHT);
             if top - oy < sticky_top {
                 ny = top - sticky_top;
@@ -1055,8 +1406,9 @@ impl SpreadsheetState {
         let frozen_rows = frozen.rows as usize;
         let mut row_blocks = HashSet::new();
         let mut col_blocks = HashSet::new();
-        for row in 0..frozen_rows.min(MAX_ROWS_USIZE) {
-            row_blocks.insert(row / BLOCK_ROWS);
+        for row in 0..frozen_rows.min(self.display_row_count()) {
+            let sheet_row = self.display_to_sheet_row(row);
+            row_blocks.insert(sheet_row / BLOCK_ROWS);
         }
         for col in 0..frozen_cols.min(MAX_COLS_USIZE) {
             col_blocks.insert(col / BLOCK_COLS);
@@ -1092,11 +1444,13 @@ impl SpreadsheetState {
         } else {
             top_row
         };
+        let display_rows = self.display_row_count();
         let start_row = top_row.saturating_sub(4).max(frozen_rows);
-        let end_row = (bottom_row + 4).min(MAX_ROWS_USIZE - 1);
+        let end_row = (bottom_row + 4).min(display_rows.saturating_sub(1));
         if start_row <= end_row {
             for row in start_row..=end_row {
-                row_blocks.insert(row / BLOCK_ROWS);
+                let sheet_row = self.display_to_sheet_row(row);
+                row_blocks.insert(sheet_row / BLOCK_ROWS);
             }
         }
         let mut rows: Vec<usize> = row_blocks.into_iter().collect();
@@ -1184,7 +1538,8 @@ impl SpreadsheetState {
             });
         }
         let mut stats_request = None;
-        if let Some(since) = self.stats_pending_since
+        if self.active_sheet_filter().is_none()
+            && let Some(since) = self.stats_pending_since
             && since.elapsed() >= STATS_DEBOUNCE
             && self.stats_retry_at.is_none_or(|retry_at| now >= retry_at)
             && let Some(range) = self.selection_range()
@@ -1244,7 +1599,7 @@ impl SpreadsheetState {
         }
     }
 
-    fn reset_stats_schedule(&mut self) {
+    pub(crate) fn reset_stats_schedule(&mut self) {
         self.stats = None;
         self.stats_failed = false;
         self.stats_inflight = None;
@@ -1355,7 +1710,13 @@ impl SpreadsheetState {
             if let Some(overview) = self.overview.as_mut() {
                 crate::sheet_actions::apply_structure_to_overview_names(overview, change);
             }
+            self.filters.apply_structure(change);
+            self.filters.pending_hidden = None;
+            self.sort_dialog = None;
             self.applied_structure_selection_rev = Some(rev);
+        }
+        if !self.filters.sheets.is_empty() {
+            self.filters.invalidate_all();
         }
         let active_moved = structure.is_some_and(|change| {
             active_sheet.as_ref().is_some_and(|name| {
@@ -1544,10 +1905,31 @@ impl SpreadsheetState {
         if edge.problem.is_some() || edge.calculation_problem.is_some() {
             return false;
         }
-        let target = GridCellPos::new(
+        let mut target = GridCellPos::new(
             edge.target.row.saturating_sub(1) as usize,
             edge.target.column.saturating_sub(1) as usize,
         );
+        if let Some(filter) = self.active_sheet_filter() {
+            let mut row = target.row;
+            while filter.is_hidden(row) {
+                match request.direction {
+                    GridDirection::Up => {
+                        if row == 0 {
+                            break;
+                        }
+                        row -= 1;
+                    }
+                    GridDirection::Down => {
+                        if row + 1 >= MAX_ROWS_USIZE {
+                            break;
+                        }
+                        row += 1;
+                    }
+                    GridDirection::Left | GridDirection::Right => break,
+                }
+            }
+            target.row = row;
+        }
         let next = if request.extend {
             GridSelection::cells(request.selection.anchor, target)
         } else {
@@ -1984,7 +2366,13 @@ impl RainApp {
         direction: GridDirection,
         extend: bool,
     ) -> GridEdge {
-        if let Some(target) = self.spreadsheet.loaded_edge_target(from, direction) {
+        let local = if self.spreadsheet.has_active_filter() {
+            self.spreadsheet
+                .loaded_edge_target_filtered(from, direction)
+        } else {
+            self.spreadsheet.loaded_edge_target(from, direction)
+        };
+        if let Some(target) = local {
             return GridEdge::Move(target);
         }
         self.spawn_spreadsheet_edge(from, direction, extend);
@@ -2158,10 +2546,17 @@ impl RainApp {
             }
             let row = first.cell.row.saturating_sub(1) as usize;
             let col = first.cell.column.saturating_sub(1) as usize;
-            self.spreadsheet
-                .set_selection(GridSelection::single(row, col));
-            self.spreadsheet.sync_edit_to_selection();
-            self.spreadsheet.reveal_pending = true;
+            if self.spreadsheet.row_is_hidden(row) {
+                self.spreadsheet.edit.notice = Some(format!(
+                    "Row {} is hidden by the filter; clear the filter to see it.",
+                    row + 1
+                ));
+            } else {
+                self.spreadsheet
+                    .set_selection(GridSelection::single(row, col));
+                self.spreadsheet.sync_edit_to_selection();
+                self.spreadsheet.reveal_pending = true;
+            }
             changed = true;
         }
         if self.spreadsheet.reset_scroll && self.spreadsheet.path.is_some() {
@@ -2192,6 +2587,136 @@ impl RainApp {
                 let _ = tx.send(AppMsg::SpreadsheetOverview {
                     path,
                     epoch,
+                    result,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+            changed = true;
+        }
+        self.spreadsheet.refresh_filter_pins();
+        let filter_requests = if let (Some(path), Some(sheet)) = (
+            self.spreadsheet.path.clone(),
+            self.spreadsheet.active_sheet_name().map(str::to_owned),
+        ) {
+            self.spreadsheet
+                .filters
+                .plan_value_fetches(&sheet, &path, self.spreadsheet.epoch)
+        } else {
+            Vec::new()
+        };
+        for request in filter_requests {
+            let client = self.client.clone();
+            let tx = self.msg_tx.clone();
+            let waker = self.waker.clone();
+            let req = request.clone();
+            self.rt.spawn(async move {
+                let rows = req
+                    .data_end_row
+                    .saturating_sub(req.data_start_row)
+                    .saturating_add(1) as usize;
+                let mut values = vec![FilteredValue::default(); rows.max(1)];
+                let range = CellRange::new(
+                    CellRef::new(req.data_start_row + 1, req.column + 1),
+                    CellRef::new(req.data_end_row + 1, req.column + 1),
+                );
+                let result: Result<crate::sheet_filter::FilterValueTable, String> = async {
+                    let _ = range;
+                    let chunk_rows = 2000u32;
+                    let mut start = req.data_start_row;
+                    while start <= req.data_end_row {
+                        let end = start.saturating_add(chunk_rows - 1).min(req.data_end_row);
+                        let chunk = CellRange::new(
+                            CellRef::new(start + 1, req.column + 1),
+                            CellRef::new(end + 1, req.column + 1),
+                        )
+                        .map_err(|error| error.to_string())?;
+                        let page = client
+                            .read_spreadsheet_cells(
+                                &req.path,
+                                Some(&req.sheet),
+                                Some(chunk),
+                                None,
+                                Some(2000),
+                            )
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        for cell in page.cells {
+                            let index = cell
+                                .cell
+                                .row
+                                .saturating_sub(1)
+                                .saturating_sub(req.data_start_row)
+                                as usize;
+                            if index < values.len() {
+                                values[index] = FilteredValue {
+                                    displayed: cell.displayed,
+                                    value_type: cell.value_type,
+                                    error: cell.error,
+                                    empty: false,
+                                    number: None,
+                                };
+                            }
+                        }
+                        start = end.saturating_add(1);
+                    }
+                    Ok(crate::sheet_filter::build_value_table(values))
+                }
+                .await;
+                let _ = tx.send(AppMsg::SpreadsheetFilterValues {
+                    request: req,
+                    result,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+            changed = true;
+        }
+        if let Some(request) = self.spreadsheet.plan_filtered_stats() {
+            let client = self.client.clone();
+            let tx = self.msg_tx.clone();
+            let waker = self.waker.clone();
+            let req = request.clone();
+            self.rt.spawn(async move {
+                let mut sum = 0.0f64;
+                let mut numeric_count = 0usize;
+                let mut count = 0usize;
+                let mut failure = None;
+                for run in &req.runs {
+                    match client
+                        .spreadsheet_stats(&req.path, Some(&req.sheet), *run)
+                        .await
+                    {
+                        Ok(stats) => {
+                            sum += stats.sum;
+                            numeric_count += stats.numeric_count;
+                            count += stats.count;
+                        }
+                        Err(error) => {
+                            failure = Some(error.to_string());
+                            break;
+                        }
+                    }
+                }
+                let result = match failure {
+                    Some(reason) => Err(ClientError::BadRequest(reason)),
+                    None => Ok(SpreadsheetStats {
+                        path: req.path.clone(),
+                        sheet: req.sheet.clone(),
+                        range: req.selection,
+                        sum,
+                        average: (numeric_count > 0).then(|| sum / numeric_count as f64),
+                        count,
+                        numeric_count,
+                        problem: None,
+                        text: None,
+                        calculation_problem: None,
+                    }),
+                };
+                let _ = tx.send(AppMsg::SpreadsheetFilteredStats {
+                    request: req,
                     result,
                 });
                 if let Some(w) = waker {
@@ -2258,11 +2783,21 @@ impl RainApp {
             .row_height(ROW_HEIGHT)
             .frozen_rows(frozen.rows as usize)
             .frozen_cols(frozen.columns as usize)
+            .row_label(|app: &RainApp, row| app.spreadsheet.grid_row_label(row))
+            .row_hidden(|app: &RainApp, row| row >= app.spreadsheet.display_row_count())
+            .column_badge(|app: &RainApp, col| app.spreadsheet.filter_column_badge(col))
             .col_width(|app: &RainApp, col| app.spreadsheet.column_width(col).max(1.0))
-            .cell(move |app: &RainApp, row, col| app.spreadsheet.grid_cell(row, col, &palette_copy))
-            .selection(|app: &RainApp| app.spreadsheet.selection)
+            .cell(move |app: &RainApp, row, col| {
+                if row >= app.spreadsheet.display_row_count() {
+                    return GridCell::default();
+                }
+                let sheet_row = app.spreadsheet.display_to_sheet_row(row);
+                app.spreadsheet.grid_cell(sheet_row, col, &palette_copy)
+            })
+            .selection(|app: &RainApp| app.spreadsheet.display_selection(app.spreadsheet.selection))
             .on_selection(|app: &mut RainApp, selection, tx| {
-                app.on_sheet_selection(selection, tx);
+                let sheet_selection = app.spreadsheet.selection_from_display(selection);
+                app.on_sheet_selection(sheet_selection, tx);
             })
             .on_cell_double_press(|app: &mut RainApp, _tx| {
                 app.handle_sheet_cell_double_press();
@@ -2274,7 +2809,8 @@ impl RainApp {
                 app.fit_columns(col);
             })
             .on_row_header_menu(|app: &mut RainApp, row, press, tx| {
-                app.open_row_heading_menu(row, [press.x, press.y], tx);
+                let sheet_row = app.spreadsheet.display_to_sheet_row(row);
+                app.open_row_heading_menu(sheet_row, [press.x, press.y], tx);
             })
             .on_column_header_menu(|app: &mut RainApp, col, press, tx| {
                 app.open_column_heading_menu(col, [press.x, press.y], tx);
@@ -2282,7 +2818,10 @@ impl RainApp {
             .keyboard_when(|app: &RainApp| {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
             })
-            .on_pointer_pick(|app: &mut RainApp, pick, tx| app.handle_grid_pointer_pick(pick, tx))
+            .on_pointer_pick(|app: &mut RainApp, mut pick, tx| {
+                pick.selection = app.spreadsheet.selection_from_display(pick.selection);
+                app.handle_grid_pointer_pick(pick, tx)
+            })
             .hide_selection(|app: &RainApp| app.spreadsheet.editing_on_other_sheet())
             .reference_layer(move |app: &RainApp| {
                 crate::ui::formula_outline::reference_layer(app, &palette_copy)
@@ -2290,9 +2829,20 @@ impl RainApp {
             .overlay(move |app: &RainApp| {
                 crate::ui::spreadsheet_view::build_grid_overlays(app, &palette_copy)
             })
-            .used_bounds(|app: &RainApp| app.spreadsheet.used_bounds())
+            .used_bounds(|app: &RainApp| app.spreadsheet.display_used_bounds())
             .data_edge(|app: &mut RainApp, from, dir, extend| {
-                app.spreadsheet_edge_decision(from, dir, extend)
+                let sheet_from =
+                    GridCellPos::new(app.spreadsheet.display_to_sheet_row(from.row), from.col);
+                match app.spreadsheet_edge_decision(sheet_from, dir, extend) {
+                    GridEdge::Move(target) => {
+                        let display_row = app
+                            .spreadsheet
+                            .sheet_to_display_row(target.row)
+                            .unwrap_or(from.row);
+                        GridEdge::Move(GridCellPos::new(display_row, target.col))
+                    }
+                    GridEdge::Deferred => GridEdge::Deferred,
+                }
             })
             .build(&self.spreadsheet.grid, self)
     }
@@ -2765,6 +3315,7 @@ mod tests {
             sum: 999.0,
             average: Some(999.0),
             count: 9,
+            numeric_count: 9,
             problem: None,
             text: None,
             calculation_problem: None,

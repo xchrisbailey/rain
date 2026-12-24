@@ -456,7 +456,27 @@ pub fn menu_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                 .py(3.0)
                 .truncate(),
         );
-    for entry in &entries {
+    let mut last_group = None;
+    for (entry_index, entry) in entries.iter().enumerate() {
+        let group = if entry.key.starts_with("sheet-menu-col-sort") {
+            1
+        } else if entry.key.starts_with("sheet-menu-col-filter")
+            || entry.key == "sheet-menu-col-clear-filter"
+        {
+            2
+        } else {
+            0
+        };
+        if last_group.is_some_and(|previous| previous != group) {
+            content = content.child(
+                col()
+                    .key(format!("sheet-menu-separator-{entry_index}"))
+                    .w_full()
+                    .py(2.0)
+                    .child(el().role("separator").w_full().h(1.0).fill(palette.border)),
+            );
+        }
+        last_group = Some(group);
         let key = entry.key.to_owned();
         let action = entry.action;
         let disabled = entry.disabled;

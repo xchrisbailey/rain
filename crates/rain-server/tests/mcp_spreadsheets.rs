@@ -1120,6 +1120,7 @@ async fn mcp_spreadsheet_schemas_describe_every_operation_and_examples_work() {
             "set_cells",
             "set_column_widths",
             "set_frozen",
+            "sort",
         ]
     );
     for branch in branches {
@@ -1278,6 +1279,10 @@ async fn mcp_spreadsheet_schemas_describe_every_operation_and_examples_work() {
         (
             "fill",
             json!({ "op": "fill", "sheet": "Sheet1", "source": "B1", "target": "B2:B3" }),
+        ),
+        (
+            "sort",
+            json!({ "op": "sort", "sheet": "Sheet1", "range": "A1:B1", "columns": [{ "column": 1, "direction": "asc" }], "heading_row": false }),
         ),
     ];
     for (name, example) in &op_examples {

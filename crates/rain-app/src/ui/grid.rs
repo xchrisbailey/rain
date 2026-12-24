@@ -59,6 +59,9 @@ pub enum ColumnResizePhase {
 type OnColumnResizeFn<S> = Rc<dyn Fn(&mut S, usize, ColumnResizePhase, f32, &mut Tx)>;
 type OnColumnFitFn<S> = Rc<dyn Fn(&mut S, usize, &mut Tx)>;
 type OnHeaderMenuFn<S> = Rc<dyn Fn(&mut S, usize, PointerPress, &mut Tx)>;
+type RowLabelFn<S> = Rc<dyn Fn(&S, usize) -> usize>;
+type RowHiddenFn<S> = Rc<dyn Fn(&S, usize) -> bool>;
+type ColumnBadgeFn<S> = Rc<dyn Fn(&S, usize) -> Option<String>>;
 
 const INITIAL_VIEW_W: f32 = 1280.0;
 const INITIAL_VIEW_H: f32 = 600.0;
@@ -430,12 +433,47 @@ pub fn column_resize_key(prefix: &str, col: usize) -> String {
     format!("{prefix}-resize-{col}")
 }
 
+/// Element key for a column heading's extra badge (for example a filter mark).
+pub fn column_badge_key(prefix: &str, col: usize) -> String {
+    format!("{prefix}-col-badge-{col}")
+}
+
 pub fn cell_key(prefix: &str, row: usize, col: usize) -> String {
     format!("{prefix}-cell-{row}-{col}")
 }
 
 fn row_key(prefix: &str, row: usize) -> String {
     format!("{prefix}-row-{row}")
+}
+
+fn emit_row_key(prefix: &str, row: usize, emit: &mut dyn FnMut(&str)) {
+    let mut buf = [0u8; 64];
+    let prefix = prefix.as_bytes();
+    let mut digits = [0u8; 20];
+    let mut value = row;
+    let mut digits_len = 0usize;
+    loop {
+        digits[digits_len] = b'0' + (value % 10) as u8;
+        digits_len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let total = prefix.len() + 5 + digits_len;
+    if total <= buf.len() {
+        buf[..prefix.len()].copy_from_slice(prefix);
+        buf[prefix.len()..prefix.len() + 5].copy_from_slice(b"-row-");
+        for index in 0..digits_len {
+            buf[prefix.len() + 5 + index] = digits[digits_len - 1 - index];
+        }
+        if let Ok(text) = std::str::from_utf8(&buf[..total]) {
+            emit(text);
+            return;
+        }
+    }
+    let key = row_key(&String::from_utf8_lossy(prefix), row);
+    emit(&key);
 }
 
 fn spacer_el(key: String, width: f32) -> El {
@@ -803,6 +841,8 @@ struct RowRender<S: 'static> {
     heading_font: TextStyle,
     cell: CellFn<S>,
     on_row_header_menu: Option<OnHeaderMenuFn<S>>,
+    row_label: Option<RowLabelFn<S>>,
+    row_hidden: Option<RowHiddenFn<S>>,
 }
 
 impl<S: 'static> RowRender<S> {
@@ -821,8 +861,17 @@ impl<S: 'static> RowRender<S> {
         }
     }
 
-    fn heading_cell(&self, r: usize) -> El {
-        let label = (r + 1).to_string();
+    fn heading_cell(&self, s: &S, r: usize) -> El {
+        let hidden = self
+            .row_hidden
+            .as_ref()
+            .is_some_and(|is_hidden| is_hidden(s, r));
+        let real_row = self.row_label.as_ref().map_or(r, |label| label(s, r));
+        let label = if hidden {
+            String::new()
+        } else {
+            (real_row + 1).to_string()
+        };
         let (top, bottom, _, _) = self.bounds;
         let hit = r >= top && r <= bottom;
         let fill = if hit {
@@ -896,7 +945,8 @@ impl<S: 'static> RowRender<S> {
         if style.italic {
             font = font.italic();
         }
-        let address = format!("{}{}", column_label(col), r + 1);
+        let real_row = self.row_label.as_ref().map_or(r, |label| label(s, r));
+        let address = format!("{}{}", column_label(col), real_row + 1);
         let displayed = if cell.text.is_empty() {
             "empty".to_owned()
         } else {
@@ -1004,7 +1054,7 @@ impl<S: 'static> RowRender<S> {
                 }
                 ColumnItem::Col { index, frozen_left } => {
                     if index == 0 {
-                        r_el = r_el.child(self.heading_cell(r));
+                        r_el = r_el.child(self.heading_cell(s, r));
                     } else {
                         let col = index - 1;
                         let width = self.sizes.get(index).copied().unwrap_or(80.0);
@@ -1055,9 +1105,10 @@ struct HeaderSpec<'a, S: 'static> {
     on_resize: Option<OnColumnResizeFn<S>>,
     on_fit: Option<OnColumnFitFn<S>>,
     on_column_header_menu: Option<OnHeaderMenuFn<S>>,
+    column_badge: Option<ColumnBadgeFn<S>>,
 }
 
-fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
+fn header_row<S: 'static>(s: &S, spec: HeaderSpec<'_, S>) -> El {
     let HeaderSpec {
         key,
         palette,
@@ -1071,6 +1122,7 @@ fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
         on_resize,
         on_fit,
         on_column_header_menu,
+        column_badge,
     } = spec;
     let (_, _, left, right) = bounds;
     let mut h = aria_row(
@@ -1189,21 +1241,29 @@ fn header_row<S: 'static>(spec: HeaderSpec<'_, S>) -> El {
                             fit(s, col, tx);
                         });
                     }
-                    h = h.child(
-                        cell.child(
-                            text(label)
-                                .font(header_font)
-                                .color(if hit {
-                                    palette.accent
-                                } else {
-                                    palette.fg_muted
-                                })
-                                .truncate()
-                                .shrink()
-                                .min_w(0.0),
-                        )
-                        .child(handle),
+                    let badge = column_badge.as_ref().and_then(|badge| badge(s, col));
+                    let mut content = row().gap(3.0).center_y().child(
+                        text(label)
+                            .font(header_font)
+                            .color(if hit {
+                                palette.accent
+                            } else {
+                                palette.fg_muted
+                            })
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
                     );
+                    if let Some(badge) = badge {
+                        content = content.child(
+                            text(badge)
+                                .key(column_badge_key(key, col))
+                                .font(palette.ui_font(10.0, 700.0))
+                                .color(palette.accent)
+                                .shrink(),
+                        );
+                    }
+                    h = h.child(cell.child(content).child(handle));
                 }
             }
         }
@@ -1239,6 +1299,9 @@ pub struct Grid<S: 'static> {
     column_fit: Option<OnColumnFitFn<S>>,
     row_header_menu: Option<OnHeaderMenuFn<S>>,
     col_header_menu: Option<OnHeaderMenuFn<S>>,
+    row_label: Option<RowLabelFn<S>>,
+    row_hidden: Option<RowHiddenFn<S>>,
+    column_badge: Option<ColumnBadgeFn<S>>,
 }
 
 impl<S: 'static> Grid<S> {
@@ -1269,6 +1332,9 @@ impl<S: 'static> Grid<S> {
             column_fit: None,
             row_header_menu: None,
             col_header_menu: None,
+            row_label: None,
+            row_hidden: None,
+            column_badge: None,
         }
     }
 
@@ -1418,6 +1484,27 @@ impl<S: 'static> Grid<S> {
         self
     }
 
+    /// Maps a displayed (zero-based) grid row to its real Sheet row number for headings and labels.
+    #[must_use]
+    pub fn row_label(mut self, f: impl Fn(&S, usize) -> usize + 'static) -> Self {
+        self.row_label = Some(Rc::new(f));
+        self
+    }
+
+    /// True for trailing placeholder rows that are not real Sheet rows.
+    #[must_use]
+    pub fn row_hidden(mut self, f: impl Fn(&S, usize) -> bool + 'static) -> Self {
+        self.row_hidden = Some(Rc::new(f));
+        self
+    }
+
+    /// Extra mark shown in a column heading, such as a filter indicator.
+    #[must_use]
+    pub fn column_badge(mut self, f: impl Fn(&S, usize) -> Option<String> + 'static) -> Self {
+        self.column_badge = Some(Rc::new(f));
+        self
+    }
+
     /// Called on a right-click (or Menu key) over a column heading with its zero-based column.
     #[must_use]
     pub fn on_column_header_menu(
@@ -1455,6 +1542,9 @@ impl<S: 'static> Grid<S> {
             column_fit,
             row_header_menu,
             col_header_menu,
+            row_label,
+            row_hidden,
+            column_badge,
         } = self;
         let heading_width = finite_positive(heading_width, 48.0).max(heading_width_for_rows(rows));
         let heading_height = finite_positive(heading_height, 26.0);
@@ -1511,29 +1601,34 @@ impl<S: 'static> Grid<S> {
             heading_font,
             cell,
             on_row_header_menu: row_header_menu,
+            row_label,
+            row_hidden,
         });
 
-        let header = header_row(HeaderSpec {
-            key: &key,
-            palette,
-            plan: &plan,
-            sizes: &sizes,
-            bounds: highlight_bounds,
-            heading_width,
-            heading_height,
-            frozen_cols,
-            header_font,
-            on_resize: column_resize,
-            on_fit: column_fit,
-            on_column_header_menu: col_header_menu,
-        });
+        let header = header_row(
+            s,
+            HeaderSpec {
+                key: &key,
+                palette,
+                plan: &plan,
+                sizes: &sizes,
+                bounds: highlight_bounds,
+                heading_width,
+                heading_height,
+                frozen_cols,
+                header_font,
+                on_resize: column_resize,
+                on_fit: column_fit,
+                on_column_header_menu: col_header_menu,
+                column_badge,
+            },
+        );
 
         let body_rows = rows.saturating_sub(frozen_rows);
         let row_prefix = key.clone();
         let body_render = Rc::clone(&render);
         let key_fn = move |_: &S, i: usize, emit: &mut dyn FnMut(&str)| {
-            let r = frozen_rows + i;
-            emit(&row_key(&row_prefix, r));
+            emit_row_key(&row_prefix, frozen_rows + i, emit);
         };
         let build_row = move |s: &S, i: usize| -> El { body_render.row(s, frozen_rows + i, None) };
         let rows_stack = col()

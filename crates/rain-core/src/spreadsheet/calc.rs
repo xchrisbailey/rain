@@ -13,10 +13,12 @@ use std::time::{Duration, Instant};
 
 use crate::domain::SpreadsheetPath;
 
+use super::edit::EditOp;
 use super::engine::{
     ChangedCell, ReferenceMove, RestoredCheck, ResultCheckFailure, check_structural_results,
     diff_engines,
 };
+use super::sort::{SortPlan, collect_sort_inputs, plan_sort};
 use super::structure::RewriteRecord;
 use super::{
     CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, ClipboardBlock,
@@ -423,7 +425,7 @@ impl SpreadsheetCalculations {
                         }
                         CalcQuery::Stats { range } => {
                             read_stats_with_engine(sheet, engine, sheet_index, range).map(
-                                |(sum, average, count)| {
+                                |(sum, average, count, numeric_count)| {
                                     CalcReadOutcome::Stats(Box::new(SpreadsheetStats {
                                         path: path.clone(),
                                         sheet: sheet.name.clone(),
@@ -431,6 +433,7 @@ impl SpreadsheetCalculations {
                                         sum,
                                         average,
                                         count,
+                                        numeric_count,
                                         problem: None,
                                         text: None,
                                         calculation_problem: None,
@@ -1101,6 +1104,99 @@ impl SpreadsheetCalculations {
                 after_engine: None,
                 changed: None,
             },
+        }
+    }
+
+    /// Plans a sort from calculated results in a worker with the configured
+    /// time limit. Refuses when results are not available.
+    pub(crate) fn plan_sort_with_timeout(
+        &self,
+        spreadsheet: &Spreadsheet,
+        op: &EditOp,
+    ) -> Result<SortPlan, super::EditError> {
+        let EditOp::Sort {
+            sheet,
+            range,
+            columns,
+            heading_row,
+            restore: None,
+            ..
+        } = op
+        else {
+            return Err(super::EditError(
+                "sort needs calculated results from the same revision".to_owned(),
+            ));
+        };
+        let sheet_index = spreadsheet
+            .sheets
+            .iter()
+            .position(|entry| entry.name == *sheet)
+            .ok_or_else(|| super::EditError(format!("sheet '{sheet}' not found")))?
+            as u32;
+        let (timezone, timeout) = {
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.running_workers >= MAX_CALC_WORKERS {
+                return Err(super::EditError(format!(
+                    "Cannot sort: calculated results are not available right now ({BUSY_REASON})."
+                )));
+            }
+            state.running_workers += 1;
+            (state.timezone.clone(), state.timeout)
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = Arc::clone(&self.inner);
+        let spreadsheet = Arc::new(spreadsheet.clone());
+        let sheet = sheet.clone();
+        let columns = columns.clone();
+        let range = *range;
+        let heading_row = *heading_row;
+        let spawned = std::thread::Builder::new()
+            .name("rain-sheet-sort".to_owned())
+            .stack_size(CALC_STACK_BYTES)
+            .spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    let engine = Engine::new(Arc::clone(&spreadsheet), &timezone)
+                        .map_err(|error| error.message())?;
+                    let inputs = collect_sort_inputs(
+                        &spreadsheet,
+                        &engine,
+                        sheet_index,
+                        &sheet,
+                        range,
+                        heading_row,
+                        &columns,
+                    )
+                    .map_err(|error| error.0)?;
+                    plan_sort(&spreadsheet, &sheet, range, &columns, heading_row, &inputs)
+                        .map_err(|error| error.0)
+                }));
+                finish_check_worker(&inner);
+                let _ = tx.send(outcome);
+            });
+        if spawned.is_err() {
+            finish_check_worker(&self.inner);
+            return Err(super::EditError(
+                "Cannot sort: could not start the Spreadsheet calculation worker.".to_owned(),
+            ));
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(Ok(plan))) => Ok(plan),
+            Ok(Ok(Err(reason))) => Err(super::EditError(reason)),
+            Ok(Err(payload)) => Err(super::EditError(format!(
+                "Cannot sort: calculated results are not available ({})",
+                panic_message(&*payload)
+            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(super::EditError(format!(
+                "Cannot sort: calculated results were not available in time ({TIMEOUT_REASON})."
+            ))),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(super::EditError(
+                "Cannot sort: the Spreadsheet calculation worker stopped before results were available."
+                    .to_owned(),
+            )),
         }
     }
 
@@ -1825,6 +1921,7 @@ fn failure(
                 sum: 0.0,
                 average: None,
                 count: 0,
+                numeric_count: 0,
                 problem: None,
                 text: None,
                 calculation_problem: Some(reason),

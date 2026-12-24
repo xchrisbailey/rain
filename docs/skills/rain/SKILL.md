@@ -67,7 +67,7 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 
 Against a running Rain server (the normal case), pass `--base-rev` to make a stale edit refuse. Offline with no server, an explicit `base_rev` is always refused because history does not survive a restart, so omit it to apply to the file as it is now.
 
-Edit Batch operations: `set_cells`, `clear_cells`, `format`, `set_column_widths`, `set_frozen`, `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`, `add_sheet`, `rename_sheet`, `move_sheet`, `delete_sheet`, `fill`. Short forms: ranges `"B2:C5"`, `"A:C"`, `"2:4"`, `"*"`; colours `"blue"`, `"none"`, `"auto"`; widths `{"B": 90, "D": null}`; `set_cells` `{"A1": 5, "B1": "=A1*2"}`; `fill` `{"op": "fill", "sheet": "Items", "source": "B2", "target": "B3:B500"}` copies formulas, formatting and series (numbers, dates, quarters, months, weekdays, text with numbers) from adjacent source to target. A positional formula change (INDEX, OFFSET) is refused unless `allow_changed_results` is true.
+Edit Batch operations: `set_cells`, `clear_cells`, `format`, `set_column_widths`, `set_frozen`, `sort`, `insert_rows`, `delete_rows`, `insert_columns`, `delete_columns`, `add_sheet`, `rename_sheet`, `move_sheet`, `delete_sheet`, `fill`. Short forms: ranges `"B2:C5"`, `"A:C"`, `"2:4"`, `"*"`; colours `"blue"`, `"none"`, `"auto"`; widths `{"B": 90, "D": null}`; `set_cells` `{"A1": 5, "B1": "=A1*2"}`; `sort` `{"op": "sort", "sheet": "Sheet1", "range": "A1:C10", "columns": [{"column": 2, "direction": "asc"}], "heading_row": true}` (one or more 1-based columns, `asc`/`desc`, calculated results from the same revision; a formula in the range that refers to another row of the range or a range cutting through a spill is refused with a reason); `fill` `{"op": "fill", "sheet": "Items", "source": "B2", "target": "B3:B500"}` copies formulas, formatting and series (numbers, dates, quarters, months, weekdays, text with numbers) from adjacent source to target. A positional formula change (INDEX, OFFSET) is refused unless `allow_changed_results` is true.
 
 ### MCP
 
@@ -132,6 +132,16 @@ rain sheet read Work/List --sheet Items --range A1:B5 --json
 ```
 
 The inserted row is inside the summed range, so the total moved to `B5`, holds `=SUM(B2:B4)` and shows `19`.
+
+Sort the items by cost, keeping the heading row:
+
+```sh
+rain sheet edit Work/List --json <<'JSON'
+{"ops": [{"op": "sort", "sheet": "Items", "range": "A1:B4", "columns": [{"column": 2, "direction": "asc"}], "heading_row": true}]}
+JSON
+```
+
+Sorting is one Edit Batch and its reply carries the reverse batch, so the same edit can be undone.
 
 ### 3. Handling a refusal
 

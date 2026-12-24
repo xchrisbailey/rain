@@ -63,6 +63,11 @@ pub enum SheetMenuAction {
     MoveSheetLeft,
     MoveSheetRight,
     DeleteSheet,
+    SortAscending,
+    SortDescending,
+    SortMultiple,
+    FilterColumn,
+    ClearFilterColumn,
 }
 
 #[derive(Clone, Debug)]
@@ -247,18 +252,79 @@ fn cols_entries(left: u32, right: u32, entries: &mut Vec<SheetMenuEntry>) {
 }
 
 impl RainApp {
+    fn column_tool_entries(&self, left: u32, entries: &mut Vec<SheetMenuEntry>) {
+        let col0 = left.saturating_sub(1) as usize;
+        let table = crate::sheet_sort::sort_table_around(&self.spreadsheet, col0);
+        let kind = table
+            .map(|table| crate::sheet_filter::column_kind(&self.spreadsheet, table, col0 as u32))
+            .unwrap_or(crate::sheet_filter::ColumnKind::Text);
+        let has_table = table.is_some();
+        let reason = (!has_table)
+            .then(|| "Select a cell or column in a table to sort or filter.".to_owned());
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-sort-asc",
+            label: crate::sheet_sort::sort_menu_label(kind, rain_core::SortDirection::Asc)
+                .to_owned(),
+            action: SheetMenuAction::SortAscending,
+            disabled: !has_table,
+            reason: reason.clone(),
+        });
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-sort-desc",
+            label: crate::sheet_sort::sort_menu_label(kind, rain_core::SortDirection::Desc)
+                .to_owned(),
+            action: SheetMenuAction::SortDescending,
+            disabled: !has_table,
+            reason: reason.clone(),
+        });
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-sort-multi",
+            label: "Sort...".to_owned(),
+            action: SheetMenuAction::SortMultiple,
+            disabled: !has_table,
+            reason: reason.clone(),
+        });
+        let filtered = self
+            .spreadsheet
+            .active_sheet_name()
+            .and_then(|sheet| self.spreadsheet.filters.active_filter(sheet))
+            .is_some_and(|filter| filter.columns.contains_key(&(left - 1)));
+        entries.push(SheetMenuEntry {
+            key: "sheet-menu-col-filter",
+            label: if filtered {
+                "Edit filter...".to_owned()
+            } else {
+                "Filter...".to_owned()
+            },
+            action: SheetMenuAction::FilterColumn,
+            disabled: !has_table,
+            reason,
+        });
+        if filtered {
+            entries.push(SheetMenuEntry {
+                key: "sheet-menu-col-clear-filter",
+                label: "Clear filter".to_owned(),
+                action: SheetMenuAction::ClearFilterColumn,
+                disabled: false,
+                reason: None,
+            });
+        }
+    }
+
     #[must_use]
     pub fn sheet_menu_entries(&self) -> Vec<SheetMenuEntry> {
         let Some(menu) = &self.spreadsheet.chrome.menu else {
             return Vec::new();
         };
+        let target = menu.target.clone();
         let mut entries = Vec::new();
-        match &menu.target {
+        match &target {
             SheetMenuTarget::Rows { top, bottom, .. } => {
                 rows_entries(*top, *bottom, &mut entries);
             }
             SheetMenuTarget::Columns { left, right, .. } => {
                 cols_entries(*left, *right, &mut entries);
+                self.column_tool_entries(*left, &mut entries);
             }
             SheetMenuTarget::Selection {
                 top,
@@ -269,6 +335,7 @@ impl RainApp {
             } => {
                 rows_entries(*top, *bottom, &mut entries);
                 cols_entries(*left, *right, &mut entries);
+                self.column_tool_entries(*left, &mut entries);
             }
             SheetMenuTarget::Sheet { index, name } => {
                 let count = self
@@ -782,6 +849,42 @@ impl RainApp {
                             restore: None,
                         });
                     }
+                }
+            }
+            SheetMenuAction::SortAscending
+            | SheetMenuAction::SortDescending
+            | SheetMenuAction::SortMultiple
+            | SheetMenuAction::FilterColumn
+            | SheetMenuAction::ClearFilterColumn => {
+                let Some(left) = (match target {
+                    SheetMenuTarget::Columns { left, .. }
+                    | SheetMenuTarget::Selection { left, .. } => Some(*left),
+                    _ => None,
+                }) else {
+                    return true;
+                };
+                let col0 = left.saturating_sub(1) as usize;
+                match action {
+                    SheetMenuAction::SortAscending => {
+                        self.open_sort_dialog(col0, rain_core::SortDirection::Asc, false, tx);
+                        return false;
+                    }
+                    SheetMenuAction::SortDescending => {
+                        self.open_sort_dialog(col0, rain_core::SortDirection::Desc, false, tx);
+                        return false;
+                    }
+                    SheetMenuAction::SortMultiple => {
+                        self.open_sort_dialog(col0, rain_core::SortDirection::Asc, true, tx);
+                        return false;
+                    }
+                    SheetMenuAction::FilterColumn => {
+                        self.open_filter_panel(col0, tx);
+                        return false;
+                    }
+                    SheetMenuAction::ClearFilterColumn => {
+                        self.clear_filter_column(col0 as u32);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1596,6 +1699,44 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             Some(EditOp::SetFrozen {
                 sheet: new_sheet,
                 frozen: *frozen,
+            })
+        }
+        EditOp::Sort {
+            sheet,
+            range,
+            columns,
+            heading_row,
+            restore,
+        } => {
+            let new_sheet = map_sheet_name_through_structure(sheet, structure)?;
+            let map_pos = |row: u32, col: u32| {
+                map_cell_for_sheet(sheet, row, col, structure)
+                    .map(|(_, r, c)| (r, c))
+                    .unwrap_or((row, col))
+            };
+            let (r1, c1) = map_pos(range.start.row, range.start.column);
+            let (r2, c2) = map_pos(range.end.row, range.end.column);
+            let columns = columns
+                .iter()
+                .map(|column| {
+                    let mapped = map_cell_for_sheet(sheet, 1, column.column, structure)
+                        .map(|(_, _, col)| col)
+                        .unwrap_or(column.column);
+                    rain_core::SortColumn {
+                        column: mapped,
+                        direction: column.direction,
+                    }
+                })
+                .collect();
+            Some(EditOp::Sort {
+                sheet: new_sheet,
+                range: CellRange {
+                    start: CellRef::new(r1.min(r2), c1.min(c2)),
+                    end: CellRef::new(r1.max(r2), c1.max(c2)),
+                },
+                columns,
+                heading_row: *heading_row,
+                restore: restore.clone(),
             })
         }
         EditOp::Paste { .. } | EditOp::Fill { .. } => None,

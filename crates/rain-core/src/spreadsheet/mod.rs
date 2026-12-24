@@ -62,6 +62,7 @@ mod fill;
 mod format;
 mod formula;
 pub mod import;
+mod sort;
 pub use export::{
     ExportError, ExportFormat, ExportNotice, ExportNoticeKind, ExportOptions, ExportReport,
     ExportResults, ExportedSpreadsheet, export_csv, export_csv_with_options, export_xlsx,
@@ -94,6 +95,7 @@ pub use formula::{
     FormulaReference, ReferenceCell, ReferenceKind, adjust_formula, formula_references,
     quote_sheet_name,
 };
+pub use sort::{SortColumn, SortDirection, SortRestore};
 pub use structure::{
     ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
     StructureChange, StructureMove,
@@ -1035,6 +1037,9 @@ pub struct SpreadsheetStats {
     pub average: Option<f64>,
     /// Number of filled cells in the range.
     pub count: usize,
+    /// Number of numeric results in the range (used to combine visible row runs).
+    #[serde(default)]
+    pub numeric_count: usize,
     /// First parse problem when the file is malformed or newer.
     #[serde(default)]
     pub problem: Option<SpreadsheetParseError>,
@@ -1664,7 +1669,7 @@ pub(crate) fn read_stats_with_engine(
     engine: &Engine,
     sheet_index: u32,
     range: CellRange,
-) -> Result<(f64, Option<f64>, usize), EngineError> {
+) -> Result<(f64, Option<f64>, usize, usize), EngineError> {
     engine::guarded(|| read_stats_inner(sheet, engine, sheet_index, range))
 }
 
@@ -1673,7 +1678,7 @@ fn read_stats_inner(
     engine: &Engine,
     sheet_index: u32,
     range: CellRange,
-) -> Result<(f64, Option<f64>, usize), String> {
+) -> Result<(f64, Option<f64>, usize, usize), String> {
     let mut coords: BTreeSet<CellRef> = BTreeSet::new();
     for cell in sheet.cells.keys().chain(sheet.kept_values.keys()) {
         if range.contains(*cell) {
@@ -1710,7 +1715,7 @@ fn read_stats_inner(
         }
     }
     let average = (numeric_count > 0).then(|| sum / numeric_count as f64);
-    Ok((sum, average, count))
+    Ok((sum, average, count, numeric_count))
 }
 
 /// Finds the data-edge destination from `from` in `direction`.

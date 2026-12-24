@@ -542,9 +542,16 @@ impl RainApp {
         if let Some(cell) = pending.cell {
             let row = (cell.row.saturating_sub(1) as usize).min(MAX_ROWS as usize - 1);
             let col = (cell.column.saturating_sub(1) as usize).min(MAX_COLUMNS as usize - 1);
-            self.spreadsheet
-                .set_selection(GridSelection::single(row, col));
-            self.spreadsheet.reveal_pending = true;
+            if self.spreadsheet.row_is_hidden(row) {
+                self.spreadsheet.edit.notice = Some(format!(
+                    "Row {} is hidden by the filter; clear the filter to see it.",
+                    row + 1
+                ));
+            } else {
+                self.spreadsheet
+                    .set_selection(GridSelection::single(row, col));
+                self.spreadsheet.reveal_pending = true;
+            }
             changed = true;
         }
         self.spreadsheet.focus_pending = true;

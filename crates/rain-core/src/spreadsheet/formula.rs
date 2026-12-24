@@ -31,6 +31,8 @@
 //! its time limit and large stack; if it cannot finish, check (a) still saves
 //! the edit and the reply says results were not compared.
 
+use std::collections::BTreeMap;
+
 use super::{CellRange, CellRef, MAX_COLUMNS, MAX_ROWS};
 
 /// One structural reference edit applied to formulas.
@@ -1857,6 +1859,327 @@ pub fn quote_sheet_name(name: &str) -> String {
     } else {
         name.to_owned()
     }
+}
+
+/// Row movement for one sort operation.
+pub(crate) struct SortReferenceMap<'a> {
+    pub(crate) sheet: &'a str,
+    pub(crate) range: CellRange,
+    pub(crate) heading_row: bool,
+    pub(crate) row_map: &'a BTreeMap<u32, u32>,
+}
+
+impl SortReferenceMap<'_> {
+    fn first_data_row(&self) -> u32 {
+        if self.heading_row {
+            self.range.start.row.saturating_add(1)
+        } else {
+            self.range.start.row
+        }
+    }
+
+    fn last_data_row(&self) -> u32 {
+        self.range.end.row
+    }
+
+    fn data_rows(&self) -> u32 {
+        self.last_data_row()
+            .saturating_sub(self.first_data_row())
+            .saturating_add(1)
+    }
+
+    fn row_is_moved(&self, row: u32) -> bool {
+        row >= self.first_data_row() && row <= self.last_data_row()
+    }
+
+    fn cell_is_moved(&self, row: u32, column: u32) -> bool {
+        self.row_is_moved(row)
+            && column >= self.range.start.column
+            && column <= self.range.end.column
+    }
+}
+
+/// Rewrites a formula in a moved row so references to its own row inside the
+/// sorted range follow it. References to other rows of the range refuse the sort.
+pub(crate) fn rewrite_formula_for_sort(
+    text: &str,
+    context_sheet: &str,
+    formula_row: u32,
+    sort: &SortReferenceMap<'_>,
+) -> Result<RewriteOutcome, String> {
+    let Some(&own_new_row) = sort.row_map.get(&formula_row) else {
+        return Ok(RewriteOutcome {
+            text: text.to_owned(),
+            changed: false,
+            introduced_ref_error: false,
+            range_extent_changed: false,
+            out_of_bounds: false,
+            noncanonical: false,
+        });
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let mut replacements: Vec<Replacement> = Vec::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch == '"' {
+            index = skip_double_quoted(&chars, index);
+            continue;
+        }
+        if ch == '\'' {
+            let quoted_end = skip_quoted_end(&chars, index);
+            if !is_boundary_before(&chars, index) {
+                index = quoted_end;
+                continue;
+            }
+            if let Some(token) = parse_token_with_quoted_prefix(&chars, index) {
+                let token_end = token.span_end.max(quoted_end);
+                handle_sort_token(
+                    &chars,
+                    &token,
+                    context_sheet,
+                    formula_row,
+                    own_new_row,
+                    sort,
+                    &mut replacements,
+                )?;
+                index = token_end;
+                continue;
+            }
+            index = quoted_end;
+            continue;
+        }
+        if !is_boundary_before(&chars, index) {
+            index += 1;
+            continue;
+        }
+        if let Some(token) = parse_token_with_unquoted_prefix(&chars, index) {
+            let end = token.span_end;
+            handle_sort_token(
+                &chars,
+                &token,
+                context_sheet,
+                formula_row,
+                own_new_row,
+                sort,
+                &mut replacements,
+            )?;
+            index = end;
+            continue;
+        }
+        index += 1;
+    }
+    replacements.sort_by_key(|replacement| std::cmp::Reverse(replacement.start));
+    let mut changed_replacements = Vec::new();
+    let mut last_start = usize::MAX;
+    for replacement in replacements {
+        if replacement.end > last_start {
+            continue;
+        }
+        let original: String = chars[replacement.start..replacement.end].iter().collect();
+        if original != replacement.text {
+            last_start = replacement.start;
+            changed_replacements.push(replacement);
+        }
+    }
+    let changed = !changed_replacements.is_empty();
+    if !changed {
+        return Ok(RewriteOutcome {
+            text: text.to_owned(),
+            changed: false,
+            introduced_ref_error: false,
+            range_extent_changed: false,
+            out_of_bounds: false,
+            noncanonical: false,
+        });
+    }
+    let mut output: Vec<char> = Vec::with_capacity(chars.len());
+    let mut cursor = 0;
+    for replacement in changed_replacements.iter().rev() {
+        output.extend(chars[cursor..replacement.start].iter().copied());
+        output.extend(replacement.text.chars());
+        cursor = replacement.end;
+    }
+    output.extend(chars[cursor..].iter().copied());
+    Ok(RewriteOutcome {
+        text: output.into_iter().collect(),
+        changed: true,
+        introduced_ref_error: false,
+        range_extent_changed: false,
+        out_of_bounds: false,
+        noncanonical: false,
+    })
+}
+
+fn sort_range_text(first: &CellEndpoint, second: &CellEndpoint) -> String {
+    format!(
+        "{}:{}",
+        CellRef::new(first.row, first.col).to_a1(),
+        CellRef::new(second.row, second.col).to_a1()
+    )
+}
+
+fn sort_rows_text(first: &RowEndpoint, second: &RowEndpoint) -> String {
+    format!("{}:{}", first.row, second.row)
+}
+
+fn sort_cols_text(first: &ColEndpoint, second: &ColEndpoint) -> String {
+    format!(
+        "{}:{}",
+        column_letters(first.col),
+        column_letters(second.col)
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sort_token(
+    chars: &[char],
+    token: &RefToken,
+    context_sheet: &str,
+    formula_row: u32,
+    own_new_row: u32,
+    sort: &SortReferenceMap<'_>,
+    replacements: &mut Vec<Replacement>,
+) -> Result<(), String> {
+    let target = token
+        .prefixes
+        .first()
+        .map_or(context_sheet, |prefix| prefix.name.as_str());
+    if !sheet_names_equal(target, sort.sheet) {
+        return Ok(());
+    }
+    match &token.kind {
+        RefKind::Cell(ep) => {
+            if !sort.cell_is_moved(ep.row, ep.col) {
+                return Ok(());
+            }
+            if ep.row != formula_row {
+                return Err(format!(
+                    "refers to {} in another row of the sort range",
+                    CellRef::new(ep.row, ep.col).to_a1()
+                ));
+            }
+            if own_new_row != ep.row {
+                replacements.push(Replacement {
+                    start: ep.start,
+                    end: ep.end,
+                    text: render_cell_endpoint(chars, ep, own_new_row, ep.col),
+                });
+            }
+        }
+        RefKind::CellRange(first, second) => {
+            let low_row = first.row.min(second.row);
+            let high_row = first.row.max(second.row);
+            let low_col = first.col.min(second.col);
+            let high_col = first.col.max(second.col);
+            let moved_rows_low = low_row.max(sort.first_data_row());
+            let moved_rows_high = high_row.min(sort.last_data_row());
+            let moved_cols_low = low_col.max(sort.range.start.column);
+            let moved_cols_high = high_col.min(sort.range.end.column);
+            if moved_rows_low > moved_rows_high || moved_cols_low > moved_cols_high {
+                return Ok(());
+            }
+            let only_own_row = low_row == formula_row && high_row == formula_row;
+            if !only_own_row {
+                let hits_other_row = moved_rows_low <= formula_row.saturating_sub(1)
+                    || moved_rows_high >= formula_row.saturating_add(1);
+                if hits_other_row {
+                    return Err(format!(
+                        "refers to {} in another row of the sort range",
+                        sort_range_text(first, second)
+                    ));
+                }
+                return Err(format!(
+                    "refers to {} which only partly overlaps the sort range",
+                    sort_range_text(first, second)
+                ));
+            }
+            if moved_cols_low != low_col || moved_cols_high != high_col {
+                return Err(format!(
+                    "refers to {} which only partly overlaps the sort range",
+                    sort_range_text(first, second)
+                ));
+            }
+            if own_new_row != first.row {
+                replacements.push(Replacement {
+                    start: first.start,
+                    end: first.end,
+                    text: render_cell_endpoint(chars, first, own_new_row, first.col),
+                });
+            }
+            if own_new_row != second.row {
+                replacements.push(Replacement {
+                    start: second.start,
+                    end: second.end,
+                    text: render_cell_endpoint(chars, second, own_new_row, second.col),
+                });
+            }
+        }
+        RefKind::WholeColumns(first, second) => {
+            let low = first.col.min(second.col);
+            let high = first.col.max(second.col);
+            let overlaps = low <= sort.range.end.column && high >= sort.range.start.column;
+            if !overlaps {
+                return Ok(());
+            }
+            if sort.data_rows() > 1 {
+                return Err(format!(
+                    "refers to columns {} which include another row of the sort range",
+                    sort_cols_text(first, second)
+                ));
+            }
+            return Err(format!(
+                "refers to columns {} which only partly overlap the sort range",
+                sort_cols_text(first, second)
+            ));
+        }
+        RefKind::WholeRows(first, second) => {
+            let low = first.row.min(second.row);
+            let high = first.row.max(second.row);
+            let moved_low = low.max(sort.first_data_row());
+            let moved_high = high.min(sort.last_data_row());
+            if moved_low > moved_high {
+                return Ok(());
+            }
+            if low != high {
+                let hits_other_row = moved_low < formula_row
+                    || moved_high > formula_row
+                    || low != moved_low
+                    || high != moved_high;
+                if hits_other_row {
+                    return Err(format!(
+                        "refers to rows {} which include another row of the sort range",
+                        sort_rows_text(first, second)
+                    ));
+                }
+                return Err(format!(
+                    "refers to rows {} which only partly overlap the sort range",
+                    sort_rows_text(first, second)
+                ));
+            }
+            if low != formula_row {
+                return Err(format!(
+                    "refers to row {} in another row of the sort range",
+                    low
+                ));
+            }
+            if own_new_row != first.row {
+                replacements.push(Replacement {
+                    start: first.start,
+                    end: first.end,
+                    text: render_row_endpoint(chars, first, own_new_row),
+                });
+            }
+            if own_new_row != second.row {
+                replacements.push(Replacement {
+                    start: second.start,
+                    end: second.end,
+                    text: render_row_endpoint(chars, second, own_new_row),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

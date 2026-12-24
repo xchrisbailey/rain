@@ -60,6 +60,12 @@ enum Shot {
     ImportTakenName,
     ImportDropTarget,
     ExportDone,
+    SortMenu,
+    SortDialog,
+    SortDialogNarrow,
+    SortRefused,
+    FilterList,
+    FilteredTable,
 }
 
 /// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
@@ -127,6 +133,20 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
             (Shot::ImportTakenName, None, "import-taken-name"),
             (Shot::ImportDropTarget, None, "import-drop-target"),
             (Shot::ExportDone, Some("Budget.sheet"), "export-done"),
+            (Shot::SortMenu, Some("SortFilter.sheet"), "sort-menu"),
+            (Shot::SortDialog, Some("SortFilter.sheet"), "sort-dialog"),
+            (
+                Shot::SortDialogNarrow,
+                Some("SortFilter.sheet"),
+                "sort-dialog-narrow",
+            ),
+            (Shot::SortRefused, Some("RefusedSort.sheet"), "sort-refused"),
+            (Shot::FilterList, Some("SortFilter.sheet"), "filter-list"),
+            (
+                Shot::FilteredTable,
+                Some("SortFilter.sheet"),
+                "filtered-table",
+            ),
         ] {
             capture(out, mode, label, file, name, shot)
                 .map_err(|e| format!("{name}-{label}: {e}"))?;
@@ -177,8 +197,21 @@ fn capture(
             | Shot::ColorMenu
             | Shot::NarrowWindow
             | Shot::ExportDone
+            | Shot::SortMenu
+            | Shot::SortDialog
+            | Shot::SortDialogNarrow
+            | Shot::FilterList
+            | Shot::FilteredTable
+            | Shot::SortRefused
     ) {
         crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
+    }
+    if matches!(shot, Shot::SortRefused) {
+        fs::write(
+            tmp.path().join("RefusedSort.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tCalc\nBeta\t20\t=A3\nAlpha\t5\t=1\nGamma\t10\t=1\n",
+        )
+        .map_err(|e| format!("screenshot fixture RefusedSort.sheet: {e}"))?;
     }
     if matches!(shot, Shot::PercentEdit) {
         fs::write(
@@ -270,7 +303,9 @@ fn capture(
         .with_state(app_state)
         .titlebar(app_titlebar());
     let size = match shot {
-        Shot::NarrowWindow | Shot::ManyTabsNarrow | Shot::ErrorNarrow => (760.0, 560.0),
+        Shot::NarrowWindow | Shot::ManyTabsNarrow | Shot::ErrorNarrow | Shot::SortDialogNarrow => {
+            (760.0, 560.0)
+        }
         _ => SIZE,
     };
     let mut stepper: HeadlessStepper<RainApp> = app
@@ -766,6 +801,7 @@ fn capture(
                                 sheet: "Data".to_owned(),
                                 source: rain_core::CellRange::parse_a1("A1:A2").unwrap(),
                                 target: rain_core::CellRange::parse_a1("A3:A5").unwrap(),
+                                skip_rows: Vec::new(),
                             }],
                         );
                     });
@@ -794,6 +830,124 @@ fn capture(
                 _ => {}
             }
             for _ in 0..2 {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+        }
+        Shot::SortMenu
+        | Shot::SortDialog
+        | Shot::SortDialogNarrow
+        | Shot::SortRefused
+        | Shot::FilterList
+        | Shot::FilteredTable => {
+            wait_for(&mut stepper, "sort/filter sheet loaded", |app| {
+                app.active_view == ActiveView::Spreadsheet
+                    && app.spreadsheet.active_sheet_name() == Some("Data")
+                    && app
+                        .spreadsheet
+                        .cells
+                        .get(&CellRef::parse_a1("A1").unwrap())
+                        .is_some_and(|cell| cell.displayed == "Name")
+                    && (matches!(shot, Shot::SortRefused)
+                        || app
+                            .spreadsheet
+                            .cells
+                            .get(&CellRef::parse_a1("D2").unwrap())
+                            .is_some_and(|cell| cell.displayed == "40"))
+                    && app.spreadsheet.chrome.grid_rect.is_some()
+            })?;
+            for _ in 0..2 {
+                stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+            }
+            match shot {
+                Shot::SortMenu => {
+                    stepper.update(|app, tx| {
+                        let rect = app
+                            .spreadsheet
+                            .chrome
+                            .grid_rect
+                            .unwrap_or([40.0, 140.0, 1200.0, 560.0]);
+                        app.open_column_heading_menu(1, [rect[0] + 160.0, rect[1] + 12.0], tx);
+                    });
+                }
+                Shot::SortDialog | Shot::SortDialogNarrow => {
+                    stepper.update(|app, tx| {
+                        app.open_sort_dialog(1, rain_core::SortDirection::Asc, true, tx);
+                        if let Some(dialog) = app.spreadsheet.sort_dialog.as_mut() {
+                            dialog.order = vec![
+                                rain_core::SortColumn {
+                                    column: 2,
+                                    direction: rain_core::SortDirection::Asc,
+                                },
+                                rain_core::SortColumn {
+                                    column: 3,
+                                    direction: rain_core::SortDirection::Desc,
+                                },
+                            ];
+                        }
+                        if matches!(shot, Shot::SortDialogNarrow) {
+                            app.sort_dialog_open_dropdown(
+                                1,
+                                crate::sheet_sort::SortField::Direction,
+                                tx,
+                            );
+                        }
+                    });
+                }
+                Shot::SortRefused => {
+                    stepper.update(|app, tx| {
+                        app.open_sort_dialog(1, rain_core::SortDirection::Asc, false, tx);
+                    });
+                    stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
+                    stepper.update(|app, tx| app.apply_sort_dialog(tx));
+                    wait_for(&mut stepper, "sort refusal notice", |app| {
+                        app.spreadsheet
+                            .edit
+                            .notice
+                            .as_deref()
+                            .is_some_and(|notice| notice.contains("Cannot sort"))
+                    })?;
+                }
+                Shot::FilterList => {
+                    stepper.update(|app, tx| app.open_filter_panel(1, tx));
+                    wait_for(&mut stepper, "filter values", |app| {
+                        app.spreadsheet
+                            .filters
+                            .panel
+                            .as_ref()
+                            .is_some_and(|panel| panel.selection_initialized)
+                    })?;
+                }
+                Shot::FilteredTable => {
+                    stepper.update(|app, tx| app.open_filter_panel(1, tx));
+                    wait_for(&mut stepper, "filter values", |app| {
+                        app.spreadsheet
+                            .filters
+                            .panel
+                            .as_ref()
+                            .is_some_and(|panel| panel.selection_initialized)
+                    })?;
+                    stepper.update(|app, tx| {
+                        app.filter_panel_set_condition(
+                            crate::sheet_filter::FilterCondition::Number {
+                                op: crate::sheet_filter::NumberOp::MoreThan,
+                                a: String::new(),
+                                b: String::new(),
+                            },
+                        );
+                        if let Some(panel) = app.spreadsheet.filters.panel.as_mut() {
+                            panel.condition_a.replace_text("15".to_owned());
+                        }
+                        app.filter_panel_apply(tx);
+                    });
+                    wait_for(&mut stepper, "filter applied", |app| {
+                        app.spreadsheet
+                            .active_sheet_filter()
+                            .is_some_and(|filter| filter.shown_table_rows() == 1)
+                    })?;
+                }
+                _ => {}
+            }
+            for _ in 0..3 {
                 stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
             }
         }

@@ -1095,11 +1095,13 @@ fn two_fills_over_the_combined_limit_are_refused_over_rest() {
                 sheet: "S".into(),
                 source: CellRange::parse_a1("A1").unwrap(),
                 target: CellRange::parse_a1("A2:A50002").unwrap(),
+                skip_rows: Vec::new(),
             },
             rain_core::EditOp::Fill {
                 sheet: "S".into(),
                 source: CellRange::parse_a1("C1").unwrap(),
                 target: CellRange::parse_a1("C2:C50002").unwrap(),
+                skip_rows: Vec::new(),
             },
         ],
         allow_changed_results: false,

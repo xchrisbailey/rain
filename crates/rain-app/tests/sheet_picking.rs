@@ -1091,3 +1091,81 @@ fn formula_bar_explains_every_error_and_its_start_cell() {
     assert!(notice.to_lowercase().contains("circular"), "{notice}");
     stop(rt, &tokio_rt);
 }
+
+#[test]
+fn picking_by_click_drag_and_arrows_skips_hidden_rows_and_ranges_cover_them() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nName\tAmount\tTotal\na\t10\t=x\nb\t20\t=x\nc\t10\t=x\nd\t30\t=x\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Pick.sheet", initial)]);
+    let path = SpreadsheetPath::new("Pick.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    // Hide Amount <= 15 (rows 2 and 4). Visible data rows are 3 (b/20) and 5 (d/30).
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("sheet-grid-colhead-1"))
+        .unwrap()
+        .rect;
+    let x = rect[0] + rect[2] * 0.5;
+    let y = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "sheet-menu-col-filter");
+    pump_until(&mut rt, "filter panel", |app| {
+        app.spreadsheet
+            .filters
+            .panel
+            .as_ref()
+            .is_some_and(|panel| panel.selection_initialized)
+    });
+    click_key(&mut rt, "sheet-filter-tab-conditions");
+    click_key(&mut rt, "sheet-filter-cond-more");
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .filters
+            .panel
+            .as_mut()
+            .unwrap()
+            .condition_a
+            .replace_text("15".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+    click_key(&mut rt, "sheet-filter-apply");
+    pump_until(&mut rt, "filter active", |app| {
+        app.spreadsheet.has_active_filter()
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.spreadsheet.display_row_count(),
+        rain_core::MAX_ROWS as usize - 2
+    );
+
+    // Type "=" in C3 (display row 1, sheet row 3) and click A3 (display row 1, col 0).
+    select(&mut rt, 2, 2);
+    start_typing(&mut rt, "=");
+    assert!(rt.state.spreadsheet.edit.arrow_pick_mode);
+    click_cell(&mut rt, 1, 0);
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "=A3");
+    // Down moves to the next visible row (A5), skipping hidden row 4.
+    send_key(&mut rt, Key::Down, Mods::default());
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "=A5");
+    // Shift+Up extends over the full range including the hidden row.
+    send_key(&mut rt, Key::Up, Mods::SHIFT);
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "=A3:A5");
+    send_key(&mut rt, Key::Escape, Mods::default());
+
+    // Drag from visible row A3 (display row 1) to visible row A5 (display row 2):
+    // the picked range covers the hidden row between them, as in Excel.
+    select(&mut rt, 5, 2); // C6
+    start_typing(&mut rt, "=SUM(");
+    drag_cells(&mut rt, (1, 0), (2, 0));
+    assert_eq!(rt.state.spreadsheet.formula_contents(), "=SUM(A3:A5");
+    type_text(&mut rt, ")");
+    send_key(&mut rt, Key::Enter, Mods::default());
+    wait_idle(&mut rt, "picked formula saved");
+    let disk = fs::read_to_string(_tmp.path().join("Pick.sheet")).unwrap();
+    assert!(disk.contains("=SUM(A3:A5)"), "{disk}");
+    stop(rt, &tokio_rt);
+}

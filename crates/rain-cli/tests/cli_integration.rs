@@ -2094,3 +2094,51 @@ fn cli_sheet_edit_help_examples_each_new_operation() {
         assert!(help.contains(needle), "help missing {needle}:\n{help}");
     }
 }
+
+#[test]
+fn cli_sheet_sort_and_help_know_the_sort_operation() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let original = "# rain-spreadsheet 1\n\n@sheet Data\n@format A1:B1 bold\n@rows 1\nName\tAmount\nBeta\t20\nAlpha\t5\nGamma\t10\n";
+    fs::write(tmp.path().join("Sort.sheet"), original).unwrap();
+    let batch = serde_json::json!({
+        "ops": [{
+            "op": "sort",
+            "sheet": "Data",
+            "range": "A1:B4",
+            "columns": [{"column": 2, "direction": "asc"}],
+            "heading_row": true
+        }]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Sort"],
+        Some(&batch.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let disk = fs::read_to_string(tmp.path().join("Sort.sheet")).unwrap();
+    assert!(
+        disk.contains("Name\tAmount\nAlpha\t5\nGamma\t10\nBeta\t20"),
+        "{disk}"
+    );
+    let mut reverse = val["data"]["reverse"].clone();
+    if let Some(object) = reverse.as_object_mut() {
+        object.remove("base_rev");
+    }
+    let reverse = reverse.to_string();
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Sort"],
+        Some(&reverse),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Sort.sheet")).unwrap(),
+        original
+    );
+
+    let output = rain_cmd()
+        .args(["sheet", "edit", "--help"])
+        .output()
+        .expect("help");
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("\"op\": \"sort\""), "{help}");
+}
