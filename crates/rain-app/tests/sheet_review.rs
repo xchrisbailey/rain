@@ -2419,7 +2419,13 @@ fn queued_operations_after_structure_remap_or_are_refused_with_a_message() {
         rt.update(move |app, _tx| {
             app.spreadsheet.edit.pending_conflict_check = Some(999);
             let id = app.spreadsheet.edit.next_id();
-            let base = app.sheet_base_rev(&path_for_entry);
+            let base = app
+                .spreadsheet
+                .edit
+                .base_revs
+                .get(&path_for_entry)
+                .copied()
+                .or(app.spreadsheet.rev);
             app.spreadsheet
                 .edit
                 .queue
