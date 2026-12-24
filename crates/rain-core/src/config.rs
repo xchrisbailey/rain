@@ -1,17 +1,13 @@
 //! Persisted UI and connection settings stored outside the vault.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
 use crate::vault::VaultError;
-
-static SETTINGS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Pending asynchronous settings/recent file saves keyed by destination path.
 fn pending_saves() -> &'static (Mutex<HashMap<PathBuf, usize>>, Condvar) {
@@ -227,31 +223,7 @@ impl AppSettings {
             fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_vec_pretty(self)?;
-        let seq = SETTINGS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".settings-tmp-{}-{seq}", std::process::id());
-        let tmp_path = path.parent().unwrap_or(Path::new(".")).join(tmp_name);
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-            }
-            file.write_all(&json)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_result?;
+        crate::atomic::write_atomic(path, &json, ".settings-tmp", Some(0o600))?;
         Ok(())
     }
 }

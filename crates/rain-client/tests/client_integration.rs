@@ -3132,7 +3132,7 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
             );
             assert!(
                 message.contains(
-                    "Data!H1 would show 9 instead of 16, because it finds cells by position (INDEX)"
+                    "Data!H1 would show 9 instead of 16, because INDEX depends on where cells are in its range"
                 ),
                 "{message}"
             );

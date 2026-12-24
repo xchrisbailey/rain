@@ -1,6 +1,7 @@
 //! Core domain types, Markdown <-> Block codec, atomic vault storage,
 //! derived SQLite WAL + FTS5 index, and FSEvents watcher for Rain.
 
+pub mod atomic;
 pub mod config;
 pub mod domain;
 pub mod index;
@@ -54,13 +55,14 @@ pub use spreadsheet::{
     EditOp, EditSpreadsheetResponse, FORMULA_ERROR_CODES, FormatRange, FormatRule, FormatsRestore,
     FormulaReference, FrozenPanes, MAX_CHANGED_RESULTS, MAX_CLIPBOARD_CELLS, MAX_COLUMN_WIDTH,
     MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS, MAX_ROWS, MIN_COLUMN_WIDTH,
-    NamedColor, NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
-    RAIN_SHEET_CLIPBOARD_MIME, ReferenceCell, ReferenceKind, ResolvedCellFormat, ResultChange,
-    Sheet, SheetCell, SheetCellRef, SheetCellRestore, SheetOverview, SortColumn, SortDirection,
-    SortRestore, Spreadsheet, SpreadsheetCells, SpreadsheetDate, SpreadsheetDisplaySnapshot,
-    SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError, SpreadsheetStats,
-    SpreadsheetSummary, StructureChange, StructureMove, adjust_formula, apply_format_rule,
-    block_from_tsv, copy_block, decode_tsv, encode_tsv, encode_typed_cell, fill_preview_value,
+    NamedColor, NewCellError, PREPARED_READ_ATTEMPTS, PreparedReadSelection,
+    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, RAIN_SHEET_CLIPBOARD_MIME,
+    ReferenceCell, ReferenceKind, ResolvedCellFormat, ResultChange, Sheet, SheetCell, SheetCellRef,
+    SheetCellRestore, SheetOverview, SortColumn, SortDirection, SortRestore, Spreadsheet,
+    SpreadsheetCells, SpreadsheetDate, SpreadsheetDisplaySnapshot, SpreadsheetEdge,
+    SpreadsheetOverview, SpreadsheetParseError, SpreadsheetStats, SpreadsheetSummary,
+    StructureChange, StructureMove, adjust_formula, apply_format_rule, block_from_tsv,
+    column_letters, copy_block, decode_tsv, encode_tsv, encode_typed_cell, fill_preview_value,
     formula_references, move_decimal_point, new_edit_origin, parse_typed_cell, quote_sheet_name,
     resolve_format, simplify_format_rules, typed_cell_text, whole_sheet_target,
 };

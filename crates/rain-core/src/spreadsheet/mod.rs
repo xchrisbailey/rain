@@ -61,6 +61,7 @@ pub mod export;
 mod fill;
 mod format;
 mod formula;
+mod formula_text;
 pub mod import;
 mod sort;
 pub use export::{
@@ -71,8 +72,8 @@ mod structure;
 
 pub(crate) use calc::{CalcQuery, PrecomputedStructural};
 pub use calc::{
-    CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
-    SpreadsheetDisplaySnapshot,
+    CommittedSpreadsheetEdit, PREPARED_READ_ATTEMPTS, PreparedReadSelection,
+    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, SpreadsheetDisplaySnapshot,
 };
 pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, IndexCalcMode, IndexCalcOutcome,
@@ -1028,7 +1029,7 @@ pub struct SheetCell {
     pub spilled: bool,
 }
 
-fn is_false(value: &bool) -> bool {
+pub(super) fn is_false(value: &bool) -> bool {
     !*value
 }
 
@@ -2172,7 +2173,17 @@ pub(crate) fn uncalculated_cells(
     }
 }
 
-pub(super) fn column_letters(mut column: u32) -> String {
+pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
+pub fn column_letters(mut column: u32) -> String {
     let mut out = Vec::new();
     while column > 0 {
         let rem = (column - 1) % 26;

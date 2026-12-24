@@ -1,15 +1,11 @@
 //! Small persisted list of recently opened Vault Items kept beside settings.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use rain_core::config::wait_for_pending_saves;
-
-static RECENT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default, Serialize, Deserialize)]
 struct RecentFile {
@@ -56,26 +52,5 @@ pub fn save_recent(settings_path: &Path, items: &[String]) {
     }) else {
         return;
     };
-    let seq = RECENT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".recents-tmp-{}-{seq}", std::process::id());
-    let tmp_path = path.parent().unwrap_or(Path::new(".")).join(tmp_name);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, &path)?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
+    let _ = rain_core::atomic::write_atomic(&path, &json, ".recents-tmp", Some(0o600));
 }

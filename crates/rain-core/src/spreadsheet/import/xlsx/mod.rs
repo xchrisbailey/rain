@@ -2564,7 +2564,7 @@ fn calculate_all(
                 Ok(result) => result,
                 Err(payload) => Err(format!(
                     "formula engine panicked: {}",
-                    super::panic_message(&*payload)
+                    super::super::panic_message(&*payload)
                 )),
             };
             let _ = tx.send(outcome);

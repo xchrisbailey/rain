@@ -1,3 +1,4 @@
+mod common;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -24,104 +25,25 @@ fn start_app(
     RainClient,
     Runtime<RainApp>,
 ) {
-    let tmp = TempDir::new().unwrap();
-    for (path, contents) in files {
-        let abs = tmp.path().join(path);
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(abs, contents).unwrap();
-    }
-    let tokio_rt = Arc::new(
-        Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
-    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
-    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    cfg.advertise_host = Some("127.0.0.1".into());
-    cfg.seed_if_empty = false;
-    cfg.enable_watcher = true;
-    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
-    let client = RainClient::new(handle.base_url(), handle.local_token());
-    let conn = ConnectionInfo {
-        mode: ConnectionMode::Local,
-        server_url: handle.base_url().to_owned(),
-        ws_connected: false,
-        embedded_server: Some(handle),
-    };
-    let app_state = RainApp::from_existing_client(
-        Arc::clone(&tokio_rt),
-        client.clone(),
-        conn,
-        AppSettings::default(),
-        tmp.path().join(".rain/settings.json"),
-    )
-    .unwrap();
-    let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
-        .with_state(app_state)
-        .titlebar(app_titlebar())
-        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
-    rt.frame(1.0 / 60.0);
-    std::thread::sleep(Duration::from_millis(120));
-    (tmp, tokio_rt, client, rt)
+    let app = common::start_app_with(files, common::TestOptions::default());
+    (app.tmp, app.tokio_rt, app.client, app.rt)
 }
 
-fn stop(mut rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
-    if let Some(task) = rt.state.ws_task.take() {
-        task.abort();
-    }
-    let server = rt.state.connection.embedded_server.take();
-    drop(rt);
-    if let Some(server) = server {
-        tokio_rt.block_on(server.shutdown());
-    }
+fn stop(rt: Runtime<RainApp>, tokio_rt: &Arc<tokio::runtime::Runtime>) {
+    common::stop_app(rt, tokio_rt);
 }
 
 fn pump_until(
     rt: &mut Runtime<RainApp>,
     label: &str,
     timeout: Duration,
-    mut pred: impl FnMut(&RainApp) -> bool,
+    pred: impl FnMut(&RainApp) -> bool,
 ) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        rt.update(|state, _tx| {
-            state.drain_messages();
-            state.pump_sheet_edits();
-        });
-        rt.frame(1.0 / 60.0);
-        if pred(&rt.state) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {label}: path={:?} rev={:?} cell={:?} sheet={:?} buffer={:?} mode={:?} notice={:?} conflicts={:?}",
-            rt.state.spreadsheet.path,
-            rt.state.spreadsheet.rev,
-            rt.state.spreadsheet.edit.edit_cell,
-            rt.state.spreadsheet.edit.edit_sheet,
-            rt.state.spreadsheet.edit.buffer.text,
-            rt.state.spreadsheet.edit.mode,
-            rt.state.spreadsheet.edit.notice,
-            rt.state.spreadsheet.edit.conflicts.len(),
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    common::pump_until_with(rt, label, timeout, pred);
 }
 
 fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
-    let p = path.clone();
-    rt.update(move |app, _tx| app.open_spreadsheet(p));
-    pump_until(rt, "sheet open", Duration::from_secs(4), |app| {
-        app.active_view == ActiveView::Spreadsheet
-            && app.spreadsheet.path.as_ref() == Some(path)
-            && app.spreadsheet.overview.is_some()
-            && app.spreadsheet.active_sheet_name().is_some()
-    });
-    rt.frame(1.0 / 60.0);
+    common::open_sheet(rt, path);
 }
 
 fn select(rt: &mut Runtime<RainApp>, row: usize, col: usize) {
@@ -552,11 +474,51 @@ fn quit_confirm_defers_once_names_items_and_cancel_is_default() {
     });
     start_typing(&mut rt, "unsaved");
     let mut allowed = true;
+    let started = Instant::now();
     rt.update(|app, _tx| {
         allowed = app.handle_quit_request();
     });
     assert!(!allowed, "unreachable save must defer quit");
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "quit request blocked the UI thread for {:?}",
+        started.elapsed()
+    );
+    assert!(
+        rt.state.pending_leave.is_some() || rt.state.quit_confirm.is_some(),
+        "quit must show saving or the failure choice"
+    );
+    rt.frame(1.0 / 60.0);
+    let keys: Vec<String> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+    assert!(
+        keys.iter()
+            .any(|k| k == "saving-modal" || k == "quit-modal"),
+        "{keys:?}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.quit_confirm.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "quit failure choice never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let modal = rt.state.quit_confirm.as_ref().expect("quit confirmation");
+    assert!(
+        modal
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.to_lowercase().contains("save")),
+        "failure reason missing: {:?}",
+        modal.reason
+    );
     assert!(
         modal
             .items
@@ -2626,5 +2588,110 @@ fn too_wide_number_aria_label_has_the_full_value_not_hashes() {
             .any(|element| element.text.as_deref() == Some("###")),
         "the drawn cell should still abbreviate the too-wide number"
     );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn unreachable_server_switch_does_not_freeze_and_lets_the_person_stay_or_switch() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\none\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[("Switch.sheet", initial)]);
+    let path = SpreadsheetPath::new("Switch.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, 0, 0);
+    start_typing(&mut rt, "unsaved");
+    rt.update(|app, _tx| {
+        app.client = RainClient::new("http://127.0.0.1:1", "bad");
+        let _ = app.msg_tx.send(AppMsg::RemoteConnected {
+            url: "http://127.0.0.1:2".to_owned(),
+            token: "new-token".to_owned(),
+            device_id: None,
+        });
+    });
+    let started = Instant::now();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        started.elapsed() < Duration::from_millis(250),
+        "server switch frame blocked for {:?}",
+        started.elapsed()
+    );
+    assert!(
+        rt.state.pending_leave.is_some() || rt.state.quit_confirm.is_some(),
+        "switch must show saving or the failure choice"
+    );
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.quit_confirm.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "switch failure choice never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let modal = rt.state.quit_confirm.as_ref().expect("switch confirmation");
+    assert!(matches!(
+        modal.action,
+        rain_app::ui::quit_modal::QuitConfirmAction::Switch { .. }
+    ));
+    assert!(
+        modal
+            .items
+            .iter()
+            .any(|item| item.contains("Switch.sheet") && item.contains("A1")),
+        "{:?}",
+        modal.items
+    );
+    assert!(
+        modal
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.to_lowercase().contains("save")),
+        "{:?}",
+        modal.reason
+    );
+    // Staying keeps the edit and does not switch servers.
+    let old_url = rt.state.connection.server_url.clone();
+    rt.update(|app, tx| app.cancel_quit_confirm(tx));
+    assert_eq!(rt.state.connection.server_url, old_url);
+    assert!(
+        !rt.state.spreadsheet.edit.failed_edits.is_empty()
+            || rt
+                .state
+                .spreadsheet
+                .edit
+                .overlay(&path, "Data", CellRef::parse_a1("A1").unwrap())
+                .is_some()
+    );
+    // Switching anyway discards the listed changes and changes server.
+    rt.update(|app, _tx| {
+        let _ = app.msg_tx.send(AppMsg::RemoteConnected {
+            url: "http://127.0.0.1:2".to_owned(),
+            token: "new-token".to_owned(),
+            device_id: None,
+        });
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.update(|state, _tx| {
+            state.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        if rt.state.quit_confirm.is_some() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "second switch failure choice never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rt.update(|app, tx| app.confirm_quit_without_saving(tx));
+    assert_eq!(rt.state.connection.server_url, "http://127.0.0.1:2");
+    assert_eq!(rt.state.active_view, ActiveView::Home);
     stop(rt, &tokio_rt);
 }

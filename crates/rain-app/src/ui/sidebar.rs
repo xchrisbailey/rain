@@ -523,7 +523,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             )
     });
 
-    // Scrollable workspace tree: PAGES (root drop zone), SPREADSHEETS at root, FOLDERS, RECENT
     let mut tree = col().key("sidebar-tree").w_full().gap(2.0);
     let (root_pages, root_sheets, folder_tree) =
         build_folder_tree(&state.folders, &state.pages, &state.spreadsheets);
@@ -710,7 +709,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         }
     }
 
-    // RECENT section (up to 3 recently opened/updated Vault Items)
     let recent = vault_items::recent_items(state, 3);
     if !recent.is_empty() {
         let now = Utc::now();

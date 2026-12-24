@@ -9,12 +9,12 @@ use super::clipboard::{
     CellEditRestore, CellRestoreEntry, ClipboardFormatRule, MAX_CLIPBOARD_CELLS, SheetCellRestore,
     clear_format, clip_formats, rect_format, validate_fill_spills,
 };
-use super::edit::EditError;
+use super::edit::{EditError, validate_range};
 use super::engine::Engine;
 use super::formula::{ReferenceEdit, rewrite_formula};
 use super::{
-    CellFormat, CellRange, CellRef, CellValue, FormatRule, FormatsRestore, MAX_COLUMNS, MAX_ROWS,
-    Sheet, Spreadsheet, SpreadsheetDate,
+    CellFormat, CellRange, CellRef, CellValue, FormatRule, FormatsRestore, Sheet, Spreadsheet,
+    SpreadsheetDate,
 };
 
 const MONTHS_FULL: [&str; 12] = [
@@ -598,23 +598,6 @@ impl Series {
     }
 }
 
-fn validate_range(range: CellRange) -> Result<(), EditError> {
-    if range.start.row == 0
-        || range.end.row == 0
-        || range.start.column == 0
-        || range.end.column == 0
-        || range.start.row > range.end.row
-        || range.start.column > range.end.column
-        || range.end.row > MAX_ROWS
-        || range.end.column > MAX_COLUMNS
-    {
-        return Err(EditError(
-            "fill range is outside spreadsheet limits".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 fn fill_layout(source: CellRange, target: CellRange) -> Result<Axis, EditError> {
     if source.start.column == target.start.column
         && source.end.column == target.end.column
@@ -1154,7 +1137,6 @@ pub(crate) fn apply_fill_with_skipped_rows(
         }
     }
 
-    // Formatting: clear the target, then repeat the source's clipped rules.
     let mut rules = original_formats.clone();
     rules.push(FormatRule {
         target: rect_format(target),

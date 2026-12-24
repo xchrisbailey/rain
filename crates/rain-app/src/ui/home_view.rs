@@ -998,7 +998,6 @@ fn build_folders_card(
     small_style: TextStyle,
     count_style: TextStyle,
 ) -> El {
-    // Count Pages and Spreadsheets per folder (including descendants).
     let mut folder_counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for p in &state.pages {
         if let Some(f_str) = p.path.folder() {

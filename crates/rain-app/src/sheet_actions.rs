@@ -1192,181 +1192,6 @@ impl RainApp {
     }
 }
 
-fn axis_rename_or_delete(sheet: &mut Option<String>, movement: &StructureMove) -> bool {
-    match movement {
-        StructureMove::RenameSheet { sheet: old, name } => {
-            if sheet.as_deref() == Some(old.as_str()) {
-                *sheet = Some(name.clone());
-            }
-        }
-        StructureMove::DeleteSheet { sheet: deleted }
-            if sheet.as_deref() == Some(deleted.as_str()) =>
-        {
-            *sheet = None;
-            return false;
-        }
-        _ => {}
-    }
-    true
-}
-
-pub fn map_selection_through_structure(
-    sheet: &str,
-    selection: GridSelection,
-    structure: &StructureChange,
-) -> GridSelection {
-    if structure.moves.is_empty() {
-        if structure
-            .rows_or_columns_moved
-            .iter()
-            .any(|name| name == sheet)
-            || structure.sheets_changed
-        {
-            return selection;
-        }
-        return selection;
-    }
-    let map_row = |start_sheet: &str, start_row: u32| -> Option<(String, u32)> {
-        let mut current_sheet = Some(start_sheet.to_owned());
-        let mut row = start_row;
-        let mut deleted = false;
-        for movement in &structure.moves {
-            current_sheet.as_ref()?;
-            if !axis_rename_or_delete(&mut current_sheet, movement) {
-                return None;
-            }
-            let sheet_name = current_sheet.clone()?;
-            if deleted {
-                continue;
-            }
-            match movement {
-                StructureMove::InsertRows {
-                    sheet: moved,
-                    row: at,
-                    count,
-                } if moved == &sheet_name => {
-                    if row >= *at {
-                        row = row.checked_add(*count)?;
-                        if row > MAX_ROWS {
-                            deleted = true;
-                        }
-                    }
-                }
-                StructureMove::DeleteRows {
-                    sheet: moved,
-                    row: at,
-                    count,
-                } if moved == &sheet_name => {
-                    let end = at.saturating_add(*count).saturating_sub(1);
-                    if row >= *at && row <= end {
-                        deleted = true;
-                    } else if row > end {
-                        row = row.saturating_sub(*count);
-                    }
-                }
-                _ => {}
-            }
-        }
-        current_sheet.map(|sheet| (sheet, row))
-    };
-    let map_col = |start_sheet: &str, start_col: u32| -> Option<(String, u32)> {
-        let mut current_sheet = Some(start_sheet.to_owned());
-        let mut col = start_col;
-        let mut deleted = false;
-        for movement in &structure.moves {
-            current_sheet.as_ref()?;
-            if !axis_rename_or_delete(&mut current_sheet, movement) {
-                return None;
-            }
-            let sheet_name = current_sheet.clone()?;
-            if deleted {
-                continue;
-            }
-            match movement {
-                StructureMove::InsertColumns {
-                    sheet: moved,
-                    column: at,
-                    count,
-                } if moved == &sheet_name => {
-                    if col >= *at {
-                        col = col.checked_add(*count)?;
-                        if col > MAX_COLUMNS {
-                            deleted = true;
-                        }
-                    }
-                }
-                StructureMove::DeleteColumns {
-                    sheet: moved,
-                    column: at,
-                    count,
-                } if moved == &sheet_name => {
-                    let end = at.saturating_add(*count).saturating_sub(1);
-                    if col >= *at && col <= end {
-                        deleted = true;
-                    } else if col > end {
-                        col = col.saturating_sub(*count);
-                    }
-                }
-                _ => {}
-            }
-        }
-        current_sheet.map(|sheet| (sheet, col))
-    };
-
-    let anchor_row = selection.anchor.row as u32 + 1;
-    let anchor_col = selection.anchor.col as u32 + 1;
-    let focus_row = selection.focus.row as u32 + 1;
-    let focus_col = selection.focus.col as u32 + 1;
-    match selection.kind {
-        GridSelectionKind::Rows => {
-            let row_a = map_row(sheet, anchor_row)
-                .map(|(_, row)| row)
-                .unwrap_or(anchor_row);
-            let row_f = map_row(sheet, focus_row)
-                .map(|(_, row)| row)
-                .unwrap_or(focus_row);
-            GridSelection {
-                anchor: GridCellPos::new(row_a.min(MAX_ROWS) as usize - 1, 0),
-                focus: GridCellPos::new(row_f.min(MAX_ROWS) as usize - 1, 0),
-                kind: GridSelectionKind::Rows,
-            }
-        }
-        GridSelectionKind::Columns => {
-            let col_a = map_col(sheet, anchor_col)
-                .map(|(_, col)| col)
-                .unwrap_or(anchor_col);
-            let col_f = map_col(sheet, focus_col)
-                .map(|(_, col)| col)
-                .unwrap_or(focus_col);
-            GridSelection {
-                anchor: GridCellPos::new(0, col_a.min(MAX_COLUMNS) as usize - 1),
-                focus: GridCellPos::new(0, col_f.min(MAX_COLUMNS) as usize - 1),
-                kind: GridSelectionKind::Columns,
-            }
-        }
-        GridSelectionKind::Cells => {
-            let map_cell = |row: u32, col: u32| -> (u32, u32) {
-                let mapped_sheet = map_row(sheet, row)
-                    .map(|(s, _)| s)
-                    .or_else(|| map_col(sheet, col).map(|(s, _)| s));
-                if mapped_sheet.is_none() {
-                    return (row, col);
-                }
-                let row = map_row(sheet, row).map(|(_, r)| r).unwrap_or(row);
-                let col = map_col(sheet, col).map(|(_, c)| c).unwrap_or(col);
-                (row.min(MAX_ROWS), col.min(MAX_COLUMNS))
-            };
-            let (ar, ac) = map_cell(anchor_row, anchor_col);
-            let (fr, fc) = map_cell(focus_row, focus_col);
-            GridSelection {
-                anchor: GridCellPos::new(ar as usize - 1, ac as usize - 1),
-                focus: GridCellPos::new(fr as usize - 1, fc as usize - 1),
-                kind: GridSelectionKind::Cells,
-            }
-        }
-    }
-}
-
 pub fn apply_structure_to_overview_names(
     overview: &mut rain_core::SpreadsheetOverview,
     structure: &StructureChange,
@@ -1377,102 +1202,6 @@ pub fn apply_structure_to_overview_names(
         {
             entry.name = name.clone();
         }
-    }
-}
-
-pub fn map_sheet_name_through_structure(
-    sheet: &str,
-    structure: &StructureChange,
-) -> Option<String> {
-    let mut current = sheet.to_owned();
-    for movement in &structure.moves {
-        match movement {
-            StructureMove::RenameSheet { sheet: old, name } if current == *old => {
-                current = name.clone();
-            }
-            StructureMove::DeleteSheet { sheet: deleted } if current == *deleted => {
-                return None;
-            }
-            _ => {}
-        }
-    }
-    Some(current)
-}
-
-fn map_cell_for_sheet(
-    sheet: &str,
-    row: u32,
-    col: u32,
-    structure: &StructureChange,
-) -> Option<(String, u32, u32)> {
-    let mut current = sheet.to_owned();
-    let mut row = row;
-    let mut col = col;
-    let mut row_deleted = false;
-    let mut col_deleted = false;
-    for movement in &structure.moves {
-        match movement {
-            StructureMove::RenameSheet { sheet: old, name } if current == *old => {
-                current = name.clone();
-            }
-            StructureMove::DeleteSheet { sheet: deleted } if current == *deleted => {
-                return None;
-            }
-            StructureMove::InsertRows {
-                sheet: moved,
-                row: at,
-                count,
-            } if current == *moved && !row_deleted => {
-                if row >= *at {
-                    row = row.checked_add(*count)?;
-                    if row > MAX_ROWS {
-                        row_deleted = true;
-                    }
-                }
-            }
-            StructureMove::DeleteRows {
-                sheet: moved,
-                row: at,
-                count,
-            } if current == *moved && !row_deleted => {
-                let end = at.saturating_add(*count).saturating_sub(1);
-                if row >= *at && row <= end {
-                    row_deleted = true;
-                } else if row > end {
-                    row = row.saturating_sub(*count);
-                }
-            }
-            StructureMove::InsertColumns {
-                sheet: moved,
-                column: at,
-                count,
-            } if current == *moved && !col_deleted => {
-                if col >= *at {
-                    col = col.checked_add(*count)?;
-                    if col > MAX_COLUMNS {
-                        col_deleted = true;
-                    }
-                }
-            }
-            StructureMove::DeleteColumns {
-                sheet: moved,
-                column: at,
-                count,
-            } if current == *moved && !col_deleted => {
-                let end = at.saturating_add(*count).saturating_sub(1);
-                if col >= *at && col <= end {
-                    col_deleted = true;
-                } else if col > end {
-                    col = col.saturating_sub(*count);
-                }
-            }
-            _ => {}
-        }
-    }
-    if row_deleted || col_deleted {
-        None
-    } else {
-        Some((current, row, col))
     }
 }
 
@@ -1487,7 +1216,10 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
     if structure.moves.is_empty() {
         return EditOpMap::Mapped(op.clone());
     }
-    let map = |sheet: &str, row: u32, col: u32| map_cell_for_sheet(sheet, row, col, structure);
+    let map = |sheet: &str, row: u32, col: u32| {
+        crate::sheet_map::map_cell(sheet, CellRef::new(row.max(1), col.max(1)), structure)
+            .map(|(mapped_sheet, cell)| (mapped_sheet, cell.row, cell.column))
+    };
     let refuse_range = || {
         EditOpMap::Refused(
             "A queued change was not applied because its cells were deleted or changed elsewhere."
@@ -1496,7 +1228,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
     };
     match op {
         EditOp::SetCells { sheet, cells } => {
-            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
                 return EditOpMap::Refused(
                     "A queued change was not applied because its Sheet was deleted elsewhere."
                         .to_owned(),
@@ -1526,7 +1258,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             }
         }
         EditOp::ClearCells { sheet, cells } => {
-            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
                 return EditOpMap::Refused(
                     "A queued change was not applied because its Sheet was deleted elsewhere."
                         .to_owned(),
@@ -1616,7 +1348,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             sheet,
             name,
             restore,
-        } => match map_sheet_name_through_structure(sheet, structure) {
+        } => match crate::sheet_map::map_sheet(sheet, structure) {
             Some(new_sheet) => EditOpMap::Mapped(EditOp::RenameSheet {
                 sheet: new_sheet,
                 name: name.clone(),
@@ -1627,20 +1359,18 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                     .to_owned(),
             ),
         },
-        EditOp::MoveSheet { sheet, index } => {
-            match map_sheet_name_through_structure(sheet, structure) {
-                Some(new_sheet) => EditOpMap::Mapped(EditOp::MoveSheet {
-                    sheet: new_sheet,
-                    index: *index,
-                }),
-                None => EditOpMap::Refused(
-                    "A queued Sheet move was not applied because its Sheet was deleted elsewhere."
-                        .to_owned(),
-                ),
-            }
-        }
+        EditOp::MoveSheet { sheet, index } => match crate::sheet_map::map_sheet(sheet, structure) {
+            Some(new_sheet) => EditOpMap::Mapped(EditOp::MoveSheet {
+                sheet: new_sheet,
+                index: *index,
+            }),
+            None => EditOpMap::Refused(
+                "A queued Sheet move was not applied because its Sheet was deleted elsewhere."
+                    .to_owned(),
+            ),
+        },
         EditOp::DeleteSheet { sheet, restore } => {
-            match map_sheet_name_through_structure(sheet, structure) {
+            match crate::sheet_map::map_sheet(sheet, structure) {
                 Some(new_sheet) => EditOpMap::Mapped(EditOp::DeleteSheet {
                     sheet: new_sheet,
                     restore: restore.clone(),
@@ -1657,7 +1387,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             format,
             restore,
         } => {
-            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
                 return EditOpMap::Refused(
                     "A queued format was not applied because its Sheet was deleted elsewhere."
                         .to_owned(),
@@ -1713,7 +1443,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             widths,
             restore,
         } => {
-            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
                 return EditOpMap::Refused(
                     "A queued width change was not applied because its Sheet was deleted elsewhere."
                         .to_owned(),
@@ -1742,7 +1472,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             sheet,
             frozen,
             restore,
-        } => match map_sheet_name_through_structure(sheet, structure) {
+        } => match crate::sheet_map::map_sheet(sheet, structure) {
             Some(new_sheet) => EditOpMap::Mapped(EditOp::SetFrozen {
                 sheet: new_sheet,
                 frozen: *frozen,
@@ -1760,7 +1490,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             heading_row,
             restore,
         } => {
-            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
                 return EditOpMap::Refused(
                     "A queued sort was not applied because its Sheet was deleted elsewhere."
                         .to_owned(),
@@ -1809,7 +1539,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             tiles_rows,
             tiles_cols,
         } => {
-            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
                 return EditOpMap::Refused(
                     "A queued paste was not applied because its Sheet was deleted elsewhere."
                         .to_owned(),
@@ -1862,7 +1592,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             target,
             skip_rows,
         } => {
-            let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
                 return EditOpMap::Refused(
                     "The queued fill was not applied because its Sheet was deleted elsewhere."
                         .to_owned(),
@@ -1915,7 +1645,7 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
             let mut missing = false;
             for sheet_restore in &mut mapped.sheets {
                 if let Some(new_sheet) =
-                    map_sheet_name_through_structure(&sheet_restore.sheet, structure)
+                    crate::sheet_map::map_sheet(&sheet_restore.sheet, structure)
                 {
                     sheet_restore.sheet = new_sheet;
                     mapped_any = true;
@@ -1949,19 +1679,25 @@ fn map_row_op(
     restore: Option<&rain_core::spreadsheet::RowsRestore>,
     refuse: impl Fn() -> EditOpMap,
 ) -> EditOpMap {
-    let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+    let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
         return EditOpMap::Refused(
             "A queued row change was not applied because its Sheet was deleted elsewhere."
                 .to_owned(),
         );
     };
-    let Some((_, start, _)) = map_cell_for_sheet(sheet, row, 1, structure) else {
+    let Some((_, start, _)) =
+        crate::sheet_map::map_cell(sheet, CellRef::new(row.max(1), 1), structure)
+            .map(|(mapped_sheet, cell)| (mapped_sheet, cell.row, cell.column))
+    else {
         return EditOpMap::Refused(
             "A queued row change was not applied because its row was deleted elsewhere.".to_owned(),
         );
     };
     let end = row.saturating_add(count.saturating_sub(1));
-    let Some((_, mapped_end, _)) = map_cell_for_sheet(sheet, end, 1, structure) else {
+    let Some((_, mapped_end, _)) =
+        crate::sheet_map::map_cell(sheet, CellRef::new(end.max(1), 1), structure)
+            .map(|(mapped_sheet, cell)| (mapped_sheet, cell.row, cell.column))
+    else {
         return EditOpMap::Refused(
             "A queued row change was not applied because one of its rows was deleted elsewhere."
                 .to_owned(),
@@ -1997,20 +1733,26 @@ fn map_column_op(
     restore: Option<&rain_core::spreadsheet::ColumnsRestore>,
     refuse: impl Fn() -> EditOpMap,
 ) -> EditOpMap {
-    let Some(new_sheet) = map_sheet_name_through_structure(sheet, structure) else {
+    let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
         return EditOpMap::Refused(
             "A queued column change was not applied because its Sheet was deleted elsewhere."
                 .to_owned(),
         );
     };
-    let Some((_, _, start)) = map_cell_for_sheet(sheet, 1, column, structure) else {
+    let Some((_, _, start)) =
+        crate::sheet_map::map_cell(sheet, CellRef::new(1, column.max(1)), structure)
+            .map(|(mapped_sheet, cell)| (mapped_sheet, cell.row, cell.column))
+    else {
         return EditOpMap::Refused(
             "A queued column change was not applied because its column was deleted elsewhere."
                 .to_owned(),
         );
     };
     let end = column.saturating_add(count.saturating_sub(1));
-    let Some((_, _, mapped_end)) = map_cell_for_sheet(sheet, 1, end, structure) else {
+    let Some((_, _, mapped_end)) =
+        crate::sheet_map::map_cell(sheet, CellRef::new(1, end.max(1)), structure)
+            .map(|(mapped_sheet, cell)| (mapped_sheet, cell.row, cell.column))
+    else {
         return EditOpMap::Refused(
             "A queued column change was not applied because one of its columns was deleted elsewhere."
                 .to_owned(),

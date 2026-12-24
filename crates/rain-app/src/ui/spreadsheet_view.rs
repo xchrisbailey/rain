@@ -309,7 +309,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     } else {
         None
     };
-    // Keep the formula bar full width on its own row under the title.
     let mut formula_area = col()
         .key("sheet-formula-area")
         .w_full()
@@ -670,7 +669,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .child(grid),
     );
 
-    // Sheet tabs and selection statistics
     let tabs = crate::ui::sheet_chrome::tabs_strip(state, palette);
 
     let filter_active = state.spreadsheet.has_active_filter();

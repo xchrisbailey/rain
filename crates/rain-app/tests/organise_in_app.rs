@@ -1,10 +1,11 @@
+mod common;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rain_app::app::{ActiveView, AppMsg, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::app::{ActiveView, AppMsg, ConnectionInfo, RainApp};
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
 use rain_client::RainClient;
 use rain_core::{
@@ -12,7 +13,7 @@ use rain_core::{
     ThemeMode,
 };
 use rain_server::{RainServer, ServerConfig};
-use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use rune::{Key, KeyEvent, Mods, Runtime, TextEdit};
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
@@ -25,57 +26,23 @@ fn start(
     Arc<tokio::runtime::Runtime>,
     PathBuf,
 ) {
-    let tokio_rt = Arc::new(
-        Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
-    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
-    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    cfg.advertise_host = Some("127.0.0.1".into());
-    cfg.seed_if_empty = true;
-    cfg.enable_watcher = true;
-    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
-    let client = RainClient::new(handle.base_url(), handle.local_token());
-    let conn = ConnectionInfo {
-        mode: ConnectionMode::Local,
-        server_url: handle.base_url().to_owned(),
-        ws_connected: true,
-        embedded_server: Some(handle),
-    };
-    let settings_path = tmp.path().join(".rain/settings.json");
-    let app_state = RainApp::from_existing_client(
-        Arc::clone(&tokio_rt),
-        client.clone(),
-        conn,
+    let started = common::start_at(
+        tmp.path(),
+        &[],
+        &[],
         settings,
-        settings_path.clone(),
-    )
-    .unwrap();
-    let mut rt = App::new(app_spec(|| unreachable!()))
-        .with_state(app_state)
-        .titlebar(app_titlebar())
-        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
-    rt.frame(1.0 / 60.0);
-    std::thread::sleep(Duration::from_millis(80));
-    (rt, client, tokio_rt, settings_path)
+        common::TestOptions {
+            seed_if_empty: true,
+            ws_connected: true,
+            ..common::TestOptions::default()
+        },
+    );
+    let settings_path = tmp.path().join(".rain/settings.json");
+    (started.rt, started.client, started.tokio_rt, settings_path)
 }
 
 fn pump_until(rt: &mut Runtime<RainApp>, label: &str, pred: impl Fn(&RainApp) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        rt.update(|state, _tx| {
-            state.drain_messages();
-        });
-        rt.frame(1.0 / 60.0);
-        if pred(&rt.state) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    panic!("timed out waiting for {label}");
+    common::pump_until_with(rt, label, Duration::from_secs(5), pred);
 }
 
 fn no_overflows(rt: &Runtime<RainApp>, label: &str) {

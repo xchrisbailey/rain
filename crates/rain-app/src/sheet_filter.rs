@@ -371,7 +371,6 @@ impl SheetFilter {
         }
         let max_display = total_rows.saturating_sub(self.effective_hidden.len());
         let display_row = display_row.min(max_display.saturating_sub(1));
-        // Find the smallest Sheet row whose visible rank (1-based) reaches display_row + 1.
         let target = display_row + 1;
         let mut low = 0usize;
         let mut high = total_rows.saturating_sub(1);
@@ -1076,7 +1075,6 @@ impl FilterState {
                     if let Some(panel) = &mut self.panel
                         && panel.sheet == *sheet
                     {
-                        // Deleting a filtered column closes its panel.
                         let col1 = panel.column + 1;
                         if col1 >= *column && col1 < column.saturating_add(*count) {
                             self.panel = None;
@@ -1394,23 +1392,8 @@ pub fn filter_value_label(key: &str) -> String {
 }
 
 fn shift_col(col0: u32, column1: u32, count: u32, insert: bool) -> Option<u32> {
-    let col1 = col0 + 1;
-    if insert {
-        if col1 >= column1 {
-            Some((col1 + count).saturating_sub(1))
-        } else {
-            Some(col0)
-        }
-    } else {
-        let end = column1.saturating_add(count - 1);
-        if col1 >= column1 && col1 <= end {
-            None
-        } else if col1 > end {
-            Some((col1 - count).saturating_sub(1))
-        } else {
-            Some(col0)
-        }
-    }
+    crate::sheet_map::shift_axis(col0 + 1, column1, count, insert, rain_core::MAX_COLUMNS)
+        .map(|column| column - 1)
 }
 
 fn remap_filter_columns(

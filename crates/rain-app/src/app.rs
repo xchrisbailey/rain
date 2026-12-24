@@ -86,6 +86,36 @@ use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
 use crate::ui::quit_modal::QuitConfirmState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
+
+/// What a deferred close, quit or server switch is waiting for.
+#[derive(Clone, Debug)]
+pub enum LeaveIntent {
+    Switch {
+        url: String,
+        token: String,
+        device_id: Option<String>,
+    },
+    Close,
+    Quit,
+}
+
+impl LeaveIntent {
+    fn saving_message(&self) -> &'static str {
+        match self {
+            Self::Switch { .. } => "Saving changes before switching servers…",
+            Self::Close => "Saving Spreadsheet edits before closing…",
+            Self::Quit => "Saving Spreadsheet edits before quitting…",
+        }
+    }
+}
+
+/// A close, quit or server switch waiting on background saves.
+#[derive(Clone, Debug)]
+pub struct PendingLeave {
+    pub intent: LeaveIntent,
+    pub started: Instant,
+    pub started_flush: bool,
+}
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
@@ -332,6 +362,8 @@ pub struct RainApp {
     pub(crate) persistence: Persistence,
     pub delete_modal: Option<DeleteModalState>,
     pub quit_confirm: Option<QuitConfirmState>,
+    pub pending_leave: Option<PendingLeave>,
+    pub persistence_flush: Option<mpsc::Receiver<()>>,
     pub quit_discarding_sheets: bool,
     pub drag_over_target: Option<DropTarget>,
     pub file_transfer: FileTransferState,
@@ -553,6 +585,8 @@ impl RainApp {
             persistence: Persistence::new(),
             delete_modal: None,
             quit_confirm: None,
+            pending_leave: None,
+            persistence_flush: None,
             quit_discarding_sheets: false,
             drag_over_target: None,
             file_transfer: FileTransferState::default(),
@@ -2386,6 +2420,9 @@ impl RainApp {
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
+                        if msg.starts_with("save failed:") {
+                            doc.dirty = true;
+                        }
                     }
                     self.status_notice = Some(msg);
                 }
@@ -2559,6 +2596,12 @@ async fn try_discover_local(vault_path: &Path, token_override: Option<&str>) -> 
 }
 
 fn setup(app: &mut RainApp, waker: Waker) {
+    static WARMED: std::sync::Once = std::sync::Once::new();
+    WARMED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("rain-downloads-dir".to_owned())
+            .spawn(crate::sheet_files::warm_downloads_dir);
+    });
     app.attach_waker(waker);
     app.start_ws_forwarder();
 }
@@ -2584,6 +2627,9 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if app.tick_spreadsheet(tx) {
+        changed = true;
+    }
+    if app.tick_pending_leave(tx) {
         changed = true;
     }
     if let Some(target_idx) = app.pending_focus_block
@@ -2695,7 +2741,12 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     }
     root = root.child(layout);
 
-    if state.quit_confirm.is_some() {
+    if let Some(pending) = state.pending_leave.as_ref() {
+        root = root.child(quit_modal::saving_view(
+            pending.intent.saving_message(),
+            &palette,
+        ));
+    } else if state.quit_confirm.is_some() {
         root = root.child(quit_modal::view(state, &palette));
     } else if state.palette_open {
         root = root.child(palette::view(state, &palette));

@@ -91,7 +91,6 @@ pub fn run_import_bench() -> Result<(), String> {
             .map_err(|e| format!("tokio runtime: {e}"))?,
     );
 
-    // Build a real 100,000-cell .xlsx workbook through Rain's own exporter.
     let generator = TempDir::new().map_err(|e| format!("gen temp: {e}"))?;
     write_big_sheet(generator.path())?;
     let gen_server = start_server(&tokio_rt, generator.path())?;
@@ -107,7 +106,6 @@ pub fn run_import_bench() -> Result<(), String> {
     gen_server.shutdown(&tokio_rt);
     drop(generator);
 
-    // Fresh vault and real server for the measured app import.
     let app_vault = TempDir::new().map_err(|e| format!("vault temp: {e}"))?;
     let server = start_server(&tokio_rt, app_vault.path())?;
     let client = RainClient::new(&server.url, &server.token);
@@ -214,7 +212,6 @@ pub fn run_import_bench() -> Result<(), String> {
         .and_then(|e| e.text)
         .unwrap_or_default();
 
-    // Save the imported Spreadsheet and wait for it to open.
     let save_start = Instant::now();
     rt.update(|app, _tx| app.confirm_import());
     loop {

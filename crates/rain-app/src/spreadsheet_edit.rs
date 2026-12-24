@@ -3,13 +3,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-use chrono::NaiveDate;
 use rain_client::ClientError;
 use rain_core::{
     CellAssignment, CellAssignments, CellInput, CellRange, CellRef, CellValue, ChangedRange,
     EditBatch, EditOp, EditSpreadsheetResponse, MAX_COLUMNS, MAX_ROWS, SheetCellRef,
-    SpreadsheetPath, SpreadsheetRevision, StructureChange, StructureMove, parse_typed_cell,
-    typed_cell_text,
+    SpreadsheetPath, SpreadsheetRevision, StructureChange, parse_typed_cell,
 };
 use rune::{Key, KeyEvent, TextEdit, Tx};
 
@@ -26,560 +24,11 @@ pub const SHEET_CELL_EDITOR_KEY: &str = "sheet-cell-editor";
 pub const SHEET_FORMULA_INPUT_KEY: &str = "sheet-formula-input";
 const MAX_UNDO_ENTRIES: usize = 100;
 
-/// Date field order for typed regional dates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DateOrder {
-    Mdy,
-    Dmy,
-    Ymd,
-}
-
-/// Decimal mark for numbers typed on their own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecimalMark {
-    Dot,
-    Comma,
-}
-
-/// The fixed regional conventions used when turning typed cell text into Rain's stored form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SheetRegion {
-    pub date_order: DateOrder,
-    pub decimal: DecimalMark,
-}
-
-impl Default for SheetRegion {
-    fn default() -> Self {
-        Self::fixed(DateOrder::Mdy, DecimalMark::Dot)
-    }
-}
-
-impl SheetRegion {
-    #[must_use]
-    pub const fn fixed(date_order: DateOrder, decimal: DecimalMark) -> Self {
-        Self {
-            date_order,
-            decimal,
-        }
-    }
-
-    /// Derives regional conventions from a locale tag such as `de_DE` or `en_US`.
-    #[must_use]
-    pub fn from_locale(locale: &str) -> Self {
-        let lower = locale.trim().to_ascii_lowercase().replace('-', "_");
-        let lang = lower.split(['_', '.', '@']).next().unwrap_or("");
-        let country = lower.split('_').nth(1).unwrap_or("");
-        let date_order = match (lang, country) {
-            ("ja" | "zh" | "ko" | "hu" | "sv" | "lt", _) => DateOrder::Ymd,
-            ("en", "us" | "ph") | ("es", "us") => DateOrder::Mdy,
-            _ => DateOrder::Dmy,
-        };
-        let comma = matches!(
-            lang,
-            "de" | "fr"
-                | "es"
-                | "it"
-                | "pt"
-                | "nl"
-                | "pl"
-                | "ru"
-                | "sv"
-                | "no"
-                | "nb"
-                | "da"
-                | "fi"
-                | "cs"
-                | "sk"
-                | "hu"
-                | "ro"
-                | "bg"
-                | "hr"
-                | "sr"
-                | "tr"
-                | "uk"
-                | "id"
-                | "vi"
-                | "el"
-                | "is"
-                | "lv"
-                | "et"
-                | "sl"
-        );
-        Self::fixed(
-            date_order,
-            if comma {
-                DecimalMark::Comma
-            } else {
-                DecimalMark::Dot
-            },
-        )
-    }
-
-    /// Reads the Mac's regional setting once for the running app.
-    #[must_use]
-    pub fn from_system() -> Self {
-        if let Ok(forced) = std::env::var("RAIN_LOCALE")
-            && !forced.trim().is_empty()
-        {
-            return Self::from_locale(&forced);
-        }
-        #[cfg(target_os = "macos")]
-        if let Ok(output) = std::process::Command::new("defaults")
-            .args(["read", "-g", "AppleLocale"])
-            .output()
-            && output.status.success()
-        {
-            let raw = String::from_utf8_lossy(&output.stdout);
-            let tag = raw.trim().trim_matches('"');
-            if !tag.is_empty() {
-                return Self::from_locale(tag);
-            }
-        }
-        for key in ["LC_ALL", "LC_TIME", "LANG"] {
-            if let Ok(value) = std::env::var(key)
-                && !value.trim().is_empty()
-            {
-                return Self::from_locale(&value);
-            }
-        }
-        Self::default()
-    }
-}
-
-/// Converts a typed cell string into the literal text sent to the server.
-#[must_use]
-pub fn normalize_cell_text(raw: &str, region: &SheetRegion) -> String {
-    if raw.is_empty() || raw.starts_with('=') || raw.starts_with('\'') {
-        return raw.to_owned();
-    }
-    if let Some(iso) = parse_regional_date(raw, region) {
-        return iso;
-    }
-    if let Some(number) = normalize_regional_number(raw, region) {
-        return number;
-    }
-    raw.to_owned()
-}
-
-/// Formats a stored cell value for editing in the given region.
-///
-/// The result reads back as the same value through normalize_cell_text.
-#[must_use]
-pub fn display_cell_text(value: &CellValue, region: &SheetRegion) -> String {
-    match value {
-        CellValue::Text(text) => {
-            let normalized = normalize_cell_text(text, region);
-            if parse_typed_cell(&normalized).as_ref() == Some(value) {
-                text.clone()
-            } else {
-                format!("'{text}")
-            }
-        }
-        CellValue::Number(number) => {
-            let base = typed_cell_text(value);
-            if region.decimal == DecimalMark::Comma && base.contains('.') {
-                let candidate = base.replace('.', ",");
-                if parse_typed_cell(&normalize_cell_text(&candidate, region)).as_ref()
-                    == Some(value)
-                {
-                    return candidate;
-                }
-            }
-            if parse_typed_cell(&normalize_cell_text(&base, region)).as_ref() == Some(value) {
-                base
-            } else {
-                // Fall back to an escaped literal only when the value cannot round-trip.
-                typed_cell_text(&CellValue::Number(*number))
-            }
-        }
-        CellValue::Bool(_) | CellValue::Date(_) | CellValue::Formula(_) => typed_cell_text(value),
-    }
-}
-
-/// Formats a stored cell value for editing, including percent cells shown as Excel does.
-///
-/// A percent-formatted number moves its decimal point two places right in text and
-/// gains a percent sign, so 0.05 opens as 5% and 0.011 as 1.1%.
-#[must_use]
-pub fn display_cell_text_for_format(
-    value: &CellValue,
-    region: &SheetRegion,
-    number_format: Option<&str>,
-) -> String {
-    if let CellValue::Number(_) = value
-        && number_format.is_some_and(|format| format.contains('%'))
-    {
-        let base = display_cell_text(value, region);
-        let mark = match region.decimal {
-            DecimalMark::Dot => '.',
-            DecimalMark::Comma => ',',
-        };
-        if let Some(moved) = rain_core::move_decimal_point(&base, 2, mark) {
-            return format!("{moved}%");
-        }
-    }
-    display_cell_text(value, region)
-}
-
-pub(crate) fn parse_edit_cell_text(
-    raw: &str,
-    region: &SheetRegion,
-    percent_cell: bool,
-) -> (String, Option<CellValue>, bool) {
-    if raw.is_empty() {
-        return (String::new(), None, false);
-    }
-    if raw.starts_with('=') || raw.starts_with('\'') {
-        let normalized = normalize_cell_text(raw, region);
-        let value = parse_typed_cell(&normalized);
-        return (normalized, value, false);
-    }
-    if let Some(body) = raw.strip_suffix('%')
-        && !body.is_empty()
-    {
-        let normalized_body = normalize_cell_text(body, region);
-        if matches!(
-            parse_typed_cell(&normalized_body),
-            Some(CellValue::Number(_))
-        ) {
-            let percent_text = format!("{normalized_body}%");
-            if let Some(CellValue::Number(number)) = parse_typed_cell(&percent_text) {
-                let value = CellValue::Number(number);
-                return (typed_cell_text(&value), Some(value), true);
-            }
-        }
-        let normalized = normalize_cell_text(raw, region);
-        let value = parse_typed_cell(&normalized);
-        return (normalized, value, false);
-    }
-    let normalized = normalize_cell_text(raw, region);
-    if percent_cell && matches!(parse_typed_cell(&normalized), Some(CellValue::Number(_))) {
-        let percent_text = format!("{normalized}%");
-        if let Some(CellValue::Number(number)) = parse_typed_cell(&percent_text) {
-            let value = CellValue::Number(number);
-            return (typed_cell_text(&value), Some(value), false);
-        }
-    }
-    let value = parse_typed_cell(&normalized);
-    (normalized, value, false)
-}
-
-fn parse_regional_date(raw: &str, region: &SheetRegion) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() != raw.len() || trimmed.is_empty() {
-        return None;
-    }
-    if let Some(date) = parse_numeric_date(trimmed, region) {
-        return Some(date);
-    }
-    parse_named_date(trimmed)
-}
-
-fn parse_year(raw: &str) -> Option<i32> {
-    if !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    if raw.len() == 2 {
-        let yy: i32 = raw.parse().ok()?;
-        Some(if yy <= 68 { 2000 + yy } else { 1900 + yy })
-    } else if raw.len() == 4 {
-        let yyyy: i32 = raw.parse().ok()?;
-        (yyyy >= 1000).then_some(yyyy)
-    } else {
-        None
-    }
-}
-
-fn parse_number_part(raw: &str) -> Option<u32> {
-    if raw.is_empty() || raw.len() > 2 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse().ok()
-}
-
-fn iso_date(year: i32, month: u32, day: u32) -> Option<String> {
-    let date = NaiveDate::from_ymd_opt(year, month, day)?;
-    Some(date.format("%Y-%m-%d").to_string())
-}
-
-fn parse_numeric_date(raw: &str, region: &SheetRegion) -> Option<String> {
-    let sep = raw.chars().find(|c| matches!(c, '/' | '.' | '-'))?;
-    if !matches!(sep, '/' | '.' | '-') {
-        return None;
-    }
-    // A dot is a decimal mark in dot-decimal locales such as en_US, where 1.2.26 is text.
-    // Locales that use a comma decimal also write dates with dots (24.12.2026).
-    if sep == '.' && region.decimal != DecimalMark::Comma {
-        return None;
-    }
-    let order = region.date_order;
-    let parts: Vec<&str> = raw.split(sep).collect();
-    if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
-        return None;
-    }
-    if !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
-        return None;
-    }
-    let (year_raw, month_raw, day_raw) = match order {
-        DateOrder::Mdy => (parts[2], parts[0], parts[1]),
-        DateOrder::Dmy => (parts[2], parts[1], parts[0]),
-        DateOrder::Ymd => (parts[0], parts[1], parts[2]),
-    };
-    let year = parse_year(year_raw)?;
-    let month = parse_number_part(month_raw)?;
-    let day = parse_number_part(day_raw)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    iso_date(year, month, day)
-}
-
-fn month_number(token: &str) -> Option<u32> {
-    let lower = token.trim_matches('.').to_ascii_lowercase();
-    let months = [
-        ("january", 1),
-        ("jan", 1),
-        ("february", 2),
-        ("feb", 2),
-        ("march", 3),
-        ("mar", 3),
-        ("april", 4),
-        ("apr", 4),
-        ("may", 5),
-        ("june", 6),
-        ("jun", 6),
-        ("july", 7),
-        ("jul", 7),
-        ("august", 8),
-        ("aug", 8),
-        ("september", 9),
-        ("sept", 9),
-        ("sep", 9),
-        ("october", 10),
-        ("oct", 10),
-        ("november", 11),
-        ("nov", 11),
-        ("december", 12),
-        ("dec", 12),
-        ("januar", 1),
-        ("januari", 1),
-        ("janvier", 1),
-        ("janv", 1),
-        ("enero", 1),
-        ("gennaio", 1),
-        ("gen", 1),
-        ("janeiro", 1),
-        ("februar", 2),
-        ("février", 2),
-        ("fevrier", 2),
-        ("févr", 2),
-        ("fevr", 2),
-        ("febrero", 2),
-        ("febbraio", 2),
-        ("fevereiro", 2),
-        ("fevereiro", 2),
-        ("maart", 3),
-        ("mrt", 3),
-        ("märz", 3),
-        ("maerz", 3),
-        ("mars", 3),
-        ("marzo", 3),
-        ("março", 3),
-        ("marco", 3),
-        ("avril", 4),
-        ("avr", 4),
-        ("abril", 4),
-        ("aprile", 4),
-        ("maio", 5),
-        ("mei", 5),
-        ("mai", 5),
-        ("mayo", 5),
-        ("maggio", 5),
-        ("mag", 5),
-        ("juin", 6),
-        ("junho", 6),
-        ("giugno", 6),
-        ("giu", 6),
-        ("juillet", 7),
-        ("juil", 7),
-        ("julio", 7),
-        ("julho", 7),
-        ("luglio", 7),
-        ("lug", 7),
-        ("août", 8),
-        ("aout", 8),
-        ("agosto", 8),
-        ("agos", 8),
-        ("augustus", 8),
-        ("septembre", 9),
-        ("septiembre", 9),
-        ("settembre", 9),
-        ("setembro", 9),
-        ("set", 9),
-        ("outubro", 10),
-        ("out", 10),
-        ("ottobre", 10),
-        ("ott", 10),
-        ("oktober", 10),
-        ("okt", 10),
-        ("novembre", 11),
-        ("noviembre", 11),
-        ("novembro", 11),
-        ("november", 11),
-        ("nov", 11),
-        ("décembre", 12),
-        ("decembre", 12),
-        ("déc", 12),
-        ("diciembre", 12),
-        ("dic", 12),
-        ("dicembre", 12),
-        ("dezembro", 12),
-        ("dez", 12),
-        ("dezember", 12),
-        ("december", 12),
-    ];
-    months
-        .iter()
-        .find_map(|(name, num)| (*name == lower).then_some(*num))
-}
-
-fn parse_named_date(raw: &str) -> Option<String> {
-    let mut month = None;
-    let mut numbers: Vec<&str> = Vec::new();
-    for token in raw.split(|c: char| c.is_whitespace() || matches!(c, ',' | '-' | '/' | '.')) {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if let Some(num) = month_number(token) {
-            if month.replace(num).is_some() {
-                return None;
-            }
-            continue;
-        }
-        let digits = token
-            .strip_suffix("st")
-            .or_else(|| token.strip_suffix("nd"))
-            .or_else(|| token.strip_suffix("rd"))
-            .or_else(|| token.strip_suffix("th"))
-            .unwrap_or(token);
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        numbers.push(digits);
-    }
-    let month = month?;
-    if numbers.len() != 2 {
-        return None;
-    }
-    let (day_raw, year_raw) = if numbers[0].len() <= 2 && numbers[1].len() > 2 {
-        (numbers[0], numbers[1])
-    } else if numbers[0].len() > 2 {
-        (numbers[1], numbers[0])
-    } else {
-        (numbers[0], numbers[1])
-    };
-    let day = parse_number_part(day_raw)?;
-    let year = parse_year(year_raw)?;
-    if !(1..=31).contains(&day) {
-        return None;
-    }
-    iso_date(year, month, day)
-}
-
-fn normalize_regional_number(raw: &str, region: &SheetRegion) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed != raw || trimmed.is_empty() {
-        return None;
-    }
-    // Preserve integer leading zeros as text, matching the file format.
-    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
-    if unsigned.starts_with('0') && unsigned.len() > 1 && unsigned.as_bytes()[1].is_ascii_digit() {
-        return None;
-    }
-    let candidate = match region.decimal {
-        DecimalMark::Comma => normalize_comma_number(trimmed)?,
-        DecimalMark::Dot => normalize_dot_number(trimmed)?,
-    };
-    if candidate == trimmed {
-        return Some(candidate);
-    }
-    match rain_core::parse_typed_cell(&candidate) {
-        Some(rain_core::CellValue::Number(_)) => Some(candidate),
-        _ => None,
-    }
-}
-
-fn normalize_dot_number(raw: &str) -> Option<String> {
-    if !raw.contains(',') {
-        return Some(raw.to_owned());
-    }
-    if raw.contains('.') {
-        // Dot decimal with comma grouping: 1,234,567.25
-        let (int_part, frac) = raw.split_once('.')?;
-        let cleaned = strip_grouping(int_part, ',')?;
-        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        return Some(format!("{cleaned}.{frac}"));
-    }
-    strip_grouping(raw, ',')
-}
-
-fn normalize_comma_number(raw: &str) -> Option<String> {
-    let sign = if raw.starts_with('-') { "-" } else { "" };
-    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
-    if unsigned.is_empty() {
-        return None;
-    }
-    if let Some((int_part, frac)) = unsigned.rsplit_once(',') {
-        let int_clean = if int_part.contains('.') {
-            strip_grouping(int_part, '.')?
-        } else {
-            int_part.to_owned()
-        };
-        if int_clean.is_empty()
-            || frac.is_empty()
-            || !int_clean.bytes().all(|b| b.is_ascii_digit())
-            || !frac.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        return Some(format!("{sign}{int_clean}.{frac}"));
-    }
-    if unsigned.contains('.') {
-        let cleaned = strip_grouping(unsigned, '.')?;
-        return Some(format!("{sign}{cleaned}"));
-    }
-    if !unsigned.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(format!("{sign}{unsigned}"))
-}
-
-fn strip_grouping(raw: &str, sep: char) -> Option<String> {
-    if !raw.contains(sep) {
-        return (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| raw.to_owned());
-    }
-    let parts: Vec<&str> = raw.split(sep).collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
-    if !(1..=3).contains(&parts[0].len()) {
-        return None;
-    }
-    if parts[1..].iter().any(|p| p.len() != 3) {
-        return None;
-    }
-    Some(parts.concat())
-}
+pub(crate) use crate::sheet_region::parse_edit_cell_text;
+pub use crate::sheet_region::{
+    DateOrder, DecimalMark, SheetRegion, display_cell_text, display_cell_text_for_format,
+    normalize_cell_text,
+};
 
 /// Which editing gesture owns the focused cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1471,7 +920,7 @@ impl RainApp {
             && &pending.path == path
             && let Some(target_sheet) = pending.sheet.as_mut()
         {
-            match crate::sheet_actions::map_sheet_name_through_structure(target_sheet, structure) {
+            match crate::sheet_map::map_sheet(target_sheet, structure) {
                 Some(mapped) => *target_sheet = mapped,
                 None => clear_pending_target = true,
             }
@@ -1563,7 +1012,6 @@ impl RainApp {
             }
         }
 
-        // Queued edits.
         let old_queue = std::mem::take(&mut self.spreadsheet.edit.queue);
         for item in old_queue {
             match item {
@@ -1639,7 +1087,6 @@ impl RainApp {
             }
         }
 
-        // Failed edits.
         if let Some(entries) = self.spreadsheet.edit.failed_edits.remove(path) {
             let mut kept_entries = Vec::new();
             for mut entry in entries {
@@ -1904,14 +1351,72 @@ impl RainApp {
         items
     }
 
-    fn show_quit_confirm(&mut self, action: crate::ui::quit_modal::QuitConfirmAction) {
+    pub(crate) fn show_quit_confirm(
+        &mut self,
+        action: crate::ui::quit_modal::QuitConfirmAction,
+        reason: Option<String>,
+    ) {
         if self.quit_confirm.is_some() {
             return;
         }
+        let mut items = self.unsaved_sheet_items();
+        if let Some(doc) = self.doc.as_ref()
+            && (doc.dirty || doc.save_in_flight || doc.conflict.is_some())
+        {
+            items.push(format!("{} (Page changes)", doc.path.as_str()));
+        }
         self.quit_confirm = Some(crate::ui::quit_modal::QuitConfirmState {
             action,
-            items: self.unsaved_sheet_items(),
+            items,
+            reason,
         });
+    }
+
+    /// Begins saving Spreadsheet edits and Page changes in the background before leaving.
+    pub(crate) fn begin_leave(&mut self, intent: crate::app::LeaveIntent) {
+        if self.pending_leave.is_some() || self.quit_confirm.is_some() {
+            return;
+        }
+        if self.spreadsheet.edit.kept_warning.is_some()
+            || !self.spreadsheet.edit.conflicts.is_empty()
+            || !self.spreadsheet.edit.failed_edits.is_empty()
+        {
+            let reason = if self.spreadsheet.edit.kept_warning.is_some() {
+                "Resolve the Kept Value warning first."
+            } else if !self.spreadsheet.edit.conflicts.is_empty() {
+                "Resolve the Spreadsheet conflict first."
+            } else {
+                "Some Spreadsheet edits could not be saved."
+            };
+            let action = match &intent {
+                crate::app::LeaveIntent::Switch {
+                    url,
+                    token,
+                    device_id,
+                } => crate::ui::quit_modal::QuitConfirmAction::Switch {
+                    url: url.clone(),
+                    token: token.clone(),
+                    device_id: device_id.clone(),
+                },
+                crate::app::LeaveIntent::Close => crate::ui::quit_modal::QuitConfirmAction::Close,
+                crate::app::LeaveIntent::Quit => crate::ui::quit_modal::QuitConfirmAction::Quit,
+            };
+            self.show_quit_confirm(action, Some(reason.to_owned()));
+            return;
+        }
+        self.pending_leave = Some(crate::app::PendingLeave {
+            intent,
+            started: std::time::Instant::now(),
+            started_flush: false,
+        });
+        if self.spreadsheet.edit.mode != EditMode::Select {
+            self.commit_sheet_edit_no_sync();
+            self.spreadsheet.sync_edit_to_selection();
+        }
+        if self.doc.as_ref().is_some_and(|doc| doc.dirty) {
+            self.flush_save(false);
+        }
+        self.pump_sheet_edits();
     }
 
     fn handle_sheet_close_or_quit(
@@ -1921,23 +1426,38 @@ impl RainApp {
         if self.quit_discarding_sheets {
             return true;
         }
-        if !self.has_unsaved_sheet_edits() {
-            return true;
-        }
-        if self.quit_confirm.is_some() {
+        if self.pending_leave.is_some() || self.quit_confirm.is_some() {
             return false;
         }
         if self.spreadsheet.edit.kept_warning.is_some()
             || !self.spreadsheet.edit.conflicts.is_empty()
             || !self.spreadsheet.edit.failed_edits.is_empty()
         {
-            self.show_quit_confirm(action);
+            let reason = if self.spreadsheet.edit.kept_warning.is_some() {
+                "Resolve the Kept Value warning first."
+            } else if !self.spreadsheet.edit.conflicts.is_empty() {
+                "Resolve the Spreadsheet conflict first."
+            } else {
+                "Some Spreadsheet edits could not be saved."
+            };
+            self.show_quit_confirm(action, Some(reason.to_owned()));
             return false;
         }
-        if self.flush_all_sheet_edits_blocking().is_ok() && !self.has_unsaved_sheet_edits() {
+        let page_busy = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| doc.dirty || doc.save_in_flight);
+        if !self.has_unsaved_sheet_edits() && !page_busy && self.persistence.is_idle() {
             return true;
         }
-        self.show_quit_confirm(action);
+        let intent = match action {
+            crate::ui::quit_modal::QuitConfirmAction::Close => crate::app::LeaveIntent::Close,
+            crate::ui::quit_modal::QuitConfirmAction::Quit => crate::app::LeaveIntent::Quit,
+            crate::ui::quit_modal::QuitConfirmAction::Switch { .. } => {
+                crate::app::LeaveIntent::Close
+            }
+        };
+        self.begin_leave(intent);
         false
     }
 
@@ -1956,68 +1476,171 @@ impl RainApp {
         tx.cancel_quit();
     }
 
-    pub fn confirm_quit_without_saving(&mut self, tx: &mut Tx) {
+    /// Cancels a deferred close, quit or server switch and keeps unsaved text.
+    pub fn cancel_pending_leave(&mut self, tx: &mut Tx) {
+        self.pending_leave = None;
+        self.persistence_flush = None;
+        tx.cancel_quit();
+    }
+
+    pub fn confirm_quit_without_saving(&mut self, _tx: &mut Tx) {
         let Some(modal) = self.quit_confirm.take() else {
             return;
         };
-        self.quit_discarding_sheets = true;
         match modal.action {
-            crate::ui::quit_modal::QuitConfirmAction::Close => tx.close_window(),
-            crate::ui::quit_modal::QuitConfirmAction::Quit => tx.quit(),
+            crate::ui::quit_modal::QuitConfirmAction::Switch {
+                url,
+                token,
+                device_id,
+            } => {
+                self.apply_remote_switch(url, token, device_id);
+            }
+            action => {
+                self.quit_discarding_sheets = true;
+                let intent = match action {
+                    crate::ui::quit_modal::QuitConfirmAction::Close => {
+                        crate::app::LeaveIntent::Close
+                    }
+                    crate::ui::quit_modal::QuitConfirmAction::Quit => crate::app::LeaveIntent::Quit,
+                    crate::ui::quit_modal::QuitConfirmAction::Switch { .. } => unreachable!(),
+                };
+                self.pending_leave = Some(crate::app::PendingLeave {
+                    intent,
+                    started: std::time::Instant::now(),
+                    started_flush: true,
+                });
+                self.persistence_flush = Some(self.persistence.flush_receiver());
+            }
         }
     }
 
-    /// Saves every queued Spreadsheet edit synchronously for close/quit hooks.
-    pub fn flush_all_sheet_edits_blocking(&mut self) -> Result<(), String> {
-        if self.spreadsheet.edit.kept_warning.is_some() {
-            return Err("Resolve the Kept Value warning first.".to_owned());
+    /// Advances a deferred close, quit or server switch without blocking the UI thread.
+    pub(crate) fn tick_pending_leave(&mut self, tx: &mut Tx) -> bool {
+        let Some(pending) = self.pending_leave.clone() else {
+            return false;
+        };
+        if !self.quit_discarding_sheets {
+            let elapsed = pending.started.elapsed();
+            let page_failure = self.doc.as_ref().and_then(|doc| {
+                if doc.conflict.is_some() {
+                    Some("The Page changed elsewhere.".to_owned())
+                } else if doc.dirty && !doc.save_in_flight {
+                    Some(
+                        self.status_notice
+                            .clone()
+                            .filter(|notice| notice.starts_with("save failed:"))
+                            .unwrap_or_else(|| "Could not save the Page.".to_owned()),
+                    )
+                } else {
+                    None
+                }
+            });
+            let sheet_failure = if self.spreadsheet.edit.kept_warning.is_some() {
+                Some("Resolve the Kept Value warning first.".to_owned())
+            } else if !self.spreadsheet.edit.conflicts.is_empty() {
+                Some("Resolve the Spreadsheet conflict first.".to_owned())
+            } else if !self.spreadsheet.edit.failed_edits.is_empty() {
+                Some(
+                    self.spreadsheet
+                        .edit
+                        .failure_messages
+                        .values()
+                        .next()
+                        .cloned()
+                        .unwrap_or_else(|| "Could not save Spreadsheet edits.".to_owned()),
+                )
+            } else {
+                None
+            };
+            if let Some(reason) = page_failure.or(sheet_failure) {
+                self.pending_leave = None;
+                self.persistence_flush = None;
+                let action = match &pending.intent {
+                    crate::app::LeaveIntent::Switch {
+                        url,
+                        token,
+                        device_id,
+                    } => crate::ui::quit_modal::QuitConfirmAction::Switch {
+                        url: url.clone(),
+                        token: token.clone(),
+                        device_id: device_id.clone(),
+                    },
+                    crate::app::LeaveIntent::Close => {
+                        crate::ui::quit_modal::QuitConfirmAction::Close
+                    }
+                    crate::app::LeaveIntent::Quit => crate::ui::quit_modal::QuitConfirmAction::Quit,
+                };
+                self.show_quit_confirm(action, Some(reason));
+                return true;
+            }
+            if elapsed >= std::time::Duration::from_secs(3) {
+                self.pending_leave = None;
+                self.persistence_flush = None;
+                let action = match &pending.intent {
+                    crate::app::LeaveIntent::Switch {
+                        url,
+                        token,
+                        device_id,
+                    } => crate::ui::quit_modal::QuitConfirmAction::Switch {
+                        url: url.clone(),
+                        token: token.clone(),
+                        device_id: device_id.clone(),
+                    },
+                    crate::app::LeaveIntent::Close => {
+                        crate::ui::quit_modal::QuitConfirmAction::Close
+                    }
+                    crate::app::LeaveIntent::Quit => crate::ui::quit_modal::QuitConfirmAction::Quit,
+                };
+                self.show_quit_confirm(action, Some("Saving took too long.".to_owned()));
+                return true;
+            }
+            let page_idle = self
+                .doc
+                .as_ref()
+                .is_none_or(|doc| !doc.dirty && !doc.save_in_flight);
+            if self.has_unsaved_sheet_edits() || !page_idle {
+                self.pump_sheet_edits();
+                return false;
+            }
         }
+        if !pending.started_flush {
+            self.persistence_flush = Some(self.persistence.flush_receiver());
+            if let Some(current) = self.pending_leave.as_mut() {
+                current.started_flush = true;
+            }
+            return true;
+        }
+        let flush_done = match self.persistence_flush.as_mut().map(|rx| rx.try_recv()) {
+            Some(Ok(())) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => true,
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => false,
+            None => true,
+        };
+        if !flush_done {
+            return false;
+        }
+        self.persistence_flush = None;
+        let Some(pending) = self.pending_leave.take() else {
+            return true;
+        };
+        match pending.intent {
+            crate::app::LeaveIntent::Switch {
+                url,
+                token,
+                device_id,
+            } => self.apply_remote_switch(url, token, device_id),
+            crate::app::LeaveIntent::Close => tx.close_window(),
+            crate::app::LeaveIntent::Quit => tx.quit(),
+        }
+        true
+    }
+
+    /// Starts saving any open draft and queued edits without blocking.
+    pub fn flush_sheet_edits_async(&mut self) {
         if self.spreadsheet.edit.mode != EditMode::Select {
             self.commit_sheet_edit_no_sync();
             self.spreadsheet.sync_edit_to_selection();
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        let mut retried_failed = false;
-        loop {
-            if !retried_failed && !self.spreadsheet.edit.failed_edits.is_empty() {
-                retried_failed = true;
-                let all = self.spreadsheet.edit.take_all_failed_edits();
-                for (_, entries) in all {
-                    for entry in entries.into_iter().rev() {
-                        self.spreadsheet
-                            .edit
-                            .queue
-                            .push_front(QueueItem::Edit(entry));
-                    }
-                }
-            }
-            self.pump_sheet_edits();
-            if !self.spreadsheet.edit.conflicts.is_empty() {
-                return Err("Resolve the Spreadsheet conflict first.".to_owned());
-            }
-            if self.spreadsheet.edit.in_flight.is_none()
-                && self.spreadsheet.edit.pending_conflict_check.is_none()
-                && self.spreadsheet.edit.queue.is_empty()
-                && self.spreadsheet.edit.failed_edits.is_empty()
-                && self.spreadsheet.edit.failed_edit.is_none()
-                && self.spreadsheet.edit.overlays.is_empty()
-            {
-                return Ok(());
-            }
-            if !self.spreadsheet.edit.failed_edits.is_empty() {
-                return Err(self
-                    .spreadsheet
-                    .edit
-                    .failure
-                    .clone()
-                    .unwrap_or_else(|| "Could not save Spreadsheet edits.".to_owned()));
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err("Saving Spreadsheet edits timed out.".to_owned());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            self.drain_messages();
-        }
+        self.pump_sheet_edits();
     }
 }
 
@@ -2049,92 +1672,9 @@ pub(crate) fn map_cell_through_structure(
     cell: CellRef,
     structure: &StructureChange,
 ) -> StructureCellMap {
-    if structure.moves.is_empty() {
-        if structure
-            .rows_or_columns_moved
-            .iter()
-            .any(|name| name == sheet)
-            || structure.sheets_changed
-        {
-            return StructureCellMap::Deleted;
-        }
-        return StructureCellMap::Kept {
-            sheet: sheet.to_owned(),
-            cell,
-        };
-    }
-    let mut current_sheet = sheet.to_owned();
-    let mut current_cell = cell;
-    for movement in &structure.moves {
-        match movement {
-            StructureMove::InsertRows {
-                sheet: moved_sheet,
-                row,
-                count,
-            } if &current_sheet == moved_sheet => {
-                if current_cell.row >= *row {
-                    let Some(new_row) = current_cell.row.checked_add(*count) else {
-                        return StructureCellMap::Deleted;
-                    };
-                    if new_row > MAX_ROWS {
-                        return StructureCellMap::Deleted;
-                    }
-                    current_cell = CellRef::new(new_row, current_cell.column);
-                }
-            }
-            StructureMove::DeleteRows {
-                sheet: moved_sheet,
-                row,
-                count,
-            } if &current_sheet == moved_sheet => {
-                let end = row.saturating_add(*count).saturating_sub(1);
-                if current_cell.row >= *row && current_cell.row <= end {
-                    return StructureCellMap::Deleted;
-                }
-                if current_cell.row > end {
-                    current_cell = CellRef::new(current_cell.row - *count, current_cell.column);
-                }
-            }
-            StructureMove::InsertColumns {
-                sheet: moved_sheet,
-                column,
-                count,
-            } if &current_sheet == moved_sheet => {
-                if current_cell.column >= *column {
-                    let Some(new_col) = current_cell.column.checked_add(*count) else {
-                        return StructureCellMap::Deleted;
-                    };
-                    if new_col > MAX_COLUMNS {
-                        return StructureCellMap::Deleted;
-                    }
-                    current_cell = CellRef::new(current_cell.row, new_col);
-                }
-            }
-            StructureMove::DeleteColumns {
-                sheet: moved_sheet,
-                column,
-                count,
-            } if &current_sheet == moved_sheet => {
-                let end = column.saturating_add(*count).saturating_sub(1);
-                if current_cell.column >= *column && current_cell.column <= end {
-                    return StructureCellMap::Deleted;
-                }
-                if current_cell.column > end {
-                    current_cell = CellRef::new(current_cell.row, current_cell.column - *count);
-                }
-            }
-            StructureMove::RenameSheet { sheet: old, name } if &current_sheet == old => {
-                current_sheet = name.clone();
-            }
-            StructureMove::DeleteSheet { sheet: deleted } if &current_sheet == deleted => {
-                return StructureCellMap::Deleted;
-            }
-            _ => {}
-        }
-    }
-    StructureCellMap::Kept {
-        sheet: current_sheet,
-        cell: current_cell,
+    match crate::sheet_map::map_cell(sheet, cell, structure) {
+        Some((sheet, cell)) => StructureCellMap::Kept { sheet, cell },
+        None => StructureCellMap::Deleted,
     }
 }
 
@@ -2905,10 +2445,7 @@ impl RainApp {
                             if count == 1 { "it" } else { "them" }
                         ),
                         action: crate::sheet_filter::HiddenEditAction::ClearSelection {
-                            range: CellRange {
-                                start: CellRef::new(top as u32 + 1, left as u32 + 1),
-                                end: CellRef::new(bottom as u32 + 1, right as u32 + 1),
-                            },
+                            range: crate::grid_coords::clamped_grid_range(top, bottom, left, right),
                         },
                         base_rev,
                     },
@@ -2926,7 +2463,7 @@ impl RainApp {
         let mut has_kept = false;
         for row in top..=bottom {
             for col in left..=right {
-                let cell = CellRef::new(row as u32 + 1, col as u32 + 1);
+                let cell = crate::grid_coords::clamped_cell_ref(row, col);
                 if self
                     .spreadsheet
                     .cells
@@ -3660,7 +3197,7 @@ impl RainApp {
             EditPurpose::User => {
                 if entry.cells.is_empty() && !entry.ops.is_empty() {
                     self.spreadsheet.edit.notice = Some(
-                        "That change was not applied because the Spreadsheet structure changed since you saw it."
+                        "That change was not applied because rows, columns or Sheets changed since you saw it."
                             .to_owned(),
                     );
                     if self.spreadsheet.path.as_ref() == Some(&path) {
@@ -4571,7 +4108,6 @@ mod tests {
                 }
             }
         }
-        // Random values keep the same round trip property across every region.
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = || {
             state = state

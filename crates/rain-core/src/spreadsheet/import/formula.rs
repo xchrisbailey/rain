@@ -3,7 +3,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::super::{CellRef, MAX_COLUMNS, MAX_ROWS};
+use super::super::formula_text::{
+    copy_brackets, copy_double_quoted, copy_single_quoted, is_identifier_char, read_identifier,
+};
+use super::super::{CellRef, MAX_COLUMNS, MAX_ROWS, column_letters};
 use super::xml::decode_xlsx_escapes;
 
 #[derive(Clone, Debug)]
@@ -74,11 +77,11 @@ pub(crate) fn shift_shared_formula(raw: &str, anchor: CellRef, target: CellRef) 
     while index < chars.len() {
         let ch = chars[index];
         if ch == '"' {
-            copy_double_quoted(&chars, &mut index, &mut out);
+            copy_double_quoted(&chars, &mut index, chars.len(), &mut out);
             continue;
         }
         if ch == '\'' {
-            copy_single_quoted(&chars, &mut index, &mut out);
+            copy_single_quoted(&chars, &mut index, chars.len(), &mut out);
             if index < chars.len() && chars[index] == '!' {
                 out.push('!');
                 index += 1;
@@ -86,7 +89,7 @@ pub(crate) fn shift_shared_formula(raw: &str, anchor: CellRef, target: CellRef) 
             continue;
         }
         if ch == '[' {
-            copy_brackets(&chars, &mut index, &mut out);
+            copy_brackets(&chars, &mut index, chars.len(), &mut out);
             continue;
         }
         if ch == '#' {
@@ -112,70 +115,6 @@ pub(crate) fn shift_shared_formula(raw: &str, anchor: CellRef, target: CellRef) 
         index += 1;
     }
     out
-}
-
-fn copy_double_quoted(chars: &[char], index: &mut usize, out: &mut String) {
-    out.push('"');
-    *index += 1;
-    while *index < chars.len() {
-        let ch = chars[*index];
-        out.push(ch);
-        *index += 1;
-        if ch == '"' {
-            if *index < chars.len() && chars[*index] == '"' {
-                out.push('"');
-                *index += 1;
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn copy_single_quoted(chars: &[char], index: &mut usize, out: &mut String) {
-    out.push('\'');
-    *index += 1;
-    while *index < chars.len() {
-        let ch = chars[*index];
-        out.push(ch);
-        *index += 1;
-        if ch == '\'' {
-            if *index < chars.len() && chars[*index] == '\'' {
-                out.push('\'');
-                *index += 1;
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn copy_brackets(chars: &[char], index: &mut usize, out: &mut String) {
-    let mut depth = 0usize;
-    while *index < chars.len() {
-        let ch = chars[*index];
-        out.push(ch);
-        *index += 1;
-        // Inside structured references an apostrophe escapes the next character,
-        // including escape sequences for brackets.
-        if ch == '\'' && *index < chars.len() {
-            out.push(chars[*index]);
-            *index += 1;
-            continue;
-        }
-        if ch == '[' {
-            depth += 1;
-        } else if ch == ']' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                break;
-            }
-        }
-    }
-}
-
-fn is_identifier_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\' | '$')
 }
 
 fn boundary_before(chars: &[char], start: usize) -> bool {
@@ -242,16 +181,6 @@ fn parse_row(chars: &[char], start: usize) -> Option<(usize, u32)> {
     Some((index, value))
 }
 
-fn column_letters(mut column: u32) -> String {
-    let mut letters = Vec::new();
-    while column > 0 {
-        let rem = (column - 1) % 26;
-        letters.push((b'A' + rem as u8) as char);
-        column = (column - 1) / 26;
-    }
-    letters.iter().rev().collect()
-}
-
 fn shift_coordinate(value: u32, delta: i64, max: u32) -> Option<u32> {
     let shifted = i64::from(value) + delta;
     if shifted < 1 || shifted > i64::from(max) {
@@ -274,7 +203,6 @@ fn match_shifted_reference(
     if !(first == '$' || first.is_ascii_alphabetic() || first.is_ascii_digit()) {
         return None;
     }
-    // Cell reference: [$]COL[$]ROW
     if first == '$' || first.is_ascii_alphabetic() {
         let mut index = start;
         let abs_col = chars[index] == '$';
@@ -318,7 +246,6 @@ fn match_shifted_reference(
             }
         }
     }
-    // Whole column range: [$]A:[$]B
     if first == '$' || first.is_ascii_alphabetic() {
         let mut index = start;
         let abs_left = chars[index] == '$';
@@ -366,7 +293,6 @@ fn match_shifted_reference(
             }
         }
     }
-    // Whole row range: [$]1:[$]2
     if first == '$' || first.is_ascii_digit() {
         let mut index = start;
         let abs_top = chars[index] == '$';
@@ -452,18 +378,6 @@ fn decode_quoted_sheet(chars: &[char], start: usize) -> Option<(usize, String)> 
     None
 }
 
-fn read_identifier(chars: &[char], start: usize) -> Option<usize> {
-    let first = chars[start];
-    if !(first.is_alphabetic() || first == '_' || first == '\\') {
-        return None;
-    }
-    let mut index = start + 1;
-    while index < chars.len() && is_identifier_char(chars[index]) {
-        index += 1;
-    }
-    Some(index)
-}
-
 pub(crate) fn rename_sheets_in_formula(formula: &str, renames: &[(String, String)]) -> String {
     if renames.is_empty() {
         return formula.to_owned();
@@ -475,12 +389,12 @@ pub(crate) fn rename_sheets_in_formula(formula: &str, renames: &[(String, String
     while index < chars.len() {
         let ch = chars[index];
         if ch == '"' {
-            copy_double_quoted(&chars, &mut index, &mut out);
+            copy_double_quoted(&chars, &mut index, chars.len(), &mut out);
             after_external = false;
             continue;
         }
         if ch == '[' {
-            copy_brackets(&chars, &mut index, &mut out);
+            copy_brackets(&chars, &mut index, chars.len(), &mut out);
             after_external = true;
             continue;
         }
@@ -518,7 +432,7 @@ pub(crate) fn rename_sheets_in_formula(formula: &str, renames: &[(String, String
             after_external = false;
             continue;
         }
-        if let Some(end) = read_identifier(&chars, index) {
+        if let Some(end) = read_identifier(&chars, index, chars.len()) {
             let token: String = chars[index..end].iter().collect();
             if end < chars.len() && chars[end] == '!' && !after_external {
                 let replacement = renames
@@ -558,11 +472,11 @@ pub(crate) fn strip_xlfn_prefixes(formula: &str) -> String {
     while index < chars.len() {
         let ch = chars[index];
         if ch == '"' {
-            copy_double_quoted(&chars, &mut index, &mut out);
+            copy_double_quoted(&chars, &mut index, chars.len(), &mut out);
             continue;
         }
         if ch == '\'' {
-            copy_single_quoted(&chars, &mut index, &mut out);
+            copy_single_quoted(&chars, &mut index, chars.len(), &mut out);
             if index < chars.len() && chars[index] == '!' {
                 out.push('!');
                 index += 1;
@@ -570,10 +484,10 @@ pub(crate) fn strip_xlfn_prefixes(formula: &str) -> String {
             continue;
         }
         if ch == '[' {
-            copy_brackets(&chars, &mut index, &mut out);
+            copy_brackets(&chars, &mut index, chars.len(), &mut out);
             continue;
         }
-        if let Some(end) = read_identifier(&chars, index) {
+        if let Some(end) = read_identifier(&chars, index, chars.len()) {
             let mut token: String = chars[index..end].iter().collect();
             let lower = token.to_ascii_lowercase();
             if lower != "_xlfn.single" && lower != "_xlfn.anchorarray" {
@@ -950,7 +864,7 @@ fn expand_names_and_tables_inner(
         let ch = chars[index];
         if ch == '"' {
             flush_prefix(&mut out, &mut pending_prefix);
-            copy_double_quoted(&chars, &mut index, &mut out);
+            copy_double_quoted(&chars, &mut index, chars.len(), &mut out);
             context_sheet = None;
             continue;
         }
@@ -978,13 +892,13 @@ fn expand_names_and_tables_inner(
                 }
             }
             flush_prefix(&mut out, &mut pending_prefix);
-            copy_single_quoted(&chars, &mut index, &mut out);
+            copy_single_quoted(&chars, &mut index, chars.len(), &mut out);
             context_sheet = None;
             continue;
         }
         if ch == '[' {
             flush_prefix(&mut out, &mut pending_prefix);
-            copy_brackets(&chars, &mut index, &mut out);
+            copy_brackets(&chars, &mut index, chars.len(), &mut out);
             context_sheet = None;
             continue;
         }
@@ -1002,7 +916,7 @@ fn expand_names_and_tables_inner(
             context_sheet = None;
             continue;
         }
-        if let Some(end) = read_identifier(&chars, index) {
+        if let Some(end) = read_identifier(&chars, index, chars.len()) {
             let token: String = chars[index..end].iter().collect();
             if end < chars.len() && chars[end] == '!' {
                 flush_prefix(&mut out, &mut pending_prefix);
@@ -1271,20 +1185,20 @@ pub(crate) fn called_functions(formula: &str) -> Vec<String> {
         let ch = chars[index];
         if ch == '"' {
             let mut sink = String::new();
-            copy_double_quoted(&chars, &mut index, &mut sink);
+            copy_double_quoted(&chars, &mut index, chars.len(), &mut sink);
             continue;
         }
         if ch == '\'' {
             let mut sink = String::new();
-            copy_single_quoted(&chars, &mut index, &mut sink);
+            copy_single_quoted(&chars, &mut index, chars.len(), &mut sink);
             continue;
         }
         if ch == '[' {
             let mut sink = String::new();
-            copy_brackets(&chars, &mut index, &mut sink);
+            copy_brackets(&chars, &mut index, chars.len(), &mut sink);
             continue;
         }
-        if let Some(end) = read_identifier(&chars, index) {
+        if let Some(end) = read_identifier(&chars, index, chars.len()) {
             let token: String = chars[index..end].iter().collect();
             let mut peek = end;
             while peek < chars.len() && chars[peek].is_whitespace() {
@@ -1310,12 +1224,12 @@ pub(crate) fn has_external_reference(formula: &str) -> bool {
         let ch = chars[index];
         if ch == '"' {
             let mut sink = String::new();
-            copy_double_quoted(&chars, &mut index, &mut sink);
+            copy_double_quoted(&chars, &mut index, chars.len(), &mut sink);
             continue;
         }
         if ch == '\'' {
             let mut sink = String::new();
-            copy_single_quoted(&chars, &mut index, &mut sink);
+            copy_single_quoted(&chars, &mut index, chars.len(), &mut sink);
             continue;
         }
         if ch == '[' {
@@ -1324,7 +1238,7 @@ pub(crate) fn has_external_reference(formula: &str) -> bool {
                 return true;
             }
             let mut sink = String::new();
-            copy_brackets(&chars, &mut index, &mut sink);
+            copy_brackets(&chars, &mut index, chars.len(), &mut sink);
             continue;
         }
         index += 1;

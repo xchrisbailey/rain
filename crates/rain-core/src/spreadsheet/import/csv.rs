@@ -4,7 +4,7 @@ use chrono::NaiveDate;
 
 use super::super::{
     CellFormat, CellRange, CellRef, CellValue, FormatRange, FormatRule, MAX_COLUMNS, MAX_ROWS,
-    Sheet, Spreadsheet, SpreadsheetDate, parse_number,
+    Sheet, Spreadsheet, SpreadsheetDate, column_letters, parse_number,
 };
 use super::{
     CsvColumnOutcome, ImportError, ImportFormat, ImportOptions, ImportPlan, ImportReport,
@@ -112,7 +112,7 @@ pub(crate) fn plan(
     if !options.csv_all_text && rows.len() > 1 {
         for (column_index, column_plan) in column_plans.iter_mut().enumerate() {
             let header = rows[0].get(column_index).cloned().unwrap_or_default();
-            let column_letter = column_letter((column_index + 1) as u32);
+            let column_letter = column_letters((column_index + 1) as u32);
             let data: Vec<&str> = rows
                 .iter()
                 .skip(1)
@@ -504,16 +504,6 @@ fn csv_number(raw: &str) -> Option<f64> {
         return None;
     }
     parse_number(raw)
-}
-
-fn column_letter(mut column: u32) -> String {
-    let mut letters = Vec::new();
-    while column > 0 {
-        let rem = (column - 1) % 26;
-        letters.push((b'A' + rem as u8) as char);
-        column = (column - 1) / 26;
-    }
-    letters.iter().rev().collect()
 }
 
 fn header_looks_like_identifier(header: &str) -> bool {

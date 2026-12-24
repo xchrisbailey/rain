@@ -110,10 +110,7 @@ impl RainApp {
             GridSelectionKind::Cells => format_cell_selection(
                 target_sheet,
                 edit_sheet,
-                CellRange {
-                    start: CellRef::new(top as u32 + 1, left as u32 + 1),
-                    end: CellRef::new(bottom as u32 + 1, right as u32 + 1),
-                },
+                crate::grid_coords::clamped_grid_range(top, bottom, left, right),
             ),
         }
     }

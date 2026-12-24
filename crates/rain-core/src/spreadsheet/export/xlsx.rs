@@ -11,7 +11,7 @@ use super::super::import::xlsx::{DateSystem, is_date_number_format};
 use super::super::{
     Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
     FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, ResolvedCellFormat, Sheet, Spreadsheet,
-    SpreadsheetDate, format_number, resolve_format,
+    SpreadsheetDate, column_letters, format_number, resolve_format,
 };
 use super::formula::{PreparedFormula, prepare_formula};
 use super::{
@@ -1116,7 +1116,6 @@ fn build_fallback_layout(
         }
     }
 
-    // Column styles.
     for (c, base) in col_base.iter().enumerate() {
         let spec = StyleSpec::from_resolved(base);
         if !spec.is_visible() {
@@ -1127,8 +1126,8 @@ fn build_fallback_layout(
         let location = format!(
             "{}!{}:{}",
             sheet.name,
-            column_letter(from),
-            column_letter(to)
+            column_letters(from),
+            column_letters(to)
         );
         let id = intern_spec(styles, report, &location, spec);
         for column in from..=to {
@@ -1136,7 +1135,6 @@ fn build_fallback_layout(
         }
     }
 
-    // Row override styles.
     for (r, overrides) in row_override.iter().enumerate() {
         let spec = StyleSpec::from_resolved(overrides);
         if !spec.is_visible() {
@@ -1189,9 +1187,9 @@ fn build_fallback_layout(
             let location = format!(
                 "{}!{}{}:{}{}",
                 sheet.name,
-                column_letter(from_col),
+                column_letters(from_col),
                 from_row,
-                column_letter(to_col),
+                column_letters(to_col),
                 to_row
             );
             if area > MAX_CELL_STYLE_CELLS {
@@ -1366,9 +1364,9 @@ fn build_sheet(
     } else {
         format!(
             "{}{}:{}{}",
-            column_letter(min_col),
+            column_letters(min_col),
             min_row,
-            column_letter(max_col),
+            column_letters(max_col),
             max_row
         )
     };
@@ -1426,7 +1424,7 @@ fn sheet_views_xml(frozen: FrozenPanes, report: &mut ExportReport) -> String {
     if rows == 0 && columns == 0 {
         out.push_str("<selection activeCell=\"A1\" sqref=\"A1\"/>");
     } else {
-        let top_left_col = column_letter(columns + 1);
+        let top_left_col = column_letters(columns + 1);
         let top_left_row = rows + 1;
         let top_left = format!("{top_left_col}{top_left_row}");
         let mut pane = String::from("<pane");
@@ -1447,7 +1445,7 @@ fn sheet_views_xml(frozen: FrozenPanes, report: &mut ExportReport) -> String {
         ));
         out.push_str(&pane);
         if rows > 0 && columns > 0 {
-            let top_right = format!("{}1", column_letter(columns + 1));
+            let top_right = format!("{}1", column_letters(columns + 1));
             let bottom_left = format!("A{}", rows + 1);
             out.push_str(&format!(
                 "<selection pane=\"topRight\" activeCell=\"{top_right}\" sqref=\"{top_right}\"/>"
@@ -1478,7 +1476,7 @@ fn cols_xml(sheet: &Sheet, layout: &SheetLayout, report: &mut ExportReport) -> S
         if pixels == 0 {
             report.notice(
                 ExportNoticeKind::ColumnWidthClamped,
-                format!("column {}", column_letter(column)),
+                format!("column {}", column_letters(column)),
                 "column width 0 pixels cannot be written to Excel; default width used",
             );
             continue;
@@ -1487,7 +1485,7 @@ fn cols_xml(sheet: &Sheet, layout: &SheetLayout, report: &mut ExportReport) -> S
         if clamped != pixels {
             report.notice(
                 ExportNoticeKind::ColumnWidthClamped,
-                format!("column {}", column_letter(column)),
+                format!("column {}", column_letters(column)),
                 format!(
                     "column width {pixels} pixels exceeds Excel's maximum; clamped to {max_pixels} pixels"
                 ),
@@ -2055,16 +2053,6 @@ fn is_xlsx_error(code: &str) -> bool {
         code,
         "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A"
     )
-}
-
-fn column_letter(mut column: u32) -> String {
-    let mut letters = Vec::new();
-    while column > 0 {
-        let rem = (column - 1) % 26;
-        letters.push((b'A' + rem as u8) as char);
-        column = (column - 1) / 26;
-    }
-    letters.iter().rev().collect()
 }
 
 fn is_xml_invalid(ch: char) -> bool {

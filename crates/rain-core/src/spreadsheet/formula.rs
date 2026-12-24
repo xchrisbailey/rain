@@ -33,7 +33,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{CellRange, CellRef, MAX_COLUMNS, MAX_ROWS};
+use super::{CellRange, CellRef, MAX_COLUMNS, MAX_ROWS, column_letters};
 
 /// One structural reference edit applied to formulas.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1755,16 +1755,6 @@ fn column_case_lower(chars: &[char], start: usize, end: usize) -> bool {
         }
     }
     any
-}
-
-fn column_letters(mut column: u32) -> String {
-    let mut letters = Vec::new();
-    while column > 0 {
-        let remainder = (column - 1) % 26;
-        letters.push((b'A' + remainder as u8) as char);
-        column = (column - 1) / 26;
-    }
-    letters.iter().rev().collect()
 }
 
 fn render_cell_endpoint(chars: &[char], ep: &CellEndpoint, new_row: u32, new_col: u32) -> String {

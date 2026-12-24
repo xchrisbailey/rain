@@ -5,7 +5,6 @@
 //! fixed number of workers run at once, and identical Spreadsheet contents
 //! never start a second worker.
 
-use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex};
@@ -25,8 +24,9 @@ use super::{
     EdgeDirection, EditBatch, EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS,
     NewCellError, Sheet, SheetCellRef, Spreadsheet, SpreadsheetCells, SpreadsheetEdge,
     SpreadsheetStats, StructureChange, append_changed_ranges, build_sheet_cell,
-    calculated_used_range, compact_changed_ranges, formula_sheet_ranges, read_cells_with_engine,
-    read_edge_with_engine, read_stats_with_engine, uncalculated_cells, unknown_changed_ranges,
+    calculated_used_range, compact_changed_ranges, formula_sheet_ranges, panic_message,
+    read_cells_with_engine, read_edge_with_engine, read_stats_with_engine, uncalculated_cells,
+    unknown_changed_ranges,
 };
 use crate::domain::SpreadsheetRevision;
 use crate::index::IndexedDisplayUpdate;
@@ -1988,16 +1988,6 @@ fn failure(
     }
 }
 
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic".to_owned()
-    }
-}
-
 /// Detects the server's own IANA time zone, falling back to UTC.
 pub(crate) fn local_timezone() -> String {
     if let Ok(tz) = std::env::var("TZ") {
@@ -2059,6 +2049,16 @@ struct CalcRequest {
     sheet_index: u32,
     query: CalcQuery,
     validator: Validator,
+}
+
+/// How many times a prepared read retries when the file changes during calculation.
+pub const PREPARED_READ_ATTEMPTS: usize = 8;
+
+/// What pulling the expected value out of a prepared read produced.
+pub enum PreparedReadSelection<T> {
+    Value(T),
+    Retry,
+    Unexpected,
 }
 
 /// Outcome of running a prepared Spreadsheet read.
@@ -2124,6 +2124,18 @@ pub(crate) fn calculate_cells_once(
 }
 
 impl PreparedSpreadsheetRead {
+    /// Runs the read and pulls out the expected reply; a file change asks for a retry.
+    #[must_use]
+    pub fn select<T>(
+        self,
+        select: impl FnOnce(PreparedSpreadsheetReadOutcome) -> PreparedReadSelection<T>,
+    ) -> PreparedReadSelection<T> {
+        match self.read() {
+            PreparedSpreadsheetReadOutcome::FileChanged => PreparedReadSelection::Retry,
+            outcome => select(outcome),
+        }
+    }
+
     pub(crate) fn immediate(cells: SpreadsheetCells) -> Self {
         Self {
             kind: PreparedKind::Immediate(Box::new(cells)),

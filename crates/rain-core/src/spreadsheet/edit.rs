@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use crate::domain::SpreadsheetRevision;
 
+use super::is_false;
 use super::sort::{
     SortColumn, SortPlan, SortRestore, apply_sort, plan_sort_sync, validate_sort_op,
 };
@@ -1200,10 +1201,6 @@ pub struct EditBatch {
     pub origin: Option<String>,
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 impl EditBatch {
     /// True when the batch contains any operation this indexer does not know how
     /// to apply incrementally; such edits trigger a full background re-index.
@@ -1665,6 +1662,17 @@ pub(super) fn validate_sheet_name(name: &str) -> Result<(), EditError> {
     if name.chars().any(char::is_control) {
         return Err(EditError(
             "sheet name cannot contain control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_range(range: CellRange) -> Result<(), EditError> {
+    validate_cell_ref(range.start)?;
+    validate_cell_ref(range.end)?;
+    if range.start.row > range.end.row || range.start.column > range.end.column {
+        return Err(EditError(
+            "range start must be before or equal to range end".to_owned(),
         ));
     }
     Ok(())
