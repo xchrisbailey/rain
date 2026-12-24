@@ -1630,6 +1630,13 @@ impl Vault {
         path: &SpreadsheetPath,
         text: &str,
     ) -> Result<crate::spreadsheet::CreateSpreadsheetResponse, VaultError> {
+        if text.len() > crate::spreadsheet::import::MAX_IMPORT_TEXT_BYTES {
+            return Err(VaultError::InvalidEdit(format!(
+                "imported text is {} bytes; the import limit is {} bytes",
+                text.len(),
+                crate::spreadsheet::import::MAX_IMPORT_TEXT_BYTES
+            )));
+        }
         let spreadsheet = Spreadsheet::parse(text).map_err(|error| {
             VaultError::InvalidEdit(format!("imported spreadsheet is invalid: {error}"))
         })?;

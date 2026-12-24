@@ -3670,3 +3670,29 @@ async fn client_imported_and_dropped_spreadsheets_are_indexed_for_search() {
     }));
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_remote_import_accepts_text_over_the_edit_body_limit() {
+    use rain_core::SpreadsheetPath;
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    // Escaped backslashes make the JSON request body more than 64 MiB while the
+    // imported text itself stays well inside its 200 MB limit.
+    let cell = "\\\\".repeat(10_000);
+    let rows = 1_700u32;
+    let mut text = String::with_capacity(13 + 16 + 9 + (cell.len() + 1) * rows as usize);
+    text.push_str("# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n");
+    for _ in 0..rows {
+        text.push_str(&cell);
+        text.push('\n');
+    }
+    assert!(text.len() < rain_core::MAX_IMPORT_TEXT_BYTES);
+    let path = SpreadsheetPath::new("Big.sheet").unwrap();
+    let created = client.import_spreadsheet(&path, &text).await.unwrap();
+    assert_eq!(created.path, path);
+    assert!(tmp.path().join("Big.sheet").is_file());
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert_eq!(overview.sheets[0].name, "Data");
+    handle.shutdown().await;
+}

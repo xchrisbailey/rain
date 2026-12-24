@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::BytesRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
@@ -12,7 +11,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
     CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, ExportOptions, FolderPath,
-    Frontmatter, MAX_EDIT_BODY_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
+    Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES,
+    MAX_READ_CELLS, PagePath, PageRevision,
     PreparedSpreadsheetExportOutcome, PreparedSpreadsheetReadOutcome, SpreadsheetPath, TodoFilter,
     VaultError, VaultEvent, VaultItemPath, parse_markdown,
 };
@@ -610,19 +610,8 @@ pub(crate) async fn create_spreadsheet(
 async fn apply_spreadsheet_edit(
     state: Arc<AppState>,
     raw_path: &str,
-    body: Result<Bytes, BytesRejection>,
+    body: Bytes,
 ) -> Response {
-    let body = match body {
-        Ok(body) => body,
-        Err(rejection) => {
-            return json_error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "edit batch body exceeds maximum of {MAX_EDIT_BODY_BYTES} bytes: {rejection}"
-                ),
-            );
-        }
-    };
     let path_str = raw_path.strip_suffix("/edit").unwrap_or(raw_path);
     let path = match SpreadsheetPath::new(path_str) {
         Ok(path) => path,
@@ -675,25 +664,57 @@ pub(crate) async fn delete_spreadsheet(
 pub(crate) async fn post_spreadsheet_action(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
-    body: Result<Bytes, BytesRejection>,
+    request: Request,
 ) -> Response {
-    if raw_path.ends_with("/edit") {
-        return apply_spreadsheet_edit(state, &raw_path, body).await;
-    }
-    let body = match body {
+    let is_edit = raw_path.ends_with("/edit");
+    let is_import = raw_path.ends_with("/import");
+    let limit = if is_import {
+        MAX_IMPORT_BODY_BYTES
+    } else {
+        MAX_EDIT_BODY_BYTES
+    };
+    let body = match axum::body::to_bytes(request.into_body(), limit).await {
         Ok(body) => body,
-        Err(rejection) => {
+        Err(error) => {
+            if is_edit {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "edit batch body exceeds maximum of {MAX_EDIT_BODY_BYTES} bytes: {error}"
+                    ),
+                );
+            }
+            if is_import {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "import request body exceeds maximum of {MAX_IMPORT_BODY_BYTES} bytes; imported text limit is {MAX_IMPORT_TEXT_BYTES} bytes: {error}"
+                    ),
+                );
+            }
             return json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("request body exceeds maximum of {MAX_EDIT_BODY_BYTES} bytes: {rejection}"),
+                format!("request body exceeds maximum of {MAX_EDIT_BODY_BYTES} bytes: {error}"),
             );
         }
     };
+    if is_edit {
+        return apply_spreadsheet_edit(state, &raw_path, body).await;
+    }
     if let Some(sheet_raw) = raw_path.strip_suffix("/import") {
         let req: ImportSpreadsheetRequest = match serde_json::from_slice(&body) {
             Ok(req) => req,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
         };
+        if req.text.len() > MAX_IMPORT_TEXT_BYTES {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "imported text is {} bytes; the import limit is {MAX_IMPORT_TEXT_BYTES} bytes",
+                    req.text.len()
+                ),
+            );
+        }
         let path = match SpreadsheetPath::new(sheet_raw) {
             Ok(path) => path,
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),

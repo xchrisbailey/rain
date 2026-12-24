@@ -40,8 +40,9 @@ pub use spreadsheet::import::report_text::{
 };
 pub use spreadsheet::import::{
     CsvColumnOutcome, CsvColumnSummary, ImportError, ImportFormat, ImportNotice, ImportOptions,
-    ImportPlan, ImportReport, KeptValueInfo, NoticeKind, ResultDifference, SheetRename,
-    free_import_target, plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
+    ImportPlan, ImportReport, KeptValueInfo, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_FILE_BYTES,
+    MAX_IMPORT_TEXT_BYTES, NoticeKind, ResultDifference, SheetRename, free_import_target,
+    plan_import_bytes, plan_import_bytes_with_options, plan_import_file,
     plan_import_file_with_options,
 };
 pub use spreadsheet::{
