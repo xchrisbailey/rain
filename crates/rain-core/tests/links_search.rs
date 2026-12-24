@@ -643,3 +643,56 @@ fn saving_a_page_resolves_only_its_links_and_title_changes_update_incoming() {
     assert!(text.contains("[[Old]]"));
     assert_eq!(vault.backlinks(&old).unwrap().len(), 1);
 }
+
+#[test]
+fn spreadsheet_name_and_cell_hits_show_one_entry_per_sheet_and_cell() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    // File name and Sheet name both match the query and point at the same first cell.
+    let same = SpreadsheetPath::new("Budget.sheet").unwrap();
+    vault.create_spreadsheet(&same, Some("Budget")).unwrap();
+    edit_from(
+        &mut vault,
+        &same,
+        set_cells("Budget", &[("A1", "Category")]),
+    );
+    let hits = vault.search("Budget", 20).unwrap();
+    let matching: Vec<_> = hits
+        .iter()
+        .filter_map(|hit| match hit {
+            SearchHit::Spreadsheet(h) if h.path == same => Some(h),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(matching.len(), 1, "hits: {matching:?}");
+    assert_eq!(matching[0].sheet, "Budget");
+    assert_eq!(matching[0].cell, "A1");
+
+    // A cell match at the same Sheet/cell as the name match is folded into the name entry.
+    let cell_match = SpreadsheetPath::new("Planner.sheet").unwrap();
+    vault
+        .create_spreadsheet(&cell_match, Some("Sheet1"))
+        .unwrap();
+    edit_from(
+        &mut vault,
+        &cell_match,
+        set_cells("Sheet1", &[("A1", "Planner total"), ("B1", "10")]),
+    );
+    let hits = vault.search("Planner", 20).unwrap();
+    let matching: Vec<_> = hits
+        .iter()
+        .filter_map(|hit| match hit {
+            SearchHit::Spreadsheet(h) if h.path == cell_match => Some(h),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(matching.len(), 1, "hits: {matching:?}");
+    assert_eq!(matching[0].sheet, "Sheet1");
+    assert_eq!(matching[0].cell, "A1");
+    assert!(
+        matching[0].row.contains("Planner"),
+        "row: {}",
+        matching[0].row
+    );
+}

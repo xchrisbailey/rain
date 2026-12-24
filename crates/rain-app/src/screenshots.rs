@@ -26,18 +26,26 @@ enum Shot {
     Range,
     Bottom,
     Damaged,
+    SidebarFolders,
+    Home,
+    Palette,
+    Backlinks,
 }
 
-/// Captures Spreadsheet screenshots into `dir` (light and dark).
+/// Captures Spreadsheet and organise-in-app screenshots into `dir` (light and dark).
 pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
     let out = Path::new(dir);
     fs::create_dir_all(out).map_err(|e| format!("create screenshot dir: {e}"))?;
     for (mode, label) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
         for (shot, file, name) in [
-            (Shot::BudgetKept, "Budget.sheet", "budget"),
-            (Shot::Range, "Budget.sheet", "range"),
-            (Shot::Bottom, "Bottom.sheet", "last-rows"),
-            (Shot::Damaged, "Damaged.sheet", "damaged"),
+            (Shot::BudgetKept, Some("Budget.sheet"), "budget"),
+            (Shot::Range, Some("Budget.sheet"), "range"),
+            (Shot::Bottom, Some("Bottom.sheet"), "last-rows"),
+            (Shot::Damaged, Some("Damaged.sheet"), "damaged"),
+            (Shot::SidebarFolders, None, "sidebar-folders"),
+            (Shot::Home, None, "home"),
+            (Shot::Palette, None, "palette"),
+            (Shot::Backlinks, Some("Budget.sheet"), "backlinks"),
         ] {
             capture(out, mode, label, file, name, shot)
                 .map_err(|e| format!("{name}-{label}: {e}"))?;
@@ -68,12 +76,28 @@ fn capture(
     out: &Path,
     mode: ThemeMode,
     label: &str,
-    file: &str,
+    file: Option<&str>,
     name: &str,
     shot: Shot,
 ) -> Result<(), String> {
     let tmp = TempDir::new().map_err(|e| format!("temp vault: {e}"))?;
-    crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
+    if matches!(
+        shot,
+        Shot::BudgetKept
+            | Shot::Range
+            | Shot::Bottom
+            | Shot::Damaged
+            | Shot::Palette
+            | Shot::Backlinks
+    ) {
+        crate::smoke::write_spreadsheet_fixtures(tmp.path())?;
+    }
+    if matches!(
+        shot,
+        Shot::SidebarFolders | Shot::Home | Shot::Palette | Shot::Backlinks
+    ) {
+        write_organise_fixtures(tmp.path(), matches!(shot, Shot::Palette | Shot::Backlinks))?;
+    }
     let tokio_rt = Arc::new(
         Builder::new_multi_thread()
             .worker_threads(2)
@@ -96,11 +120,14 @@ fn capture(
         ws_connected: false,
         embedded_server: Some(handle),
     };
-    let settings = AppSettings {
+    let mut settings = AppSettings {
         theme: mode,
         theme_preset: ThemePreset::Atelier,
         ..AppSettings::default()
     };
+    if matches!(shot, Shot::Home) {
+        settings.pinned_pages = vec!["Work/Plan.md".to_owned(), "Work/Forecast.sheet".to_owned()];
+    }
     let settings_path = tmp.path().join(".rain/settings.json");
     let app_state =
         RainApp::from_existing_client(Arc::clone(&tokio_rt), client, conn, settings, settings_path)
@@ -116,9 +143,97 @@ fn capture(
             ..HeadlessStepperConfig::default()
         })
         .map_err(|e| format!("headless stepper: {e}"))?;
-    let path = SpreadsheetPath::new(file).map_err(|e| e.to_string())?;
-    stepper.update(|app, _tx| app.open_spreadsheet(path));
+    let path = match file {
+        Some(file) => Some(SpreadsheetPath::new(file).map_err(|e| e.to_string())?),
+        None => None,
+    };
     match shot {
+        Shot::SidebarFolders => {
+            stepper.update(|app, _tx| {
+                app.refresh_folders();
+                app.refresh_pages();
+                app.refresh_spreadsheets();
+            });
+            wait_for(&mut stepper, "folder fixtures listed", |app| {
+                app.folders
+                    .iter()
+                    .any(|f| f.path.as_str() == "Work/Finance")
+                    && app
+                        .spreadsheets
+                        .iter()
+                        .any(|s| s.path.as_str() == "Work/Forecast.sheet")
+                    && app.pages.iter().any(|p| p.path.as_str() == "Work/Plan.md")
+            })?;
+            stepper.update(|app, _tx| {
+                app.open_spreadsheet(SpreadsheetPath::new("Work/Forecast.sheet").unwrap());
+            });
+            wait_for(&mut stepper, "folder sheet loaded", |app| {
+                app.active_view == ActiveView::Spreadsheet && app.spreadsheet.overview.is_some()
+            })?;
+        }
+        Shot::Home => {
+            wait_for(&mut stepper, "home pinned sheet", |app| {
+                app.active_view == ActiveView::Home
+                    && app
+                        .spreadsheets
+                        .iter()
+                        .any(|s| s.path.as_str() == "Work/Forecast.sheet")
+            })?;
+        }
+        Shot::Palette => {
+            stepper.update(|app, _tx| {
+                app.open_palette();
+                app.palette.query.replace_text("Budget");
+                app.refresh_palette_search();
+            });
+            wait_for(&mut stepper, "mixed palette hits", |app| {
+                !app.palette.indexing
+                    && app
+                        .palette
+                        .hits
+                        .iter()
+                        .any(|h| matches!(h, rain_core::SearchHit::Page(_)))
+                    && app
+                        .palette
+                        .hits
+                        .iter()
+                        .any(|h| matches!(h, rain_core::SearchHit::Spreadsheet(_)))
+            })?;
+            stepper.update(|app, _tx| {
+                let entries = crate::ui::palette::build_entries(app);
+                if let Some(index) = entries.iter().position(|entry| {
+                    matches!(
+                        entry,
+                        crate::ui::palette::PaletteEntry::Hit(rain_core::SearchHit::Spreadsheet(_))
+                    )
+                }) {
+                    app.palette.selected = index;
+                }
+            });
+        }
+        Shot::Backlinks => {
+            stepper.update(|app, _tx| {
+                app.open_spreadsheet(SpreadsheetPath::new("Budget.sheet").unwrap());
+                app.set_backlinks_open(true);
+                app.refresh_backlinks();
+            });
+            wait_for(&mut stepper, "sheet backlinks loaded", |app| {
+                app.spreadsheet.overview.is_some()
+                    && app
+                        .backlinks
+                        .for_item
+                        .as_ref()
+                        .is_some_and(|i| i.as_str() == "Budget.sheet")
+                    && !app.backlinks.backlinks.is_empty()
+            })?;
+        }
+        _ => {
+            let path = path.expect("spreadsheet path");
+            stepper.update(|app, _tx| app.open_spreadsheet(path));
+        }
+    }
+    match shot {
+        Shot::SidebarFolders | Shot::Home | Shot::Palette | Shot::Backlinks => {}
         Shot::Damaged => {
             wait_for(&mut stepper, "damaged view", |app| {
                 app.active_view == ActiveView::Spreadsheet
@@ -187,5 +302,35 @@ fn capture(
         tokio_rt.block_on(server.shutdown());
     }
     println!("wrote {}", path.display());
+    Ok(())
+}
+
+fn write_organise_fixtures(vault: &Path, with_budget_notes: bool) -> Result<(), String> {
+    for folder in ["Work", "Work/Finance"] {
+        fs::create_dir_all(vault.join(folder))
+            .map_err(|e| format!("screenshot fixture folder {folder}: {e}"))?;
+    }
+    fs::write(
+        vault.join("Work/Plan.md"),
+        "# Plan\n\nBudget planning notes for the team.\n",
+    )
+    .map_err(|e| format!("screenshot fixture Plan.md: {e}"))?;
+    fs::write(
+        vault.join("Work/Finance/Notes.md"),
+        "# Finance Notes\n\nNotes beside the forecast.\n",
+    )
+    .map_err(|e| format!("screenshot fixture Notes.md: {e}"))?;
+    fs::write(
+        vault.join("Work/Forecast.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Forecast\n@rows 1\nQuarter\tAmount\nQ1\t1200\nQ2\t1350\n",
+    )
+    .map_err(|e| format!("screenshot fixture Forecast.sheet: {e}"))?;
+    if with_budget_notes {
+        fs::write(
+            vault.join("Budget Notes.md"),
+            "# Budget Notes\n\nSee [[Budget]] and [[Budget.sheet]].\n",
+        )
+        .map_err(|e| format!("screenshot fixture Budget Notes.md: {e}"))?;
+    }
     Ok(())
 }

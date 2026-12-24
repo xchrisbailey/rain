@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use rain_client::{ClientError, RainClient};
 use rain_core::{
-    AppSettings, BlockKind, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp, PagePath,
-    SpreadsheetPath, TodoFilter,
+    AppSettings, BlockKind, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp,
+    FolderPath, PagePath, SearchHit, SpreadsheetPath, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Chrome, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
@@ -31,7 +31,7 @@ use crate::ui::palette;
 const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
 const TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Runs all 7 end-to-end headless Rune smoke scenarios against an ephemeral `RainServer`.
+/// Runs all 9 end-to-end headless Rune smoke scenarios against an ephemeral `RainServer`.
 pub fn run_smoke_suite() -> Result<(), String> {
     let tmp = TempDir::new().map_err(|e| format!("failed to create temp vault: {e}"))?;
     let tokio_rt = Arc::new(
@@ -116,6 +116,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 8: Open a Spreadsheet, navigate and select, switch Sheets, live update, damaged file.
     scenario_8_spreadsheet(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
+    // Scenario 9: Create, link, find and move a Spreadsheet; long names and deep Folders fit.
+    scenario_9_organise_spreadsheets(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -1517,6 +1520,257 @@ fn scenario_8_spreadsheet(
     })?;
     assert_no_overflows(rt, "scenario 8 (renamed sheet)")?;
 
+    Ok(())
+}
+
+fn scenario_9_organise_spreadsheets(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    // Create a Spreadsheet from the sidebar in the current Folder (Inbox lives at root).
+    rt.update(|app, _tx| app.open_page("Inbox.md"));
+    pump_until(rt, "scenario 9: Inbox open", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|d| d.path.as_str() == "Inbox.md")
+    })?;
+    rt.click("sidebar-new-spreadsheet");
+    pump_until(rt, "scenario 9: sidebar-created sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.overview.is_some()
+            && app.spreadsheet.path.is_some()
+    })?;
+    let created = rt
+        .state
+        .spreadsheet
+        .path
+        .clone()
+        .ok_or_else(|| "scenario 9: created sheet path missing".to_owned())?;
+    if !vault.join(created.as_str()).is_file() {
+        return Err(format!("scenario 9: created sheet file missing: {created}"));
+    }
+    assert_no_overflows(rt, "scenario 9 (sidebar-created sheet)")?;
+
+    // Create another from Cmd+K; typing an unmatched .sheet name offers Create spreadsheet.
+    rt.update(|app, _tx| {
+        app.open_palette();
+        app.palette.query.replace_text("Palette Sheet.sheet");
+    });
+    rt.frame(1.0 / 60.0);
+    let mut created_from_palette = false;
+    rt.update(|app, _tx| {
+        let entries = palette::build_entries(app);
+        if let Some(idx) = entries
+            .iter()
+            .position(|entry| matches!(entry, palette::PaletteEntry::CreateSpreadsheet(_)))
+        {
+            app.palette.selected = idx;
+            created_from_palette = palette::execute_selected(app);
+        }
+    });
+    if !created_from_palette {
+        return Err("scenario 9: Cmd+K did not offer Create spreadsheet".into());
+    }
+    pump_until(rt, "scenario 9: palette-created sheet open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "Palette Sheet.sheet")
+            && app.spreadsheet.overview.is_some()
+    })?;
+    if !vault.join("Palette Sheet.sheet").is_file() {
+        return Err("scenario 9: palette-created sheet file missing".into());
+    }
+    assert_no_overflows(rt, "scenario 9 (palette-created sheet)")?;
+
+    // Link to that Spreadsheet from a Page via the wikilink menu, save, and follow the link.
+    rt.update(|app, _tx| {
+        app.doc = None;
+        app.open_page("Inbox.md");
+    });
+    pump_until(rt, "scenario 9: Inbox reopen", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|d| d.path.as_str() == "Inbox.md")
+    })?;
+    let mut link_applied = false;
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().expect("Inbox doc");
+        let last = doc.blocks.len() - 1;
+        let next = split_block_on_enter(doc, last);
+        doc.blocks[next].kind = EditorBlockKind::Paragraph;
+        doc.blocks[next].indent = 0;
+        doc.blocks[next].edit = TextEdit::new("See [[Palette").rich();
+        let end = doc.blocks[next].edit.text.len();
+        doc.blocks[next].edit.anchor = end;
+        doc.blocks[next].edit.focus = end;
+        sync_wikilink_menu(doc, next);
+        link_applied = apply_wikilink_selection(doc, "Palette Sheet.sheet");
+        if link_applied {
+            doc.mark_dirty();
+        }
+    });
+    if !link_applied {
+        return Err("scenario 9: spreadsheet suggestion missing from wikilink menu".into());
+    }
+    let rev_before = rt.state.doc.as_ref().map(|d| d.rev).unwrap_or_default();
+    send_cmd(rt, 's', false);
+    pump_until(rt, "scenario 9: save link", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|d| !d.dirty && !d.save_in_flight && d.rev > rev_before)
+    })?;
+    let inbox = fs::read_to_string(vault.join("Inbox.md"))
+        .map_err(|e| format!("scenario 9: read Inbox.md: {e}"))?;
+    if !inbox.contains("[[Palette Sheet.sheet]]") {
+        return Err(format!(
+            "scenario 9: expected spreadsheet wikilink saved in Inbox.md:\n{inbox}"
+        ));
+    }
+    rt.update(|app, _tx| app.open_or_create_wikilink("Palette Sheet.sheet"));
+    pump_until(rt, "scenario 9: link opens Spreadsheet", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "Palette Sheet.sheet")
+    })?;
+    assert_no_overflows(rt, "scenario 9 (wikilink to Spreadsheet)")?;
+
+    // Find the Spreadsheet by a cell's contents through Cmd+K and open at the matching cell.
+    rt.update(|app, _tx| {
+        app.open_palette();
+        app.palette.query.replace_text("Groceries");
+        app.refresh_palette_search();
+    });
+    pump_until(rt, "scenario 9: Cmd+K finds sheet cell", |app| {
+        app.palette.hits.iter().any(|hit| {
+            matches!(
+                hit,
+                SearchHit::Spreadsheet(hit) if hit.path.as_str() == "Moved.sheet"
+            )
+        })
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 9 (Cmd+K mixed hits)")?;
+    let mut opened_hit = false;
+    rt.update(|app, _tx| {
+        let entries = palette::build_entries(app);
+        if let Some(idx) = entries.iter().position(|entry| {
+            matches!(
+                entry,
+                palette::PaletteEntry::Hit(SearchHit::Spreadsheet(hit))
+                    if hit.path.as_str() == "Moved.sheet"
+            )
+        }) {
+            app.palette.selected = idx;
+            opened_hit = palette::execute_selected(app);
+        }
+    });
+    if !opened_hit {
+        return Err("scenario 9: could not open Budget.sheet search hit".into());
+    }
+    pump_until(rt, "scenario 9: opened search hit cell", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "Moved.sheet")
+            && app.spreadsheet.selection.anchor.row >= 2
+    })?;
+
+    // Move Palette Sheet.sheet into a Folder using the row's Move modal.
+    let folder = FolderPath::new("Smoke Folder").map_err(|e| e.to_string())?;
+    tokio_rt
+        .block_on(client.create_folder(&folder, None, None))
+        .map_err(|e| format!("scenario 9: create folder: {e}"))?;
+    rt.update(|app, _tx| {
+        app.refresh_folders();
+        app.open_spreadsheet(SpreadsheetPath::new("Palette Sheet.sheet").unwrap());
+    });
+    pump_until(rt, "scenario 9: folder and sheet ready to move", |app| {
+        app.folders.iter().any(|f| f.path == folder)
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "Palette Sheet.sheet")
+    })?;
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-move-btn-Palette Sheet.sheet");
+    rt.frame(1.0 / 60.0);
+    rt.click("move-target-Smoke Folder");
+    pump_until(rt, "scenario 9: moved Spreadsheet", |app| {
+        app.spreadsheet
+            .path
+            .as_ref()
+            .is_some_and(|p| p.as_str() == "Smoke Folder/Palette Sheet.sheet")
+            && app
+                .spreadsheets
+                .iter()
+                .any(|s| s.path.as_str() == "Smoke Folder/Palette Sheet.sheet")
+    })?;
+    let moved_path = vault.join("Smoke Folder/Palette Sheet.sheet");
+    if !moved_path.is_file() || vault.join("Palette Sheet.sheet").exists() {
+        return Err("scenario 9: Spreadsheet file was not moved into the Folder".into());
+    }
+    assert_no_overflows(rt, "scenario 9 (moved sheet)")?;
+
+    // Long names inside deep Folders fit with zero overflow warnings on Sidebar and Home.
+    let deep = "A Very Long Smoke Folder Name/Another Very Long Planning Folder/Deep Budgets and Reports Archive";
+    let mut prefix = String::new();
+    for part in deep.split('/') {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(part);
+        let path = FolderPath::new(prefix.clone()).map_err(|e| e.to_string())?;
+        let _ = tokio_rt.block_on(client.create_folder(&path, None, None));
+    }
+    let long_sheet = SpreadsheetPath::new(format!(
+        "{deep}/An Extremely Long Spreadsheet Name For The Annual Household Budget.sheet"
+    ))
+    .map_err(|e| e.to_string())?;
+    tokio_rt
+        .block_on(client.create_spreadsheet(&long_sheet, None))
+        .map_err(|e| format!("scenario 9: long sheet: {e}"))?;
+    let long_page = PagePath::new(format!(
+        "{deep}/An Extremely Long Page Title That Must Truncate Gracefully.md"
+    ))
+    .map_err(|e| e.to_string())?;
+    let _ = tokio_rt.block_on(client.create_page(&long_page, None, Some("Long page")));
+    rt.update(|app, _tx| {
+        app.refresh_folders();
+        app.refresh_pages();
+        app.refresh_spreadsheets();
+        app.open_home_view();
+    });
+    pump_until(rt, "scenario 9: deep Folder items listed", |app| {
+        app.active_view == ActiveView::Home
+            && app.folders.iter().any(|f| f.path.as_str() == deep)
+            && app
+                .pages
+                .iter()
+                .any(|p| p.path.as_str().contains("Extremely Long Page"))
+            && app
+                .spreadsheets
+                .iter()
+                .any(|s| s.path.as_str().contains("Extremely Long Spreadsheet"))
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 9 (long names and deep Folders)")?;
+    rt.update(move |app, _tx| app.open_spreadsheet(long_sheet));
+    pump_until(rt, "scenario 9: long sheet open", |app| {
+        app.spreadsheet.overview.is_some()
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 9 (long sheet view)")?;
     Ok(())
 }
 
