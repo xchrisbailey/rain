@@ -1014,68 +1014,69 @@ fn expand_names_and_tables_inner(
                 index = end + 1;
                 continue;
             }
-            if end < chars.len() && chars[end] == '[' {
-                if let Some(table) = tables.iter().find(|table| {
+            if end < chars.len()
+                && chars[end] == '['
+                && let Some(table) = tables.iter().find(|table| {
                     table.name.eq_ignore_ascii_case(&token)
                         || table
                             .aliases
                             .iter()
                             .any(|alias| alias.eq_ignore_ascii_case(&token))
-                }) && let Some(close) = find_structured_close(&chars, end)
-                {
-                    flush_prefix(&mut out, &mut pending_prefix);
-                    let inner: String = chars[end + 1..close].iter().collect();
-                    if let Some(replacement) = parse_table_reference(&inner, table, cell, sheet) {
-                        usage.tables.insert(table.name.clone());
-                        out.push_str(&replacement);
-                        index = close + 1;
-                        context_sheet = None;
-                        continue;
-                    }
-                    usage.unknown_tables.insert(table.name.clone());
-                    for &c in &chars[index..=close] {
-                        out.push(c);
-                    }
+                })
+                && let Some(close) = find_structured_close(&chars, end)
+            {
+                flush_prefix(&mut out, &mut pending_prefix);
+                let inner: String = chars[end + 1..close].iter().collect();
+                if let Some(replacement) = parse_table_reference(&inner, table, cell, sheet) {
+                    usage.tables.insert(table.name.clone());
+                    out.push_str(&replacement);
                     index = close + 1;
                     context_sheet = None;
                     continue;
                 }
+                usage.unknown_tables.insert(table.name.clone());
+                for &c in &chars[index..=close] {
+                    out.push(c);
+                }
+                index = close + 1;
+                context_sheet = None;
+                continue;
             }
             let scope = context_sheet.as_deref().unwrap_or(sheet);
-            if let Some((entry, key)) = names.lookup(scope, &token) {
-                if !stack.contains(&key) {
-                    // A sheet-qualified defined name resolves to a replacement
-                    // that already names its sheet; drop the written prefix.
-                    pending_prefix = None;
-                    let replacement = if entry.range {
-                        entry.text.clone()
+            if let Some((entry, key)) = names.lookup(scope, &token)
+                && !stack.contains(&key)
+            {
+                // A sheet-qualified defined name resolves to a replacement
+                // that already names its sheet; drop the written prefix.
+                pending_prefix = None;
+                let replacement = if entry.range {
+                    entry.text.clone()
+                } else {
+                    stack.push(key.clone());
+                    let expanded = expand_names_and_tables_inner(
+                        &entry.text,
+                        scope,
+                        cell,
+                        sheet_names,
+                        names,
+                        tables,
+                        usage,
+                        stack,
+                    );
+                    stack.pop();
+                    if end < chars.len() && chars[end] == '(' {
+                        expanded
                     } else {
-                        stack.push(key.clone());
-                        let expanded = expand_names_and_tables_inner(
-                            &entry.text,
-                            scope,
-                            cell,
-                            sheet_names,
-                            names,
-                            tables,
-                            usage,
-                            stack,
-                        );
-                        stack.pop();
-                        if end < chars.len() && chars[end] == '(' {
-                            expanded
-                        } else {
-                            format!("({expanded})")
-                        }
-                    };
-                    usage
-                        .named_ranges
-                        .insert((scope.to_ascii_lowercase(), token.to_ascii_lowercase()));
-                    out.push_str(&replacement);
-                    index = end;
-                    context_sheet = None;
-                    continue;
-                }
+                        format!("({expanded})")
+                    }
+                };
+                usage
+                    .named_ranges
+                    .insert((scope.to_ascii_lowercase(), token.to_ascii_lowercase()));
+                out.push_str(&replacement);
+                index = end;
+                context_sheet = None;
+                continue;
             }
             flush_prefix(&mut out, &mut pending_prefix);
             if end < chars.len() && chars[end] == '(' {

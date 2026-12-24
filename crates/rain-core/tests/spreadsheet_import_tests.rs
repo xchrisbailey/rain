@@ -1057,10 +1057,9 @@ fn xlsx_dynamic_arrays_and_cse_arrays() {
     assert!(contents("D2").is_none());
     assert!(contents("E1").is_some());
     assert!(
-        sheet
+        !sheet
             .kept_values
-            .get(&CellRef::parse_a1("E1").unwrap())
-            .is_none()
+            .contains_key(&CellRef::parse_a1("E1").unwrap())
     );
     let kept = plan
         .report

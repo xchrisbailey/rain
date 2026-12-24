@@ -1597,12 +1597,12 @@ fn process_raw_cells(
         for row in range.start.row..=range.end.row {
             for column in range.start.column..=range.end.column {
                 let cell = CellRef::new(row, column);
-                if let Some(existing) = covered_owner.insert(cell, index) {
-                    if existing != index {
-                        return Err(ImportError::new(format!(
-                            "worksheet {sheet_name}: overlapping array formula ranges at {cell}"
-                        )));
-                    }
+                if let Some(existing) = covered_owner.insert(cell, index)
+                    && existing != index
+                {
+                    return Err(ImportError::new(format!(
+                        "worksheet {sheet_name}: overlapping array formula ranges at {cell}"
+                    )));
                 }
             }
         }

@@ -38,9 +38,9 @@ struct ParsedAmount {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DateOrder {
-    DayFirst,
-    MonthFirst,
-    YearFirst,
+    DayMonthYear,
+    MonthDayYear,
+    YearMonthDay,
 }
 
 #[derive(Clone, Debug)]
@@ -109,7 +109,7 @@ pub(crate) fn plan(
 
     let mut column_plans: Vec<Option<ColumnPlan>> = vec![None; max_columns];
     if !options.csv_all_text && rows.len() > 1 {
-        for column_index in 0..max_columns {
+        for (column_index, column_plan) in column_plans.iter_mut().enumerate() {
             let header = rows[0].get(column_index).cloned().unwrap_or_default();
             let column_letter = column_letter((column_index + 1) as u32);
             let data: Vec<&str> = rows
@@ -123,7 +123,7 @@ pub(crate) fn plan(
                 continue;
             }
             if header_looks_like_identifier(&header) {
-                column_plans[column_index] = Some(ColumnPlan::Text);
+                *column_plan = Some(ColumnPlan::Text);
                 report.note(format!(
                     "CSV column {column_letter} ({header:?}) was kept as text because its header looks like an identifier column"
                 ));
@@ -134,7 +134,7 @@ pub(crate) fn plan(
                 match plan {
                     Some(plan) => {
                         report.note(note);
-                        column_plans[column_index] = Some(plan);
+                        *column_plan = Some(plan);
                         continue;
                     }
                     None => ambiguous_amount_note = Some(note),
@@ -144,7 +144,7 @@ pub(crate) fn plan(
                 match plan {
                     Some(plan) => {
                         report.note(note);
-                        column_plans[column_index] = Some(plan);
+                        *column_plan = Some(plan);
                     }
                     None => report.note(note),
                 }
@@ -230,9 +230,11 @@ pub(crate) fn plan(
             CellRef::new(2, (column_index + 1) as u32),
             CellRef::new(rows.len() as u32, (column_index + 1) as u32),
         )
-        .map_err(|error| ImportError::new(error))?;
-        let mut cell_format = CellFormat::default();
-        cell_format.number_format = Some(format);
+        .map_err(ImportError::new)?;
+        let cell_format = CellFormat {
+            number_format: Some(format),
+            ..Default::default()
+        };
         sheet.formats.push(FormatRule {
             target: FormatRange::Cells(range),
             format: cell_format,
@@ -356,9 +358,7 @@ fn parse_rows(text: &str, delimiter: char) -> Result<Vec<Vec<String>>, ImportErr
                         index += 1;
                     }
                 } else {
-                    if ch == '\n' {
-                        line += 1;
-                    } else if ch == '\r' {
+                    if ch == '\n' || ch == '\r' {
                         line += 1;
                     }
                     field.push(ch);
@@ -813,7 +813,7 @@ fn parse_date_candidates(raw: &str) -> Vec<(DateOrder, NaiveDate)> {
     {
         return Vec::new();
     }
-    let parts: Vec<&str> = trimmed.split(|c| matches!(c, '.' | '/' | '-')).collect();
+    let parts: Vec<&str> = trimmed.split(['.', '/', '-']).collect();
     if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
         return Vec::new();
     }
@@ -831,7 +831,7 @@ fn parse_date_candidates(raw: &str) -> Vec<(DateOrder, NaiveDate)> {
             parts[2].parse::<u32>(),
         ) && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
         {
-            out.push((DateOrder::YearFirst, date));
+            out.push((DateOrder::YearMonthDay, date));
         }
         return out;
     }
@@ -845,10 +845,10 @@ fn parse_date_candidates(raw: &str) -> Vec<(DateOrder, NaiveDate)> {
             _ => return out,
         };
         if let Some(date) = NaiveDate::from_ymd_opt(year, second, first) {
-            out.push((DateOrder::DayFirst, date));
+            out.push((DateOrder::DayMonthYear, date));
         }
         if let Some(date) = NaiveDate::from_ymd_opt(year, first, second) {
-            out.push((DateOrder::MonthFirst, date));
+            out.push((DateOrder::MonthDayYear, date));
         }
     }
     out
@@ -899,9 +899,9 @@ fn plan_date_column(
     }
     let order = common[0];
     let how = match order {
-        DateOrder::DayFirst => "day-first",
-        DateOrder::MonthFirst => "month-first",
-        DateOrder::YearFirst => "year-first",
+        DateOrder::DayMonthYear => "day-first",
+        DateOrder::MonthDayYear => "month-first",
+        DateOrder::YearMonthDay => "year-first",
     };
     let format = "yyyy-mm-dd".to_owned();
     Some((
