@@ -1111,6 +1111,7 @@ async fn mcp_spreadsheet_schemas_describe_every_operation_and_examples_work() {
             "delete_columns",
             "delete_rows",
             "delete_sheet",
+            "fill",
             "format",
             "insert_columns",
             "insert_rows",
@@ -1274,6 +1275,10 @@ async fn mcp_spreadsheet_schemas_describe_every_operation_and_examples_work() {
         (
             "set_frozen",
             json!({ "op": "set_frozen", "sheet": "Sheet1", "frozen": { "rows": 1, "columns": 1 } }),
+        ),
+        (
+            "fill",
+            json!({ "op": "fill", "sheet": "Sheet1", "source": "B1", "target": "B2:B3" }),
         ),
         (
             "sort",
@@ -1850,5 +1855,130 @@ async fn mcp_and_rest_concurrent_edits_keep_different_cells_and_refuse_same_cell
         "the other cell's concurrent edit must survive"
     );
 
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_fill_is_agent_visible_with_small_replies_and_private_ops_refused() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let mcp_url = format!("{}/mcp", handle.base_url());
+    let token = handle.local_token();
+    let created = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "create_spreadsheet",
+            json!({ "path": "Fill" }),
+        )
+        .await,
+    );
+    let mut rev = created["rev"].as_u64().unwrap();
+    let set = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "edit_spreadsheet",
+            json!({
+                "path": "Fill", "base_rev": rev,
+                "ops": [{ "op": "set_cells", "sheet": "Sheet1", "cells": { "B2": "=ROW()*2" } }]
+            }),
+        )
+        .await,
+    );
+    rev = set["rev"].as_u64().unwrap();
+    let filled = call_tool(
+        &client,
+        &mcp_url,
+        token,
+        "edit_spreadsheet",
+        json!({
+            "path": "Fill", "base_rev": rev,
+            "ops": [{ "op": "fill", "sheet": "Sheet1", "source": "B2", "target": "B3:B500" }]
+        }),
+    )
+    .await;
+    assert_eq!(filled["isError"], false, "{filled}");
+    let reply = ok_json(&filled);
+    assert_eq!(reply["changed_total"], 498);
+    assert!(filled["content"][0]["text"].as_str().unwrap().len() < 60_000);
+    assert!(reply.get("reverse").is_none());
+    let read = ok_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "read_cells",
+            json!({ "path": "Fill", "sheet": "Sheet1", "range": "B500" }),
+        )
+        .await,
+    );
+    assert_eq!(read["cells"][0]["displayed"], "1000");
+
+    for private in ["paste", "restore_cells"] {
+        let refused = err_json(
+            &call_tool(
+                &client,
+                &mcp_url,
+                token,
+                "edit_spreadsheet",
+                json!({
+                    "path": "Fill", "base_rev": reply["rev"],
+                    "ops": [{ "op": private, "sheet": "Sheet1" }]
+                }),
+            )
+            .await,
+        );
+        assert_eq!(refused["kind"], "unsupported_operation");
+        let text = refused["message"].as_str().unwrap().to_ascii_lowercase();
+        assert!(
+            text.contains("use ") && (text.contains("set_cells") || text.contains("fill")),
+            "{refused}"
+        );
+    }
+    let unknown = err_json(
+        &call_tool(
+            &client,
+            &mcp_url,
+            token,
+            "edit_spreadsheet",
+            json!({
+                "path": "Fill", "base_rev": reply["rev"],
+                "ops": [{ "op": "no_such_op", "sheet": "Sheet1" }]
+            }),
+        )
+        .await,
+    );
+    let all = unknown.to_string().to_ascii_lowercase();
+    assert!(all.contains("fill"), "{unknown}");
+    assert!(!all.contains("paste"), "{unknown}");
+    assert!(!all.contains("restore_cells"), "{unknown}");
+
+    let specs = rain_server::mcp::tool_specs();
+    let edit = specs
+        .iter()
+        .find(|tool| tool["name"] == "edit_spreadsheet")
+        .unwrap();
+    let branches = edit["inputSchema"]["properties"]["ops"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert!(
+        branches
+            .iter()
+            .any(|branch| branch["properties"]["op"]["const"] == "fill")
+    );
+    assert!(
+        !branches
+            .iter()
+            .any(|branch| branch["properties"]["op"]["const"] == "paste")
+    );
+    assert!(
+        !branches
+            .iter()
+            .any(|branch| branch["properties"]["op"]["const"] == "restore_cells")
+    );
     handle.shutdown().await;
 }

@@ -1,0 +1,966 @@
+//! Spreadsheet copy, cut, paste and fill interactions in the app.
+
+use std::collections::BTreeSet;
+
+use rain_client::ClientError;
+use rain_core::{
+    CellFormat, CellRange, CellRef, CellValue, ClipboardBlock, ClipboardCell, EditOp, FormatRange,
+    RAIN_SHEET_CLIPBOARD_MIME, SpreadsheetPath, decode_tsv, encode_tsv, fill_preview_value,
+};
+use rune::{ClipboardContent, Drag, Tx};
+
+use crate::app::{AppMsg, RainApp};
+use crate::spreadsheet::{
+    HEADING_HEIGHT, HEADING_WIDTH, MAX_COLS_USIZE, MAX_ROWS_USIZE, ROW_HEIGHT, SHEET_GRID_KEY,
+};
+use crate::spreadsheet_edit::{EditMode, display_cell_text, parse_edit_cell_text};
+use crate::ui::grid::viewport_key;
+
+const TSV_EXACT_AREA: u64 = 100_000;
+
+/// One active copy or cut shown with a dashed outline.
+#[derive(Clone, Debug)]
+pub struct ActiveSheetClipboard {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub range: CellRange,
+    pub cut: bool,
+}
+
+/// Live fill-handle drag.
+#[derive(Clone, Debug)]
+pub struct FillDragState {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub source: CellRange,
+    pub pointer: (f32, f32),
+}
+
+/// Outline and label shown while dragging the fill handle.
+#[derive(Clone, Debug)]
+pub struct FillPreview {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub source: CellRange,
+    pub target: CellRange,
+    pub label: String,
+}
+
+/// Clipboard and fill gesture state owned by the Spreadsheet screen.
+#[derive(Default)]
+pub struct SheetClipboardState {
+    pub active: Option<ActiveSheetClipboard>,
+    pub copy_request: Option<(u64, bool)>,
+    pub pending_write: Option<ClipboardContent>,
+    pub next_id: u64,
+    pub fill_drag: Option<FillDragState>,
+    pub fill_preview: Option<FillPreview>,
+    pub fill_to_data_request: Option<u64>,
+}
+
+impl SheetClipboardState {
+    fn next_id(&mut self) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id
+    }
+
+    pub(crate) fn cancel_cut(&mut self) {
+        if let Some(active) = &mut self.active
+            && active.cut
+        {
+            self.active = None;
+        }
+    }
+
+    pub(crate) fn cancel_all(&mut self) {
+        self.active = None;
+        self.fill_drag = None;
+        self.fill_preview = None;
+    }
+
+    pub(crate) fn clear_gestures(&mut self) {
+        self.fill_drag = None;
+        self.fill_preview = None;
+    }
+}
+
+fn range_from_selection(app: &RainApp) -> Option<CellRange> {
+    app.spreadsheet.selection_range()
+}
+
+fn selection_rect(app: &RainApp) -> Option<(u32, u32, u32, u32)> {
+    let (top, bottom, left, right) = app
+        .spreadsheet
+        .selection
+        .bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+    Some((
+        top as u32 + 1,
+        bottom as u32 + 1,
+        left as u32 + 1,
+        right as u32 + 1,
+    ))
+}
+
+/// True when a batch performs a cut-and-paste move.
+pub(crate) fn ops_contain_cut_paste(ops: &[EditOp]) -> bool {
+    ops.iter().any(|op| {
+        matches!(
+            op,
+            EditOp::Paste { block, .. }
+                if block.source.as_ref().is_some_and(|source| source.cut)
+        )
+    })
+}
+
+/// True when a batch is a paste or fill operation.
+pub(crate) fn ops_are_clipboard(ops: &[EditOp]) -> bool {
+    ops.iter()
+        .any(|op| matches!(op, EditOp::Paste { .. } | EditOp::Fill { .. }))
+}
+
+impl RainApp {
+    /// Ticks pending clipboard writes and fill auto-scroll once per frame.
+    pub(crate) fn tick_sheet_clipboard(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        if let Some(content) = self.spreadsheet.clipboard.pending_write.take() {
+            tx.copy_rich(content);
+            changed = true;
+        }
+        if self.spreadsheet.clipboard.fill_drag.is_some() {
+            let _ = self.tick_fill_autoscroll(tx);
+        }
+        changed
+    }
+
+    pub(crate) fn start_sheet_copy(&mut self, cut: bool, _tx: &mut Tx) {
+        if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
+            return;
+        }
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        let Some(range) = range_from_selection(self) else {
+            return;
+        };
+        let request_id = self.spreadsheet.clipboard.next_id();
+        self.spreadsheet.clipboard.copy_request = Some((request_id, cut));
+        self.spreadsheet.clipboard.clear_gestures();
+        let client = self.client.clone();
+        let tx_msg = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result: Result<(ClipboardBlock, String), ClientError> = async {
+                let block = client
+                    .read_spreadsheet_clipboard(&path, &sheet, range)
+                    .await?;
+                let tsv = copy_displayed_tsv(&client, &path, &sheet, range).await?;
+                Ok((block, tsv))
+            }
+            .await;
+            let _ = tx_msg.send(AppMsg::SheetClipboardCopied {
+                request_id,
+                path,
+                sheet,
+                range,
+                cut,
+                result,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub(crate) fn apply_sheet_clipboard_copied(
+        &mut self,
+        request_id: u64,
+        path: SpreadsheetPath,
+        sheet: String,
+        range: CellRange,
+        cut: bool,
+        result: Result<(ClipboardBlock, String), ClientError>,
+    ) -> bool {
+        if self.spreadsheet.clipboard.copy_request != Some((request_id, cut)) {
+            return false;
+        }
+        self.spreadsheet.clipboard.copy_request = None;
+        match result {
+            Ok((mut block, tsv)) => {
+                if cut && (block.cells.iter().any(|cell| cell.spilled) || block.partial_spill) {
+                    self.spreadsheet.clipboard.active = None;
+                    self.spreadsheet.edit.notice = Some(
+                        "Cannot cut part of a spilled result; copy it or cut the formula cell instead."
+                            .to_owned(),
+                    );
+                    return true;
+                }
+                if cut {
+                    block.mark_cut();
+                }
+                if let Some(source) = &mut block.source {
+                    source.path = Some(path.to_string());
+                }
+                let Ok(json) = serde_json::to_vec(&block) else {
+                    return false;
+                };
+                let mut content = ClipboardContent::new(tsv);
+                if json.len() <= 32 * 1024 * 1024 {
+                    content = content.with_type(RAIN_SHEET_CLIPBOARD_MIME, json);
+                }
+                self.spreadsheet.clipboard.pending_write = Some(content);
+                self.spreadsheet.clipboard.active = Some(ActiveSheetClipboard {
+                    path,
+                    sheet,
+                    range,
+                    cut,
+                });
+                self.spreadsheet.edit.notice = None;
+            }
+            Err(error) => {
+                self.spreadsheet.edit.notice = Some(format!("Could not copy: {error}"));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn request_sheet_paste(&mut self, tx: &mut Tx) {
+        if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
+            return;
+        }
+        tx.read_clipboard_format(RAIN_SHEET_CLIPBOARD_MIME, |app: &mut RainApp, data, tx| {
+            if let Some(bytes) = data
+                && let Ok(block) = serde_json::from_slice::<ClipboardBlock>(&bytes)
+            {
+                app.start_paste_block(block);
+                return;
+            }
+            tx.read_clipboard(|app: &mut RainApp, content, _tx| {
+                let text = content.text().to_owned();
+                app.start_paste_external_text(&text);
+            });
+        });
+    }
+
+    fn paste_target(&self, block: &ClipboardBlock) -> Result<(CellRef, u32, u32, u64), String> {
+        let (top, bottom, left, right) = selection_rect(self).ok_or("no selection")?;
+        let sel_rows = u64::from(bottom - top + 1);
+        let sel_cols = u64::from(right - left + 1);
+        let block_rows = u64::from(block.rows.max(1));
+        let block_cols = u64::from(block.columns.max(1));
+        let tiled = sel_rows % block_rows == 0 && sel_cols % block_cols == 0;
+        let tiles_rows = if tiled {
+            (sel_rows / block_rows).max(1)
+        } else {
+            1
+        };
+        let tiles_cols = if tiled {
+            (sel_cols / block_cols).max(1)
+        } else {
+            1
+        };
+        let total_rows = block_rows * tiles_rows;
+        let total_cols = block_cols * tiles_cols;
+        let end_row = u64::from(top) + total_rows - 1;
+        let end_col = u64::from(left) + total_cols - 1;
+        if end_row > u64::from(rain_core::MAX_ROWS) {
+            return Err(format!(
+                "Paste would go past row {} (the last row).",
+                rain_core::MAX_ROWS
+            ));
+        }
+        if end_col > u64::from(rain_core::MAX_COLUMNS) {
+            return Err(format!(
+                "Paste would go past column XFD (column {}).",
+                rain_core::MAX_COLUMNS
+            ));
+        }
+        let count = (block.cell_count() as u64)
+            .saturating_mul(tiles_rows)
+            .saturating_mul(tiles_cols);
+        if count > rain_core::MAX_CLIPBOARD_CELLS as u64 {
+            return Err(format!(
+                "Paste is too large: {count} cells; one Edit Batch allows at most {}.",
+                rain_core::MAX_CLIPBOARD_CELLS
+            ));
+        }
+        Ok((
+            CellRef::new(top, left),
+            tiles_rows as u32,
+            tiles_cols as u32,
+            count,
+        ))
+    }
+
+    pub(crate) fn start_paste_block(&mut self, mut block: ClipboardBlock) {
+        if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
+            return;
+        }
+        let (Some(path), Some(sheet)) = (
+            self.spreadsheet.path.clone(),
+            self.spreadsheet.active_sheet_name().map(str::to_owned),
+        ) else {
+            return;
+        };
+        if let Some(source) = &mut block.source
+            && source.cut
+        {
+            let active_matches = self
+                .spreadsheet
+                .clipboard
+                .active
+                .as_ref()
+                .is_some_and(|active| {
+                    active.cut
+                        && active.path == path
+                        && active.sheet == source.sheet
+                        && active.range == source.range
+                });
+            if !active_matches || source.path.as_deref() != Some(path.as_str()) {
+                source.cut = false;
+            }
+        }
+        let (at, tiles_rows, tiles_cols, _) = match self.paste_target(&block) {
+            Ok(target) => target,
+            Err(message) => {
+                self.spreadsheet.edit.notice = Some(message);
+                return;
+            }
+        };
+        if block.source.as_ref().is_some_and(|source| source.cut)
+            && u64::from(tiles_rows) * u64::from(tiles_cols) > 1
+        {
+            self.spreadsheet.edit.notice =
+                Some("A cut range can only be pasted once at a time.".to_owned());
+            return;
+        }
+        let block_cells = block.cells.len();
+        let op = EditOp::Paste {
+            sheet,
+            at,
+            block,
+            tiles_rows,
+            tiles_cols,
+        };
+        let _ = block_cells;
+        self.enqueue_clipboard_ops(path, vec![op]);
+    }
+
+    pub(crate) fn start_paste_external_text(&mut self, text: &str) {
+        if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        let rows = decode_tsv(text);
+        if rows.is_empty() {
+            return;
+        }
+        let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let mut cells = Vec::new();
+        let mut percents = BTreeSet::new();
+        for (r, row) in rows.iter().enumerate() {
+            for c in 0..max_cols {
+                let raw = row.get(c).map(String::as_str).unwrap_or("");
+                if raw.is_empty() {
+                    continue;
+                }
+                let (_normalized, value, explicit_percent) =
+                    parse_edit_cell_text(raw, &self.spreadsheet.sheet_region, false);
+                if let Some(value) = value {
+                    if explicit_percent {
+                        percents.insert((r as u32, c as u32));
+                    }
+                    cells.push(ClipboardCell {
+                        row: r as u32,
+                        column: c as u32,
+                        value: Some(value),
+                        kept: None,
+                        spilled: false,
+                    });
+                }
+            }
+        }
+        let block = ClipboardBlock {
+            rows: rows.len() as u32,
+            columns: max_cols as u32,
+            cells,
+            formats: Vec::new(),
+            source: None,
+            carries_formats: false,
+            partial_spill: false,
+        };
+        let (at, tiles_rows, tiles_cols, _) = match self.paste_target(&block) {
+            Ok(target) => target,
+            Err(message) => {
+                self.spreadsheet.edit.notice = Some(message);
+                return;
+            }
+        };
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        let mut ops = vec![EditOp::Paste {
+            sheet: sheet.clone(),
+            at,
+            block,
+            tiles_rows,
+            tiles_cols,
+        }];
+        if !percents.is_empty() {
+            for tile_row in 0..tiles_rows {
+                for tile_col in 0..tiles_cols {
+                    for (r, c) in &percents {
+                        let cell = CellRef::new(
+                            at.row + tile_row * rows.len() as u32 + r,
+                            at.column + tile_col * max_cols as u32 + c,
+                        );
+                        ops.push(EditOp::Format {
+                            sheet: sheet.clone(),
+                            range: FormatRange::Cells(CellRange::single(cell)),
+                            format: CellFormat {
+                                number_format: Some("0.0%".to_owned()),
+                                ..CellFormat::default()
+                            },
+                            restore: None,
+                        });
+                    }
+                }
+            }
+        }
+        self.enqueue_clipboard_ops(path, ops);
+    }
+
+    pub(crate) fn enqueue_clipboard_ops(&mut self, path: SpreadsheetPath, ops: Vec<EditOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        let Some(base_rev) = self.sheet_base_rev(&path) else {
+            return;
+        };
+        if let Some(history) = self.spreadsheet.edit.histories.get_mut(&path) {
+            history.redo.clear();
+        }
+        let id = self.spreadsheet.edit.next_id();
+        self.spreadsheet
+            .edit
+            .queue
+            .push_back(crate::spreadsheet_edit::QueueItem::Edit(
+                crate::spreadsheet_edit::PendingEdit {
+                    id,
+                    path,
+                    purpose: crate::spreadsheet_edit::EditPurpose::User,
+                    cells: Vec::new(),
+                    ops,
+                    batch: None,
+                    base_rev: Some(base_rev),
+                },
+            ));
+        self.pump_sheet_edits();
+    }
+
+    pub(crate) fn handle_fill_handle_drag(
+        &mut self,
+        d: &mut Drag,
+        handle_left: f32,
+        handle_top: f32,
+        tx: &mut Tx,
+    ) {
+        if self.spreadsheet.edit.mode != EditMode::Select {
+            return;
+        }
+        let pointer = (handle_left + d.x, handle_top + d.y);
+        match d.phase {
+            rune::Phase::Down => {
+                if d.clicks >= 2 {
+                    self.start_fill_to_data(tx);
+                    return;
+                }
+                if !self.sheet_can_edit() {
+                    return;
+                }
+                let (Some(path), Some(sheet), Some(source)) = (
+                    self.spreadsheet.path.clone(),
+                    self.spreadsheet.active_sheet_name().map(str::to_owned),
+                    range_from_selection(self),
+                ) else {
+                    return;
+                };
+                self.cancel_sheet_cut();
+                self.spreadsheet.clipboard.fill_drag = Some(FillDragState {
+                    path,
+                    sheet,
+                    source,
+                    pointer,
+                });
+                self.spreadsheet.clipboard.fill_preview = None;
+            }
+            rune::Phase::Move => {
+                if let Some(drag) = &mut self.spreadsheet.clipboard.fill_drag {
+                    drag.pointer = pointer;
+                }
+                if d.dx.abs() + d.dy.abs() < 4.0 {
+                    self.spreadsheet.clipboard.fill_preview = None;
+                    return;
+                }
+                self.update_fill_preview();
+                self.tick_fill_autoscroll(tx);
+            }
+            rune::Phase::Up => {
+                let drag = self.spreadsheet.clipboard.fill_drag.take();
+                let preview = self.spreadsheet.clipboard.fill_preview.take();
+                if d.cancelled() || d.escaped() {
+                    return;
+                }
+                let Some(preview) = preview else {
+                    return;
+                };
+                let Some(drag) = drag else {
+                    return;
+                };
+                if preview.path != drag.path || preview.sheet != drag.sheet {
+                    return;
+                }
+                self.commit_fill(drag.path, drag.sheet, preview.source, preview.target);
+            }
+        }
+    }
+
+    fn update_fill_preview(&mut self) {
+        let Some(drag) = self.spreadsheet.clipboard.fill_drag.clone() else {
+            self.spreadsheet.clipboard.fill_preview = None;
+            return;
+        };
+        if self.spreadsheet.path.as_ref() != Some(&drag.path)
+            || self.spreadsheet.active_sheet_name() != Some(drag.sheet.as_str())
+        {
+            self.spreadsheet.clipboard.fill_preview = None;
+            return;
+        }
+        let pos = self
+            .spreadsheet
+            .grid_cell_pos_at(drag.pointer.0, drag.pointer.1);
+        let row = pos.row as u32 + 1;
+        let col = pos.col as u32 + 1;
+        let source = drag.source;
+        let dr_down = row.saturating_sub(source.end.row);
+        let dr_up = source.start.row.saturating_sub(row);
+        let dc_right = col.saturating_sub(source.end.column);
+        let dc_left = source.start.column.saturating_sub(col);
+        let vertical = dr_down.max(dr_up);
+        let horizontal = dc_right.max(dc_left);
+        let target = if vertical == 0 && horizontal == 0 {
+            None
+        } else if vertical >= horizontal {
+            if row > source.end.row {
+                CellRange::new(
+                    CellRef::new(source.end.row + 1, source.start.column),
+                    CellRef::new(row.min(rain_core::MAX_ROWS), source.end.column),
+                )
+                .ok()
+            } else {
+                CellRange::new(
+                    CellRef::new(row.max(1), source.start.column),
+                    CellRef::new(source.start.row - 1, source.end.column),
+                )
+                .ok()
+            }
+        } else if col > source.end.column {
+            CellRange::new(
+                CellRef::new(source.start.row, source.end.column + 1),
+                CellRef::new(source.end.row, col.min(rain_core::MAX_COLUMNS)),
+            )
+            .ok()
+        } else {
+            CellRange::new(
+                CellRef::new(source.start.row, col.max(1)),
+                CellRef::new(source.end.row, source.start.column - 1),
+            )
+            .ok()
+        };
+        let Some(target) = target else {
+            self.spreadsheet.clipboard.fill_preview = None;
+            return;
+        };
+        let label = self.fill_preview_label(source, target, vertical >= horizontal);
+        self.spreadsheet.clipboard.fill_preview = Some(FillPreview {
+            path: drag.path,
+            sheet: drag.sheet,
+            source,
+            target,
+            label,
+        });
+    }
+
+    fn fill_preview_label(&self, source: CellRange, target: CellRange, vertical: bool) -> String {
+        let values: Vec<Option<CellValue>> = if vertical {
+            (source.start.row..=source.end.row)
+                .map(|row| {
+                    self.spreadsheet
+                        .cells
+                        .get(&CellRef::new(row, target.end.column))
+                        .map(|cell| cell.contents.clone())
+                })
+                .collect()
+        } else {
+            (source.start.column..=source.end.column)
+                .map(|col| {
+                    self.spreadsheet
+                        .cells
+                        .get(&CellRef::new(target.end.row, col))
+                        .map(|cell| cell.contents.clone())
+                })
+                .collect()
+        };
+        let offset = if vertical {
+            i64::from(target.end.row) - i64::from(source.start.row)
+        } else {
+            i64::from(target.end.column) - i64::from(source.start.column)
+        };
+        match fill_preview_value(&values, offset) {
+            Some(value) => display_cell_text(&value, &self.spreadsheet.sheet_region),
+            None => String::new(),
+        }
+    }
+
+    fn tick_fill_autoscroll(&mut self, tx: &mut Tx) -> bool {
+        let Some(drag) = &self.spreadsheet.clipboard.fill_drag else {
+            return false;
+        };
+        let (x, y) = drag.pointer;
+        let (vp_w, vp_h) = self.spreadsheet.grid.viewport_size();
+        if vp_w <= 0.0 || vp_h <= 0.0 {
+            return false;
+        }
+        let margin = 24.0;
+        let speed = 28.0f32;
+        let mut dx = 0.0f64;
+        let mut dy = 0.0f64;
+        if y > vp_h - margin {
+            dy = f64::from(speed);
+        } else if y < HEADING_HEIGHT + ROW_HEIGHT {
+            dy = -f64::from(speed);
+        }
+        if x > vp_w - margin {
+            dx = f64::from(speed);
+        } else if x < HEADING_WIDTH + 20.0 {
+            dx = -f64::from(speed);
+        }
+        if dx == 0.0 && dy == 0.0 {
+            return false;
+        }
+        tx.scroll_by_f64(
+            viewport_key(SHEET_GRID_KEY),
+            (dx != 0.0).then_some(dx),
+            (dy != 0.0).then_some(dy),
+        );
+        true
+    }
+
+    fn commit_fill(
+        &mut self,
+        path: SpreadsheetPath,
+        sheet: String,
+        source: CellRange,
+        target: CellRange,
+    ) {
+        if !self.sheet_can_edit() {
+            return;
+        }
+        let rows = u64::from(target.end.row - target.start.row + 1);
+        let cols = u64::from(target.end.column - target.start.column + 1);
+        let count = rows.saturating_mul(cols);
+        if count > rain_core::MAX_CLIPBOARD_CELLS as u64 {
+            self.spreadsheet.edit.notice = Some(format!(
+                "Fill is too large: {count} cells; one Edit Batch allows at most {}.",
+                rain_core::MAX_CLIPBOARD_CELLS
+            ));
+            return;
+        }
+        self.enqueue_clipboard_ops(
+            path,
+            vec![EditOp::Fill {
+                sheet,
+                source,
+                target,
+            }],
+        );
+    }
+
+    pub(crate) fn fill_selection_shortcut(&mut self, down: bool, _tx: &mut Tx) {
+        if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
+            return;
+        }
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        let Some((top, bottom, left, right)) = selection_rect(self) else {
+            return;
+        };
+        let (source, target) = if down {
+            if bottom > top {
+                (
+                    CellRange {
+                        start: CellRef::new(top, left),
+                        end: CellRef::new(top, right),
+                    },
+                    CellRange {
+                        start: CellRef::new(top + 1, left),
+                        end: CellRef::new(bottom, right),
+                    },
+                )
+            } else {
+                if top <= 1 {
+                    self.spreadsheet.edit.notice =
+                        Some("Cmd+D needs a cell above when one row is selected.".to_owned());
+                    return;
+                }
+                (
+                    CellRange {
+                        start: CellRef::new(top - 1, left),
+                        end: CellRef::new(top - 1, right),
+                    },
+                    CellRange {
+                        start: CellRef::new(top, left),
+                        end: CellRef::new(top, right),
+                    },
+                )
+            }
+        } else if right > left {
+            (
+                CellRange {
+                    start: CellRef::new(top, left),
+                    end: CellRef::new(bottom, left),
+                },
+                CellRange {
+                    start: CellRef::new(top, left + 1),
+                    end: CellRef::new(bottom, right),
+                },
+            )
+        } else {
+            if left <= 1 {
+                self.spreadsheet.edit.notice =
+                    Some("Cmd+R needs a cell to the left when one column is selected.".to_owned());
+                return;
+            }
+            (
+                CellRange {
+                    start: CellRef::new(top, left - 1),
+                    end: CellRef::new(bottom, left - 1),
+                },
+                CellRange {
+                    start: CellRef::new(top, left),
+                    end: CellRef::new(bottom, left),
+                },
+            )
+        };
+        self.commit_fill(path, sheet, source, target);
+    }
+
+    fn start_fill_to_data(&mut self, _tx: &mut Tx) {
+        if !self.sheet_can_edit() {
+            return;
+        }
+        let (Some(path), Some(sheet), Some(source)) = (
+            self.spreadsheet.path.clone(),
+            self.spreadsheet.active_sheet_name().map(str::to_owned),
+            range_from_selection(self),
+        ) else {
+            return;
+        };
+        if source.end.row >= rain_core::MAX_ROWS {
+            return;
+        }
+        let request_id = {
+            let state = &mut self.spreadsheet.clipboard;
+            let id = state.next_id();
+            state.fill_to_data_request = Some(id);
+            id
+        };
+        let used_end = self
+            .spreadsheet
+            .active_sheet_overview()
+            .and_then(|sheet| sheet.used_range)
+            .map(|range| range.end.row)
+            .unwrap_or(source.end.row)
+            .max(source.end.row);
+        if used_end <= source.end.row {
+            return;
+        }
+        let client = self.client.clone();
+        let tx_msg = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let mut neighbors = Vec::new();
+        if source.start.column > 1 {
+            neighbors.push(source.start.column - 1);
+        }
+        if source.end.column < rain_core::MAX_COLUMNS {
+            neighbors.push(source.end.column + 1);
+        }
+        self.rt.spawn(async move {
+            let mut best: Option<u32> = None;
+            let mut error = None;
+            for column in neighbors {
+                let range = CellRange {
+                    start: CellRef::new(source.end.row + 1, column),
+                    end: CellRef::new(used_end, column),
+                };
+                let mut rows = BTreeSet::new();
+                let mut from = None;
+                let mut pages = 0usize;
+                loop {
+                    pages += 1;
+                    if pages > 200 {
+                        break;
+                    }
+                    match client
+                        .read_spreadsheet_cells(&path, Some(&sheet), Some(range), from, Some(2000))
+                        .await
+                    {
+                        Ok(page) => {
+                            for cell in page.cells {
+                                rows.insert(cell.cell.row);
+                            }
+                            match page.next {
+                                Some(next) => from = Some(next),
+                                None => break,
+                            }
+                        }
+                        Err(err) => {
+                            error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                if error.is_some() {
+                    break;
+                }
+                let mut end = source.end.row;
+                while rows.contains(&(end + 1)) {
+                    end += 1;
+                }
+                if end > source.end.row {
+                    best = Some(best.map_or(end, |old| old.max(end)));
+                }
+            }
+            let result = match error {
+                Some(err) => Err(err),
+                None => Ok(best),
+            };
+            let _ = tx_msg.send(AppMsg::SheetFillToData {
+                request_id,
+                path,
+                sheet,
+                source,
+                result,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub(crate) fn apply_sheet_fill_to_data(
+        &mut self,
+        request_id: u64,
+        path: SpreadsheetPath,
+        sheet: String,
+        source: CellRange,
+        result: Result<Option<u32>, ClientError>,
+    ) -> bool {
+        if self.spreadsheet.clipboard.fill_to_data_request != Some(request_id) {
+            return false;
+        }
+        self.spreadsheet.clipboard.fill_to_data_request = None;
+        match result {
+            Ok(Some(end_row)) => {
+                if self.spreadsheet.path.as_ref() != Some(&path)
+                    || self.spreadsheet.active_sheet_name() != Some(sheet.as_str())
+                    || range_from_selection(self) != Some(source)
+                {
+                    return false;
+                }
+                let target = CellRange {
+                    start: CellRef::new(source.end.row + 1, source.start.column),
+                    end: CellRef::new(end_row, source.end.column),
+                };
+                self.commit_fill(path, sheet, source, target);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.spreadsheet.edit.notice = Some(format!("Could not fill: {error}"));
+            }
+        }
+        true
+    }
+
+    pub(crate) fn cancel_sheet_cut(&mut self) {
+        self.spreadsheet.clipboard.cancel_cut();
+    }
+
+    pub(crate) fn clear_sheet_clipboard(&mut self) {
+        self.spreadsheet.clipboard.cancel_all();
+    }
+}
+
+async fn copy_displayed_tsv(
+    client: &rain_client::RainClient,
+    path: &SpreadsheetPath,
+    sheet: &str,
+    range: CellRange,
+) -> Result<String, ClientError> {
+    let mut cells = Vec::new();
+    let mut from = None;
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        if pages > 200 {
+            break;
+        }
+        let page = client
+            .read_spreadsheet_cells(path, Some(sheet), Some(range), from, Some(2000))
+            .await?;
+        let next = page.next;
+        cells.extend(page.cells);
+        match next {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+    }
+    let sel_rows = u64::from(range.end.row - range.start.row + 1);
+    let sel_cols = u64::from(range.end.column - range.start.column + 1);
+    let mut max_rel_row = 0u64;
+    let mut max_rel_col = 0u64;
+    for cell in &cells {
+        if cell.cell.row >= range.start.row && cell.cell.column >= range.start.column {
+            max_rel_row = max_rel_row.max(u64::from(cell.cell.row - range.start.row) + 1);
+            max_rel_col = max_rel_col.max(u64::from(cell.cell.column - range.start.column) + 1);
+        }
+    }
+    let (rows, cols) = if sel_rows.saturating_mul(sel_cols) <= TSV_EXACT_AREA {
+        (sel_rows.max(1) as usize, sel_cols.max(1) as usize)
+    } else {
+        (max_rel_row.max(1) as usize, max_rel_col.max(1) as usize)
+    };
+    let mut grid = vec![vec![String::new(); cols]; rows];
+    for cell in cells {
+        if cell.cell.row < range.start.row || cell.cell.column < range.start.column {
+            continue;
+        }
+        let r = (cell.cell.row - range.start.row) as usize;
+        let c = (cell.cell.column - range.start.column) as usize;
+        if r < rows && c < cols {
+            grid[r][c] = cell.displayed;
+        }
+    }
+    Ok(encode_tsv(&grid))
+}

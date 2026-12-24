@@ -401,7 +401,8 @@ pub(crate) async fn get_spreadsheet(
                 }
                 PreparedSpreadsheetReadOutcome::Cells(_)
                 | PreparedSpreadsheetReadOutcome::Stats(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_) => {
+                | PreparedSpreadsheetReadOutcome::Errors(_)
+                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "unexpected reply for edge read",
@@ -451,10 +452,77 @@ pub(crate) async fn get_spreadsheet(
                 }
                 PreparedSpreadsheetReadOutcome::Cells(_)
                 | PreparedSpreadsheetReadOutcome::Edge(_)
-                | PreparedSpreadsheetReadOutcome::Errors(_) => {
+                | PreparedSpreadsheetReadOutcome::Errors(_)
+                | PreparedSpreadsheetReadOutcome::Clipboard(_) => {
                     return json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "unexpected cell reply for stats",
+                    );
+                }
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        return json_error(
+            StatusCode::CONFLICT,
+            "Spreadsheet kept changing while calculating",
+        );
+    }
+
+    if let Some(raw) = raw_path.strip_suffix("/clipboard") {
+        let path = match SpreadsheetPath::new(raw) {
+            Ok(p) => p,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let Some(sheet) = query.sheet.as_deref() else {
+            return json_error(StatusCode::BAD_REQUEST, "missing sheet");
+        };
+        let Some(range) = query.range.as_deref() else {
+            return json_error(StatusCode::BAD_REQUEST, "missing range");
+        };
+        let range = match CellRange::parse_a1(range) {
+            Ok(range) => range,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        };
+        let sheet = sheet.to_owned();
+        for _ in 0..4 {
+            let prepared = {
+                let vault = state.vault.lock().await;
+                match vault.prepare_spreadsheet_clipboard(&path, Some(&sheet), range) {
+                    Ok(prepared) => prepared,
+                    Err(e) => return map_vault_error(e),
+                }
+            };
+            let outcome = match tokio::task::spawn_blocking(move || prepared.read()).await {
+                Ok(outcome) => outcome,
+                Err(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Spreadsheet calculation task failed",
+                    );
+                }
+            };
+            match outcome {
+                PreparedSpreadsheetReadOutcome::Clipboard(Ok(mut block)) => {
+                    if let Some(source) = &mut block.source {
+                        source.path = Some(path.to_string());
+                    }
+                    return Json(block).into_response();
+                }
+                PreparedSpreadsheetReadOutcome::Clipboard(Err(reason)) => {
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "cannot copy because the spilled results were not calculated: {reason}"
+                        ),
+                    );
+                }
+                PreparedSpreadsheetReadOutcome::Cells(_)
+                | PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Edge(_)
+                | PreparedSpreadsheetReadOutcome::Errors(_) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "unexpected reply for clipboard read",
                     );
                 }
                 PreparedSpreadsheetReadOutcome::FileChanged => {}

@@ -21,12 +21,12 @@ use super::sort::{SortPlan, collect_sort_inputs, plan_sort};
 use super::structure::RewriteRecord;
 use super::edit::EditOp;
 use super::{
-    CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, EdgeDirection, EditBatch,
-    EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS, NewCellError, Sheet,
-    SheetCellRef, Spreadsheet, SpreadsheetCells, SpreadsheetEdge, SpreadsheetStats,
-    StructureChange, append_changed_ranges, build_sheet_cell, calculated_used_range,
-    compact_changed_ranges, formula_sheet_ranges, read_cells_with_engine, read_edge_with_engine,
-    read_stats_with_engine, uncalculated_cells, unknown_changed_ranges,
+    CellPage, CellRange, CellRef, CellValue, ChangedRange, ChangedResult, ClipboardBlock,
+    EdgeDirection, EditBatch, EditSpreadsheetResponse, Engine, EngineError, MAX_CHANGED_RESULTS,
+    NewCellError, Sheet, SheetCellRef, Spreadsheet, SpreadsheetCells, SpreadsheetEdge,
+    SpreadsheetStats, StructureChange, append_changed_ranges, build_sheet_cell,
+    calculated_used_range, compact_changed_ranges, formula_sheet_ranges, read_cells_with_engine,
+    read_edge_with_engine, read_stats_with_engine, uncalculated_cells, unknown_changed_ranges,
 };
 use crate::domain::SpreadsheetRevision;
 use crate::index::IndexedDisplayUpdate;
@@ -92,6 +92,7 @@ pub(crate) enum CalcReadOutcome {
     Stats(Box<SpreadsheetStats>),
     Edge(Box<SpreadsheetEdge>),
     Errors(Box<super::SpreadsheetErrors>),
+    Clipboard(Result<ClipboardBlock, String>),
     FileChanged,
 }
 
@@ -111,6 +112,9 @@ pub(crate) enum CalcQuery {
     },
     Errors {
         limit: usize,
+    },
+    Clipboard {
+        range: CellRange,
     },
 }
 
@@ -466,6 +470,15 @@ impl SpreadsheetCalculations {
                                 },
                             )
                         }
+                        CalcQuery::Clipboard { range } => super::clipboard::copy_block_with_engine(
+                            &spreadsheet,
+                            sheet,
+                            sheet_index,
+                            range,
+                            engine,
+                        )
+                        .map_err(EngineError::Failed)
+                        .map(|block| CalcReadOutcome::Clipboard(Ok(block))),
                     };
                     match outcome {
                         Ok(outcome) => {
@@ -1973,6 +1986,7 @@ fn failure(
                 calculation_problem: Some(reason),
             }))
         }
+        CalcQuery::Clipboard { .. } => CalcReadOutcome::Clipboard(Err(reason)),
     }
 }
 
@@ -2059,6 +2073,8 @@ pub enum PreparedSpreadsheetReadOutcome {
     Edge(SpreadsheetEdge),
     /// First few formula errors in a Sheet.
     Errors(super::SpreadsheetErrors),
+    /// Compact copy snapshot, or why spilled results could not be calculated.
+    Clipboard(Result<ClipboardBlock, String>),
     /// The file changed during calculation; discard and prepare it again.
     FileChanged,
 }
@@ -2097,7 +2113,10 @@ pub(crate) fn calculate_cells_once(
                 })
             }
         }
-        CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) | CalcReadOutcome::Errors(_) => {
+        CalcReadOutcome::Stats(_)
+        | CalcReadOutcome::Edge(_)
+        | CalcReadOutcome::Errors(_)
+        | CalcReadOutcome::Clipboard(_) => {
             unreachable!("cell read requested another query")
         }
         CalcReadOutcome::FileChanged => Err(super::SpreadsheetParseError::calculation(
@@ -2178,6 +2197,9 @@ impl PreparedSpreadsheetRead {
                     CalcReadOutcome::Errors(errors) => {
                         PreparedSpreadsheetReadOutcome::Errors(*errors)
                     }
+                    CalcReadOutcome::Clipboard(result) => {
+                        PreparedSpreadsheetReadOutcome::Clipboard(result)
+                    }
                     CalcReadOutcome::FileChanged => PreparedSpreadsheetReadOutcome::FileChanged,
                 }
             }
@@ -2248,7 +2270,8 @@ mod tests {
                 }
                 CalcReadOutcome::Stats(_)
                 | CalcReadOutcome::Edge(_)
-                | CalcReadOutcome::Errors(_) => {
+                | CalcReadOutcome::Errors(_)
+                | CalcReadOutcome::Clipboard(_) => {
                     panic!("unexpected query")
                 }
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
@@ -2285,7 +2308,8 @@ mod tests {
                 }
                 CalcReadOutcome::Stats(_)
                 | CalcReadOutcome::Edge(_)
-                | CalcReadOutcome::Errors(_) => {
+                | CalcReadOutcome::Errors(_)
+                | CalcReadOutcome::Clipboard(_) => {
                     panic!("unexpected query")
                 }
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
@@ -2308,7 +2332,8 @@ mod tests {
                 }
                 CalcReadOutcome::Stats(_)
                 | CalcReadOutcome::Edge(_)
-                | CalcReadOutcome::Errors(_) => {
+                | CalcReadOutcome::Errors(_)
+                | CalcReadOutcome::Clipboard(_) => {
                     panic!("unexpected query")
                 }
                 CalcReadOutcome::FileChanged => panic!("unexpected file change"),
@@ -2325,7 +2350,10 @@ mod tests {
                     .expect("capacity reported");
                 assert!(reason.contains("Too many Spreadsheets"), "{reason}");
             }
-            CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) | CalcReadOutcome::Errors(_) => {
+            CalcReadOutcome::Stats(_)
+            | CalcReadOutcome::Edge(_)
+            | CalcReadOutcome::Errors(_)
+            | CalcReadOutcome::Clipboard(_) => {
                 panic!("unexpected query")
             }
             CalcReadOutcome::FileChanged => panic!("unexpected file change"),
@@ -2358,7 +2386,10 @@ mod tests {
             CalcReadOutcome::Cells(cells) => {
                 assert!(cells.calculation_problem.is_some());
             }
-            CalcReadOutcome::Stats(_) | CalcReadOutcome::Edge(_) | CalcReadOutcome::Errors(_) => {
+            CalcReadOutcome::Stats(_)
+            | CalcReadOutcome::Edge(_)
+            | CalcReadOutcome::Errors(_)
+            | CalcReadOutcome::Clipboard(_) => {
                 panic!("unexpected query")
             }
             CalcReadOutcome::FileChanged => panic!("should have timed out first"),

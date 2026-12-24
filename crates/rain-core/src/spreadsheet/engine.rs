@@ -424,15 +424,20 @@ impl Engine {
                 else {
                     continue;
                 };
-                let mut coords: Vec<CellRef> = sheet
-                    .cells
-                    .keys()
-                    .chain(sheet.kept_values.keys())
-                    .copied()
-                    .filter(|cell| change.range.contains(*cell))
-                    .collect();
-                coords.sort();
-                coords.dedup();
+                let mut coords: BTreeSet<CellRef> = BTreeSet::new();
+                for (cell, _) in sheet.cells.range(change.range.start..=change.range.end) {
+                    if change.range.contains(*cell) {
+                        coords.insert(*cell);
+                    }
+                }
+                for (cell, _) in sheet
+                    .kept_values
+                    .range(change.range.start..=change.range.end)
+                {
+                    if change.range.contains(*cell) {
+                        coords.insert(*cell);
+                    }
+                }
                 for cell in coords {
                     let row = i32::try_from(cell.row).map_err(|_| "invalid cell row".to_owned())?;
                     let column =
