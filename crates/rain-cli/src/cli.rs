@@ -272,6 +272,17 @@ pub enum SheetCmd {
         base_rev: Option<u64>,
     },
     /// Apply an Edit Batch read as JSON from standard input.
+    #[command(long_about = r#"Apply an Edit Batch read as JSON from standard input.
+
+Examples:
+  {"ops": [{"op": "format", "sheet": "Sheet1", "range": "B2:C5", "format": {"bold": true, "fill": "blue", "align": "right"}}]}
+  {"ops": [{"op": "format", "sheet": "Sheet1", "range": "A:C", "format": {"fill": "none"}}]}
+  {"ops": [{"op": "format", "sheet": "Sheet1", "range": "2:4", "format": {"strike": true}}]}
+  {"ops": [{"op": "format", "sheet": "Sheet1", "range": "*", "format": {"italic": true}}]}
+  {"ops": [{"op": "set_column_widths", "sheet": "Sheet1", "widths": {"B": 90, "D": null}}]}
+  {"ops": [{"op": "set_frozen", "sheet": "Sheet1", "frozen": {"rows": 1, "columns": 1}}]}
+
+Colours: rose, amber, green, blue, violet, grey, none, auto. Align: auto, left, center, right."#)]
     Edit {
         /// Vault-relative path (appends .sheet if omitted).
         target: String,

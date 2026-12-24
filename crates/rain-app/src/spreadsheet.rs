@@ -148,6 +148,14 @@ pub struct EdgeRequest {
     pub extend: bool,
 }
 
+/// Live column resize gesture; changes show before the saved width arrives.
+#[derive(Clone, Debug)]
+pub struct ColumnResizeSession {
+    pub columns: Vec<u32>,
+    pub start_widths: Vec<(u32, f32)>,
+    pub current: Vec<(u32, f32)>,
+}
+
 /// State owned by the Spreadsheet screen.
 pub struct SpreadsheetState {
     pub path: Option<SpreadsheetPath>,
@@ -175,6 +183,8 @@ pub struct SpreadsheetState {
     pub focus_pending: bool,
     pub prepared_formats: PreparedFormats,
     pub sheet_region: crate::spreadsheet_edit::SheetRegion,
+    pub toolbar: crate::ui::spreadsheet_toolbar::ToolbarState,
+    pub column_resize: Option<ColumnResizeSession>,
     pub edit: SheetEditState,
     pub pending_edge: Option<EdgeRequest>,
     pub next_edge_request: u64,
@@ -220,6 +230,8 @@ impl Default for SpreadsheetState {
             focus_pending: false,
             prepared_formats: PreparedFormats::default(),
             sheet_region: crate::spreadsheet_edit::SheetRegion::default(),
+            toolbar: crate::ui::spreadsheet_toolbar::ToolbarState::default(),
+            column_resize: None,
             edit: SheetEditState::default(),
             pending_edge: None,
             next_edge_request: 0,
@@ -280,6 +292,9 @@ impl SpreadsheetState {
         self.reset_scroll = true;
         self.focus_pending = true;
         self.prepared_formats = PreparedFormats::default();
+        self.toolbar.menu = None;
+        self.toolbar.focused = false;
+        self.column_resize = None;
         self.pending_edge = None;
         self.reveal_pending = false;
         self.overview_refresh_failed = false;
@@ -328,6 +343,9 @@ impl SpreadsheetState {
         self.focus_pending = true;
         self.pending_edge = None;
         self.reveal_pending = false;
+        self.toolbar.menu = None;
+        self.toolbar.focused = false;
+        self.column_resize = None;
         self.stats_failed = false;
         self.stats_retry_delay = Duration::ZERO;
         self.stats_retry_at = None;
@@ -360,10 +378,163 @@ impl SpreadsheetState {
 
     #[must_use]
     pub fn column_width(&self, col: usize) -> f32 {
+        let column = col as u32 + 1;
+        if let Some(session) = &self.column_resize
+            && let Some((_, width)) = session.current.iter().find(|(c, _)| *c == column)
+        {
+            return *width;
+        }
         if col + 1 < self.col_offsets.len() {
             self.col_offsets[col + 1] - self.col_offsets[col]
         } else {
             DEFAULT_COL_WIDTH
+        }
+    }
+
+    /// Starts a width drag for the clicked column or all selected columns.
+    pub fn begin_column_resize(&mut self, column0: usize) {
+        let columns: Vec<u32> =
+            if self.selection.kind == crate::ui::grid::GridSelectionKind::Columns {
+                let (_, _, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+                (left..=right).map(|col| col as u32 + 1).collect()
+            } else {
+                vec![column0 as u32 + 1]
+            };
+        self.column_resize = None;
+        let start_widths: Vec<(u32, f32)> = columns
+            .iter()
+            .map(|&column| {
+                let col = column.saturating_sub(1) as usize;
+                let width = self.column_width(col);
+                (column, width)
+            })
+            .collect();
+        let current = start_widths.clone();
+        self.column_resize = Some(ColumnResizeSession {
+            columns,
+            start_widths,
+            current,
+        });
+    }
+
+    /// Updates the live preview width from the horizontal drag distance.
+    pub fn preview_column_resize(&mut self, dx: f32) {
+        let Some(session) = self.column_resize.as_mut() else {
+            return;
+        };
+        for ((column, start), current) in
+            session.start_widths.iter().zip(session.current.iter_mut())
+        {
+            let next = (start + dx).round().clamp(
+                crate::ui::grid::MIN_COLUMN_WIDTH,
+                rain_core::MAX_COLUMN_WIDTH as f32,
+            );
+            *current = (*column, next);
+        }
+    }
+
+    pub fn cancel_column_resize(&mut self) {
+        self.column_resize = None;
+    }
+
+    /// Ends the drag and returns only widths that changed.
+    pub fn finish_column_resize(&mut self) -> Vec<(u32, u32)> {
+        let Some(session) = self.column_resize.take() else {
+            return Vec::new();
+        };
+        let mut changes = Vec::new();
+        for (index, column) in session.columns.iter().enumerate() {
+            let start = session
+                .start_widths
+                .get(index)
+                .map(|(_, width)| *width)
+                .unwrap_or(0.0);
+            let current = session
+                .current
+                .get(index)
+                .map(|(_, width)| *width)
+                .unwrap_or(start);
+            let current = current.round() as u32;
+            if current != start.round() as u32 {
+                changes.push((*column, current));
+            }
+        }
+        changes
+    }
+
+    /// Applies style/layout operations to the displayed overview before the server replies.
+    pub fn apply_optimistic_ops(&mut self, ops: &[rain_core::EditOp]) {
+        let active_sheet = self.active_sheet_name().map(str::to_owned);
+        let mut rules_dirty = false;
+        let mut widths_dirty = false;
+        for op in ops {
+            match op {
+                rain_core::EditOp::Format {
+                    sheet,
+                    range,
+                    format,
+                    restore,
+                } => {
+                    let Some(overview) = self.overview.as_mut() else {
+                        continue;
+                    };
+                    let Some(target) = overview.sheets.iter_mut().find(|s| s.name == *sheet) else {
+                        continue;
+                    };
+                    target.format_rules = match restore {
+                        Some(restore) => restore.formats.clone(),
+                        None => rain_core::apply_format_rule(&target.format_rules, range, format),
+                    };
+                    target.formats = target.format_rules.len();
+                    if active_sheet.as_deref() == Some(sheet.as_str()) {
+                        rules_dirty = true;
+                    }
+                }
+                rain_core::EditOp::SetColumnWidths {
+                    sheet,
+                    widths,
+                    restore,
+                } => {
+                    let Some(overview) = self.overview.as_mut() else {
+                        continue;
+                    };
+                    let Some(target) = overview.sheets.iter_mut().find(|s| s.name == *sheet) else {
+                        continue;
+                    };
+                    let changes = restore
+                        .as_ref()
+                        .map_or(widths.as_slice(), |restore| restore.widths.as_slice());
+                    for change in changes {
+                        match change.width {
+                            Some(width) => {
+                                target.column_widths.insert(change.column, width);
+                            }
+                            None => {
+                                target.column_widths.remove(&change.column);
+                            }
+                        }
+                    }
+                    if active_sheet.as_deref() == Some(sheet.as_str()) {
+                        widths_dirty = true;
+                    }
+                }
+                rain_core::EditOp::SetFrozen { sheet, frozen } => {
+                    let Some(overview) = self.overview.as_mut() else {
+                        continue;
+                    };
+                    if let Some(target) = overview.sheets.iter_mut().find(|s| s.name == *sheet) {
+                        target.frozen = *frozen;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if rules_dirty {
+            let rules = self.format_rules().to_vec();
+            self.prepared_formats = PreparedFormats::new(&rules);
+        }
+        if widths_dirty {
+            self.rebuild_col_offsets();
         }
     }
 
@@ -488,8 +659,13 @@ impl SpreadsheetState {
         let Some(cell) = self.selected_cell() else {
             return String::new();
         };
-        // The formula bar shows the same regional text the cell editor uses.
-        crate::spreadsheet_edit::display_cell_text(&cell.contents, &self.sheet_region)
+        // The formula bar shows the same regional, format-aware text the cell editor uses.
+        let number_format = self.prepared_formats.resolve(cell_ref).number_format;
+        crate::spreadsheet_edit::display_cell_text_for_format(
+            &cell.contents,
+            &self.sheet_region,
+            number_format.as_deref(),
+        )
     }
 
     /// Reason shown beside the formula bar for the selected cell.
@@ -929,6 +1105,11 @@ impl SpreadsheetState {
         self.overview_dirty = false;
         self.overview_refresh_at = None;
         Some((path, self.epoch))
+    }
+
+    /// Refreshes the overview on the next frame, discarding optimistic formatting.
+    pub(crate) fn refresh_overview_now(&mut self) {
+        self.schedule_overview_refresh(Duration::ZERO);
     }
 
     fn schedule_overview_refresh(&mut self, delay: Duration) {
@@ -1821,6 +2002,12 @@ impl RainApp {
             })
             .on_cell_double_press(|app: &mut RainApp, _tx| {
                 app.handle_sheet_cell_double_press();
+            })
+            .on_column_resize(|app: &mut RainApp, col, phase, dx, tx| {
+                app.handle_column_resize(col, phase, dx, tx);
+            })
+            .on_column_fit(|app: &mut RainApp, col, _tx| {
+                app.fit_columns(col);
             })
             .keyboard_when(|app: &RainApp| {
                 app.spreadsheet.edit.mode == crate::spreadsheet_edit::EditMode::Select
