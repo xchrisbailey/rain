@@ -1,0 +1,2365 @@
+//! Spreadsheet screen state, visible-block fetching, live events and selection summaries.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
+
+use crate::spreadsheet_formats::PreparedFormats;
+use rain_client::ClientError;
+use rain_core::{
+    Alignment, CellRange, CellRef, CellValue, CellValueType, ChangedRange, EdgeDirection,
+    FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, SheetCell, SheetOverview, SpreadsheetCells,
+    SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError, SpreadsheetPath,
+    SpreadsheetRevision, SpreadsheetStats, StructureChange, typed_cell_text,
+};
+use rune::{Color, Tx};
+
+use crate::app::{ActiveView, AppMsg, RainApp};
+use crate::ui::grid::{
+    Grid, GridAlign, GridCell, GridCellPos, GridCellStyle, GridDirection, GridEdge, GridMark,
+    GridSelection, GridState, MIN_COLUMN_WIDTH, clamp_frozen_cols, clamp_frozen_rows, viewport_key,
+};
+use crate::ui::theme::ThemePalette;
+
+/// Stable grid element key used by the Spreadsheet screen.
+pub const SHEET_GRID_KEY: &str = "sheet-grid";
+/// Fixed row height in points.
+pub const ROW_HEIGHT: f32 = 26.0;
+/// Column heading row height in points.
+pub const HEADING_HEIGHT: f32 = 26.0;
+/// Row heading column width in points (fits seven-digit row numbers).
+pub const HEADING_WIDTH: f32 = 66.0;
+/// Default column width in points.
+pub const DEFAULT_COL_WIDTH: f32 = 96.0;
+/// Block size for visible-part cell reads.
+pub const BLOCK_ROWS: usize = 40;
+/// Block size for visible-part cell reads.
+pub const BLOCK_COLS: usize = 12;
+/// Bounded number of loaded blocks kept for the active Sheet.
+pub const MAX_LOADED_BLOCKS: usize = 64;
+/// Delay before requesting selection statistics while selection is moving.
+pub const STATS_DEBOUNCE: Duration = Duration::from_millis(100);
+const BLOCK_RETRY_BASE: Duration = Duration::from_millis(400);
+const BLOCK_RETRY_MAX: Duration = Duration::from_secs(8);
+const STATS_RETRY_BASE: Duration = Duration::from_millis(500);
+const STATS_RETRY_MAX: Duration = Duration::from_secs(8);
+const OVERVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
+const OVERVIEW_RETRY_BASE: Duration = Duration::from_millis(500);
+const OVERVIEW_RETRY_MAX: Duration = Duration::from_secs(8);
+
+const MAX_ROWS_USIZE: usize = MAX_ROWS as usize;
+const MAX_COLS_USIZE: usize = MAX_COLUMNS as usize;
+
+/// One fixed-size block of a Sheet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlockKey {
+    pub row: usize,
+    pub col: usize,
+}
+
+impl BlockKey {
+    pub fn row_range(self) -> std::ops::RangeInclusive<u32> {
+        let start = (self.row * BLOCK_ROWS + 1) as u32;
+        let end = ((self.row + 1) * BLOCK_ROWS).min(MAX_ROWS_USIZE) as u32;
+        start..=end
+    }
+
+    pub fn col_range(self) -> std::ops::RangeInclusive<u32> {
+        let start = (self.col * BLOCK_COLS + 1) as u32;
+        let end = ((self.col + 1) * BLOCK_COLS).min(MAX_COLS_USIZE) as u32;
+        start..=end
+    }
+
+    pub fn cell_range(self) -> CellRange {
+        let rows = self.row_range();
+        let cols = self.col_range();
+        CellRange {
+            start: CellRef::new(*rows.start(), *cols.start()),
+            end: CellRef::new(*rows.end(), *cols.end()),
+        }
+    }
+
+    pub fn contains(self, cell: CellRef) -> bool {
+        let rows = self.row_range();
+        let cols = self.col_range();
+        cell.row >= *rows.start()
+            && cell.row <= *rows.end()
+            && cell.column >= *cols.start()
+            && cell.column <= *cols.end()
+    }
+
+    pub fn intersects(self, range: CellRange) -> bool {
+        let rows = self.row_range();
+        let cols = self.col_range();
+        *rows.start() <= range.end.row
+            && *rows.end() >= range.start.row
+            && *cols.start() <= range.end.column
+            && *cols.end() >= range.start.column
+    }
+}
+
+/// Request for one visible block read.
+#[derive(Clone, Debug)]
+pub struct BlockRequest {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub epoch: u64,
+    pub fetch_gen: u64,
+    pub request_id: u64,
+    pub started_rev: u64,
+    pub block: BlockKey,
+    pub from: Option<CellRef>,
+    pub range: CellRange,
+}
+
+/// Request for selection sum/average/count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatsRequest {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub epoch: u64,
+    pub rev: u64,
+    pub range: CellRange,
+}
+
+#[derive(Default)]
+struct BlockInfo {
+    loaded: bool,
+    needs_refresh: bool,
+    next_from: Option<CellRef>,
+    in_flight: Option<(u64, u64)>,
+    shown_rev: u64,
+    required_gen: u64,
+    failed_attempts: u32,
+    retry_delay: Duration,
+    retry_at: Option<Instant>,
+}
+
+/// Pending server request for a keyboard data-edge jump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EdgeRequest {
+    pub id: u64,
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub epoch: u64,
+    pub selection: GridSelection,
+    pub from: GridCellPos,
+    pub direction: GridDirection,
+    pub extend: bool,
+}
+
+/// State owned by the Spreadsheet screen.
+pub struct SpreadsheetState {
+    pub path: Option<SpreadsheetPath>,
+    pub title: String,
+    pub rev: Option<SpreadsheetRevision>,
+    pub overview: Option<SpreadsheetOverview>,
+    pub damaged_problem: Option<SpreadsheetParseError>,
+    pub damaged_text: Option<String>,
+    pub active_sheet: usize,
+    pub cells: HashMap<CellRef, SheetCell>,
+    pub selection: GridSelection,
+    pub grid: GridState,
+    pub col_offsets: Vec<f32>,
+    pub stats: Option<SpreadsheetStats>,
+    pub loading_overview: bool,
+    pub calculation_problem: Option<String>,
+    pub missing_notice: Option<String>,
+    pub open_error: Option<String>,
+    pub epoch: u64,
+    pub fetch_gen: u64,
+    pub stats_inflight: Option<StatsRequest>,
+    pub stats_pending_since: Option<Instant>,
+    pub reset_scroll: bool,
+    pub focus_pending: bool,
+    pub prepared_formats: PreparedFormats,
+    pub pending_edge: Option<EdgeRequest>,
+    pub next_edge_request: u64,
+    pub reveal_pending: bool,
+    pub stats_failed: bool,
+    pub overview_refresh_failed: bool,
+    overview_inflight: bool,
+    overview_dirty: bool,
+    overview_refresh_at: Option<Instant>,
+    overview_retry_delay: Duration,
+    stats_retry_delay: Duration,
+    stats_retry_at: Option<Instant>,
+    blocks: HashMap<BlockKey, BlockInfo>,
+    lru: VecDeque<BlockKey>,
+    next_request: u64,
+}
+
+impl Default for SpreadsheetState {
+    fn default() -> Self {
+        Self {
+            path: None,
+            title: String::new(),
+            rev: None,
+            overview: None,
+            damaged_problem: None,
+            damaged_text: None,
+            active_sheet: 0,
+            cells: HashMap::new(),
+            selection: GridSelection::single(0, 0),
+            grid: GridState::new(),
+            col_offsets: default_col_offsets(),
+            stats: None,
+            loading_overview: false,
+            calculation_problem: None,
+            missing_notice: None,
+            open_error: None,
+            epoch: 0,
+            fetch_gen: 0,
+            stats_inflight: None,
+            stats_pending_since: None,
+            reset_scroll: false,
+            focus_pending: false,
+            prepared_formats: PreparedFormats::default(),
+            pending_edge: None,
+            next_edge_request: 0,
+            reveal_pending: false,
+            stats_failed: false,
+            overview_refresh_failed: false,
+            overview_inflight: false,
+            overview_dirty: false,
+            overview_refresh_at: None,
+            overview_retry_delay: Duration::ZERO,
+            stats_retry_delay: Duration::ZERO,
+            stats_retry_at: None,
+            blocks: HashMap::new(),
+            lru: VecDeque::new(),
+            next_request: 0,
+        }
+    }
+}
+
+fn default_col_offsets() -> Vec<f32> {
+    let mut offsets = Vec::with_capacity(MAX_COLS_USIZE + 1);
+    offsets.push(0.0f32);
+    for _ in 0..MAX_COLS_USIZE {
+        let next = offsets.last().copied().unwrap_or(0.0) + DEFAULT_COL_WIDTH;
+        offsets.push(next);
+    }
+    offsets
+}
+
+impl SpreadsheetState {
+    pub fn begin_open(&mut self, path: SpreadsheetPath) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        self.path = Some(path.clone());
+        self.title = path.file_stem().to_owned();
+        self.rev = None;
+        self.overview = None;
+        self.damaged_problem = None;
+        self.damaged_text = None;
+        self.active_sheet = 0;
+        self.cells.clear();
+        self.blocks.clear();
+        self.lru.clear();
+        self.selection = GridSelection::single(0, 0);
+        self.col_offsets = default_col_offsets();
+        self.stats = None;
+        self.stats_inflight = None;
+        self.stats_pending_since = Some(Instant::now());
+        self.stats_failed = false;
+        self.stats_retry_delay = Duration::ZERO;
+        self.stats_retry_at = None;
+        self.loading_overview = true;
+        self.calculation_problem = None;
+        self.missing_notice = None;
+        self.open_error = None;
+        self.reset_scroll = true;
+        self.focus_pending = true;
+        self.prepared_formats = PreparedFormats::default();
+        self.pending_edge = None;
+        self.reveal_pending = false;
+        self.overview_refresh_failed = false;
+        self.overview_inflight = false;
+        self.overview_dirty = false;
+        self.overview_refresh_at = None;
+        self.overview_retry_delay = Duration::ZERO;
+        self.epoch
+    }
+
+    /// Active Sheet name, when the overview has loaded.
+    #[must_use]
+    pub fn active_sheet_name(&self) -> Option<&str> {
+        self.active_sheet_overview()
+            .map(|sheet| sheet.name.as_str())
+    }
+
+    #[must_use]
+    pub fn active_sheet_overview(&self) -> Option<&SheetOverview> {
+        let overview = self.overview.as_ref()?;
+        if overview.problem.is_some() {
+            return None;
+        }
+        overview.sheets.get(self.active_sheet)
+    }
+
+    pub fn set_active_sheet(&mut self, index: usize) {
+        let Some(overview) = self.overview.as_ref() else {
+            return;
+        };
+        if index >= overview.sheets.len() || index == self.active_sheet {
+            return;
+        }
+        self.active_sheet = index;
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        self.cells.clear();
+        self.blocks.clear();
+        self.lru.clear();
+        self.selection = GridSelection::single(0, 0);
+        self.stats = None;
+        self.stats_inflight = None;
+        self.stats_pending_since = Some(Instant::now());
+        self.calculation_problem = None;
+        self.reset_scroll = true;
+        self.focus_pending = true;
+        self.pending_edge = None;
+        self.reveal_pending = false;
+        self.stats_failed = false;
+        self.stats_retry_delay = Duration::ZERO;
+        self.stats_retry_at = None;
+        self.rebuild_col_offsets();
+        let rules = self
+            .active_sheet_overview()
+            .map(|sheet| sheet.format_rules.as_slice())
+            .unwrap_or(&[]);
+        self.prepared_formats = PreparedFormats::new(rules);
+    }
+
+    fn rebuild_col_offsets(&mut self) {
+        let widths = self
+            .active_sheet_overview()
+            .map(|sheet| sheet.column_widths.clone())
+            .unwrap_or_default();
+        let mut offsets = Vec::with_capacity(MAX_COLS_USIZE + 1);
+        offsets.push(0.0f32);
+        for col in 0..MAX_COLS_USIZE {
+            let width = widths
+                .get(&(col as u32 + 1))
+                .map_or(DEFAULT_COL_WIDTH, |w| (*w).max(1) as f32)
+                .max(MIN_COLUMN_WIDTH);
+            let next = offsets.last().copied().unwrap_or(0.0) + width;
+            offsets.push(next);
+        }
+        self.col_offsets = offsets;
+    }
+
+    #[must_use]
+    pub fn column_width(&self, col: usize) -> f32 {
+        if col + 1 < self.col_offsets.len() {
+            self.col_offsets[col + 1] - self.col_offsets[col]
+        } else {
+            DEFAULT_COL_WIDTH
+        }
+    }
+
+    #[must_use]
+    pub fn loaded_block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[must_use]
+    pub fn cell(&self, row: usize, col: usize) -> Option<&SheetCell> {
+        let cell = CellRef::new(row as u32 + 1, col as u32 + 1);
+        self.cells.get(&cell)
+    }
+
+    #[must_use]
+    pub fn selected_cell_ref(&self) -> CellRef {
+        let pos = self.selection.anchor;
+        CellRef::new(pos.row as u32 + 1, pos.col as u32 + 1)
+    }
+
+    #[must_use]
+    pub fn selected_cell(&self) -> Option<&SheetCell> {
+        self.cells.get(&self.selected_cell_ref())
+    }
+
+    #[must_use]
+    pub fn is_kept(&self, cell: CellRef) -> bool {
+        self.active_sheet_overview()
+            .is_some_and(|sheet| sheet.kept_cells.binary_search(&cell).is_ok())
+    }
+
+    #[must_use]
+    pub fn format_rules(&self) -> &[rain_core::FormatRule] {
+        self.active_sheet_overview()
+            .map(|sheet| sheet.format_rules.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[must_use]
+    pub fn frozen(&self) -> FrozenPanes {
+        let raw = self
+            .active_sheet_overview()
+            .map(|sheet| sheet.frozen)
+            .unwrap_or_default();
+        let (vp_w, vp_h) = self.grid.viewport_size();
+        let rows = clamp_frozen_rows(
+            MAX_ROWS_USIZE,
+            raw.rows as usize,
+            ROW_HEIGHT,
+            HEADING_HEIGHT,
+            vp_h,
+        ) as u32;
+        let columns = clamp_frozen_cols(
+            MAX_COLS_USIZE,
+            raw.columns as usize,
+            HEADING_WIDTH,
+            vp_w,
+            |col| self.column_width(col),
+        ) as u32;
+        FrozenPanes { rows, columns }
+    }
+
+    /// Notice shown when part of the Sheet, statistics or overview could not load.
+    #[must_use]
+    pub fn load_notice(&self) -> Option<String> {
+        if self.overview_refresh_failed {
+            return Some("Could not refresh the Spreadsheet. Retrying...".to_owned());
+        }
+        if self.blocks.values().any(|info| info.failed_attempts > 0) {
+            return Some("Some cells could not be loaded. Retrying...".to_owned());
+        }
+        if self.stats_failed {
+            return Some("Selection statistics could not be loaded. Retrying...".to_owned());
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn used_bounds(&self) -> Option<(usize, usize)> {
+        let range = self.active_sheet_overview()?.used_range?;
+        Some((
+            range.end.row.saturating_sub(1) as usize,
+            range.end.column.saturating_sub(1) as usize,
+        ))
+    }
+
+    #[must_use]
+    pub fn selection_range(&self) -> Option<CellRange> {
+        let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+        CellRange::new(
+            CellRef::new(top as u32 + 1, left as u32 + 1),
+            CellRef::new(bottom as u32 + 1, right as u32 + 1),
+        )
+        .ok()
+    }
+
+    #[must_use]
+    pub fn selection_address(&self) -> String {
+        let (top, bottom, left, right) = self.selection.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+        let start = CellRef::new(top as u32 + 1, left as u32 + 1).to_a1();
+        let end = CellRef::new(bottom as u32 + 1, right as u32 + 1).to_a1();
+        if start == end {
+            start
+        } else {
+            format!("{start}:{end}")
+        }
+    }
+
+    /// Formula bar contents as typed, including formula and leading apostrophe text.
+    #[must_use]
+    pub fn formula_contents(&self) -> String {
+        let Some(cell) = self.selected_cell() else {
+            return String::new();
+        };
+        typed_cell_text(&cell.contents)
+    }
+
+    /// Reason shown beside the formula bar for the selected cell.
+    #[must_use]
+    pub fn formula_reason(&self) -> Option<String> {
+        if let Some(problem) = &self.damaged_problem {
+            return Some(problem.to_string());
+        }
+        let Some(cell) = self.selected_cell() else {
+            return self
+                .calculation_problem
+                .as_ref()
+                .map(|reason| format!("Not calculated: {reason}"));
+        };
+        if let Some(error) = &cell.error {
+            return Some(error_explanation(error));
+        }
+        if self.is_kept(cell.cell) {
+            return Some("Kept Value: Rain cannot calculate this formula".to_owned());
+        }
+        if is_not_calculated(cell) {
+            return Some(match &self.calculation_problem {
+                Some(reason) => format!("Not calculated: {reason}"),
+                None => "Not calculated".to_owned(),
+            });
+        }
+        if let Some(reason) = &self.calculation_problem {
+            return Some(format!("Not calculated: {reason}"));
+        }
+        None
+    }
+
+    pub fn cell_mark(&self, cell: &SheetCell) -> Option<GridMark> {
+        if cell.error.is_some() || cell.value_type == CellValueType::Error {
+            return Some(GridMark::Error);
+        }
+        if self.is_kept(cell.cell) {
+            return Some(GridMark::Kept);
+        }
+        if is_not_calculated(cell) {
+            return Some(GridMark::NotCalculated);
+        }
+        None
+    }
+
+    pub fn grid_cell(&self, row: usize, col: usize, palette: &ThemePalette) -> GridCell {
+        let cell_ref = CellRef::new(row as u32 + 1, col as u32 + 1);
+        let resolved = self.prepared_formats.resolve(cell_ref);
+        let width = self.column_width(col);
+        let mut style = GridCellStyle {
+            bold: resolved.bold,
+            italic: resolved.italic,
+            underline: resolved.underline,
+            strike: resolved.strike,
+            align: match resolved.align {
+                Alignment::Left => GridAlign::Left,
+                Alignment::Center => GridAlign::Center,
+                Alignment::Right => GridAlign::Right,
+                Alignment::Auto => GridAlign::Left,
+            },
+            color: resolved.text.map(|c| named_text(palette, c)),
+            fill: resolved.fill.map(|c| named_fill(palette, c)),
+            mark: None,
+        };
+        let Some(cell) = self.cells.get(&cell_ref) else {
+            return GridCell::styled(String::new(), style);
+        };
+        let mark = self.cell_mark(cell);
+        style.mark = mark;
+        if style.align == GridAlign::Left
+            && matches!(resolved.align, Alignment::Auto)
+            && matches!(cell.value_type, CellValueType::Number | CellValueType::Date)
+        {
+            style.align = GridAlign::Right;
+        }
+        let mut text =
+            if cell.displayed.is_empty() && is_not_calculated(cell) && !self.is_kept(cell_ref) {
+                typed_cell_text(&cell.contents)
+            } else {
+                cell.displayed.clone()
+            };
+        if cell.value_type == CellValueType::Number
+            && !text.is_empty()
+            && numeric_too_wide(&text, width, resolved.bold)
+        {
+            text = "###".to_owned();
+        }
+        GridCell::styled(text, style)
+    }
+
+    pub fn set_selection(&mut self, selection: GridSelection) {
+        if selection != self.selection {
+            self.selection = selection;
+            self.stats = None;
+            self.stats_inflight = None;
+            self.stats_pending_since = Some(Instant::now());
+        }
+    }
+
+    fn block_loaded_at(&self, row: usize, col: usize) -> bool {
+        let key = BlockKey {
+            row: row / BLOCK_ROWS,
+            col: col / BLOCK_COLS,
+        };
+        self.blocks
+            .get(&key)
+            .is_some_and(|info| info.loaded && !info.needs_refresh)
+    }
+
+    fn cell_filled_at(&self, row: usize, col: usize) -> bool {
+        self.cells
+            .contains_key(&CellRef::new(row as u32 + 1, col as u32 + 1))
+    }
+
+    /// Answers Cmd-arrow from loaded blocks when the result is certain.
+    pub fn loaded_edge_target(&self, from: GridCellPos, dir: GridDirection) -> Option<GridCellPos> {
+        let step = |pos: GridCellPos| -> Option<GridCellPos> {
+            let (dr, dc): (isize, isize) = match dir {
+                GridDirection::Up => (-1, 0),
+                GridDirection::Down => (1, 0),
+                GridDirection::Left => (0, -1),
+                GridDirection::Right => (0, 1),
+            };
+            let row = pos.row as isize + dr;
+            let col = pos.col as isize + dc;
+            if row < 0
+                || col < 0
+                || row >= MAX_ROWS_USIZE as isize
+                || col >= MAX_COLS_USIZE as isize
+            {
+                None
+            } else {
+                Some(GridCellPos::new(row as usize, col as usize))
+            }
+        };
+        let Some(adjacent) = step(from) else {
+            return Some(from);
+        };
+        if !self.block_loaded_at(adjacent.row, adjacent.col) {
+            return None;
+        }
+        if self.cell_filled_at(adjacent.row, adjacent.col) {
+            let mut pos = adjacent;
+            loop {
+                let Some(next) = step(pos) else {
+                    return Some(pos);
+                };
+                if !self.block_loaded_at(next.row, next.col) {
+                    return None;
+                }
+                if self.cell_filled_at(next.row, next.col) {
+                    pos = next;
+                } else {
+                    return Some(pos);
+                }
+            }
+        }
+        let mut pos = adjacent;
+        loop {
+            if !self.block_loaded_at(pos.row, pos.col) {
+                return None;
+            }
+            if self.cell_filled_at(pos.row, pos.col) {
+                return Some(pos);
+            }
+            let Some(next) = step(pos) else {
+                return Some(pos);
+            };
+            pos = next;
+        }
+    }
+
+    fn reveal_scroll_target(&self, cell: GridCellPos) -> Option<(f64, f64)> {
+        let (vp_w, vp_h) = self.grid.viewport_size();
+        if !(vp_w > 0.0 && vp_h > 0.0) {
+            return None;
+        }
+        let (vp_w, vp_h) = (f64::from(vp_w), f64::from(vp_h));
+        let (ox, oy) = self.grid.scroll_offset_f64();
+        let frozen = self.frozen();
+        let frozen_cols = frozen.columns as usize;
+        let frozen_rows = frozen.rows as usize;
+        let sticky_left = f64::from(HEADING_WIDTH)
+            + f64::from(self.col_offsets.get(frozen_cols).copied().unwrap_or(0.0));
+        let sticky_top = f64::from(HEADING_HEIGHT) + frozen_rows as f64 * f64::from(ROW_HEIGHT);
+        let total_width = self
+            .col_offsets
+            .last()
+            .map_or(0.0, |value| f64::from(*value));
+        let total_height =
+            f64::from(HEADING_HEIGHT) + MAX_ROWS_USIZE as f64 * f64::from(ROW_HEIGHT);
+        let mut nx = ox;
+        let mut ny = oy;
+        if cell.col >= frozen_cols {
+            let left = f64::from(self.col_offsets.get(cell.col).copied().unwrap_or(0.0))
+                + f64::from(HEADING_WIDTH);
+            let right = left + f64::from(self.column_width(cell.col));
+            if left - ox < sticky_left {
+                nx = left - sticky_left;
+            } else if right - ox > vp_w {
+                nx = right - vp_w;
+            }
+            nx = nx.clamp(
+                0.0,
+                (total_width + f64::from(HEADING_WIDTH) - vp_w).max(0.0),
+            );
+        }
+        if cell.row >= frozen_rows {
+            let top = f64::from(HEADING_HEIGHT) + cell.row as f64 * f64::from(ROW_HEIGHT);
+            let bottom = top + f64::from(ROW_HEIGHT);
+            if top - oy < sticky_top {
+                ny = top - sticky_top;
+            } else if bottom - oy > vp_h {
+                ny = bottom - vp_h;
+            }
+            ny = ny.clamp(0.0, (total_height - vp_h).max(0.0));
+        }
+        Some((nx, ny))
+    }
+    fn visible_blocks(&self) -> Vec<BlockKey> {
+        let Some(sheet) = self.active_sheet_overview() else {
+            return Vec::new();
+        };
+        let (vp_w, vp_h) = self.grid.viewport_size();
+        if !(vp_w > 0.0 && vp_h > 0.0) {
+            return Vec::new();
+        }
+        let (scroll_x, scroll_y) = self.grid.scroll_offset();
+        let frozen = self.frozen();
+        let frozen_cols = frozen.columns as usize;
+        let frozen_rows = frozen.rows as usize;
+        let mut row_blocks = HashSet::new();
+        let mut col_blocks = HashSet::new();
+        for row in 0..frozen_rows.min(MAX_ROWS_USIZE) {
+            row_blocks.insert(row / BLOCK_ROWS);
+        }
+        for col in 0..frozen_cols.min(MAX_COLS_USIZE) {
+            col_blocks.insert(col / BLOCK_COLS);
+        }
+        let frozen_w_data = self.col_offsets.get(frozen_cols).copied().unwrap_or(0.0);
+        let left_content = scroll_x + frozen_w_data;
+        let right_content = scroll_x + vp_w - HEADING_WIDTH;
+        if right_content >= left_content {
+            let start = self
+                .col_offsets
+                .partition_point(|&x| x < left_content)
+                .saturating_sub(1)
+                .max(frozen_cols)
+                .min(MAX_COLS_USIZE - 1);
+            let end = self
+                .col_offsets
+                .partition_point(|&x| x <= right_content)
+                .saturating_sub(1)
+                .max(start)
+                .min(MAX_COLS_USIZE - 1);
+            let start = start.saturating_sub(1);
+            let end = (end + 1).min(MAX_COLS_USIZE - 1);
+            for col in start..=end {
+                col_blocks.insert(col / BLOCK_COLS);
+            }
+        }
+        let top_row = frozen_rows + ((scroll_y / ROW_HEIGHT).floor().max(0.0) as usize);
+        let bottom_row = if vp_h > HEADING_HEIGHT {
+            frozen_rows
+                + (((scroll_y + vp_h - HEADING_HEIGHT) / ROW_HEIGHT)
+                    .floor()
+                    .max(0.0) as usize)
+        } else {
+            top_row
+        };
+        let start_row = top_row.saturating_sub(4).max(frozen_rows);
+        let end_row = (bottom_row + 4).min(MAX_ROWS_USIZE - 1);
+        if start_row <= end_row {
+            for row in start_row..=end_row {
+                row_blocks.insert(row / BLOCK_ROWS);
+            }
+        }
+        let mut rows: Vec<usize> = row_blocks.into_iter().collect();
+        let mut cols: Vec<usize> = col_blocks.into_iter().collect();
+        rows.sort_unstable();
+        cols.sort_unstable();
+        let mut blocks = Vec::new();
+        for br in rows {
+            for &bc in &cols {
+                blocks.push(BlockKey { row: br, col: bc });
+                if blocks.len() >= MAX_LOADED_BLOCKS {
+                    return blocks;
+                }
+            }
+        }
+        let _ = sheet;
+        blocks
+    }
+
+    fn current_stats_request(&self, range: CellRange) -> Option<StatsRequest> {
+        let path = self.path.clone()?;
+        let sheet = self.active_sheet_name()?.to_owned();
+        let rev = self.rev.map(|r| r.0).unwrap_or(0);
+        Some(StatsRequest {
+            path,
+            sheet,
+            epoch: self.epoch,
+            rev,
+            range,
+        })
+    }
+
+    fn plan_fetches(&mut self) -> (Vec<BlockRequest>, Option<StatsRequest>) {
+        let mut requests = Vec::new();
+        let Some(path) = self.path.clone() else {
+            return (requests, None);
+        };
+        if self.overview.is_none()
+            || self.damaged_problem.is_some()
+            || self.active_sheet_overview().is_none()
+            || self.missing_notice.is_some()
+        {
+            return (requests, None);
+        }
+        let Some(sheet_name) = self.active_sheet_name().map(str::to_owned) else {
+            return (requests, None);
+        };
+        let started_rev = self.rev.map(|r| r.0).unwrap_or(0);
+        let now = Instant::now();
+        for block in self.visible_blocks() {
+            let info = self.blocks.entry(block).or_default();
+            if info.in_flight.is_some() {
+                continue;
+            }
+            if let Some(retry_at) = info.retry_at
+                && now < retry_at
+            {
+                continue;
+            }
+            if info.loaded
+                && !info.needs_refresh
+                && info.next_from.is_none()
+                && info.failed_attempts == 0
+            {
+                continue;
+            }
+            let from = if info.needs_refresh && info.loaded {
+                None
+            } else {
+                info.next_from
+            };
+            self.next_request = self.next_request.wrapping_add(1);
+            let request_id = self.next_request;
+            info.in_flight = Some((request_id, self.fetch_gen));
+            requests.push(BlockRequest {
+                path: path.clone(),
+                sheet: sheet_name.clone(),
+                epoch: self.epoch,
+                fetch_gen: self.fetch_gen,
+                request_id,
+                started_rev,
+                block,
+                from,
+                range: block.cell_range(),
+            });
+        }
+        let mut stats_request = None;
+        if let Some(since) = self.stats_pending_since
+            && since.elapsed() >= STATS_DEBOUNCE
+            && self.stats_retry_at.is_none_or(|retry_at| now >= retry_at)
+            && let Some(range) = self.selection_range()
+            && let Some(request) = self.current_stats_request(range)
+        {
+            let already = self
+                .stats
+                .as_ref()
+                .is_some_and(|stats| stats.range == request.range && stats.sheet == request.sheet);
+            if already || self.stats_inflight.as_ref() == Some(&request) {
+                self.stats_pending_since = None;
+                if already {
+                    self.stats_failed = false;
+                    self.stats_retry_delay = Duration::ZERO;
+                    self.stats_retry_at = None;
+                }
+            } else {
+                self.stats_inflight = Some(request.clone());
+                self.stats_pending_since = None;
+                self.stats_retry_at = None;
+                stats_request = Some(request);
+            }
+        }
+        (requests, stats_request)
+    }
+
+    fn plan_overview(&mut self) -> Option<(SpreadsheetPath, u64)> {
+        let path = self.path.clone()?;
+        if !self.overview_dirty || self.overview_inflight {
+            return None;
+        }
+        let now = Instant::now();
+        if let Some(at) = self.overview_refresh_at
+            && now < at
+        {
+            return None;
+        }
+        self.overview_inflight = true;
+        self.overview_dirty = false;
+        self.overview_refresh_at = None;
+        Some((path, self.epoch))
+    }
+
+    fn schedule_overview_refresh(&mut self, delay: Duration) {
+        self.overview_dirty = true;
+        let at = Instant::now() + delay;
+        if self
+            .overview_refresh_at
+            .is_none_or(|existing| existing < at)
+        {
+            self.overview_refresh_at = Some(at);
+        }
+    }
+
+    fn reset_stats_schedule(&mut self) {
+        self.stats = None;
+        self.stats_failed = false;
+        self.stats_inflight = None;
+        self.stats_pending_since = Some(Instant::now());
+        self.stats_retry_delay = Duration::ZERO;
+        self.stats_retry_at = None;
+    }
+
+    fn apply_updated_event(
+        &mut self,
+        rev: SpreadsheetRevision,
+        changed_ranges: &[ChangedRange],
+        structure: Option<&StructureChange>,
+    ) {
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        if self.rev.is_none_or(|current| rev >= current) {
+            self.rev = Some(rev);
+        }
+        let active_sheet = self.active_sheet_name().map(str::to_owned);
+        let active_moved = structure.is_some_and(|change| {
+            active_sheet.as_ref().is_some_and(|name| {
+                change
+                    .rows_or_columns_moved
+                    .iter()
+                    .any(|moved| moved.eq_ignore_ascii_case(name))
+            })
+        });
+        let ranges: Vec<CellRange> = changed_ranges
+            .iter()
+            .filter(|change| active_sheet.as_deref() == Some(change.sheet.as_str()))
+            .map(|change| change.range)
+            .collect();
+        let mark_all = changed_ranges.is_empty() || active_moved;
+        if active_moved {
+            self.cells.clear();
+        }
+        let block_keys: Vec<BlockKey> = self.blocks.keys().copied().collect();
+        for key in block_keys {
+            let intersects = mark_all || ranges.iter().any(|range| key.intersects(*range));
+            if !intersects {
+                continue;
+            }
+            if let Some(info) = self.blocks.get_mut(&key) {
+                info.needs_refresh = true;
+                info.required_gen = self.fetch_gen;
+            }
+        }
+        self.reset_stats_schedule();
+        self.missing_notice = None;
+        if structure.is_some() {
+            self.schedule_overview_refresh(Duration::ZERO);
+        } else {
+            self.schedule_overview_refresh(OVERVIEW_DEBOUNCE);
+        }
+    }
+
+    fn mark_reload(&mut self) {
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        for info in self.blocks.values_mut() {
+            info.needs_refresh = true;
+            info.required_gen = self.fetch_gen;
+            info.in_flight = None;
+            info.next_from = None;
+            info.failed_attempts = 0;
+            info.retry_delay = Duration::ZERO;
+            info.retry_at = None;
+        }
+        self.reset_stats_schedule();
+        self.overview_refresh_failed = false;
+        self.overview_retry_delay = Duration::ZERO;
+        self.overview_inflight = false;
+        self.schedule_overview_refresh(Duration::ZERO);
+    }
+
+    fn apply_block(
+        &mut self,
+        request: &BlockRequest,
+        result: Result<SpreadsheetCells, ClientError>,
+    ) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        if path != &request.path
+            || self.epoch != request.epoch
+            || self.active_sheet_name() != Some(request.sheet.as_str())
+        {
+            return false;
+        }
+        let Some(info) = self.blocks.get(&request.block) else {
+            return false;
+        };
+        if info.in_flight != Some((request.request_id, request.fetch_gen)) {
+            return false;
+        }
+        match result {
+            Err(ClientError::NotFound(_)) => {
+                self.missing_notice =
+                    Some("This Spreadsheet was deleted or renamed elsewhere.".to_owned());
+                if let Some(info) = self.blocks.get_mut(&request.block) {
+                    info.in_flight = None;
+                }
+                true
+            }
+            Err(_) => {
+                let Some(info) = self.blocks.get_mut(&request.block) else {
+                    return false;
+                };
+                info.in_flight = None;
+                info.failed_attempts = info.failed_attempts.saturating_add(1);
+                info.retry_delay = if info.retry_delay.is_zero() {
+                    BLOCK_RETRY_BASE
+                } else {
+                    (info.retry_delay * 2).min(BLOCK_RETRY_MAX)
+                };
+                info.retry_at = Some(Instant::now() + info.retry_delay);
+                info.needs_refresh = true;
+                true
+            }
+            Ok(cells) => {
+                if request.started_rev < info.shown_rev {
+                    if let Some(info) = self.blocks.get_mut(&request.block) {
+                        info.in_flight = None;
+                    }
+                    return false;
+                }
+                if let Some(problem) = cells.problem {
+                    self.damaged_problem = Some(problem);
+                    self.damaged_text = cells.text;
+                }
+                if request.from.is_none() {
+                    self.cells.retain(|cell, _| !request.block.contains(*cell));
+                }
+                self.cells
+                    .extend(cells.cells.into_iter().map(|cell| (cell.cell, cell)));
+                if let Some(reason) = &cells.calculation_problem {
+                    self.calculation_problem = Some(reason.clone());
+                } else {
+                    self.calculation_problem = None;
+                }
+                let done = cells.next.is_none();
+                let current_gen = self.fetch_gen;
+                if let Some(info) = self.blocks.get_mut(&request.block) {
+                    if request.started_rev >= info.shown_rev {
+                        info.shown_rev = request.started_rev;
+                    }
+                    info.in_flight = None;
+                    info.next_from = cells.next;
+                    info.loaded = done || info.loaded;
+                    info.failed_attempts = 0;
+                    info.retry_delay = Duration::ZERO;
+                    info.retry_at = None;
+                    let latest = request.fetch_gen >= info.required_gen;
+                    info.needs_refresh = !done || !latest || info.required_gen > current_gen;
+                }
+                if done {
+                    self.lru.retain(|key| *key != request.block);
+                    self.lru.push_back(request.block);
+                    while self.lru.len() > MAX_LOADED_BLOCKS {
+                        let Some(oldest) = self.lru.pop_front() else {
+                            break;
+                        };
+                        let busy = self
+                            .blocks
+                            .get(&oldest)
+                            .is_some_and(|info| info.in_flight.is_some());
+                        if busy {
+                            self.lru.push_back(oldest);
+                            continue;
+                        }
+                        if let Some(info) = self.blocks.remove(&oldest)
+                            && (info.loaded || info.next_from.is_some())
+                        {
+                            self.cells.retain(|cell, _| !oldest.contains(*cell));
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    pub fn apply_edge(
+        &mut self,
+        request: &EdgeRequest,
+        result: Result<SpreadsheetEdge, ClientError>,
+    ) -> bool {
+        if self.pending_edge.as_ref() != Some(request) {
+            return false;
+        }
+        self.pending_edge = None;
+        if self.path.as_ref() != Some(&request.path)
+            || self.epoch != request.epoch
+            || self.active_sheet_name() != Some(request.sheet.as_str())
+            || self.selection != request.selection
+        {
+            return false;
+        }
+        let Ok(edge) = result else {
+            return false;
+        };
+        if edge.problem.is_some() || edge.calculation_problem.is_some() {
+            return false;
+        }
+        let target = GridCellPos::new(
+            edge.target.row.saturating_sub(1) as usize,
+            edge.target.column.saturating_sub(1) as usize,
+        );
+        let next = if request.extend {
+            GridSelection::cells(request.selection.anchor, target)
+        } else {
+            GridSelection::single(target.row, target.col)
+        };
+        self.set_selection(next);
+        self.reveal_pending = true;
+        true
+    }
+
+    fn apply_stats(
+        &mut self,
+        request: &StatsRequest,
+        result: Result<SpreadsheetStats, ClientError>,
+    ) -> bool {
+        if self.path.as_ref() != Some(&request.path)
+            || self.epoch != request.epoch
+            || self.active_sheet_name() != Some(request.sheet.as_str())
+            || self.rev.map(|r| r.0).unwrap_or(0) != request.rev
+            || self.selection_range() != Some(request.range)
+            || self.stats_inflight.as_ref() != Some(request)
+        {
+            return false;
+        }
+        self.stats_inflight = None;
+        match result {
+            Ok(stats) => {
+                self.stats = Some(stats);
+                self.stats_failed = false;
+                self.stats_retry_delay = Duration::ZERO;
+                self.stats_retry_at = None;
+            }
+            Err(_) => {
+                self.stats = None;
+                self.stats_failed = true;
+                self.stats_retry_delay = if self.stats_retry_delay.is_zero() {
+                    STATS_RETRY_BASE
+                } else {
+                    (self.stats_retry_delay * 2).min(STATS_RETRY_MAX)
+                };
+                self.stats_pending_since = Some(Instant::now());
+                self.stats_retry_at = Some(Instant::now() + self.stats_retry_delay);
+            }
+        }
+        true
+    }
+
+    pub fn apply_overview(
+        &mut self,
+        path: SpreadsheetPath,
+        epoch: u64,
+        result: Result<SpreadsheetOverview, ClientError>,
+    ) -> bool {
+        if self.path.as_ref() != Some(&path) || self.epoch != epoch {
+            return false;
+        }
+        self.overview_inflight = false;
+        self.loading_overview = false;
+        match result {
+            Ok(overview) => {
+                if let Some(problem) = overview.problem.clone() {
+                    self.damaged_problem = Some(problem);
+                    self.damaged_text = overview.text.clone();
+                    self.overview = Some(overview);
+                    self.missing_notice = None;
+                    self.open_error = None;
+                    self.overview_refresh_failed = false;
+                    self.overview_retry_delay = Duration::ZERO;
+                    if self.overview_dirty {
+                        self.schedule_overview_refresh(OVERVIEW_DEBOUNCE);
+                    }
+                    return true;
+                }
+                if let Some(current) = self.rev
+                    && overview.rev < current
+                {
+                    if self.overview_dirty {
+                        self.schedule_overview_refresh(OVERVIEW_DEBOUNCE);
+                    }
+                    return false;
+                }
+                let previous_sheet = self.active_sheet_name().map(str::to_owned);
+                let previous_rules = self.format_rules().to_vec();
+                let new_rev = overview.rev;
+                let sheet_missing = previous_sheet
+                    .as_deref()
+                    .is_some_and(|name| !overview.sheets.iter().any(|sheet| sheet.name == name));
+                let new_active = previous_sheet
+                    .as_deref()
+                    .and_then(|name| overview.sheets.iter().position(|sheet| sheet.name == name))
+                    .unwrap_or_else(|| {
+                        self.active_sheet
+                            .min(overview.sheets.len().saturating_sub(1))
+                    });
+                let active_changed =
+                    previous_sheet.is_none() || sheet_missing || new_active != self.active_sheet;
+                self.overview = Some(overview);
+                if active_changed {
+                    self.active_sheet = new_active;
+                    self.cells.clear();
+                    self.blocks.clear();
+                    self.lru.clear();
+                    self.selection = GridSelection::single(0, 0);
+                    self.stats = None;
+                    self.stats_inflight = None;
+                    self.stats_pending_since = Some(Instant::now());
+                    self.calculation_problem = None;
+                    self.reset_scroll = true;
+                    self.focus_pending = true;
+                    self.pending_edge = None;
+                    self.reveal_pending = false;
+                    self.reset_stats_schedule();
+                }
+                self.rebuild_col_offsets();
+                let new_rules = self.format_rules();
+                if previous_rules != new_rules {
+                    self.prepared_formats = PreparedFormats::new(new_rules);
+                }
+                self.damaged_problem = None;
+                self.damaged_text = None;
+                if self.rev.is_none_or(|current| new_rev >= current) {
+                    self.rev = Some(new_rev);
+                }
+                self.missing_notice = None;
+                self.open_error = None;
+                self.overview_refresh_failed = false;
+                self.overview_retry_delay = Duration::ZERO;
+                if self.overview_dirty {
+                    self.schedule_overview_refresh(OVERVIEW_DEBOUNCE);
+                }
+                true
+            }
+            Err(ClientError::NotFound(_)) => {
+                self.missing_notice =
+                    Some("This Spreadsheet was deleted or renamed elsewhere.".to_owned());
+                self.overview_dirty = false;
+                self.overview_refresh_at = None;
+                true
+            }
+            Err(error) => {
+                self.overview_refresh_failed = true;
+                self.overview_retry_delay = if self.overview_retry_delay.is_zero() {
+                    OVERVIEW_RETRY_BASE
+                } else {
+                    (self.overview_retry_delay * 2).min(OVERVIEW_RETRY_MAX)
+                };
+                self.overview_dirty = true;
+                self.overview_refresh_at = Some(Instant::now() + self.overview_retry_delay);
+                if self.overview.is_none() {
+                    self.open_error = Some(format!("Could not open Spreadsheet: {error}"));
+                } else {
+                    self.open_error = None;
+                }
+                true
+            }
+        }
+    }
+}
+
+pub fn named_fill(palette: &ThemePalette, color: NamedColor) -> Color {
+    palette.spreadsheet_fill(color)
+}
+
+pub fn named_text(palette: &ThemePalette, color: NamedColor) -> Color {
+    palette.spreadsheet_text(color)
+}
+
+/// Controls whether a numeric display fits its column, using a conservative digit width.
+pub fn numeric_too_wide(text: &str, width: f32, bold: bool) -> bool {
+    let digit = if bold { 7.9 } else { 7.45 };
+    let mut total = 12.0f32;
+    for ch in text.chars() {
+        total += match ch {
+            '.' | ',' | '\'' => digit * 0.45,
+            ' ' => digit * 0.55,
+            _ => digit,
+        };
+    }
+    total > width
+}
+
+pub fn is_not_calculated(cell: &SheetCell) -> bool {
+    matches!(cell.contents, CellValue::Formula(_)) && !cell.live && !cell.calculated
+}
+
+pub fn error_explanation(error: &str) -> String {
+    let code = error.trim();
+    let reason = match code {
+        "#DIV/0!" => "divides by zero or an empty cell",
+        "#REF!" => "points at a cell that no longer exists",
+        "#NAME?" => "unknown function or name",
+        "#VALUE!" => "needs a number but found text",
+        "#CIRC!" => "this formula depends on itself",
+        "#ERROR!" => "this formula is not finished",
+        "#N/A" => "value not available",
+        "#NUM!" => "number is not valid",
+        _ => "calculation error",
+    };
+    format!("{code}: {reason}")
+}
+
+/// Spreadsheet screen actions, background fetching and event handling on the app.
+impl RainApp {
+    /// Opens a Spreadsheet in the Spreadsheet screen.
+    pub fn open_spreadsheet(&mut self, path: SpreadsheetPath) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Spreadsheet;
+        self.status_notice = None;
+        self.spreadsheet.begin_open(path);
+        self.spreadsheet.schedule_overview_refresh(Duration::ZERO);
+    }
+
+    /// Triggers a background refresh of the sidebar Spreadsheet summaries.
+    pub fn refresh_spreadsheets(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(list) = client.list_spreadsheets().await {
+                let _ = tx.send(AppMsg::SpreadsheetsLoaded(list));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn apply_spreadsheet_overview(
+        &mut self,
+        path: SpreadsheetPath,
+        epoch: u64,
+        result: Result<SpreadsheetOverview, ClientError>,
+    ) -> bool {
+        self.spreadsheet.apply_overview(path, epoch, result)
+    }
+
+    pub(crate) fn apply_spreadsheet_block(
+        &mut self,
+        request: BlockRequest,
+        result: Result<SpreadsheetCells, ClientError>,
+    ) -> bool {
+        self.spreadsheet.apply_block(&request, result)
+    }
+
+    pub(crate) fn apply_spreadsheet_stats(
+        &mut self,
+        request: StatsRequest,
+        result: Result<SpreadsheetStats, ClientError>,
+    ) -> bool {
+        self.spreadsheet.apply_stats(&request, result)
+    }
+
+    pub(crate) fn apply_spreadsheet_edge(
+        &mut self,
+        request: EdgeRequest,
+        result: Result<SpreadsheetEdge, ClientError>,
+    ) -> bool {
+        self.spreadsheet.apply_edge(&request, result)
+    }
+
+    fn spawn_spreadsheet_edge(
+        &mut self,
+        from: GridCellPos,
+        direction: GridDirection,
+        extend: bool,
+    ) {
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        self.spreadsheet.next_edge_request = self.spreadsheet.next_edge_request.wrapping_add(1);
+        let request = EdgeRequest {
+            id: self.spreadsheet.next_edge_request,
+            path: path.clone(),
+            sheet: sheet.clone(),
+            epoch: self.spreadsheet.epoch,
+            selection: self.spreadsheet.selection,
+            from,
+            direction,
+            extend,
+        };
+        self.spreadsheet.pending_edge = Some(request.clone());
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let cell = CellRef::new(from.row as u32 + 1, from.col as u32 + 1);
+            let core_direction = match direction {
+                GridDirection::Up => EdgeDirection::Up,
+                GridDirection::Down => EdgeDirection::Down,
+                GridDirection::Left => EdgeDirection::Left,
+                GridDirection::Right => EdgeDirection::Right,
+            };
+            let result = client
+                .spreadsheet_edge(&path, Some(&sheet), cell, core_direction)
+                .await;
+            let _ = tx.send(AppMsg::SpreadsheetEdge { request, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn spreadsheet_edge_decision(
+        &mut self,
+        from: GridCellPos,
+        direction: GridDirection,
+        extend: bool,
+    ) -> GridEdge {
+        if let Some(target) = self.spreadsheet.loaded_edge_target(from, direction) {
+            return GridEdge::Move(target);
+        }
+        self.spawn_spreadsheet_edge(from, direction, extend);
+        GridEdge::Deferred
+    }
+
+    pub(crate) fn handle_spreadsheet_updated(
+        &mut self,
+        path: SpreadsheetPath,
+        rev: SpreadsheetRevision,
+        changed_ranges: Vec<ChangedRange>,
+        structure: Option<StructureChange>,
+    ) {
+        if self.spreadsheet.path.as_ref() != Some(&path) {
+            return;
+        }
+        self.spreadsheet
+            .apply_updated_event(rev, &changed_ranges, structure.as_ref());
+    }
+
+    pub(crate) fn handle_spreadsheet_created(
+        &mut self,
+        path: SpreadsheetPath,
+        rev: SpreadsheetRevision,
+    ) {
+        if self.spreadsheet.path.as_ref() != Some(&path) {
+            return;
+        }
+        self.spreadsheet.epoch = self.spreadsheet.epoch.wrapping_add(1);
+        self.spreadsheet.fetch_gen = self.spreadsheet.fetch_gen.wrapping_add(1);
+        self.spreadsheet.rev = Some(rev);
+        self.spreadsheet.overview = None;
+        self.spreadsheet.loading_overview = true;
+        self.spreadsheet.damaged_problem = None;
+        self.spreadsheet.damaged_text = None;
+        self.spreadsheet.calculation_problem = None;
+        self.spreadsheet.missing_notice = None;
+        self.spreadsheet.open_error = None;
+        self.spreadsheet.cells.clear();
+        self.spreadsheet.blocks.clear();
+        self.spreadsheet.lru.clear();
+        self.spreadsheet.pending_edge = None;
+        self.spreadsheet.overview_inflight = false;
+        self.spreadsheet.overview_refresh_failed = false;
+        self.spreadsheet.overview_retry_delay = Duration::ZERO;
+        self.spreadsheet.reset_stats_schedule();
+        self.spreadsheet.schedule_overview_refresh(Duration::ZERO);
+    }
+
+    pub(crate) fn handle_spreadsheet_deleted(&mut self, path: &SpreadsheetPath) {
+        if self.spreadsheet.path.as_ref() == Some(path) {
+            self.spreadsheet.missing_notice =
+                Some("This Spreadsheet was deleted or renamed elsewhere.".to_owned());
+            self.spreadsheet.pending_edge = None;
+        }
+    }
+
+    pub(crate) fn handle_spreadsheet_renamed(
+        &mut self,
+        from: &SpreadsheetPath,
+        to: &SpreadsheetPath,
+        rev: SpreadsheetRevision,
+    ) {
+        if self.spreadsheet.path.as_ref() != Some(from) {
+            return;
+        }
+        self.spreadsheet.path = Some(to.clone());
+        self.spreadsheet.title = to.file_stem().to_owned();
+        self.spreadsheet.missing_notice = None;
+        self.spreadsheet.open_error = None;
+        self.spreadsheet.epoch = self.spreadsheet.epoch.wrapping_add(1);
+        self.spreadsheet.fetch_gen = self.spreadsheet.fetch_gen.wrapping_add(1);
+        if self.spreadsheet.rev.is_none_or(|current| rev >= current) {
+            self.spreadsheet.rev = Some(rev);
+        }
+        let fetch_gen = self.spreadsheet.fetch_gen;
+        for info in self.spreadsheet.blocks.values_mut() {
+            info.needs_refresh = true;
+            info.required_gen = fetch_gen;
+            info.in_flight = None;
+            info.next_from = None;
+            info.failed_attempts = 0;
+            info.retry_delay = Duration::ZERO;
+            info.retry_at = None;
+        }
+        self.spreadsheet.pending_edge = None;
+        self.spreadsheet.overview_inflight = false;
+        self.spreadsheet.overview_refresh_failed = false;
+        self.spreadsheet.overview_retry_delay = Duration::ZERO;
+        self.spreadsheet.reset_stats_schedule();
+        self.spreadsheet.schedule_overview_refresh(Duration::ZERO);
+    }
+
+    pub(crate) fn handle_spreadsheet_rescan(&mut self) {
+        self.refresh_spreadsheets();
+        if self.active_view != ActiveView::Spreadsheet || self.spreadsheet.path.is_none() {
+            return;
+        }
+        self.spreadsheet.mark_reload();
+    }
+
+    pub(crate) fn handle_spreadsheet_reconnect(&mut self) {
+        if self.active_view != ActiveView::Spreadsheet || self.spreadsheet.path.is_none() {
+            return;
+        }
+        self.refresh_spreadsheets();
+        self.spreadsheet.mark_reload();
+    }
+
+    /// Runs each frame on the UI thread to schedule visible block and stats reads.
+    pub(crate) fn tick_spreadsheet(&mut self, tx: &mut Tx) -> bool {
+        if self.active_view != ActiveView::Spreadsheet {
+            return false;
+        }
+        let mut changed = false;
+        if self.spreadsheet.reset_scroll && self.spreadsheet.path.is_some() {
+            tx.scroll_to_instant_f64(viewport_key(SHEET_GRID_KEY), 0.0, 0.0);
+            self.spreadsheet.reset_scroll = false;
+            changed = true;
+        }
+        if self.spreadsheet.reveal_pending {
+            let cell = self.spreadsheet.selection.focus;
+            if let Some((x, y)) = self.spreadsheet.reveal_scroll_target(cell) {
+                tx.scroll_to_instant_f64(viewport_key(SHEET_GRID_KEY), x, y);
+            }
+            self.spreadsheet.reveal_pending = false;
+            changed = true;
+        }
+        if self.spreadsheet.focus_pending && self.spreadsheet.active_sheet_overview().is_some() {
+            tx.focus_when_shown(SHEET_GRID_KEY, false);
+            self.spreadsheet.focus_pending = false;
+            changed = true;
+        }
+        if let Some((path, epoch)) = self.spreadsheet.plan_overview() {
+            let client = self.client.clone();
+            let tx = self.msg_tx.clone();
+            let waker = self.waker.clone();
+            self.rt.spawn(async move {
+                let result = client.read_spreadsheet(&path).await;
+                let _ = tx.send(AppMsg::SpreadsheetOverview {
+                    path,
+                    epoch,
+                    result,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+            changed = true;
+        }
+        let (blocks, stats) = self.spreadsheet.plan_fetches();
+        for request in blocks {
+            let client = self.client.clone();
+            let tx = self.msg_tx.clone();
+            let waker = self.waker.clone();
+            let req = request.clone();
+            self.rt.spawn(async move {
+                let result = client
+                    .read_spreadsheet_cells(
+                        &req.path,
+                        Some(&req.sheet),
+                        Some(req.range),
+                        req.from,
+                        None,
+                    )
+                    .await;
+                let _ = tx.send(AppMsg::SpreadsheetBlock {
+                    request: req,
+                    result,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+            changed = true;
+        }
+        if let Some(request) = stats {
+            let client = self.client.clone();
+            let tx = self.msg_tx.clone();
+            let waker = self.waker.clone();
+            let req = request.clone();
+            self.rt.spawn(async move {
+                let result = client
+                    .spreadsheet_stats(&req.path, Some(&req.sheet), req.range)
+                    .await;
+                let _ = tx.send(AppMsg::SpreadsheetStats {
+                    request: req,
+                    result,
+                });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+            changed = true;
+        }
+        changed
+    }
+
+    /// Builds the Spreadsheet grid element for the current state.
+    pub(crate) fn build_spreadsheet_grid(&self, palette: &ThemePalette) -> rune::El {
+        let frozen = self.spreadsheet.frozen();
+        let palette_copy = *palette;
+        Grid::new(SHEET_GRID_KEY, MAX_ROWS_USIZE, MAX_COLS_USIZE, palette_copy)
+            .heading_width(HEADING_WIDTH)
+            .heading_height(HEADING_HEIGHT)
+            .row_height(ROW_HEIGHT)
+            .frozen_rows(frozen.rows as usize)
+            .frozen_cols(frozen.columns as usize)
+            .col_width(|app: &RainApp, col| app.spreadsheet.column_width(col).max(1.0))
+            .cell(move |app: &RainApp, row, col| app.spreadsheet.grid_cell(row, col, &palette_copy))
+            .selection(|app: &RainApp| app.spreadsheet.selection)
+            .on_selection(|app: &mut RainApp, selection| {
+                app.spreadsheet.set_selection(selection);
+            })
+            .used_bounds(|app: &RainApp| app.spreadsheet.used_bounds())
+            .data_edge(|app: &mut RainApp, from, dir, extend| {
+                app.spreadsheet_edge_decision(from, dir, extend)
+            })
+            .build(&self.spreadsheet.grid, self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::grid::GridSelectionKind;
+    use rain_core::{CellFormat, FormatRule, FrozenPanes, SheetOverview};
+
+    fn test_path(name: &str) -> SpreadsheetPath {
+        SpreadsheetPath::new(name).expect("path")
+    }
+
+    fn test_overview() -> SpreadsheetOverview {
+        SpreadsheetOverview {
+            path: test_path("Test.sheet"),
+            rev: SpreadsheetRevision::new(5),
+            sheets: vec![
+                SheetOverview {
+                    name: "Budget".to_owned(),
+                    cells: 4,
+                    used_range: Some(CellRange::parse_a1("A1:G5").unwrap()),
+                    frozen: FrozenPanes {
+                        rows: 1,
+                        columns: 1,
+                    },
+                    column_widths: [(7, 50)].into_iter().collect(),
+                    formats: 1,
+                    format_rules: vec![FormatRule {
+                        target: rain_core::FormatRange::Cells(
+                            CellRange::parse_a1("A1:C1").unwrap(),
+                        ),
+                        format: CellFormat {
+                            bold: Some(true),
+                            ..CellFormat::default()
+                        },
+                    }],
+                    kept_values: 1,
+                    kept_cells: vec![CellRef::parse_a1("E2").unwrap()],
+                },
+                SheetOverview {
+                    name: "Summary".to_owned(),
+                    cells: 0,
+                    used_range: None,
+                    frozen: FrozenPanes::default(),
+                    column_widths: Default::default(),
+                    formats: 0,
+                    format_rules: Vec::new(),
+                    kept_values: 0,
+                    kept_cells: Vec::new(),
+                },
+            ],
+            problem: None,
+            text: None,
+        }
+    }
+
+    fn state_with_overview() -> SpreadsheetState {
+        let mut state = SpreadsheetState::default();
+        state.begin_open(test_path("Test.sheet"));
+        let overview = test_overview();
+        state.overview = Some(overview);
+        state.rev = Some(SpreadsheetRevision::new(5));
+        state.rebuild_col_offsets();
+        state
+    }
+
+    fn sheet_cell(
+        a1: &str,
+        contents: CellValue,
+        displayed: &str,
+        value_type: CellValueType,
+    ) -> SheetCell {
+        SheetCell {
+            cell: CellRef::parse_a1(a1).unwrap(),
+            contents,
+            displayed: displayed.to_owned(),
+            value_type,
+            error: None,
+            live: true,
+            calculated: true,
+            spilled: false,
+        }
+    }
+
+    fn block_request(state: &SpreadsheetState, block: BlockKey, id: u64) -> BlockRequest {
+        BlockRequest {
+            path: state.path.clone().unwrap(),
+            sheet: state.active_sheet_name().unwrap().to_owned(),
+            epoch: state.epoch,
+            fetch_gen: state.fetch_gen,
+            request_id: id,
+            started_rev: state.rev.unwrap().0,
+            block,
+            from: None,
+            range: block.cell_range(),
+        }
+    }
+
+    #[test]
+    fn stale_or_moved_block_replies_are_dropped() {
+        let mut state = state_with_overview();
+        let block = BlockKey { row: 0, col: 0 };
+        state.blocks.insert(
+            block,
+            BlockInfo {
+                loaded: false,
+                needs_refresh: false,
+                next_from: None,
+                in_flight: Some((1, state.fetch_gen)),
+                ..BlockInfo::default()
+            },
+        );
+        let request = block_request(&state, block, 1);
+        let reply = SpreadsheetCells {
+            path: request.path.clone(),
+            sheet: "Budget".to_owned(),
+            range: request.range,
+            cells: vec![sheet_cell(
+                "A1",
+                CellValue::Text("Rent".into()),
+                "Rent",
+                CellValueType::Text,
+            )],
+            next: None,
+            problem: None,
+            text: None,
+            calculation_problem: None,
+        };
+        assert!(state.apply_block(&request, Ok(reply.clone())));
+        assert!(state.cells.contains_key(&CellRef::parse_a1("A1").unwrap()));
+
+        // An event keeps cells visible; an in-flight reply at or newer than
+        // what is shown is still applied, and the block stays marked for refresh.
+        let old_gen = state.fetch_gen;
+        state.apply_updated_event(SpreadsheetRevision::new(6), &[], None);
+        assert!(state.cells.contains_key(&CellRef::parse_a1("A1").unwrap()));
+        assert!(state.blocks[&block].needs_refresh);
+        state.blocks.get_mut(&block).unwrap().in_flight = Some((2, old_gen));
+        let newer = BlockRequest {
+            request_id: 2,
+            fetch_gen: old_gen,
+            started_rev: 5,
+            ..request.clone()
+        };
+        assert!(state.apply_block(&newer, Ok(reply.clone())));
+        assert!(state.blocks[&block].needs_refresh);
+        // A reply older than what is already shown is dropped.
+        state.blocks.insert(
+            block,
+            BlockInfo {
+                loaded: true,
+                needs_refresh: true,
+                next_from: None,
+                in_flight: Some((4, state.fetch_gen)),
+                shown_rev: 6,
+                required_gen: state.fetch_gen,
+                ..BlockInfo::default()
+            },
+        );
+        let older = BlockRequest {
+            request_id: 4,
+            started_rev: 4,
+            ..request.clone()
+        };
+        assert!(!state.apply_block(&older, Ok(reply.clone())));
+
+        // Switching Sheet invalidates replies addressed to the old Sheet.
+        state.blocks.insert(
+            block,
+            BlockInfo {
+                loaded: false,
+                needs_refresh: false,
+                next_from: None,
+                in_flight: Some((2, state.fetch_gen)),
+                ..BlockInfo::default()
+            },
+        );
+        let before_switch = block_request(&state, block, 2);
+        state.set_active_sheet(1);
+        assert!(!state.apply_block(&before_switch, Ok(reply.clone())));
+
+        // Wrong path is also dropped.
+        let mut wrong = state_with_overview();
+        let req = block_request(&wrong, block, 3);
+        wrong.path = Some(test_path("Other.sheet"));
+        assert!(!wrong.apply_block(&req, Ok(reply)));
+    }
+
+    #[test]
+    fn loaded_blocks_are_bounded_and_refetch_keeps_cells_visible() {
+        let mut state = state_with_overview();
+        let first = BlockKey { row: 0, col: 0 };
+        state.blocks.insert(
+            first,
+            BlockInfo {
+                loaded: false,
+                needs_refresh: false,
+                next_from: None,
+                in_flight: Some((1, state.fetch_gen)),
+                ..BlockInfo::default()
+            },
+        );
+        let request = block_request(&state, first, 1);
+        let reply = SpreadsheetCells {
+            path: request.path.clone(),
+            sheet: "Budget".to_owned(),
+            range: request.range,
+            cells: vec![sheet_cell(
+                "A1",
+                CellValue::Text("Rent".into()),
+                "Rent",
+                CellValueType::Text,
+            )],
+            next: None,
+            problem: None,
+            text: None,
+            calculation_problem: None,
+        };
+        assert!(state.apply_block(&request, Ok(reply.clone())));
+        state.apply_updated_event(
+            SpreadsheetRevision::new(6),
+            &[ChangedRange {
+                sheet: "Budget".to_owned(),
+                range: CellRange::parse_a1("A1").unwrap(),
+            }],
+            None,
+        );
+        // Old cell stays shown while the block waits for its refreshed reply.
+        assert!(state.cells.contains_key(&CellRef::parse_a1("A1").unwrap()));
+        assert!(state.blocks[&first].needs_refresh);
+
+        // Applying many loaded blocks evicts the oldest ones.
+        for index in 0..MAX_LOADED_BLOCKS + 4 {
+            let block = BlockKey {
+                row: 10 + index,
+                col: 0,
+            };
+            let id = 100 + index as u64;
+            state.blocks.insert(
+                block,
+                BlockInfo {
+                    loaded: false,
+                    needs_refresh: false,
+                    next_from: None,
+                    in_flight: Some((id, state.fetch_gen)),
+                    ..BlockInfo::default()
+                },
+            );
+            let req = block_request(&state, block, id);
+            let cell_ref = block.cell_range().start;
+            let reply = SpreadsheetCells {
+                path: req.path.clone(),
+                sheet: "Budget".to_owned(),
+                range: req.range,
+                cells: vec![SheetCell {
+                    cell: cell_ref,
+                    contents: CellValue::Number(1.0),
+                    displayed: "1".to_owned(),
+                    value_type: CellValueType::Number,
+                    error: None,
+                    live: true,
+                    calculated: true,
+                    spilled: false,
+                }],
+                next: None,
+                problem: None,
+                text: None,
+                calculation_problem: None,
+            };
+            assert!(state.apply_block(&req, Ok(reply)));
+        }
+        assert!(state.loaded_block_count() <= MAX_LOADED_BLOCKS);
+    }
+
+    #[test]
+    fn cell_marks_text_quotes_and_selection_bounds() {
+        let mut state = state_with_overview();
+        state.cells.insert(
+            CellRef::parse_a1("E2").unwrap(),
+            SheetCell {
+                cell: CellRef::parse_a1("E2").unwrap(),
+                contents: CellValue::Formula("=WEBSERVICE(\"x\")".into()),
+                displayed: "42".into(),
+                value_type: CellValueType::Number,
+                error: None,
+                live: false,
+                calculated: false,
+                spilled: false,
+            },
+        );
+        state.cells.insert(
+            CellRef::parse_a1("F2").unwrap(),
+            SheetCell {
+                cell: CellRef::parse_a1("F2").unwrap(),
+                contents: CellValue::Formula("=1/0".into()),
+                displayed: "#DIV/0!".into(),
+                value_type: CellValueType::Error,
+                error: Some("#DIV/0!".into()),
+                live: true,
+                calculated: true,
+                spilled: false,
+            },
+        );
+        state.cells.insert(
+            CellRef::parse_a1("B4").unwrap(),
+            SheetCell {
+                cell: CellRef::parse_a1("B4").unwrap(),
+                contents: CellValue::Formula("=SUM(B2:B3)".into()),
+                displayed: String::new(),
+                value_type: CellValueType::Empty,
+                error: None,
+                live: false,
+                calculated: false,
+                spilled: false,
+            },
+        );
+        let palette = ThemePalette::atelier_light();
+        let kept = state.grid_cell(1, 4, &palette);
+        assert_eq!(kept.style.mark, Some(GridMark::Kept));
+        assert_eq!(kept.text, "42");
+        let error = state.grid_cell(1, 5, &palette);
+        assert_eq!(error.style.mark, Some(GridMark::Error));
+        let pending = state.grid_cell(3, 1, &palette);
+        assert_eq!(pending.style.mark, Some(GridMark::NotCalculated));
+        assert_eq!(pending.text, "=SUM(B2:B3)");
+        let missing = state.grid_cell(7, 7, &palette);
+        assert!(missing.text.is_empty());
+        assert_eq!(missing.style.mark, None);
+
+        assert_eq!(typed_cell_text(&CellValue::Text("0123".into())), "0123");
+        assert_eq!(typed_cell_text(&CellValue::Text("Rent".into())), "Rent");
+        assert_eq!(
+            typed_cell_text(&CellValue::Formula("=SUM(A1:A2)".into())),
+            "=SUM(A1:A2)"
+        );
+        assert!(numeric_too_wide("123456789", 40.0, false));
+        assert!(!numeric_too_wide("12", 96.0, false));
+        assert!(error_explanation("#DIV/0!").contains("divides by zero"));
+
+        let column = GridSelection {
+            anchor: GridCellPos::new(0, 2),
+            focus: GridCellPos::new(0, 2),
+            kind: GridSelectionKind::Columns,
+        };
+        assert_eq!(
+            column.bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE),
+            (0, MAX_ROWS_USIZE - 1, 2, 2)
+        );
+        assert!(column.contains(MAX_ROWS_USIZE - 1, 2, MAX_ROWS_USIZE, MAX_COLS_USIZE));
+        assert!(!column.contains(0, 3, MAX_ROWS_USIZE, MAX_COLS_USIZE));
+    }
+    #[test]
+    fn block_read_failure_keeps_cells_notice_and_retries_with_backoff() {
+        let mut state = state_with_overview();
+        state.grid.set_viewport_for_test(1000.0, 600.0);
+        state.grid.set_scroll_for_test(0.0, 0.0);
+        let block = BlockKey { row: 0, col: 0 };
+        state.cells.insert(
+            CellRef::parse_a1("A1").unwrap(),
+            sheet_cell(
+                "A1",
+                CellValue::Text("Shown".into()),
+                "Shown",
+                CellValueType::Text,
+            ),
+        );
+        state.blocks.insert(
+            block,
+            BlockInfo {
+                loaded: true,
+                needs_refresh: true,
+                next_from: None,
+                in_flight: Some((7, state.fetch_gen)),
+                shown_rev: 5,
+                required_gen: state.fetch_gen,
+                ..BlockInfo::default()
+            },
+        );
+        let request = BlockRequest {
+            request_id: 7,
+            started_rev: 5,
+            ..block_request(&state, block, 7)
+        };
+        assert!(state.apply_block(&request, Err(ClientError::BadRequest("offline".into()))));
+        assert_eq!(
+            state
+                .cells
+                .get(&CellRef::parse_a1("A1").unwrap())
+                .map(|cell| cell.displayed.as_str()),
+            Some("Shown"),
+            "failed refresh must keep shown cells"
+        );
+        assert!(
+            state
+                .load_notice()
+                .is_some_and(|notice| notice.contains("could not be loaded"))
+        );
+        let info = &state.blocks[&block];
+        assert_eq!(info.failed_attempts, 1);
+        assert_eq!(info.retry_delay, BLOCK_RETRY_BASE);
+        let first_delay = info.retry_delay;
+        let (requests, _) = state.plan_fetches();
+        assert!(requests.is_empty(), "retry must wait before retrying");
+
+        state.blocks.get_mut(&block).unwrap().retry_at =
+            Some(Instant::now() - Duration::from_secs(1));
+        let (requests, _) = state.plan_fetches();
+        assert_eq!(requests.len(), 1);
+        let retry_request = requests[0].clone();
+        assert!(state.apply_block(
+            &retry_request,
+            Err(ClientError::BadRequest("offline".into()))
+        ));
+        assert_eq!(
+            state.blocks[&block].retry_delay,
+            (first_delay * 2).min(BLOCK_RETRY_MAX)
+        );
+
+        state.blocks.get_mut(&block).unwrap().retry_at =
+            Some(Instant::now() - Duration::from_secs(1));
+        let (requests, _) = state.plan_fetches();
+        let retry_request = requests[0].clone();
+        let reply = SpreadsheetCells {
+            path: retry_request.path.clone(),
+            sheet: "Budget".to_owned(),
+            range: retry_request.range,
+            cells: vec![sheet_cell(
+                "A1",
+                CellValue::Text("Fresh".into()),
+                "Fresh",
+                CellValueType::Text,
+            )],
+            next: None,
+            problem: None,
+            text: None,
+            calculation_problem: None,
+        };
+        assert!(state.apply_block(&retry_request, Ok(reply)));
+        assert_eq!(
+            state.cells[&CellRef::parse_a1("A1").unwrap()].displayed,
+            "Fresh"
+        );
+        assert!(state.load_notice().is_none());
+        assert_eq!(state.blocks[&block].failed_attempts, 0);
+    }
+
+    #[test]
+    fn failed_stats_show_nothing_and_retry_later() {
+        let mut state = state_with_overview();
+        state.selection = GridSelection::single(1, 1);
+        let range = state.selection_range().unwrap();
+        let request = state.current_stats_request(range).unwrap();
+        state.stats = Some(SpreadsheetStats {
+            path: request.path.clone(),
+            sheet: "Budget".to_owned(),
+            range,
+            sum: 999.0,
+            average: Some(999.0),
+            count: 9,
+            problem: None,
+            text: None,
+            calculation_problem: None,
+        });
+        state.stats_inflight = Some(request.clone());
+        assert!(state.apply_stats(&request, Err(ClientError::BadRequest("offline".into()))));
+        assert!(state.stats.is_none(), "failed stats must not show old sum");
+        assert!(state.stats_failed);
+        assert!(
+            state
+                .load_notice()
+                .is_some_and(|notice| notice.contains("statistics"))
+        );
+        assert_eq!(state.stats_retry_delay, STATS_RETRY_BASE);
+        assert!(state.stats_retry_at.is_some());
+    }
+
+    #[test]
+    fn failed_overview_refresh_keeps_shown_sheet_and_retries() {
+        let mut state = SpreadsheetState::default();
+        let path = test_path("Test.sheet");
+        let epoch = state.begin_open(path.clone());
+        assert!(state.apply_overview(path.clone(), epoch, Ok(test_overview())));
+        state.cells.insert(
+            CellRef::parse_a1("A1").unwrap(),
+            sheet_cell(
+                "A1",
+                CellValue::Text("Shown".into()),
+                "Shown",
+                CellValueType::Text,
+            ),
+        );
+        assert!(state.apply_overview(
+            path.clone(),
+            epoch,
+            Err(ClientError::BadRequest("offline".into()))
+        ));
+        assert!(state.overview.is_some());
+        assert!(state.cells.contains_key(&CellRef::parse_a1("A1").unwrap()));
+        assert!(state.overview_refresh_failed);
+        assert_eq!(state.overview_retry_delay, OVERVIEW_RETRY_BASE);
+        assert!(
+            state
+                .load_notice()
+                .is_some_and(|notice| notice.contains("Could not refresh"))
+        );
+        let first = state.overview_retry_delay;
+        assert!(state.apply_overview(
+            path.clone(),
+            epoch,
+            Err(ClientError::BadRequest("offline".into()))
+        ));
+        assert_eq!(
+            state.overview_retry_delay,
+            (first * 2).min(OVERVIEW_RETRY_MAX)
+        );
+        assert!(state.apply_overview(path, epoch, Ok(test_overview())));
+        assert!(!state.overview_refresh_failed);
+        assert!(state.load_notice().is_none());
+    }
+
+    #[test]
+    fn extreme_frozen_panes_and_narrow_columns_stay_bounded() {
+        let mut overview = test_overview();
+        overview.sheets[0].frozen = FrozenPanes {
+            rows: 100_000,
+            columns: 16_000,
+        };
+        overview.sheets[0].column_widths = (1..=512).map(|col| (col, 1)).collect();
+        let mut state = SpreadsheetState::default();
+        let path = test_path("Test.sheet");
+        let epoch = state.begin_open(path.clone());
+        assert!(state.apply_overview(path, epoch, Ok(overview)));
+        state.grid.set_viewport_for_test(1000.0, 700.0);
+        state.grid.set_scroll_for_test(0.0, 0.0);
+        let frozen = state.frozen();
+        assert!(frozen.rows <= 25, "frozen rows {}", frozen.rows);
+        assert!(frozen.columns <= 40, "frozen cols {}", frozen.columns);
+        let visible = state.visible_blocks();
+        assert!(!visible.is_empty());
+        assert!(
+            visible.len() <= MAX_LOADED_BLOCKS,
+            "visible blocks {} > cache {}",
+            visible.len(),
+            MAX_LOADED_BLOCKS
+        );
+        for (index, block) in visible.iter().copied().enumerate() {
+            let id = 500 + index as u64;
+            state.blocks.insert(
+                block,
+                BlockInfo {
+                    loaded: false,
+                    needs_refresh: false,
+                    next_from: None,
+                    in_flight: Some((id, state.fetch_gen)),
+                    ..BlockInfo::default()
+                },
+            );
+            let request = BlockRequest {
+                request_id: id,
+                ..block_request(&state, block, id)
+            };
+            let cell_ref = block.cell_range().start;
+            let reply = SpreadsheetCells {
+                path: request.path.clone(),
+                sheet: "Budget".to_owned(),
+                range: request.range,
+                cells: vec![SheetCell {
+                    cell: cell_ref,
+                    contents: CellValue::Number(1.0),
+                    displayed: "1".to_owned(),
+                    value_type: CellValueType::Number,
+                    error: None,
+                    live: true,
+                    calculated: true,
+                    spilled: false,
+                }],
+                next: None,
+                problem: None,
+                text: None,
+                calculation_problem: None,
+            };
+            assert!(state.apply_block(&request, Ok(reply)));
+        }
+        assert!(state.loaded_block_count() <= MAX_LOADED_BLOCKS);
+        let (requests, _) = state.plan_fetches();
+        assert!(
+            requests.is_empty(),
+            "loaded visible blocks must not evict and refetch: {}",
+            requests.len()
+        );
+    }
+
+    #[test]
+    fn cmd_arrow_waits_for_server_when_loaded_blocks_cannot_be_certain() {
+        let mut state = state_with_overview();
+        state.grid.set_viewport_for_test(1000.0, 600.0);
+        state.grid.set_scroll_for_test(0.0, 0.0);
+        let block = BlockKey { row: 0, col: 0 };
+        let mut cells = Vec::new();
+        for row in 1..=BLOCK_ROWS as u32 {
+            cells.push(sheet_cell(
+                &format!("A{row}"),
+                CellValue::Number(f64::from(row)),
+                &row.to_string(),
+                CellValueType::Number,
+            ));
+        }
+        cells.push(sheet_cell(
+            "D1",
+            CellValue::Number(9.0),
+            "9",
+            CellValueType::Number,
+        ));
+        state.blocks.insert(
+            block,
+            BlockInfo {
+                loaded: false,
+                needs_refresh: false,
+                next_from: None,
+                in_flight: Some((10, state.fetch_gen)),
+                ..BlockInfo::default()
+            },
+        );
+        let request = block_request(&state, block, 10);
+        let reply = SpreadsheetCells {
+            path: request.path.clone(),
+            sheet: "Budget".to_owned(),
+            range: request.range,
+            cells,
+            next: None,
+            problem: None,
+            text: None,
+            calculation_problem: None,
+        };
+        assert!(state.apply_block(&request, Ok(reply)));
+        assert_eq!(
+            state.loaded_edge_target(GridCellPos::new(0, 0), GridDirection::Down),
+            None,
+            "filled column must ask the server past loaded blocks"
+        );
+        assert_eq!(
+            state.loaded_edge_target(GridCellPos::new(0, 5), GridDirection::Down),
+            None,
+            "empty column must ask because later blocks are unloaded"
+        );
+        assert_eq!(
+            state.loaded_edge_target(GridCellPos::new(0, 0), GridDirection::Right),
+            Some(GridCellPos::new(0, 3)),
+            "a next filled cell inside loaded blocks is certain"
+        );
+    }
+    #[test]
+    fn edge_reply_is_ignored_when_selection_moved() {
+        let mut state = state_with_overview();
+        let request = EdgeRequest {
+            id: 1,
+            path: test_path("Test.sheet"),
+            sheet: "Budget".to_owned(),
+            epoch: state.epoch,
+            selection: GridSelection::single(1, 1),
+            from: GridCellPos::new(1, 1),
+            direction: GridDirection::Down,
+            extend: false,
+        };
+        state.selection = GridSelection::single(2, 2);
+        state.pending_edge = Some(request.clone());
+        let edge = SpreadsheetEdge {
+            path: test_path("Test.sheet"),
+            sheet: "Budget".to_owned(),
+            from: CellRef::parse_a1("B2").unwrap(),
+            direction: EdgeDirection::Down,
+            target: CellRef::parse_a1("B9000").unwrap(),
+            problem: None,
+            text: None,
+            calculation_problem: None,
+        };
+        assert!(!state.apply_edge(&request, Ok(edge.clone())));
+        assert_eq!(state.selection, GridSelection::single(2, 2));
+
+        state.selection = GridSelection::single(1, 1);
+        state.pending_edge = Some(request.clone());
+        assert!(state.apply_edge(&request, Ok(edge)));
+        assert_eq!(state.selection, GridSelection::single(8999, 1));
+        assert!(state.reveal_pending);
+
+        let mut state = state_with_overview();
+        state.selection = GridSelection::single(1, 1);
+        let extend_request = EdgeRequest {
+            id: 2,
+            selection: GridSelection::single(1, 1),
+            extend: true,
+            ..request
+        };
+        state.pending_edge = Some(extend_request.clone());
+        let edge = SpreadsheetEdge {
+            path: test_path("Test.sheet"),
+            sheet: "Budget".to_owned(),
+            from: CellRef::parse_a1("B2").unwrap(),
+            direction: EdgeDirection::Down,
+            target: CellRef::parse_a1("B9000").unwrap(),
+            problem: None,
+            text: None,
+            calculation_problem: None,
+        };
+        assert!(state.apply_edge(&extend_request, Ok(edge)));
+        assert_eq!(
+            state.selection,
+            GridSelection::cells(GridCellPos::new(1, 1), GridCellPos::new(8999, 1))
+        );
+    }
+
+    #[test]
+    fn rapid_events_coalesce_overview_refreshes() {
+        let mut state = state_with_overview();
+        for index in 0..50u32 {
+            state.apply_updated_event(
+                SpreadsheetRevision::new(u64::from(6 + index)),
+                &[ChangedRange {
+                    sheet: "Budget".to_owned(),
+                    range: CellRange::parse_a1("B2").unwrap(),
+                }],
+                None,
+            );
+        }
+        assert!(state.overview_dirty);
+        assert!(
+            state.plan_overview().is_none(),
+            "debounced overview must not fire during edits"
+        );
+        state.overview_refresh_at = Some(Instant::now() - Duration::from_secs(1));
+        let first = state.plan_overview();
+        assert!(first.is_some());
+        assert!(
+            state.plan_overview().is_none(),
+            "only one overview refresh in flight at a time"
+        );
+    }
+}

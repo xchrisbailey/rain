@@ -18,11 +18,12 @@ use crate::domain::{
     SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent,
 };
 use crate::spreadsheet::{
-    AppliedEdit, CalcDigest, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit, EditBatch,
-    EditCalculationRequest, EditCellChange, EditOp, MAX_EDIT_BODY_BYTES, PrecomputedStructural,
-    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, Sheet, SheetCellRef, Spreadsheet,
-    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary,
-    StructureChange, file_validator, structural_changed_ranges, verify_formula_references,
+    AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit,
+    EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange, EditOp, MAX_EDIT_BODY_BYTES,
+    PrecomputedStructural, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, Sheet,
+    SheetCellRef, Spreadsheet, SpreadsheetCalculations, SpreadsheetCells, SpreadsheetEdge,
+    SpreadsheetOverview, SpreadsheetStats, SpreadsheetSummary, StructureChange, file_validator,
+    structural_changed_ranges, verify_formula_references,
 };
 
 enum LoadedSpreadsheet {
@@ -1368,6 +1369,36 @@ impl Vault {
         from: Option<CellRef>,
         limit: usize,
     ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_spreadsheet_query(path, sheet_name, CalcQuery::Cells { range, from, limit })
+    }
+
+    /// Prepares a selection sum/average/count calculation outside the vault lock.
+    pub fn prepare_spreadsheet_stats(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: CellRange,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_spreadsheet_query(path, sheet_name, CalcQuery::Stats { range })
+    }
+
+    /// Prepares a keyboard data-edge lookup outside the vault lock.
+    pub fn prepare_spreadsheet_edge(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        from: CellRef,
+        direction: EdgeDirection,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_spreadsheet_query(path, sheet_name, CalcQuery::Edge { from, direction })
+    }
+
+    fn prepare_spreadsheet_query(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        query: CalcQuery,
+    ) -> Result<PreparedSpreadsheetRead, VaultError> {
         self.prepare_revisions(false, false)?;
         let abs = self.root.join(path.to_relative_path());
         let bytes = self.read_spreadsheet_bytes(path)?;
@@ -1382,19 +1413,48 @@ impl Vault {
                 return Err(VaultError::NotFound(path.to_string()));
             };
             match &content.state {
-                CachedSpreadsheetState::Invalid { error, text } => {
-                    let cells = SpreadsheetCells {
-                        path: path.clone(),
-                        sheet: sheet_name.unwrap_or_default().to_owned(),
-                        range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
-                        cells: Vec::new(),
-                        next: None,
-                        problem: Some(error.clone()),
-                        text: Some(text.clone()),
-                        calculation_problem: None,
-                    };
-                    return Ok(PreparedSpreadsheetRead::immediate(cells));
-                }
+                CachedSpreadsheetState::Invalid { error, text } => match query {
+                    CalcQuery::Stats { range } => {
+                        let stats = SpreadsheetStats {
+                            path: path.clone(),
+                            sheet: sheet_name.unwrap_or_default().to_owned(),
+                            range,
+                            sum: 0.0,
+                            average: None,
+                            count: 0,
+                            problem: Some(error.clone()),
+                            text: Some(text.clone()),
+                            calculation_problem: None,
+                        };
+                        return Ok(PreparedSpreadsheetRead::immediate_stats(stats));
+                    }
+                    CalcQuery::Edge { from, direction } => {
+                        let edge = SpreadsheetEdge {
+                            path: path.clone(),
+                            sheet: sheet_name.unwrap_or_default().to_owned(),
+                            from,
+                            direction,
+                            target: from,
+                            problem: Some(error.clone()),
+                            text: Some(text.clone()),
+                            calculation_problem: None,
+                        };
+                        return Ok(PreparedSpreadsheetRead::immediate_edge(edge));
+                    }
+                    CalcQuery::Cells { range, .. } => {
+                        let cells = SpreadsheetCells {
+                            path: path.clone(),
+                            sheet: sheet_name.unwrap_or_default().to_owned(),
+                            range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
+                            cells: Vec::new(),
+                            next: None,
+                            problem: Some(error.clone()),
+                            text: Some(text.clone()),
+                            calculation_problem: None,
+                        };
+                        return Ok(PreparedSpreadsheetRead::immediate(cells));
+                    }
+                },
                 CachedSpreadsheetState::Valid { spreadsheet } => Arc::clone(spreadsheet),
             }
         };
@@ -1424,9 +1484,7 @@ impl Vault {
             digest,
             spreadsheet,
             sheet_index as u32,
-            range,
-            from,
-            limit,
+            query,
             validator,
         ))
     }
@@ -1446,6 +1504,51 @@ impl Vault {
             let prepared = self.prepare_spreadsheet_read(path, sheet_name, range, from, limit)?;
             match prepared.read() {
                 PreparedSpreadsheetReadOutcome::Cells(cells) => return Ok(cells),
+                PreparedSpreadsheetReadOutcome::Stats(_)
+                | PreparedSpreadsheetReadOutcome::Edge(_) => {}
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
+    }
+
+    /// Computes sum, average and filled-cell count for a Sheet range.
+    pub fn read_spreadsheet_stats(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        range: CellRange,
+    ) -> Result<SpreadsheetStats, VaultError> {
+        for _ in 0..8 {
+            let prepared = self.prepare_spreadsheet_stats(path, sheet_name, range)?;
+            match prepared.read() {
+                PreparedSpreadsheetReadOutcome::Stats(stats) => return Ok(stats),
+                PreparedSpreadsheetReadOutcome::Cells(_)
+                | PreparedSpreadsheetReadOutcome::Edge(_) => {}
+                PreparedSpreadsheetReadOutcome::FileChanged => {}
+            }
+        }
+        Err(VaultError::Io(std::io::Error::other(
+            "Spreadsheet kept changing while calculating",
+        )))
+    }
+
+    /// Finds a keyboard data-edge destination in a Sheet.
+    pub fn read_spreadsheet_edge(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+        from: CellRef,
+        direction: EdgeDirection,
+    ) -> Result<SpreadsheetEdge, VaultError> {
+        for _ in 0..8 {
+            let prepared = self.prepare_spreadsheet_edge(path, sheet_name, from, direction)?;
+            match prepared.read() {
+                PreparedSpreadsheetReadOutcome::Edge(edge) => return Ok(edge),
+                PreparedSpreadsheetReadOutcome::Cells(_)
+                | PreparedSpreadsheetReadOutcome::Stats(_) => {}
                 PreparedSpreadsheetReadOutcome::FileChanged => {}
             }
         }

@@ -1396,3 +1396,56 @@ fn random_formulas_and_structural_edits_never_silently_change_results() {
     )
     .check();
 }
+
+#[tear_pbt::test(runs = 200)]
+fn typing_the_shown_typed_text_round_trips_every_value() {
+    property(cell_value_gen(), |cx, value| {
+        let shown = rain_core::typed_cell_text(&value);
+        prop_assert_eq!(
+            rain_core::parse_typed_cell(&shown),
+            Some(value.clone()),
+            "shown={:?}",
+            shown
+        );
+        cx.collect(if shown.starts_with('\'') {
+            "quoted"
+        } else {
+            "raw"
+        });
+    })
+    .check();
+}
+
+#[test]
+fn typed_text_is_shortest_and_does_not_over_quote() {
+    use rain_core::{CellValue, typed_cell_text};
+    assert_eq!(
+        typed_cell_text(&CellValue::Text("infinity".into())),
+        "infinity"
+    );
+    assert_eq!(typed_cell_text(&CellValue::Text("1e5".into())), "1e5");
+    assert_eq!(typed_cell_text(&CellValue::Text("02139".into())), "02139");
+    assert_eq!(typed_cell_text(&CellValue::Text("0123".into())), "0123");
+    assert_eq!(typed_cell_text(&CellValue::Text("".into())), "'");
+    assert_eq!(typed_cell_text(&CellValue::Text("'".into())), "''");
+    assert_eq!(typed_cell_text(&CellValue::Text("TRUE".into())), "'TRUE");
+    assert_eq!(typed_cell_text(&CellValue::Number(1450.0)), "1450");
+    assert_eq!(typed_cell_text(&CellValue::Number(1e5)), "100000");
+    for number in [
+        1e300,
+        1e-300,
+        f64::MAX,
+        f64::MIN_POSITIVE,
+        0.30000000000000004,
+        1234567890123456.0,
+        -0.0,
+    ] {
+        let value = CellValue::Number(number);
+        let shown = typed_cell_text(&value);
+        assert_eq!(
+            rain_core::parse_typed_cell(&shown),
+            Some(value),
+            "number {number} shown {shown}"
+        );
+    }
+}
