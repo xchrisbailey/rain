@@ -80,10 +80,68 @@ fn structure_reason(structure: &StructureChange) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ConflictRegion {
+    Rows { sheet: String, start: u32, end: u32 },
+    Columns { sheet: String, start: u32, end: u32 },
+    Sheet { sheet: String },
+}
+
+impl ConflictRegion {
+    fn matches(&self, cell: &SheetCellRef) -> bool {
+        match self {
+            Self::Rows { sheet, start, end } => {
+                cell.sheet == *sheet && cell.cell.row >= *start && cell.cell.row <= *end
+            }
+            Self::Columns { sheet, start, end } => {
+                cell.sheet == *sheet && cell.cell.column >= *start && cell.cell.column <= *end
+            }
+            Self::Sheet { sheet } => cell.sheet == *sheet,
+        }
+    }
+}
+
+fn structural_conflict_regions(batch: &EditBatch) -> Vec<ConflictRegion> {
+    let mut regions = Vec::new();
+    for op in &batch.ops {
+        match op {
+            EditOp::DeleteRows {
+                sheet, row, count, ..
+            } => {
+                regions.push(ConflictRegion::Rows {
+                    sheet: sheet.clone(),
+                    start: *row,
+                    end: row.saturating_add(*count).saturating_sub(1),
+                });
+            }
+            EditOp::DeleteColumns {
+                sheet,
+                column,
+                count,
+                ..
+            } => {
+                regions.push(ConflictRegion::Columns {
+                    sheet: sheet.clone(),
+                    start: *column,
+                    end: column.saturating_add(*count).saturating_sub(1),
+                });
+            }
+            EditOp::DeleteSheet { sheet, .. } => {
+                regions.push(ConflictRegion::Sheet {
+                    sheet: sheet.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    regions
+}
+
 struct RevisionRecord {
     digest: [u8; 32],
     rev: SpreadsheetRevision,
     history: VecDeque<(SpreadsheetRevision, Touched)>,
+    reported_outside_rev: Option<SpreadsheetRevision>,
 }
 
 impl RevisionRecord {
@@ -98,6 +156,7 @@ impl RevisionRecord {
         &self,
         base_rev: SpreadsheetRevision,
         cells: &[SheetCellRef],
+        regions: &[ConflictRegion],
     ) -> Result<(), ConflictInfo> {
         let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
             return Err(ConflictInfo {
@@ -124,7 +183,9 @@ impl RevisionRecord {
                 }
                 Touched::Cells(list) => {
                     for cell in list {
-                        if wanted.contains(cell) {
+                        if wanted.contains(cell)
+                            || regions.iter().any(|region| region.matches(cell))
+                        {
                             conflicts.insert(cell.clone());
                         }
                     }
@@ -230,6 +291,7 @@ impl SpreadsheetStore {
                 record.digest = digest;
                 record.rev = rev;
                 record.push_history(rev, Touched::All);
+                record.reported_outside_rev = None;
                 rev
             }
             None => {
@@ -242,6 +304,7 @@ impl SpreadsheetStore {
                         digest,
                         rev,
                         history,
+                        reported_outside_rev: None,
                     },
                 );
                 rev
@@ -790,6 +853,7 @@ pub struct Vault {
     spreadsheets: Mutex<Box<SpreadsheetStore>>,
     calculations: Arc<SpreadsheetCalculations>,
     take_generation_on_read: AtomicBool,
+    fault_skip_spreadsheet_conflict: bool,
 }
 
 impl Vault {
@@ -830,6 +894,7 @@ impl Vault {
             spreadsheets: Mutex::new(Box::new(SpreadsheetStore::new(known_paths))),
             calculations: Arc::new(SpreadsheetCalculations::default()),
             take_generation_on_read: AtomicBool::new(true),
+            fault_skip_spreadsheet_conflict: false,
         })
     }
 
@@ -943,7 +1008,23 @@ impl Vault {
 
     /// Starts the background Spreadsheet indexer for pending files and live updates.
     pub fn start_spreadsheet_indexer(&self) -> Result<SpreadsheetIndexer, VaultError> {
-        let pending = self.index.pending_spreadsheet_paths()?;
+        let mut pending: BTreeSet<SpreadsheetPath> = self
+            .index
+            .pending_spreadsheet_paths()?
+            .into_iter()
+            .collect();
+        let mut paths = Vec::new();
+        collect_spreadsheet_paths(&self.root, &self.root, &mut paths)?;
+        for path in paths {
+            let Ok(bytes) = fs::read(self.root.join(path.to_relative_path())) else {
+                continue;
+            };
+            let digest = hex::encode(Sha256::digest(&bytes));
+            if self.index.spreadsheet_digest(&path)? != Some(digest) {
+                pending.insert(path);
+            }
+        }
+        let pending: Vec<SpreadsheetPath> = pending.into_iter().collect();
         let index_calculations = Arc::new(self.calculations.fork());
         SpreadsheetIndexer::start(
             self.root.clone(),
@@ -956,6 +1037,11 @@ impl Vault {
     /// Schedules a full background index of one Spreadsheet whose stored rows are missing.
     pub fn spreadsheet_needs_full_index(&self, path: &SpreadsheetPath) -> Result<bool, VaultError> {
         Ok(self.index.spreadsheet_stored_indexed(path)? == Some(false))
+    }
+
+    /// Test-only fault switch used by rain-tear planted-bug verification.
+    pub fn set_fault_skip_spreadsheet_conflict(&mut self, skip: bool) {
+        self.fault_skip_spreadsheet_conflict = skip;
     }
 
     /// Makes revision reads use the stored generation without taking a new one.
@@ -1335,6 +1421,7 @@ impl Vault {
                     digest,
                     rev,
                     history,
+                    reported_outside_rev: None,
                 },
             );
             store.contents.insert(
@@ -1368,6 +1455,7 @@ impl Vault {
         self.prepare_revisions(true, true)?;
         let bytes = self.read_spreadsheet_bytes(path)?;
         let touched_raw = batch.touched_cells();
+        let conflict_regions = structural_conflict_regions(batch);
         let (old_spreadsheet, old_digest, old_rev) = {
             let mut store = self
                 .spreadsheets
@@ -1380,7 +1468,10 @@ impl Vault {
             let Some(record) = store.revisions.get(path) else {
                 return Err(VaultError::NotFound(path.to_string()));
             };
-            if let Err(conflict) = record.check_conflict(batch.base_rev, &touched_raw) {
+            if !self.fault_skip_spreadsheet_conflict
+                && let Err(conflict) =
+                    record.check_conflict(batch.base_rev, &touched_raw, &conflict_regions)
+            {
                 return Err(VaultError::SpreadsheetConflict {
                     path: path.clone(),
                     current_rev: outcome.rev,
@@ -1464,6 +1555,7 @@ impl Vault {
                         digest: checked.new_digest,
                         rev,
                         history,
+                        reported_outside_rev: Some(rev),
                     },
                 );
             }
@@ -1938,8 +2030,7 @@ impl Vault {
                             .spreadsheets
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let known =
-                            store.known_paths.contains(path) || store.revisions.contains_key(path);
+                        let known = store.known_paths.contains(path);
                         let before_digest = store.revisions.get(path).map(|record| record.digest);
                         let before_ranges = store
                             .contents
@@ -1948,19 +2039,29 @@ impl Vault {
                             .unwrap_or_default();
                         (known, before_digest, before_ranges)
                     };
-                    let (outcome, new_ranges) = {
+                    let (outcome, new_ranges, unreported_outside) = {
                         let mut store = self
                             .spreadsheets
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let outcome = store.touch_and_update(path, &bytes)?;
+                        let unreported_outside = store.revisions.get(path).is_some_and(|record| {
+                            record.rev == outcome.rev
+                                && record.reported_outside_rev != Some(outcome.rev)
+                                && record.history.back().is_some_and(|(rev, touched)| {
+                                    *rev == outcome.rev && matches!(touched, Touched::All)
+                                })
+                        });
                         store.known_paths.insert(path.clone());
+                        if unreported_outside && let Some(record) = store.revisions.get_mut(path) {
+                            record.reported_outside_rev = Some(outcome.rev);
+                        }
                         let new_ranges = store
                             .contents
                             .get(path)
                             .map(|content| cached_state_used_ranges(&content.state))
                             .unwrap_or_default();
-                        (outcome, new_ranges)
+                        (outcome, new_ranges, unreported_outside)
                     };
                     let digest_hex = hex::encode(outcome.digest);
                     let meta = fs::metadata(&abs)?;
@@ -1976,7 +2077,7 @@ impl Vault {
                             path: path.clone(),
                             rev: outcome.rev,
                         });
-                    } else if before_digest != Some(outcome.digest) {
+                    } else if before_digest != Some(outcome.digest) || unreported_outside {
                         self.index.reset_spreadsheet_for_reindex(
                             path,
                             &digest_hex,

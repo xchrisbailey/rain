@@ -3183,3 +3183,369 @@ async fn result_check_refusal_names_cells_returns_changes_and_allow_flag_accepts
     assert!(err.to_string().contains("cannot be parsed"), "{err}");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn outside_sheet_change_after_premature_list_still_emits_and_indexes() {
+    use rain_core::{SearchHit, SpreadsheetPath, VaultEvent};
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("Live.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S1\n@rows 1\nseed\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+    let path = SpreadsheetPath::new("Live.sheet").unwrap();
+    let before = client.list_spreadsheets().await.unwrap()[0].rev;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Write externally and list before the watcher's debounce window expires.
+    std::fs::write(
+        tmp.path().join("Live.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S1\n@rows 1\npremature\n",
+    )
+    .unwrap();
+    let listed = client.list_spreadsheets().await.unwrap()[0].rev;
+    assert_ne!(listed, before);
+
+    let mut saw_update = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), sub.recv()).await {
+            Ok(Some(VaultEvent::SpreadsheetUpdated { path: p, rev, .. }))
+                if p == path && rev == listed =>
+            {
+                saw_update = true;
+                break;
+            }
+            _ => continue,
+        }
+    }
+    assert!(
+        saw_update,
+        "outside update event was lost after a premature list"
+    );
+    let hits = search_settled(&client, "premature", 10).await;
+    assert!(
+        hits.iter().any(|hit| matches!(
+            hit,
+            SearchHit::Spreadsheet(h)
+                if h.path == path && h.sheet == "S1" && h.cell == "A1"
+        )),
+        "outside cell was not indexed: {hits:?}"
+    );
+    handle.shutdown().await;
+}
+
+const SLOW_SHEET: &str =
+    "# rain-spreadsheet 1\n\n@sheet S1\n@rows 1\n\t\t=SUMPRODUCT(A101:A900001,B101:B900001)\n";
+
+#[tokio::test]
+async fn superseded_concurrent_edit_is_still_indexed() {
+    use rain_core::{
+        CellAssignment, CellAssignments, CellInput, CellRef, EditBatch, EditOp, SearchHit,
+        SpreadsheetPath, SpreadsheetRevision,
+    };
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("Slow.sheet"), SLOW_SHEET).unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(60);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let _ = search_settled(&client, "nothing", 1).await;
+    let rev = client.list_spreadsheets().await.unwrap()[0].rev;
+    let batch = |sheet: &str, cell: &str, input: CellInput| EditBatch {
+        base_rev: SpreadsheetRevision::new(rev.value()),
+        ops: vec![EditOp::SetCells {
+            sheet: sheet.to_owned(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1(cell).unwrap(),
+                value: input,
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+    };
+    let first_batch = batch("S1", "A1", CellInput::from("superseded"));
+    let second_batch = batch("S1", "B1", CellInput::Number(2.0));
+    let first = client.edit_spreadsheet(&path, &first_batch);
+    let client2 = client.clone();
+    let path2 = path.clone();
+    let second = async move {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        client2.edit_spreadsheet(&path2, &second_batch).await
+    };
+    let (first, second) = tokio::join!(first, second);
+    first.unwrap();
+    second.unwrap();
+    let hits = search_settled(&client, "superseded", 10).await;
+    assert!(
+        hits.iter().any(|hit| matches!(
+            hit,
+            SearchHit::Spreadsheet(h) if h.path == path && h.sheet == "S1" && h.cell == "A1"
+        )),
+        "superseded edit cell missing from search: {hits:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn edit_committed_before_rename_is_indexed_at_new_path() {
+    use rain_core::{
+        CellAssignment, CellAssignments, CellInput, CellRef, EditBatch, EditOp, SearchHit,
+        SpreadsheetPath,
+    };
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("Slow.sheet"), SLOW_SHEET).unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(80);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let from = SpreadsheetPath::new("Slow.sheet").unwrap();
+    let to = SpreadsheetPath::new("Moved.sheet").unwrap();
+    let _ = search_settled(&client, "nothing", 1).await;
+    let rev = client.list_spreadsheets().await.unwrap()[0].rev;
+    let batch = EditBatch {
+        base_rev: rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "S1".into(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("D1").unwrap(),
+                value: CellInput::from("movedtoken"),
+                kept: None,
+            }]),
+        }],
+        allow_changed_results: false,
+    };
+    let editor = client.clone();
+    let edit_path = from.clone();
+    let task = tokio::spawn(async move { editor.edit_spreadsheet(&edit_path, &batch).await });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if std::fs::read_to_string(tmp.path().join("Slow.sheet"))
+            .map(|raw| raw.contains("movedtoken"))
+            .unwrap_or(false)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "edit never committed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let renamed = client.rename_spreadsheet(&from, &to, None).await.unwrap();
+    assert_eq!(renamed.path, to);
+    task.await.unwrap().unwrap();
+    let hits = search_settled(&client, "movedtoken", 10).await;
+    assert!(
+        hits.iter().any(|hit| matches!(
+            hit,
+            SearchHit::Spreadsheet(h) if h.path == to && h.sheet == "S1" && h.cell == "D1"
+        )),
+        "renamed spreadsheet missing committed edit from search: {hits:?}"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn undo_structural_edit_conflicts_with_later_cell_change() {
+    use rain_core::{
+        CellAssignment, CellAssignments, CellInput, CellRef, EditBatch, EditOp, SpreadsheetPath,
+    };
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Reverse.sheet").unwrap();
+    let created = client.create_spreadsheet(&path, Some("S1")).await.unwrap();
+    let initial = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "S1".into(),
+                    cells: CellAssignments(vec![CellAssignment {
+                        cell: CellRef::parse_a1("A2").unwrap(),
+                        value: CellInput::from("second"),
+                        kept: None,
+                    }]),
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let inserted = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: initial.rev,
+                ops: vec![EditOp::InsertRows {
+                    sheet: "S1".into(),
+                    row: 1,
+                    count: 1,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let later = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: inserted.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "S1".into(),
+                    cells: CellAssignments(vec![CellAssignment {
+                        cell: CellRef::parse_a1("A1").unwrap(),
+                        value: CellInput::from("later"),
+                        kept: None,
+                    }]),
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let err = client
+        .edit_spreadsheet(&path, &inserted.reverse)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::SpreadsheetConflict { .. }),
+        "undo of inserted row should conflict with later cell edit, got {err:?}"
+    );
+    let cells = client
+        .read_spreadsheet_cells(
+            &path,
+            Some("S1"),
+            Some(rain_core::CellRange::parse_a1("A1:A3").unwrap()),
+            None,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cells.cells[0].contents.to_string(), "later");
+    assert_eq!(cells.cells[1].contents.to_string(), "second");
+    assert!(later.rev > inserted.rev);
+
+    let added = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: later.rev,
+                ops: vec![EditOp::AddSheet {
+                    name: "S2".into(),
+                    index: None,
+                    restore: None,
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let edited_s2 = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: added.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "S2".into(),
+                    cells: CellAssignments(vec![CellAssignment {
+                        cell: CellRef::parse_a1("A1").unwrap(),
+                        value: CellInput::from("later-sheet"),
+                        kept: None,
+                    }]),
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let err = client
+        .edit_spreadsheet(&path, &added.reverse)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::SpreadsheetConflict { .. }),
+        "undo of added sheet should conflict with later edit, got {err:?}"
+    );
+    let s2 = client
+        .read_spreadsheet_cells(
+            &path,
+            Some("S2"),
+            Some(rain_core::CellRange::parse_a1("A1").unwrap()),
+            None,
+            Some(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s2.cells[0].contents.to_string(), "later-sheet");
+    assert!(edited_s2.rev > added.rev);
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_restart_reindexes_sheet_when_index_is_stale() {
+    use rain_core::{EditBatch, SearchHit, SpreadsheetPath};
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Stale.sheet").unwrap();
+    let created = client.create_spreadsheet(&path, Some("S1")).await.unwrap();
+    let edit = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![rain_core::EditOp::SetCells {
+                    sheet: "S1".into(),
+                    cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                        cell: rain_core::CellRef::parse_a1("A1").unwrap(),
+                        value: rain_core::CellInput::from("alpha"),
+                        kept: None,
+                    }]),
+                }],
+                allow_changed_results: false,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = edit;
+    let hits = search_settled(&client, "alpha", 10).await;
+    assert!(hits.iter().any(|hit| matches!(
+        hit,
+        SearchHit::Spreadsheet(h) if h.path == path && h.cell == "A1"
+    )));
+    handle.shutdown().await;
+
+    // Simulate a write whose index update never reached disk before shutdown.
+    std::fs::write(
+        tmp.path().join("Stale.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet S1\n@rows 1\nbeta\n",
+    )
+    .unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let hits = search_settled(&client, "beta", 10).await;
+    assert!(
+        hits.iter().any(|hit| matches!(
+            hit,
+            SearchHit::Spreadsheet(h) if h.path == path && h.sheet == "S1" && h.cell == "A1"
+        )),
+        "stale index was not rebuilt on restart: {hits:?}"
+    );
+    let old = search_settled(&client, "alpha", 10).await;
+    assert!(
+        !old.iter()
+            .any(|hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == path)),
+        "old rows survived restart reindex: {old:?}"
+    );
+    handle.shutdown().await;
+}
