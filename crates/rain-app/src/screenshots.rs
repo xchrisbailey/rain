@@ -49,6 +49,7 @@ enum Shot {
     ThreeRefs,
     PickOtherSheet,
     ErrorExplanation,
+    ErrorNarrow,
     ImportReport,
     ImportRefused,
     ImportCsv,
@@ -107,6 +108,7 @@ pub fn run_sheet_shots(dir: &str) -> Result<(), String> {
                 Some("Errors.sheet"),
                 "error-explanation",
             ),
+            (Shot::ErrorNarrow, Some("Errors.sheet"), "error-narrow"),
             (Shot::ImportReport, None, "import-report"),
             (Shot::ImportRefused, None, "import-refused"),
             (Shot::ImportCsv, None, "import-csv"),
@@ -196,7 +198,7 @@ fn capture(
     }
     if matches!(
         shot,
-        Shot::ThreeRefs | Shot::PickOtherSheet | Shot::ErrorExplanation
+        Shot::ThreeRefs | Shot::PickOtherSheet | Shot::ErrorExplanation | Shot::ErrorNarrow
     ) {
         write_pick_fixtures(tmp.path())?;
     }
@@ -246,7 +248,7 @@ fn capture(
         .with_state(app_state)
         .titlebar(app_titlebar());
     let size = match shot {
-        Shot::NarrowWindow | Shot::ManyTabsNarrow => (760.0, 560.0),
+        Shot::NarrowWindow | Shot::ManyTabsNarrow | Shot::ErrorNarrow => (760.0, 560.0),
         _ => SIZE,
     };
     let mut stepper: HeadlessStepper<RainApp> = app
@@ -607,7 +609,7 @@ fn capture(
                 stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
             }
         }
-        Shot::ThreeRefs | Shot::PickOtherSheet | Shot::ErrorExplanation => {
+        Shot::ThreeRefs | Shot::PickOtherSheet | Shot::ErrorExplanation | Shot::ErrorNarrow => {
             wait_for(&mut stepper, "picking sheet loaded", |app| {
                 app.spreadsheet.active_sheet_name() == Some("Data")
                     && app
@@ -616,6 +618,9 @@ fn capture(
                         .contains_key(&CellRef::parse_a1("A1").unwrap())
                     && app.spreadsheet.chrome.grid_rect.is_some()
             })?;
+            if matches!(shot, Shot::ErrorNarrow) {
+                stepper.update(|app, _tx| app.set_sidebar_open(true));
+            }
             for _ in 0..2 {
                 stepper.step_frame().map_err(|e| format!("frame: {e}"))?;
             }

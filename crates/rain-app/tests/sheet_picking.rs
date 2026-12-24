@@ -21,6 +21,18 @@ fn start_app(
     RainClient,
     Runtime<RainApp>,
 ) {
+    start_app_sized(files, (1280.0, 820.0))
+}
+
+fn start_app_sized(
+    files: &[(&str, &str)],
+    size: (f32, f32),
+) -> (
+    TempDir,
+    Arc<tokio::runtime::Runtime>,
+    RainClient,
+    Runtime<RainApp>,
+) {
     let tmp = TempDir::new().unwrap();
     for (path, contents) in files {
         fs::write(tmp.path().join(path), contents).unwrap();
@@ -56,7 +68,7 @@ fn start_app(
     let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
         .with_state(app_state)
         .titlebar(app_titlebar())
-        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+        .headless_runtime(size, Env::new(true, 2.0));
     rt.frame(1.0 / 60.0);
     std::thread::sleep(Duration::from_millis(120));
     (tmp, tokio_rt, client, rt)
@@ -824,9 +836,9 @@ fn brackets_in_quotes_stay_and_unrepairable_formulas_save_as_typed() {
     });
     select(&mut rt, 5, 0);
     let reason = rt.state.spreadsheet.formula_reason().unwrap_or_default();
-    assert!(reason.contains("#ERROR!"), "{reason}");
+    assert!(!reason.contains("#ERROR!"), "{reason}");
     assert!(
-        reason.contains("brackets") || reason.contains("Check"),
+        reason.contains("incomplete") || reason.contains("brackets"),
         "{reason}"
     );
 
@@ -932,6 +944,62 @@ fn picking_on_another_sheet_marks_the_edited_cell_and_hides_its_selection() {
 }
 
 #[test]
+fn narrow_error_explanation_keeps_half_the_formula_width_and_full_text() {
+    let raw = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n0\t=1/0\t=B1\n";
+    let (_tmp, tokio_rt, _client, mut rt) = start_app_sized(&[("Err.sheet", raw)], (760.0, 560.0));
+    let path = SpreadsheetPath::new("Err.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    pump_until(&mut rt, "narrow error cells loaded", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("C1").unwrap())
+            .is_some_and(|cell| cell.error.is_some())
+    });
+    assert!(rt.state.sidebar_open, "sidebar should be open");
+    select(&mut rt, 0, 2);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "narrow overflow: {:?}",
+        rt.overflow_warnings()
+    );
+    let elements = rt.elements();
+    let bar = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-formula-bar"))
+        .expect("formula bar");
+    let input = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some(SHEET_FORMULA_INPUT_KEY))
+        .expect("formula input");
+    assert!(
+        input.rect[2] >= bar.rect[2] * 0.5,
+        "formula input squeezed to {} of formula bar {}",
+        input.rect[2],
+        bar.rect[2]
+    );
+    let full = rt.state.spreadsheet.formula_reason().unwrap();
+    let reason = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("sheet-formula-reason"))
+        .expect("formula reason");
+    let own_line = reason.rect[1] >= bar.rect[1] + bar.rect[3] - 0.5;
+    assert!(
+        own_line || reason.help.as_deref() == Some(full.as_str()),
+        "reason is neither below the formula nor complete in a tooltip: {:?} help={:?}",
+        reason.rect,
+        reason.help
+    );
+    assert!(
+        reason.rect[1] + reason.rect[3] <= 560.0,
+        "reason outside window: {:?}",
+        reason.rect
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
 fn clicking_the_edited_cell_is_allowed_and_warns_about_circular_references() {
     let (tmp, tokio_rt, _client, mut rt) = start_app(&[("Pick.sheet", SHEET)]);
     let path = SpreadsheetPath::new("Pick.sheet").unwrap();
@@ -950,7 +1018,7 @@ fn clicking_the_edited_cell_is_allowed_and_warns_about_circular_references() {
     });
     select(&mut rt, 3, 2);
     let reason = rt.state.spreadsheet.formula_reason().unwrap_or_default();
-    assert!(reason.contains("#CIRC!"), "{reason}");
+    assert!(!reason.contains("#CIRC!"), "{reason}");
     assert!(
         reason.contains("circular") || reason.contains("itself"),
         "{reason}"
@@ -985,13 +1053,13 @@ fn formula_bar_explains_every_error_and_its_start_cell() {
     // C1 propagates B1's #DIV/0!, and the reason names both the problem and start cell.
     select(&mut rt, 0, 2);
     let reason = rt.state.spreadsheet.formula_reason().unwrap_or_default();
-    assert!(reason.contains("#DIV/0!"), "{reason}");
+    assert!(!reason.contains("#DIV/0!"), "{reason}");
     assert!(reason.contains("divides by zero"), "{reason}");
-    assert!(reason.contains("B1"), "{reason}");
+    assert!(reason.contains("The error starts in Data!B1."), "{reason}");
     // B1 itself explains how to fix it.
     select(&mut rt, 0, 1);
     let reason = rt.state.spreadsheet.formula_reason().unwrap_or_default();
-    assert!(reason.contains("#DIV/0!"), "{reason}");
+    assert!(!reason.contains("#DIV/0!"), "{reason}");
     assert!(
         reason.contains("IFERROR") || reason.contains("divisor"),
         "{reason}"
@@ -1009,7 +1077,7 @@ fn formula_bar_explains_every_error_and_its_start_cell() {
     });
     select(&mut rt, 1, 3);
     let reason = rt.state.spreadsheet.formula_reason().unwrap_or_default();
-    assert!(reason.contains("#CIRC!"), "{reason}");
+    assert!(!reason.contains("#CIRC!"), "{reason}");
     assert!(
         reason.contains("circular") || reason.contains("itself"),
         "{reason}"

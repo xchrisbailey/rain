@@ -1704,51 +1704,51 @@ pub fn is_not_calculated(cell: &SheetCell) -> bool {
 }
 
 /// Plain explanation for a Kept Value in the formula bar.
-pub const KEPT_VALUE_EXPLANATION: &str = "Kept Value: Rain cannot calculate this formula. The saved value is shown; edit the cell to replace it or export to Excel to keep it.";
+pub const KEPT_VALUE_EXPLANATION: &str = "Kept Value: Rain cannot calculate this formula. The saved value is shown; edit the cell to replace it, or export to Excel to keep it.";
 
 /// Plain explanation of a formula error code, with what to do about it.
 pub fn error_explanation(error: &str) -> String {
     let code = error.trim();
     let reason = match code {
         "#NULL!" => {
-            "two ranges have no cells in common. Use a comma to join ranges or check the cell addresses"
+            "This formula refers to two ranges that do not overlap. Use a comma to join ranges, or check the cell addresses."
         }
         "#DIV/0!" => {
-            "a number divides by zero or an empty cell. Check the divisor or wrap the formula in IFERROR"
+            "This formula divides by zero or by an empty cell. Check the divisor, or use IFERROR to show something else."
         }
         "#VALUE!" => {
-            "a function or operator needs a number but found text. Check the cell types and quote text"
+            "This formula needs a number but found text. Check the cell types, and enclose text in quotes."
         }
         "#REF!" => {
-            "a reference points at a cell or Sheet that no longer exists. Choose a new cell or undo the change"
+            "This formula refers to a cell or Sheet that no longer exists. Choose a new cell, or undo the change."
         }
         "#NAME?" => {
-            "an unknown function or name was used. Check the spelling and use English function names"
+            "This formula uses a function or name that Rain does not recognise. Check the spelling and use English function names."
         }
         "#NUM!" => {
-            "a number is out of range or invalid for this calculation. Check the values passed in"
+            "This calculation produced an invalid number. Check the values passed to the function."
         }
         "#N/A" => {
-            "a lookup could not find the value. Check the lookup value and the range it searches"
+            "A lookup could not find the value. Check the lookup value and the range it searches."
         }
         "#ERROR!" => {
-            "the formula is not finished or cannot be read. Check brackets, quotes and operators"
+            "This formula is incomplete or cannot be read. Check the brackets, quotes and operators."
         }
         "#N/IMPL" | "#N/IMPL!" => {
-            "Rain cannot calculate this function yet. Simplify the formula or use a supported function"
+            "Rain cannot calculate this function yet. Simplify the formula or use a supported function."
         }
         "#SPILL!" => {
-            "the result would spill over cells that are not empty. Clear the cells in the way or move the formula"
+            "This result would spill into cells that are not empty. Clear the cells in the way, or move the formula."
         }
         "#CALC!" => {
-            "the calculation could not produce a result. Check the function arguments for an empty or unsupported value"
+            "This calculation could not produce a result. Check the function arguments for an empty or unsupported value."
         }
         "#CIRC!" => {
-            "circular reference: the formula depends on its own cell. Change or remove the reference to break the loop"
+            "This formula refers back to its own cell, so it is circular. Change or remove the reference to break the loop."
         }
-        _ => "the calculation failed. Check the formula and its inputs",
+        _ => "The calculation failed. Check the formula and its inputs.",
     };
-    format!("{code}: {reason}")
+    reason.to_owned()
 }
 
 /// Error explanation with the cell where the error started, when known.
@@ -1756,7 +1756,7 @@ pub fn error_explanation(error: &str) -> String {
 pub fn formula_error_explanation(error: &str, origin: Option<&str>) -> String {
     let mut text = error_explanation(error);
     if let Some(origin) = origin.map(str::trim).filter(|origin| !origin.is_empty()) {
-        text.push_str(&format!(". Error starts at {origin}."));
+        text.push_str(&format!(" The error starts in {origin}."));
     }
     text
 }
@@ -2981,31 +2981,35 @@ mod tests {
                 "missing {required}"
             );
         }
-        let fallback = error_explanation("#UNKNOWN!")
-            .split_once(": ")
-            .map(|(_, reason)| reason.to_owned())
-            .unwrap_or_default();
+        let fallback = error_explanation("#UNKNOWN!");
         assert!(!fallback.is_empty());
         for code in rain_core::FORMULA_ERROR_CODES {
             let text = error_explanation(code);
-            assert!(text.starts_with(code), "{code}: {text}");
-            let reason = text
-                .strip_prefix(code)
-                .unwrap_or_default()
-                .trim_start_matches(": ");
-            assert!(!reason.is_empty(), "empty explanation for {code}");
-            assert_ne!(reason, fallback, "generic fallback for {code}");
-            let with_origin = formula_error_explanation(code, Some("Data!B3"));
             assert!(
-                with_origin.contains("Error starts at Data!B3."),
-                "{code}: {with_origin}"
+                text.chars().next().is_some_and(char::is_uppercase),
+                "{code}: {text}"
+            );
+            assert!(text.ends_with('.'), "{code}: {text}");
+            assert!(!text.starts_with('#'), "{code} repeats its code: {text}");
+            assert!(!text.contains(code), "{code} repeats its code: {text}");
+            assert_ne!(text, fallback, "generic fallback for {code}");
+            let with_origin = formula_error_explanation(code, Some("Data!B2"));
+            assert_eq!(
+                with_origin,
+                format!("{text} The error starts in Data!B2."),
+                "{code}"
             );
         }
+        assert_eq!(
+            error_explanation("#DIV/0!"),
+            "This formula divides by zero or by an empty cell. Check the divisor, or use IFERROR to show something else."
+        );
         assert_ne!(
             error_explanation("#N/IMPL!"),
             error_explanation("#UNKNOWN!")
         );
-        assert!(KEPT_VALUE_EXPLANATION.contains("Kept Value"));
+        assert!(KEPT_VALUE_EXPLANATION.starts_with("Kept Value:"));
+        assert!(KEPT_VALUE_EXPLANATION.ends_with('.'));
         assert!(KEPT_VALUE_EXPLANATION.contains("edit the cell"));
     }
 }
