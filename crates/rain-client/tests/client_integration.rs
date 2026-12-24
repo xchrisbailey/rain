@@ -2074,7 +2074,16 @@ async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
     assert!(first.indexing, "heavy Spreadsheet should still be indexing");
     assert!(search_elapsed < started.elapsed());
 
-    // Concurrent searches must not block opening a Page either.
+    // Many concurrent searches must not block opening a Page either.
+    let mut search_tasks = Vec::new();
+    for _ in 0..40 {
+        let searcher = client.clone();
+        search_tasks.push(tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let result = searcher.search_results("199999", 10).await.unwrap();
+            (result.hits.len(), started.elapsed())
+        }));
+    }
     let page_started = std::time::Instant::now();
     let page = client
         .read_page(PagePath::new("Page.md").unwrap().as_str())
@@ -2083,9 +2092,16 @@ async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
     assert_eq!(page.title, "Page");
     assert!(
         page_started.elapsed() < Duration::from_millis(500),
-        "Page open blocked by search: {:?}",
+        "Page open blocked by searches: {:?}",
         page_started.elapsed()
     );
+    for task in search_tasks {
+        let (_hits, elapsed) = task.await.unwrap();
+        assert!(
+            elapsed < Duration::from_millis(1000),
+            "concurrent search took {elapsed:?}"
+        );
+    }
 
     let hits = search_settled(&client, "199999", 10).await;
     assert!(hits.iter().any(

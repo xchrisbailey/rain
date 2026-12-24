@@ -42,14 +42,16 @@ pub enum EditDisplayUpdate {
     Ranges(Vec<ChangedRange>),
 }
 
+struct EditIndex {
+    snapshot: SpreadsheetDisplaySnapshot,
+    touched: Vec<SheetCellRef>,
+    display: EditDisplayUpdate,
+    full_reindex: bool,
+}
+
 enum IndexJob {
     Full(SpreadsheetPath),
-    Edit {
-        snapshot: SpreadsheetDisplaySnapshot,
-        touched: Vec<SheetCellRef>,
-        display: EditDisplayUpdate,
-        full_reindex: bool,
-    },
+    Edit(EditIndex),
     ApplyDisplays {
         path: SpreadsheetPath,
         digest: String,
@@ -182,12 +184,12 @@ impl SpreadsheetIndexer {
         };
         self.pending.inc();
         if tx
-            .send(IndexJob::Edit {
+            .send(IndexJob::Edit(EditIndex {
                 snapshot,
                 touched,
                 display,
                 full_reindex,
-            })
+            }))
             .is_err()
         {
             self.pending.done();
@@ -255,7 +257,7 @@ fn worker_loop(
         }
         if cancel.load(Ordering::SeqCst) {
             match job {
-                IndexJob::Full(_) | IndexJob::Edit { .. } => pending.done(),
+                IndexJob::Full(_) | IndexJob::Edit(_) => pending.done(),
                 IndexJob::ApplyDisplays { tracked: true, .. } => pending.done(),
                 IndexJob::ApplyDisplays { tracked: false, .. }
                 | IndexJob::OwedCalcDone { .. }
@@ -277,21 +279,7 @@ fn worker_loop(
                 ),
                 Ok(StoredOutcome::Done | StoredOutcome::Stale) | Err(_) => pending.done(),
             },
-            IndexJob::Edit {
-                snapshot,
-                touched,
-                display,
-                full_reindex,
-            } => match process_edit(
-                &mut db,
-                &root,
-                &mut owed,
-                snapshot,
-                &touched,
-                display,
-                full_reindex,
-                &pending,
-            ) {
+            IndexJob::Edit(edit) => match process_edit(&mut db, &root, &mut owed, edit, &pending) {
                 Ok(()) => {}
                 Err(_) => pending.done(),
             },
@@ -326,14 +314,17 @@ fn process_edit(
     db: &mut VaultIndex,
     root: &Path,
     owed: &mut HashMap<SpreadsheetPath, OwedDisplay>,
-    snapshot: SpreadsheetDisplaySnapshot,
-    touched: &[SheetCellRef],
-    display: EditDisplayUpdate,
-    full_reindex: bool,
+    edit: EditIndex,
     pending: &Arc<Pending>,
 ) -> Result<(), VaultError> {
+    let EditIndex {
+        snapshot,
+        touched,
+        display,
+        full_reindex,
+    } = edit;
     let Some((digest_hex, forced_full)) =
-        process_edit_stored(db, root, &snapshot, touched, full_reindex)?
+        process_edit_stored(db, root, &snapshot, &touched, full_reindex)?
     else {
         pending.done();
         return Ok(());
@@ -517,27 +508,21 @@ fn handle_owed_done(
     };
     state.running = false;
     if generation != state.generation {
-        if state.failed_generation != Some(state.generation) && !state.ranges.is_empty() {
-            state.due = Some(Instant::now() + EDIT_DEBOUNCE);
-        } else if state.full {
+        if state.failed_generation != Some(state.generation)
+            && (state.full || !state.ranges.is_empty())
+        {
             state.due = Some(Instant::now() + EDIT_DEBOUNCE);
         }
         return;
     }
     match outcome {
         IndexCalcOutcome::Cells(updates) => {
-            let applied = db
+            let _ = db
                 .apply_spreadsheet_displayed_updates(path, digest, &updates, true)
                 .unwrap_or(false);
-            if applied {
-                let tokens = state.tokens;
-                owed.remove(path);
-                pending.done_tokens(tokens);
-            } else {
-                let tokens = state.tokens;
-                owed.remove(path);
-                pending.done_tokens(tokens);
-            }
+            let tokens = state.tokens;
+            owed.remove(path);
+            pending.done_tokens(tokens);
         }
         IndexCalcOutcome::Failed | IndexCalcOutcome::FileChanged => {
             let tokens = state.tokens;

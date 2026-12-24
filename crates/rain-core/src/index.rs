@@ -18,7 +18,7 @@ use crate::spreadsheet::{CellRef, CellValue, ChangedRange, Sheet, SheetCellRef, 
 use crate::vault::VaultError;
 
 /// Schema version stored in SQLite `PRAGMA user_version`.
-pub const INDEX_USER_VERSION: u32 = 4;
+pub const INDEX_USER_VERSION: u32 = 5;
 
 /// Maximum hits returned for one Spreadsheet so its many rows cannot crowd out Pages.
 pub const MAX_HITS_PER_SPREADSHEET: usize = 5;
@@ -58,10 +58,13 @@ CREATE TABLE links (
     block_index INTEGER NOT NULL,
     target_raw  TEXT NOT NULL,
     alias       TEXT,
+    target_norm TEXT NOT NULL DEFAULT '',
     target_path TEXT,
     snippet     TEXT NOT NULL
 );
 CREATE INDEX idx_links_target_path ON links(target_path);
+CREATE INDEX idx_links_target_path_lower ON links(lower(target_path));
+CREATE INDEX idx_links_target_norm ON links(target_norm);
 CREATE INDEX idx_links_source_path ON links(source_path);
 
 CREATE TABLE calendars (
@@ -323,10 +326,8 @@ impl VaultIndex {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for path in &removed {
                 if let Ok(sheet_path) = SpreadsheetPath::new(path.clone()) {
-                    removed_names.extend(spreadsheet_link_names(
-                        &sheet_path,
-                        &sheet_path.file_stem().to_owned(),
-                    ));
+                    removed_names
+                        .extend(spreadsheet_link_names(&sheet_path, sheet_path.file_stem()));
                 }
                 removed_paths.insert(path.to_ascii_lowercase());
                 delete_spreadsheet_index_in_tx(&tx, path)?;
@@ -1071,13 +1072,14 @@ impl VaultIndex {
         for (block_idx, link) in wikilinks {
             let snippet = block_plain_snippet(page, block_idx);
             tx.execute(
-                "INSERT INTO links (source_path, block_index, target_raw, alias, target_path, snippet)
-                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                "INSERT INTO links (source_path, block_index, target_raw, alias, target_norm, target_path, snippet)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
                 params![
                     page.path.as_str(),
                     block_idx as i64,
                     link.target,
                     link.alias,
+                    normalize_link_target(&link.target),
                     snippet,
                 ],
             )?;
@@ -1320,35 +1322,52 @@ impl VaultIndex {
         paths: &BTreeSet<String>,
     ) -> Result<(), VaultError> {
         let candidates = self.load_link_candidates()?;
-        let rows: Vec<(i64, String, Option<String>)> = {
+        let mut affected_map: BTreeMap<i64, String> = BTreeMap::new();
+        {
             let mut stmt = self
                 .conn
-                .prepare("SELECT rowid, target_raw, target_path FROM links")?;
-            stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        let mut affected = Vec::new();
-        for (rowid, target_raw, target_path) in rows {
-            let raw_lower = target_raw.trim().replace('\\', "/").to_ascii_lowercase();
-            let resolved_lower = target_path.as_deref().map(str::to_ascii_lowercase);
-            let is_affected = target_path.is_none()
-                || resolved_lower.as_ref().is_some_and(|p| paths.contains(p))
-                || names.contains(&raw_lower)
-                || names.iter().any(|name| {
-                    raw_lower == *name
-                        || raw_lower == format!("{name}.sheet")
-                        || raw_lower == format!("{name}.md")
-                });
-            if is_affected {
-                affected.push((rowid, target_raw));
+                .prepare("SELECT rowid, target_raw FROM links WHERE target_path IS NULL")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rowid, target_raw) = row?;
+                affected_map.insert(rowid, target_raw);
             }
         }
+        if !paths.is_empty() {
+            let placeholders = std::iter::repeat_n("?", paths.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT rowid, target_raw FROM links WHERE lower(target_path) IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rowid, target_raw) = row?;
+                affected_map.insert(rowid, target_raw);
+            }
+        }
+        if !names.is_empty() {
+            let placeholders = std::iter::repeat_n("?", names.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT rowid, target_raw FROM links WHERE target_norm IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(names.iter()), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rowid, target_raw) = row?;
+                affected_map.insert(rowid, target_raw);
+            }
+        }
+        let affected: Vec<(i64, String)> = affected_map.into_iter().collect();
         if affected.is_empty() {
             return Ok(());
         }
@@ -2574,6 +2593,10 @@ fn resolve_spreadsheet_against(
             .then_with(|| a.as_str().cmp(b.as_str()))
     });
     stem_matches.first().map(|p| (*p).clone())
+}
+
+fn normalize_link_target(raw: &str) -> String {
+    raw.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
 fn query_terms(raw: &str) -> Option<Vec<String>> {

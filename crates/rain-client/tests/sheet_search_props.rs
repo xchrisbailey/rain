@@ -105,7 +105,11 @@ async fn search_index_matches_fresh_index_after_random_edit_series() {
         let edit_count = 1 + next(&mut seed) % 4;
         for _ in 0..edit_count {
             let value = 1000 + next(&mut seed) % 9000;
-            let cell = if next(&mut seed) % 2 == 0 { "A1" } else { "D1" };
+            let cell = if next(&mut seed).is_multiple_of(2) {
+                "A1"
+            } else {
+                "D1"
+            };
             let text = value.to_string();
             historical.insert(text.clone());
             let response = client
