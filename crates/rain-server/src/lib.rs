@@ -59,6 +59,10 @@ pub struct ServerConfig {
     pub calendar_provider: Option<Arc<dyn CalendarProvider>>,
     /// Per-minute rate limit for `POST /v1/pair/claim`.
     pub claim_rate_limit_per_min: usize,
+    /// Time limit for one Spreadsheet calculation (default 10 s).
+    pub spreadsheet_calculation_timeout: Duration,
+    /// IANA time zone for `NOW`/`TODAY`; `None` detects the server's own zone.
+    pub spreadsheet_timezone: Option<String>,
     /// Optional fault-injection hooks (disabled by default).
     pub fault_injection: FaultInjection,
 }
@@ -75,6 +79,11 @@ impl std::fmt::Debug for ServerConfig {
             .field("enable_calendar", &self.enable_calendar)
             .field("has_calendar_provider", &self.calendar_provider.is_some())
             .field("claim_rate_limit_per_min", &self.claim_rate_limit_per_min)
+            .field(
+                "spreadsheet_calculation_timeout",
+                &self.spreadsheet_calculation_timeout,
+            )
+            .field("spreadsheet_timezone", &self.spreadsheet_timezone)
             .field("fault_injection", &self.fault_injection)
             .finish()
     }
@@ -94,6 +103,8 @@ impl ServerConfig {
             enable_calendar: false,
             calendar_provider: None,
             claim_rate_limit_per_min: 60,
+            spreadsheet_calculation_timeout: Duration::from_secs(10),
+            spreadsheet_timezone: None,
             fault_injection: FaultInjection::default(),
         }
     }
@@ -226,6 +237,10 @@ impl RainServer {
         } else {
             Vault::open(&config.vault_path)?
         };
+        vault.set_spreadsheet_calculation_timeout(config.spreadsheet_calculation_timeout);
+        if let Some(timezone) = &config.spreadsheet_timezone {
+            vault.set_spreadsheet_timezone(timezone);
+        }
         let vault_path = vault.root().to_path_buf();
         let self_writes = vault.self_write_cache();
 

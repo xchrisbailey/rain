@@ -275,3 +275,196 @@ async fn client_lists_and_reads_invalid_utf8_sheet_as_damaged_text() {
     );
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_reports_engine_panic_as_calculation_problem_and_keeps_serving() {
+    let tmp = TempDir::new().unwrap();
+    let bad = "\
+# rain-spreadsheet 1
+
+@sheet Panic
+@rows 1
+plain\t42\t=TEXT(LAMBDA(x,x),\"0\")\t=1+1
+";
+    let good = "\
+# rain-spreadsheet 1
+
+@sheet Good
+@rows 1
+=1+1\t=2+2
+";
+    std::fs::write(tmp.path().join("Panic.sheet"), bad).unwrap();
+    std::fs::write(tmp.path().join("Good.sheet"), good).unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let bad_path = rain_core::SpreadsheetPath::new("Panic.sheet").unwrap();
+    let bad_cells = client
+        .read_spreadsheet_cells(&bad_path, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(bad_cells.problem.is_none());
+    assert!(bad_cells.text.is_none());
+    let reason = bad_cells
+        .calculation_problem
+        .as_deref()
+        .expect("calculation reason reported");
+    assert!(reason.contains("formula engine failed"), "{reason}");
+    assert_eq!(bad_cells.cells.len(), 4);
+    let a1 = bad_cells
+        .cells
+        .iter()
+        .find(|cell| cell.cell == rain_core::CellRef::parse_a1("A1").unwrap())
+        .unwrap();
+    assert_eq!(a1.displayed, "plain");
+    assert!(!a1.live);
+    assert!(!a1.calculated);
+    let b1 = bad_cells
+        .cells
+        .iter()
+        .find(|cell| cell.cell == rain_core::CellRef::parse_a1("B1").unwrap())
+        .unwrap();
+    assert_eq!(b1.displayed, "42");
+
+    // The server still serves health, listing and other spreadsheets.
+    assert_eq!(client.health().await.unwrap().status, "ok");
+    assert_eq!(client.list_spreadsheets().await.unwrap().len(), 2);
+    let good_path = rain_core::SpreadsheetPath::new("Good.sheet").unwrap();
+    let good_cells = client
+        .read_spreadsheet_cells(&good_path, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(good_cells.problem.is_none());
+    assert!(good_cells.calculation_problem.is_none());
+    let values: Vec<&str> = good_cells
+        .cells
+        .iter()
+        .map(|cell| cell.displayed.as_str())
+        .collect();
+    assert_eq!(values, vec!["2", "4"]);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Panic.sheet")).unwrap(),
+        bad
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn slow_calculation_times_out_without_blocking_other_requests() {
+    let tmp = TempDir::new().unwrap();
+    let slow = "\
+# rain-spreadsheet 1
+
+@sheet Slow
+@rows 1
+plain\t42\t\t\t=SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)+SUMPRODUCT(A1:A1000000,B1:B1000000,C1:C1000000,D1:D1000000)
+";
+    let good = "\
+# rain-spreadsheet 1
+
+@sheet Good
+@rows 1
+=1+1\t=2+2
+";
+    std::fs::write(tmp.path().join("Slow.sheet"), slow).unwrap();
+    std::fs::write(tmp.path().join("Good.sheet"), good).unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(150);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let slow_client = client.clone();
+    let slow_task = tokio::spawn(async move {
+        let path = rain_core::SpreadsheetPath::new("Slow.sheet").unwrap();
+        let started = std::time::Instant::now();
+        let cells = slow_client
+            .read_spreadsheet_cells(&path, None, None, None, None)
+            .await
+            .unwrap();
+        (cells, started.elapsed())
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let started = std::time::Instant::now();
+    assert_eq!(client.health().await.unwrap().status, "ok");
+    assert_eq!(client.list_spreadsheets().await.unwrap().len(), 2);
+    let good_path = rain_core::SpreadsheetPath::new("Good.sheet").unwrap();
+    let good_cells = client
+        .read_spreadsheet_cells(&good_path, None, None, None, None)
+        .await
+        .unwrap();
+    assert!(good_cells.problem.is_none());
+    assert!(good_cells.calculation_problem.is_none());
+    let quick_elapsed = started.elapsed();
+    assert!(
+        quick_elapsed < Duration::from_millis(120),
+        "other requests waited {quick_elapsed:?} for the slow Spreadsheet"
+    );
+
+    let (slow_cells, slow_elapsed) = tokio::time::timeout(Duration::from_secs(2), slow_task)
+        .await
+        .expect("slow request finishes with a timeout reply")
+        .unwrap();
+    assert!(
+        slow_elapsed >= Duration::from_millis(100),
+        "slow request returned too early: {slow_elapsed:?}"
+    );
+    assert!(slow_cells.problem.is_none());
+    let reason = slow_cells
+        .calculation_problem
+        .as_deref()
+        .expect("timeout reason reported");
+    assert!(reason.contains("took too long to calculate"), "{reason}");
+    assert_eq!(slow_cells.cells.len(), 3);
+    let a1 = slow_cells
+        .cells
+        .iter()
+        .find(|cell| cell.cell == rain_core::CellRef::parse_a1("A1").unwrap())
+        .unwrap();
+    assert_eq!(a1.displayed, "plain");
+    let b1 = slow_cells
+        .cells
+        .iter()
+        .find(|cell| cell.cell == rain_core::CellRef::parse_a1("B1").unwrap())
+        .unwrap();
+    assert_eq!(b1.displayed, "42");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("Slow.sheet")).unwrap(),
+        slow
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn server_timezone_config_changes_today_display() {
+    let tmp = TempDir::new().unwrap();
+    let input = "\
+# rain-spreadsheet 1
+
+@sheet Zone
+@rows 1
+=TODAY()
+";
+    std::fs::write(tmp.path().join("Zone.sheet"), input).unwrap();
+    let read_day = |zone: &'static str| {
+        let tmp_path = tmp.path().to_path_buf();
+        async move {
+            let mut cfg = ServerConfig::new(tmp_path);
+            cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.spreadsheet_timezone = Some(zone.to_owned());
+            let handle = RainServer::start(cfg).await.unwrap();
+            let client = RainClient::new(handle.base_url(), handle.local_token());
+            let path = rain_core::SpreadsheetPath::new("Zone.sheet").unwrap();
+            let cells = client
+                .read_spreadsheet_cells(&path, None, None, None, None)
+                .await
+                .unwrap();
+            assert!(cells.problem.is_none());
+            let displayed = cells.cells[0].displayed.clone();
+            handle.shutdown().await;
+            displayed
+        }
+    };
+    let east = read_day("Pacific/Kiritimati").await;
+    let west = read_day("Pacific/Pago_Pago").await;
+    assert_ne!(east, west);
+}

@@ -1,0 +1,908 @@
+//! Calculation worker pool and caching for Spreadsheets.
+//!
+//! Calculations run on worker threads with a large stack and a time limit so
+//! they never hold the vault lock or block other requests. At most a small
+//! fixed number of workers run at once, and identical Spreadsheet contents
+//! never start a second worker.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::domain::SpreadsheetPath;
+
+use super::{
+    CellPage, CellRange, CellRef, Engine, EngineError, Sheet, Spreadsheet, SpreadsheetCells,
+    calculated_used_range, read_cells_with_engine, uncalculated_cells,
+};
+
+/// Small fixed number of calculations that may run across the server.
+const MAX_CALC_WORKERS: usize = 3;
+/// Default time limit for one calculation.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Large stack so even 8,192-character formulas cannot overflow in debug builds.
+const CALC_STACK_BYTES: usize = 128 * 1024 * 1024;
+/// Number of completed calculations kept loaded.
+const MAX_CACHED_CALCULATIONS: usize = 8;
+/// Exact wording reported when a calculation exceeds its limit.
+const TIMEOUT_REASON: &str = "Spreadsheet took too long to calculate";
+/// Reported when every worker slot is occupied.
+const BUSY_REASON: &str = "Too many Spreadsheets are calculating; try again";
+
+type Digest = [u8; 32];
+type Validator = Arc<dyn Fn() -> Option<Digest> + Send + Sync>;
+
+struct Inner {
+    state: Mutex<PoolState>,
+    ready: Condvar,
+}
+
+struct PoolState {
+    timeout: Duration,
+    timezone: String,
+    entries: HashMap<Digest, CachedEntry>,
+    running_workers: usize,
+    next_job: u64,
+    tick: u64,
+    #[cfg(test)]
+    spawned_workers: usize,
+}
+
+struct CachedEntry {
+    last_used: u64,
+    state: CalcState,
+}
+
+enum CalcState {
+    Running { job: u64 },
+    Ready(Box<Engine>),
+    Failed(String),
+    Stale,
+}
+
+pub(crate) enum CalcReadOutcome {
+    Cells(SpreadsheetCells),
+    FileChanged,
+}
+
+/// Shared, cached calculation coordinator owned by a vault/server.
+pub(crate) struct SpreadsheetCalculations {
+    inner: Arc<Inner>,
+}
+
+impl Default for SpreadsheetCalculations {
+    fn default() -> Self {
+        Self::new(DEFAULT_TIMEOUT, local_timezone())
+    }
+}
+
+impl SpreadsheetCalculations {
+    pub(crate) fn new(timeout: Duration, timezone: String) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                state: Mutex::new(PoolState {
+                    timeout,
+                    timezone,
+                    entries: HashMap::new(),
+                    running_workers: 0,
+                    next_job: 0,
+                    tick: 0,
+                    #[cfg(test)]
+                    spawned_workers: 0,
+                }),
+                ready: Condvar::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn set_timeout(&self, timeout: Duration) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.timeout = timeout;
+    }
+
+    pub(crate) fn set_timezone(&self, timezone: &str) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.timezone = timezone.to_owned();
+        state.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawned_workers(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spawned_workers
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failed_entry(&self, digest: Digest) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&digest)
+            .is_some_and(|entry| matches!(entry.state, CalcState::Failed(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_is_running(&self, digest: Digest) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&digest)
+            .is_some_and(|entry| matches!(entry.state, CalcState::Running { .. }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_is_ready(&self, digest: Digest) -> bool {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&digest)
+            .is_some_and(|entry| matches!(entry.state, CalcState::Ready(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timeout(&self) -> Duration {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout
+    }
+
+    fn read(&self, request: CalcRequest) -> CalcReadOutcome {
+        let CalcRequest {
+            path,
+            digest,
+            spreadsheet,
+            sheet_index,
+            range,
+            from,
+            limit,
+            validator,
+        } = request;
+        let timeout = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .timeout;
+        let deadline = Instant::now() + timeout;
+        let mut triggered_recalc = false;
+
+        loop {
+            if validator().as_ref() != Some(&digest) {
+                return CalcReadOutcome::FileChanged;
+            }
+            let mut state = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+            let tick = state.tick.wrapping_add(1);
+            state.tick = tick;
+            if let Some(entry) = state.entries.get_mut(&digest) {
+                entry.last_used = tick;
+            }
+
+            let current = state.entries.get(&digest).map(|entry| &entry.state);
+            match current {
+                None => {
+                    if state.running_workers >= MAX_CALC_WORKERS {
+                        drop(state);
+                        return failure(
+                            &path,
+                            &spreadsheet,
+                            sheet_index,
+                            range,
+                            from,
+                            limit,
+                            BUSY_REASON.to_owned(),
+                        );
+                    }
+                    let job = state.next_job;
+                    state.next_job = state.next_job.wrapping_add(1);
+                    state.running_workers += 1;
+                    state.tick = state.tick.wrapping_add(1);
+                    let tick = state.tick;
+                    let timezone = state.timezone.clone();
+                    state.entries.insert(
+                        digest,
+                        CachedEntry {
+                            last_used: tick,
+                            state: CalcState::Running { job },
+                        },
+                    );
+                    #[cfg(test)]
+                    {
+                        state.spawned_workers += 1;
+                    }
+                    drop(state);
+                    Self::spawn_build_worker(
+                        Arc::clone(&self.inner),
+                        digest,
+                        job,
+                        Arc::clone(&spreadsheet),
+                        timezone,
+                        Arc::clone(&validator),
+                    );
+                    continue;
+                }
+                Some(CalcState::Stale) => {
+                    state.entries.remove(&digest);
+                    drop(state);
+                    continue;
+                }
+                Some(CalcState::Failed(reason)) => {
+                    let reason = reason.clone();
+                    drop(state);
+                    return failure(&path, &spreadsheet, sheet_index, range, from, limit, reason);
+                }
+                Some(CalcState::Running { .. }) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        drop(state);
+                        return failure(
+                            &path,
+                            &spreadsheet,
+                            sheet_index,
+                            range,
+                            from,
+                            limit,
+                            TIMEOUT_REASON.to_owned(),
+                        );
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    let slice = remaining.min(Duration::from_millis(50));
+                    let (guard, _wait) = self
+                        .inner
+                        .ready
+                        .wait_timeout(state, slice)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    drop(guard);
+                    continue;
+                }
+                Some(CalcState::Ready(engine)) => {
+                    let volatile = engine.has_volatile();
+                    if volatile && !triggered_recalc {
+                        if state.running_workers >= MAX_CALC_WORKERS {
+                            drop(state);
+                            return failure(
+                                &path,
+                                &spreadsheet,
+                                sheet_index,
+                                range,
+                                from,
+                                limit,
+                                BUSY_REASON.to_owned(),
+                            );
+                        }
+                        let Some(entry) = state.entries.remove(&digest) else {
+                            continue;
+                        };
+                        let CalcState::Ready(engine) = entry.state else {
+                            continue;
+                        };
+                        let job = state.next_job;
+                        state.next_job = state.next_job.wrapping_add(1);
+                        state.running_workers += 1;
+                        state.tick = state.tick.wrapping_add(1);
+                        let tick = state.tick;
+                        state.entries.insert(
+                            digest,
+                            CachedEntry {
+                                last_used: tick,
+                                state: CalcState::Running { job },
+                            },
+                        );
+                        #[cfg(test)]
+                        {
+                            state.spawned_workers += 1;
+                        }
+                        triggered_recalc = true;
+                        drop(state);
+                        Self::spawn_recalc_worker(
+                            Arc::clone(&self.inner),
+                            digest,
+                            job,
+                            engine,
+                            Arc::clone(&validator),
+                        );
+                        continue;
+                    }
+
+                    let Some(sheet) = spreadsheet.sheets.get(sheet_index as usize) else {
+                        drop(state);
+                        return failure(
+                            &path,
+                            &spreadsheet,
+                            sheet_index,
+                            range,
+                            from,
+                            limit,
+                            format!("sheet index {sheet_index} not found"),
+                        );
+                    };
+                    let read_result = read_ready(engine, sheet, sheet_index, range, from, limit);
+                    match read_result {
+                        Ok((chosen_range, page)) => {
+                            if validator().as_ref() != Some(&digest) {
+                                return CalcReadOutcome::FileChanged;
+                            }
+                            drop(state);
+                            return CalcReadOutcome::Cells(SpreadsheetCells {
+                                path,
+                                sheet: sheet.name.clone(),
+                                range: chosen_range,
+                                cells: page.cells,
+                                next: page.next,
+                                problem: None,
+                                text: None,
+                                calculation_problem: None,
+                            });
+                        }
+                        Err(error) => {
+                            let reason = error.message();
+                            if let Some(entry) = state.entries.get_mut(&digest) {
+                                entry.state = CalcState::Failed(reason.clone());
+                            }
+                            drop(state);
+                            self.inner.ready.notify_all();
+                            return failure(
+                                &path,
+                                &spreadsheet,
+                                sheet_index,
+                                range,
+                                from,
+                                limit,
+                                reason,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_build_worker(
+        inner: Arc<Inner>,
+        digest: Digest,
+        job: u64,
+        spreadsheet: Arc<Spreadsheet>,
+        timezone: String,
+        validator: Validator,
+    ) {
+        let worker_inner = Arc::clone(&inner);
+        let spawned = std::thread::Builder::new()
+            .name("rain-sheet-calc".to_owned())
+            .stack_size(CALC_STACK_BYTES)
+            .spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    Engine::new(Arc::clone(&spreadsheet), &timezone)
+                }))
+                .unwrap_or_else(|payload| Err(EngineError::Panicked(panic_message(&*payload))));
+                let current = validator();
+                let next = match outcome {
+                    Ok(engine) if current.as_ref() == Some(&digest) => {
+                        Some(CalcState::Ready(Box::new(engine)))
+                    }
+                    Ok(_) => Some(CalcState::Stale),
+                    Err(error) if current.as_ref() == Some(&digest) => {
+                        Some(CalcState::Failed(error.message()))
+                    }
+                    Err(_) => Some(CalcState::Stale),
+                };
+                complete_job(&worker_inner, digest, job, next);
+            });
+        if spawned.is_err() {
+            complete_job(
+                &inner,
+                digest,
+                job,
+                Some(CalcState::Failed(
+                    "Could not start Spreadsheet calculation worker".to_owned(),
+                )),
+            );
+        }
+    }
+
+    fn spawn_recalc_worker(
+        inner: Arc<Inner>,
+        digest: Digest,
+        job: u64,
+        engine: Box<Engine>,
+        validator: Validator,
+    ) {
+        let worker_inner = Arc::clone(&inner);
+        let spawned = std::thread::Builder::new()
+            .name("rain-sheet-calc".to_owned())
+            .stack_size(CALC_STACK_BYTES)
+            .spawn(move || {
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    let mut engine = engine;
+                    match engine.recalculate() {
+                        Ok(_) => Ok(engine),
+                        Err(error) => Err(error),
+                    }
+                }))
+                .unwrap_or_else(|payload| Err(EngineError::Panicked(panic_message(&*payload))));
+                let current = validator();
+                let next = match outcome {
+                    Ok(engine) if current.as_ref() == Some(&digest) => {
+                        Some(CalcState::Ready(engine))
+                    }
+                    Ok(_) => Some(CalcState::Stale),
+                    Err(error) if current.as_ref() == Some(&digest) => {
+                        Some(CalcState::Failed(error.message()))
+                    }
+                    Err(_) => Some(CalcState::Stale),
+                };
+                complete_job(&worker_inner, digest, job, next);
+            });
+        if spawned.is_err() {
+            complete_job(
+                &inner,
+                digest,
+                job,
+                Some(CalcState::Failed(
+                    "Could not start Spreadsheet calculation worker".to_owned(),
+                )),
+            );
+        }
+    }
+}
+
+fn complete_job(inner: &Arc<Inner>, digest: Digest, job: u64, next_state: Option<CalcState>) {
+    let mut state = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tick = state.tick.wrapping_add(1);
+    state.tick = tick;
+    if let Some(entry) = state.entries.get_mut(&digest)
+        && matches!(entry.state, CalcState::Running { job: running } if running == job)
+    {
+        entry.state = next_state.unwrap_or(CalcState::Stale);
+        entry.last_used = tick;
+    }
+    state.running_workers = state.running_workers.saturating_sub(1);
+    while state.entries.len() > MAX_CACHED_CALCULATIONS {
+        let oldest = state
+            .entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry.state, CalcState::Running { .. }))
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(digest, _)| *digest);
+        let Some(oldest) = oldest else {
+            break;
+        };
+        state.entries.remove(&oldest);
+    }
+    inner.ready.notify_all();
+}
+
+fn read_ready(
+    engine: &Engine,
+    sheet: &Sheet,
+    sheet_index: u32,
+    range: Option<CellRange>,
+    from: Option<CellRef>,
+    limit: usize,
+) -> Result<(CellRange, CellPage), EngineError> {
+    let chosen_range = match range {
+        Some(range) => range,
+        None => calculated_used_range(sheet, engine, sheet_index)?
+            .unwrap_or_else(|| CellRange::single(CellRef::new(1, 1))),
+    };
+    let page = read_cells_with_engine(sheet, engine, sheet_index, chosen_range, from, limit)?;
+    Ok((chosen_range, page))
+}
+
+fn failure(
+    path: &SpreadsheetPath,
+    spreadsheet: &Spreadsheet,
+    sheet_index: u32,
+    range: Option<CellRange>,
+    from: Option<CellRef>,
+    limit: usize,
+    reason: String,
+) -> CalcReadOutcome {
+    match spreadsheet.sheets.get(sheet_index as usize) {
+        Some(sheet) => CalcReadOutcome::Cells(uncalculated_cells(
+            path.clone(),
+            sheet,
+            range,
+            from,
+            limit,
+            reason,
+        )),
+        None => CalcReadOutcome::Cells(SpreadsheetCells {
+            path: path.clone(),
+            sheet: String::new(),
+            range: range.unwrap_or(CellRange::single(CellRef::new(1, 1))),
+            cells: Vec::new(),
+            next: None,
+            problem: Some(super::SpreadsheetParseError {
+                line: 0,
+                message: reason.clone(),
+            }),
+            text: None,
+            calculation_problem: Some(reason),
+        }),
+    }
+}
+
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
+/// Detects the server's own IANA time zone, falling back to UTC.
+pub(crate) fn local_timezone() -> String {
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim().trim_start_matches(':');
+        if !tz.is_empty() {
+            if let Some(name) = zone_from_path(tz) {
+                return name;
+            }
+            return tz.to_owned();
+        }
+    }
+    if let Ok(path) = std::fs::canonicalize("/etc/localtime")
+        && let Some(name) = zone_from_path(&path.to_string_lossy())
+    {
+        return name;
+    }
+    if let Ok(tz) = std::fs::read_to_string("/etc/timezone") {
+        let tz = tz.trim();
+        if !tz.is_empty() {
+            return tz.to_owned();
+        }
+    }
+    "UTC".to_owned()
+}
+
+fn zone_from_path(path: &str) -> Option<String> {
+    let marker = "zoneinfo/";
+    let index = path.find(marker)?;
+    let name = path[index + marker.len()..].trim_matches('/');
+    if name.is_empty() || name.contains("..") {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+/// A Spreadsheet read prepared before calculation, so the vault lock can be released.
+pub struct PreparedSpreadsheetRead {
+    kind: PreparedKind,
+}
+
+enum PreparedKind {
+    Immediate(Box<SpreadsheetCells>),
+    Calculate(Box<PreparedCalculation>),
+}
+
+struct PreparedCalculation {
+    calculations: Arc<SpreadsheetCalculations>,
+    request: CalcRequest,
+}
+
+struct CalcRequest {
+    path: SpreadsheetPath,
+    digest: Digest,
+    spreadsheet: Arc<Spreadsheet>,
+    sheet_index: u32,
+    range: Option<CellRange>,
+    from: Option<CellRef>,
+    limit: usize,
+    validator: Validator,
+}
+
+/// Outcome of running a prepared Spreadsheet read.
+pub enum PreparedSpreadsheetReadOutcome {
+    /// Calculated cells or a calculation failure with stored contents.
+    Cells(SpreadsheetCells),
+    /// The file changed during calculation; discard and prepare it again.
+    FileChanged,
+}
+
+pub(crate) fn calculate_cells_once(
+    spreadsheet: Arc<Spreadsheet>,
+    sheet_index: u32,
+    range: CellRange,
+    from: Option<CellRef>,
+    limit: usize,
+) -> Result<CellPage, super::SpreadsheetParseError> {
+    let calculations = SpreadsheetCalculations::new(DEFAULT_TIMEOUT, local_timezone());
+    let digest: Digest = [0; 32];
+    let validator: Validator = Arc::new(move || Some(digest));
+    let path = SpreadsheetPath::new("Spreadsheet.sheet")
+        .map_err(|error| super::SpreadsheetParseError::calculation(error.to_string()))?;
+    match calculations.read(CalcRequest {
+        path,
+        digest,
+        spreadsheet,
+        sheet_index,
+        range: Some(range),
+        from,
+        limit,
+        validator,
+    }) {
+        CalcReadOutcome::Cells(cells) => {
+            if let Some(reason) = cells.calculation_problem {
+                Err(super::SpreadsheetParseError::calculation(reason))
+            } else {
+                Ok(CellPage {
+                    cells: cells.cells,
+                    next: cells.next,
+                })
+            }
+        }
+        CalcReadOutcome::FileChanged => Err(super::SpreadsheetParseError::calculation(
+            "Spreadsheet changed while calculating",
+        )),
+    }
+}
+
+impl PreparedSpreadsheetRead {
+    pub(crate) fn immediate(cells: SpreadsheetCells) -> Self {
+        Self {
+            kind: PreparedKind::Immediate(Box::new(cells)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn calculation(
+        calculations: Arc<SpreadsheetCalculations>,
+        path: SpreadsheetPath,
+        digest: Digest,
+        spreadsheet: Arc<Spreadsheet>,
+        sheet_index: u32,
+        range: Option<CellRange>,
+        from: Option<CellRef>,
+        limit: usize,
+        validator: Validator,
+    ) -> Self {
+        Self {
+            kind: PreparedKind::Calculate(Box::new(PreparedCalculation {
+                calculations,
+                request: CalcRequest {
+                    path,
+                    digest,
+                    spreadsheet,
+                    sheet_index,
+                    range,
+                    from,
+                    limit,
+                    validator,
+                },
+            })),
+        }
+    }
+
+    /// Runs the calculation with the configured time limit.
+    #[must_use]
+    pub fn read(self) -> PreparedSpreadsheetReadOutcome {
+        match self.kind {
+            PreparedKind::Immediate(cells) => PreparedSpreadsheetReadOutcome::Cells(*cells),
+            PreparedKind::Calculate(prepared) => {
+                let PreparedCalculation {
+                    calculations,
+                    request,
+                } = *prepared;
+                match calculations.read(request) {
+                    CalcReadOutcome::Cells(cells) => PreparedSpreadsheetReadOutcome::Cells(cells),
+                    CalcReadOutcome::FileChanged => PreparedSpreadsheetReadOutcome::FileChanged,
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spreadsheet::{CellValue, Sheet};
+
+    fn test_calculation(
+        spreadsheet: Arc<Spreadsheet>,
+        validator: Validator,
+        calculations: &SpreadsheetCalculations,
+        digest: Digest,
+    ) -> CalcReadOutcome {
+        let path = SpreadsheetPath::new("Test.sheet").expect("path");
+        calculations.read(CalcRequest {
+            path,
+            digest,
+            spreadsheet,
+            sheet_index: 0,
+            range: None,
+            from: None,
+            limit: 2000,
+            validator,
+        })
+    }
+
+    fn sheet_with_formula(formula: &str) -> Arc<Spreadsheet> {
+        let mut sheet = Sheet::new("S");
+        sheet.cells.insert(
+            CellRef::parse_a1("A1").expect("cell"),
+            CellValue::Text("plain".into()),
+        );
+        sheet.cells.insert(
+            CellRef::parse_a1("A2").expect("cell"),
+            CellValue::Number(42.0),
+        );
+        sheet.cells.insert(
+            CellRef::parse_a1("A3").expect("cell"),
+            CellValue::Formula(formula.into()),
+        );
+        Arc::new(Spreadsheet::new(vec![sheet]))
+    }
+
+    #[test]
+    fn panicking_model_is_discarded_and_not_reused() {
+        let calculations = SpreadsheetCalculations::new(DEFAULT_TIMEOUT, "UTC".into());
+        let digest: Digest = [7; 32];
+        let validator: Validator = Arc::new(move || Some(digest));
+        let spreadsheet = sheet_with_formula("=TEXT(LAMBDA(x,x),\"0\")");
+        for _ in 0..2 {
+            match test_calculation(
+                Arc::clone(&spreadsheet),
+                Arc::clone(&validator),
+                &calculations,
+                digest,
+            ) {
+                CalcReadOutcome::Cells(cells) => {
+                    assert!(cells.problem.is_none());
+                    let reason = cells.calculation_problem.as_deref().expect("panic reason");
+                    assert!(reason.contains("formula engine failed"), "{reason}");
+                    assert_eq!(cells.cells.len(), 3);
+                }
+                CalcReadOutcome::FileChanged => panic!("unexpected file change"),
+            }
+        }
+        assert_eq!(calculations.spawned_workers(), 1);
+        assert!(calculations.failed_entry(digest));
+    }
+
+    #[test]
+    fn timeout_is_configurable_and_read_back() {
+        let calculations = SpreadsheetCalculations::new(DEFAULT_TIMEOUT, "UTC".into());
+        assert_eq!(calculations.timeout(), DEFAULT_TIMEOUT);
+        calculations.set_timeout(Duration::from_millis(25));
+        assert_eq!(calculations.timeout(), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn same_contents_never_starts_a_second_worker() {
+        let calculations = SpreadsheetCalculations::new(Duration::from_millis(5), "UTC".into());
+        let digest: Digest = [9; 32];
+        let validator: Validator = Arc::new(move || Some(digest));
+        let spreadsheet = sheet_with_formula("=SUMPRODUCT(A1:A900000,B1:B900000)");
+        for _ in 0..2 {
+            match test_calculation(
+                Arc::clone(&spreadsheet),
+                Arc::clone(&validator),
+                &calculations,
+                digest,
+            ) {
+                CalcReadOutcome::Cells(cells) => {
+                    let reason = cells.calculation_problem.as_deref().expect("timed out");
+                    assert!(reason.contains("took too long to calculate"), "{reason}");
+                }
+                CalcReadOutcome::FileChanged => panic!("unexpected file change"),
+            }
+        }
+        assert_eq!(calculations.spawned_workers(), 1);
+    }
+
+    #[test]
+    fn limits_concurrent_workers_and_rejects_when_full() {
+        let calculations = SpreadsheetCalculations::new(Duration::from_millis(1), "UTC".into());
+        let spreadsheet = sheet_with_formula("=SUMPRODUCT(A1:A900000,B1:B900000)");
+        for index in 0..3u8 {
+            let digest: Digest = [20 + index; 32];
+            let validator: Validator = Arc::new(move || Some(digest));
+            match test_calculation(Arc::clone(&spreadsheet), validator, &calculations, digest) {
+                CalcReadOutcome::Cells(cells) => {
+                    let reason = cells.calculation_problem.as_deref().expect("timed out");
+                    assert!(reason.contains("took too long"), "{reason}");
+                }
+                CalcReadOutcome::FileChanged => panic!("unexpected file change"),
+            }
+        }
+        assert_eq!(calculations.spawned_workers(), 3);
+        let digest: Digest = [99; 32];
+        let validator: Validator = Arc::new(move || Some(digest));
+        match test_calculation(spreadsheet, validator, &calculations, digest) {
+            CalcReadOutcome::Cells(cells) => {
+                let reason = cells
+                    .calculation_problem
+                    .as_deref()
+                    .expect("capacity reported");
+                assert!(reason.contains("Too many Spreadsheets"), "{reason}");
+            }
+            CalcReadOutcome::FileChanged => panic!("unexpected file change"),
+        }
+        assert_eq!(calculations.spawned_workers(), 3);
+    }
+    #[test]
+    fn changed_file_drops_the_worker_result() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let calculations = SpreadsheetCalculations::new(Duration::from_millis(5), "UTC".into());
+        let digest: Digest = [3; 32];
+        let other: Digest = [4; 32];
+        let changed = Arc::new(AtomicBool::new(false));
+        let changed_for_validator = Arc::clone(&changed);
+        let validator: Validator = Arc::new(move || {
+            Some(if changed_for_validator.load(Ordering::SeqCst) {
+                other
+            } else {
+                digest
+            })
+        });
+        let spreadsheet = sheet_with_formula("=SUMPRODUCT(A1:A500000,B1:B500000)");
+        match test_calculation(
+            Arc::clone(&spreadsheet),
+            Arc::clone(&validator),
+            &calculations,
+            digest,
+        ) {
+            CalcReadOutcome::Cells(cells) => {
+                assert!(cells.calculation_problem.is_some());
+            }
+            CalcReadOutcome::FileChanged => panic!("should have timed out first"),
+        }
+        changed.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while calculations.entry_is_running(digest) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !calculations.entry_is_running(digest),
+            "worker should finish"
+        );
+        assert!(
+            !calculations.entry_is_ready(digest),
+            "result for changed file must be dropped"
+        );
+    }
+
+    #[test]
+    fn changed_file_rejects_prepared_snapshot() {
+        let calculations = SpreadsheetCalculations::new(DEFAULT_TIMEOUT, "UTC".into());
+        let digest: Digest = [1; 32];
+        let validator: Validator = Arc::new(|| Some([2; 32]));
+        let spreadsheet = sheet_with_formula("=1+1");
+        assert!(matches!(
+            test_calculation(spreadsheet, validator, &calculations, digest),
+            CalcReadOutcome::FileChanged
+        ));
+        assert_eq!(calculations.spawned_workers(), 0);
+    }
+}

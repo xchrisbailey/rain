@@ -24,7 +24,8 @@ use crate::backend::{
     Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
 };
 use crate::cli::{
-    CalCmd, Cli, Command, DevicesCmd, FolderCmd, PageCmd, SheetCmd, TodoCmd, VaultCmd,
+    CalCmd, Cli, Command, DevicesCmd, FolderCmd, PageCmd, SheetCmd, SheetReadView, TodoCmd,
+    VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -341,10 +342,14 @@ async fn handle_sheet_cmd(
             if json_out {
                 emit_json_ok(&overview);
             } else if let Some(problem) = &overview.problem {
-                println!(
-                    "{}: line {}: {}",
-                    overview.path, problem.line, problem.message
-                );
+                if problem.line == 0 {
+                    println!("{}: {}", overview.path, problem.message);
+                } else {
+                    println!(
+                        "{}: line {}: {}",
+                        overview.path, problem.line, problem.message
+                    );
+                }
                 if let Some(text) = &overview.text {
                     print!("{text}");
                 }
@@ -375,7 +380,17 @@ async fn handle_sheet_cmd(
             range,
             from,
             limit,
+            show,
+            formulas,
+            both,
         } => {
+            let view = if both {
+                SheetReadView::Both
+            } else if formulas {
+                SheetReadView::Formulas
+            } else {
+                show.unwrap_or(SheetReadView::Results)
+            };
             let path =
                 SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
             let range = match range {
@@ -399,16 +414,45 @@ async fn handle_sheet_cmd(
             if json_out {
                 emit_json_ok(&cells);
             } else if let Some(problem) = &cells.problem {
-                println!("{}: line {}: {}", cells.path, problem.line, problem.message);
+                if problem.line == 0 {
+                    println!("{}: {}", cells.path, problem.message);
+                } else {
+                    println!("{}: line {}: {}", cells.path, problem.line, problem.message);
+                }
                 if let Some(text) = &cells.text {
                     print!("{text}");
                 }
             } else {
+                if let Some(reason) = &cells.calculation_problem {
+                    println!("{}: {reason}", cells.path);
+                }
                 if cells.cells.is_empty() {
                     println!("No cells in {} ({}).", cells.sheet, cells.range);
                 }
                 for cell in &cells.cells {
-                    println!("{}\t{}", cell.cell, cell.value);
+                    let marker = if cells.calculation_problem.is_some() {
+                        "\t(not calculated)"
+                    } else if !cell.live {
+                        "\t(not live)"
+                    } else if cell.spilled {
+                        "\t(spilled)"
+                    } else {
+                        ""
+                    };
+                    match view {
+                        SheetReadView::Results => {
+                            println!("{}\t{}{marker}", cell.cell, cell.displayed);
+                        }
+                        SheetReadView::Formulas => {
+                            println!("{}\t{}{marker}", cell.cell, cell.contents);
+                        }
+                        SheetReadView::Both => {
+                            println!(
+                                "{}\t{}\t{}{marker}",
+                                cell.cell, cell.contents, cell.displayed
+                            );
+                        }
+                    }
                 }
                 if let Some(next) = cells.next {
                     println!("Continue from: {next}");

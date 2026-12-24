@@ -529,3 +529,149 @@ fn generated_file_text_round_trips_without_losing_cell_digits_or_characters() {
     })
     .check();
 }
+
+fn random_formula_gen() -> Gen<String> {
+    let refs = ["A1", "B2", "C3", "D1", "Data!A1", "Calc!B2", "Extra!C3"];
+    let ranges = ["A1:B2", "Data!A1:B2", "Calc!B1:C2", "Extra!A2:B3"];
+    pbt_gen::tuple((
+        pbt_gen::usize_range(0..=9),
+        pbt_gen::usize_range(0..=refs.len() - 1),
+        pbt_gen::usize_range(0..=refs.len() - 1),
+        pbt_gen::usize_range(0..=ranges.len() - 1),
+        pbt_gen::u32_range(1..=97),
+    ))
+    .map(move |(kind, first, second, range, value)| {
+        let left = refs[first % refs.len()];
+        let right = refs[second % refs.len()];
+        match kind {
+            0 => format!("={left}+{value}"),
+            1 => format!("={left}*{value}+{right}"),
+            2 => format!("=SUM({})", ranges[range % ranges.len()]),
+            3 => format!("=IF({left}>0,\"pos\",\"neg\")"),
+            4 => format!("=CONCAT({left},\"!\")"),
+            5 => format!("=DATE(2026,1,1)+{value}"),
+            6 => format!("=FOOBAR({left})"),
+            7 => format!("=1/{value}"),
+            8 => "=SEQUENCE(2,2)".to_owned(),
+            _ => format!("=Invalid{value}({left})"),
+        }
+    })
+}
+
+fn formula_spreadsheet_gen() -> Gen<Spreadsheet> {
+    pbt_gen::tuple((
+        pbt_gen::vec(
+            pbt_gen::tuple((
+                pbt_gen::usize_range(0..=2),
+                pbt_gen::u32_range(1..=6),
+                pbt_gen::u32_range(1..=6),
+                random_formula_gen(),
+            )),
+            0..=30,
+        ),
+        pbt_gen::vec(format_rule_gen(), 0..=3),
+        pbt_gen::bool(),
+    ))
+    .map(|(formulas, formats, use_kept)| {
+        let names = ["Data", "Calc", "Extra"];
+        let date = rain_core::SpreadsheetDate::parse("2026-01-02").expect("fixed date");
+        let mut sheets: Vec<Sheet> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut sheet = Sheet::new(*name);
+                sheet
+                    .cells
+                    .insert(CellRef::new(1, 1), CellValue::Number(index as f64 + 1.0));
+                sheet
+                    .cells
+                    .insert(CellRef::new(2, 1), CellValue::Text(format!("text {index}")));
+                sheet
+                    .cells
+                    .insert(CellRef::new(1, 2), CellValue::Number(2.5));
+                sheet
+                    .cells
+                    .insert(CellRef::new(2, 2), CellValue::Bool(index == 0));
+                sheet
+                    .cells
+                    .insert(CellRef::new(5, 1), CellValue::Date(date));
+                sheet
+            })
+            .collect();
+        for (sheet_index, row, column, formula) in formulas {
+            let sheet = &mut sheets[sheet_index];
+            let cell = CellRef::new(row, column);
+            if use_kept && row == 6 && column == 6 {
+                sheet.cells.insert(cell, CellValue::Number(7.0));
+                sheet.kept_values.insert(cell, formula);
+            } else {
+                sheet.cells.insert(cell, CellValue::Formula(formula));
+            }
+        }
+        sheets[0].formats = formats;
+        Spreadsheet::new(sheets)
+    })
+}
+
+#[tear_pbt::test(runs = 100)]
+fn random_formulas_give_the_same_results_after_save_and_reopen() {
+    property(formula_spreadsheet_gen(), |cx, spreadsheet| {
+        let range = CellRange::parse_a1("A1:H8").unwrap();
+        let read_all = |spreadsheet: &Spreadsheet| {
+            let mut sheets = Vec::new();
+            for sheet in &spreadsheet.sheets {
+                let page = match spreadsheet.calculate_cells(&sheet.name, range, None, 2000) {
+                    Ok(Some(page)) => page,
+                    Ok(None) => {
+                        prop_assert!(false, "missing sheet {}", sheet.name);
+                        return Vec::new();
+                    }
+                    Err(err) => {
+                        prop_assert!(false, "calculation failed for {}: {err}", sheet.name);
+                        return Vec::new();
+                    }
+                };
+                sheets.push((sheet.name.clone(), page));
+            }
+            sheets
+        };
+        let before = read_all(&spreadsheet);
+        let text = spreadsheet.to_text();
+        let parsed = match Spreadsheet::parse(&text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                prop_assert!(
+                    false,
+                    "failed to parse own output at {}: {err}\n{text}",
+                    err.line
+                );
+                return;
+            }
+        };
+        cx.collect(
+            if before
+                .iter()
+                .any(|(_, page)| page.cells.iter().any(|c| !c.live))
+            {
+                "has-kept"
+            } else {
+                "no-kept"
+            },
+        );
+        prop_assert_eq!(&parsed, &spreadsheet);
+        let after = read_all(&parsed);
+        prop_assert_eq!(&before, &after);
+        for (sheet_name, page) in &after {
+            let sheet = parsed.sheet(sheet_name).expect("sheet exists");
+            for cell in &page.cells {
+                if let Some(stored) = sheet.cells.get(&cell.cell)
+                    && let CellValue::Formula(formula) = stored
+                    && !sheet.kept_values.contains_key(&cell.cell)
+                {
+                    prop_assert_eq!(&cell.contents, &CellValue::Formula(formula.clone()));
+                }
+            }
+        }
+    })
+    .check();
+}

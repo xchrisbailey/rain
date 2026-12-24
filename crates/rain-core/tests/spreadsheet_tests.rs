@@ -381,7 +381,7 @@ fn vault_reads_spreadsheets_without_rewriting_and_reports_invalid_text() {
     assert_eq!(cells.cells.len(), 6);
     assert!(cells.cells.iter().any(|c| {
         c.cell == CellRef::parse_a1("B4").unwrap()
-            && c.value == CellValue::Formula("=SUM(B2:B3)".into())
+            && c.contents == CellValue::Formula("=SUM(B2:B3)".into())
     }));
     assert!(cells.next.is_none());
 
@@ -771,4 +771,954 @@ fn format_attributes_can_be_set_and_cleared_and_are_resolved_per_cell() {
     let reparsed = Spreadsheet::parse(&text).unwrap();
     assert_eq!(reparsed, parsed);
     assert_eq!(reparsed.to_text(), text);
+}
+
+fn cell_at<'a>(page: &'a rain_core::CellPage, a1: &str) -> &'a rain_core::SheetCell {
+    let r = CellRef::parse_a1(a1).unwrap();
+    page.cells
+        .iter()
+        .find(|c| c.cell == r)
+        .unwrap_or_else(|| panic!("missing {a1} in {:?}", page.cells))
+}
+
+#[test]
+fn calculates_formulas_across_sheets_with_contents_display_type_and_error() {
+    let mut input = Sheet::new("Input");
+    input
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(10.0));
+    input
+        .cells
+        .insert(CellRef::parse_a1("A2").unwrap(), CellValue::Number(20.0));
+    input.cells.insert(
+        CellRef::parse_a1("A3").unwrap(),
+        CellValue::Formula("=sum(a1:a2)".into()),
+    );
+    input.cells.insert(
+        CellRef::parse_a1("A4").unwrap(),
+        CellValue::Formula("=A3*2".into()),
+    );
+    input.cells.insert(
+        CellRef::parse_a1("A5").unwrap(),
+        CellValue::Formula("=1/0".into()),
+    );
+    input.cells.insert(
+        CellRef::parse_a1("A6").unwrap(),
+        CellValue::Formula("=A6+1".into()),
+    );
+    input.cells.insert(
+        CellRef::parse_a1("B1").unwrap(),
+        CellValue::Formula("=Other!A1+5".into()),
+    );
+    input.cells.insert(
+        CellRef::parse_a1("C1").unwrap(),
+        CellValue::Formula("=Other!C1".into()),
+    );
+    input
+        .cells
+        .insert(CellRef::parse_a1("D1").unwrap(), CellValue::Bool(true));
+    input.cells.insert(
+        CellRef::parse_a1("E1").unwrap(),
+        CellValue::Formula("=SEQUENCE(2,2)".into()),
+    );
+    input.cells.insert(
+        CellRef::parse_a1("G1").unwrap(),
+        CellValue::Formula("=FOOBAR(1)".into()),
+    );
+
+    let mut other = Sheet::new("Other");
+    other
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(7.0));
+    other.cells.insert(
+        CellRef::parse_a1("C1").unwrap(),
+        CellValue::Formula("=Input!C1".into()),
+    );
+    other.cells.insert(
+        CellRef::parse_a1("D1").unwrap(),
+        CellValue::Text("42".into()),
+    );
+    other.cells.insert(
+        CellRef::parse_a1("D2").unwrap(),
+        CellValue::Formula("=D1".into()),
+    );
+    other.cells.insert(
+        CellRef::parse_a1("D3").unwrap(),
+        CellValue::Formula("=ISTEXT(D1)".into()),
+    );
+
+    let ss = Spreadsheet::new(vec![input, other]);
+    let range = CellRange::parse_a1("A1:G6").unwrap();
+    let page = ss
+        .calculate_cells("Input", range, None, 2000)
+        .unwrap()
+        .unwrap();
+
+    let a3 = cell_at(&page, "A3");
+    assert_eq!(a3.contents, CellValue::Formula("=sum(a1:a2)".into()));
+    assert_eq!(a3.displayed, "30");
+    assert_eq!(a3.value_type, rain_core::CellValueType::Number);
+    assert_eq!(a3.error, None);
+    assert!(a3.live);
+
+    assert_eq!(cell_at(&page, "A4").displayed, "60");
+    let a5 = cell_at(&page, "A5");
+    assert_eq!(a5.displayed, "#DIV/0!");
+    assert_eq!(a5.value_type, rain_core::CellValueType::Error);
+    assert_eq!(a5.error.as_deref(), Some("#DIV/0!"));
+    let a6 = cell_at(&page, "A6");
+    assert_eq!(a6.displayed, "#CIRC!");
+    assert_eq!(a6.error.as_deref(), Some("#CIRC!"));
+
+    assert_eq!(cell_at(&page, "B1").displayed, "12");
+    let c1 = cell_at(&page, "C1");
+    assert_eq!(c1.displayed, "#CIRC!");
+    assert_eq!(c1.error.as_deref(), Some("#CIRC!"));
+    assert_eq!(cell_at(&page, "D1").displayed, "TRUE");
+    assert_eq!(
+        cell_at(&page, "D1").value_type,
+        rain_core::CellValueType::Boolean
+    );
+    let g1 = cell_at(&page, "G1");
+    assert_eq!(g1.displayed, "#NAME?");
+    assert_eq!(g1.value_type, rain_core::CellValueType::Error);
+    assert_eq!(g1.error.as_deref(), Some("#NAME?"));
+
+    assert_eq!(cell_at(&page, "E1").displayed, "1");
+    assert!(!cell_at(&page, "E1").spilled);
+    let f1 = cell_at(&page, "F1");
+    assert_eq!(f1.displayed, "2");
+    assert!(f1.spilled);
+    assert_eq!(f1.contents, CellValue::Number(2.0));
+    assert_eq!(cell_at(&page, "E2").displayed, "3");
+    assert_eq!(cell_at(&page, "F2").displayed, "4");
+
+    let other_page = ss
+        .calculate_cells("Other", CellRange::parse_a1("A1:F3").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cell_at(&other_page, "C1").displayed, "#CIRC!");
+    let d1 = cell_at(&other_page, "D1");
+    assert_eq!(d1.contents, CellValue::Text("42".into()));
+    assert_eq!(d1.displayed, "42");
+    assert_eq!(d1.value_type, rain_core::CellValueType::Text);
+    assert!(d1.live);
+    let d2 = cell_at(&other_page, "D2");
+    assert_eq!(d2.displayed, "42");
+    assert_eq!(d2.value_type, rain_core::CellValueType::Text);
+    assert_eq!(cell_at(&other_page, "D3").displayed, "TRUE");
+
+    // Reading spills and calculating never changes the model text.
+    assert!(!ss.to_text().contains("3\t4"));
+    let parsed = Spreadsheet::parse(&ss.to_text()).unwrap();
+    assert_eq!(parsed, ss);
+}
+
+#[test]
+fn displays_numbers_dates_and_dates_outside_excel_numbering() {
+    let mut sheet = Sheet::new("Formats");
+    let put_number = |sheet: &mut Sheet, a1: &str, value: f64| {
+        sheet
+            .cells
+            .insert(CellRef::parse_a1(a1).unwrap(), CellValue::Number(value));
+    };
+    put_number(&mut sheet, "A1", 1450.0);
+    put_number(&mut sheet, "A2", 0.1234);
+    put_number(&mut sheet, "A3", 1_234_567.0);
+    put_number(&mut sheet, "A4", -1450.0);
+    put_number(&mut sheet, "A5", -12.5);
+    let put_date = |sheet: &mut Sheet, a1: &str, iso: &str| {
+        sheet.cells.insert(
+            CellRef::parse_a1(a1).unwrap(),
+            CellValue::Date(rain_core::SpreadsheetDate::parse(iso).unwrap()),
+        );
+    };
+    put_date(&mut sheet, "B1", "2026-01-01");
+    put_date(&mut sheet, "B2", "2026-01-01T12:00:00");
+    put_date(&mut sheet, "B3", "2026-01-01T12:00:00");
+    put_date(&mut sheet, "B4", "2026-01-01");
+    put_date(&mut sheet, "B5", "1899-12-31");
+    put_date(&mut sheet, "B6", "1850-06-15");
+    put_date(&mut sheet, "B7", "2026-01-01T12:00:00");
+    sheet.cells.insert(
+        CellRef::parse_a1("C1").unwrap(),
+        CellValue::Formula("=A2*100".into()),
+    );
+    sheet.cells.insert(
+        CellRef::parse_a1("C2").unwrap(),
+        CellValue::Formula("=DATE(2026,1,1)".into()),
+    );
+    sheet.cells.insert(
+        CellRef::parse_a1("C5").unwrap(),
+        CellValue::Formula("=B5".into()),
+    );
+    sheet.cells.insert(
+        CellRef::parse_a1("C6").unwrap(),
+        CellValue::Formula("=B5+1".into()),
+    );
+    let format = |target: &str, number_format: &str| FormatRule {
+        target: FormatRange::Cells(CellRange::parse_a1(target).unwrap()),
+        format: CellFormat {
+            number_format: Some(number_format.to_owned()),
+            ..CellFormat::default()
+        },
+    };
+    sheet.formats = vec![
+        format("A1", "$#,##0.00"),
+        format("A2", "0.0%"),
+        format("A3", "#,##0"),
+        format("A4", "$#,##0.00"),
+        format("A5", "#,##0.00;[Red]-#,##0.00"),
+        format("B1", "yyyy-mm-dd"),
+        format("B2", "yyyy-mm-dd"),
+        format("B3", "yyyy-mm-dd hh:mm"),
+        format("B4", "yyyy-mm-dd"),
+        format("B6", "yyyy-mm-dd"),
+        format("C1", "0.0"),
+        format("C2", "yyyy-mm-dd"),
+    ];
+    let ss = Spreadsheet::new(vec![sheet]);
+    let range = CellRange::parse_a1("A1:C7").unwrap();
+    let page = ss
+        .calculate_cells("Formats", range, None, 2000)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(cell_at(&page, "A1").displayed, "$1,450.00");
+    assert_eq!(cell_at(&page, "A2").displayed, "12.3%");
+    assert_eq!(cell_at(&page, "A3").displayed, "1,234,567");
+    assert_eq!(cell_at(&page, "A4").displayed, "-$1,450.00");
+    assert_eq!(cell_at(&page, "A5").displayed, "-12.50");
+    assert_eq!(cell_at(&page, "C1").displayed, "12.3");
+    assert_eq!(cell_at(&page, "C2").displayed, "2026-01-01");
+
+    let b1 = cell_at(&page, "B1");
+    assert_eq!(b1.displayed, "2026-01-01");
+    assert_eq!(b1.value_type, rain_core::CellValueType::Date);
+    assert_eq!(cell_at(&page, "B2").displayed, "2026-01-01");
+    assert_eq!(cell_at(&page, "B3").displayed, "2026-01-01 12:00");
+    assert_eq!(cell_at(&page, "B4").displayed, "2026-01-01");
+    assert_eq!(cell_at(&page, "B7").displayed, "2026-01-01T12:00:00");
+    assert_eq!(
+        cell_at(&page, "B7").value_type,
+        rain_core::CellValueType::Date
+    );
+
+    let b5 = cell_at(&page, "B5");
+    assert_eq!(b5.displayed, "1899-12-31");
+    assert_eq!(b5.value_type, rain_core::CellValueType::Date);
+    let b6 = cell_at(&page, "B6");
+    assert_eq!(b6.displayed, "1850-06-15");
+    assert_eq!(b6.value_type, rain_core::CellValueType::Date);
+    let c5 = cell_at(&page, "C5");
+    assert_eq!(c5.displayed, "#NUM!");
+    assert_eq!(c5.error.as_deref(), Some("#NUM!"));
+    let c6 = cell_at(&page, "C6");
+    assert_eq!(c6.displayed, "#NUM!");
+    assert_eq!(c6.error.as_deref(), Some("#NUM!"));
+}
+
+#[test]
+fn kept_values_show_last_value_and_are_not_live() {
+    let input = "\
+# rain-spreadsheet 1
+
+@sheet Kept
+@kept C1 =WEBSERVICE(\"https://example.test/a b\")
+@kept C2 =FORECAST.ETS(1,2,3)
+@rows 1
+plain\t=1+1\t42
+";
+    let ss = Spreadsheet::parse(input).unwrap();
+    let page = ss
+        .calculate_cells("Kept", CellRange::parse_a1("A1:C2").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cell_at(&page, "A1").displayed, "plain");
+    assert!(cell_at(&page, "A1").live);
+    assert_eq!(cell_at(&page, "B1").displayed, "2");
+    assert!(cell_at(&page, "B1").live);
+    let c1 = cell_at(&page, "C1");
+    assert_eq!(
+        c1.contents,
+        CellValue::Formula("=WEBSERVICE(\"https://example.test/a b\")".into())
+    );
+    assert_eq!(c1.displayed, "42");
+    assert_eq!(c1.value_type, rain_core::CellValueType::Number);
+    assert_eq!(c1.error, None);
+    assert!(!c1.live);
+    let c2 = cell_at(&page, "C2");
+    assert_eq!(
+        c2.contents,
+        CellValue::Formula("=FORECAST.ETS(1,2,3)".into())
+    );
+    assert_eq!(c2.displayed, "");
+    assert_eq!(c2.value_type, rain_core::CellValueType::Empty);
+    assert!(!c2.live);
+
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("Kept.sheet"), input).unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    let cells = vault
+        .read_spreadsheet_cells(
+            &SpreadsheetPath::new("Kept.sheet").unwrap(),
+            None,
+            None,
+            None,
+            2000,
+        )
+        .unwrap();
+    let c1 = cells
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::parse_a1("C1").unwrap())
+        .unwrap();
+    assert_eq!(c1.displayed, "42");
+    assert!(!c1.live);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Kept.sheet")).unwrap(),
+        input
+    );
+}
+
+#[test]
+fn volatile_formulas_refresh_without_writing_the_file() {
+    let input = "\
+# rain-spreadsheet 1
+
+@sheet Live
+@format A1 \"yyyy-mm-dd\"
+@format A2 \"yyyy-mm-dd hh:mm:ss\"
+@rows 1
+=TODAY()\t=NOW()\t=RAND()\t=1+1
+";
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("Live.sheet");
+    fs::write(&path, input).unwrap();
+    let before = fs::metadata(&path).unwrap().modified().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    let sheet = SpreadsheetPath::new("Live.sheet").unwrap();
+    let range = CellRange::parse_a1("A1:D1").unwrap();
+
+    let first = vault
+        .read_spreadsheet_cells(&sheet, None, Some(range), None, 2000)
+        .unwrap();
+    let a1_first = first
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 1))
+        .unwrap();
+    let a2_first = first
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 2))
+        .unwrap();
+    let a3_first = first
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 3))
+        .unwrap();
+    let a4_first = first
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 4))
+        .unwrap();
+    let today = chrono::Utc::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    assert_eq!(a1_first.displayed, today);
+    assert_eq!(a4_first.displayed, "2");
+    assert_eq!(a4_first.contents, CellValue::Formula("=1+1".into()));
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = vault
+        .read_spreadsheet_cells(&sheet, None, Some(range), None, 2000)
+        .unwrap();
+    let a2_second = second
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 2))
+        .unwrap();
+    let a3_second = second
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 3))
+        .unwrap();
+    assert_ne!(a2_first.displayed, a2_second.displayed);
+    assert_ne!(a3_first.displayed, a3_second.displayed);
+    assert_eq!(
+        second
+            .cells
+            .iter()
+            .find(|c| c.cell == CellRef::new(1, 4))
+            .unwrap()
+            .displayed,
+        "2"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), input);
+    let after = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(before, after);
+}
+
+#[test]
+fn calculates_100_000_row_running_total_without_stack_overflow() {
+    let rows = 100_000u32;
+    let mut sheet = Sheet::new("Running");
+    for row in 1..=rows {
+        sheet
+            .cells
+            .insert(CellRef::new(row, 1), CellValue::Number(1.0));
+        let formula = if row == 1 {
+            "=A1".to_owned()
+        } else {
+            format!("=A{row}+B{}", row - 1)
+        };
+        sheet
+            .cells
+            .insert(CellRef::new(row, 2), CellValue::Formula(formula));
+    }
+    let ss = Spreadsheet::new(vec![sheet]);
+    let started = std::time::Instant::now();
+    let page = ss
+        .calculate_cells(
+            "Running",
+            CellRange::single(CellRef::new(rows, 2)),
+            None,
+            2000,
+        )
+        .unwrap()
+        .unwrap();
+    let elapsed = started.elapsed();
+    eprintln!("100,000 row running total calculated in {elapsed:?}");
+    let last = cell_at(&page, "B100000");
+    assert_eq!(last.displayed, "100000");
+    assert_eq!(last.error, None);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "took {elapsed:?}"
+    );
+}
+
+#[test]
+fn hostile_formulas_return_errors_in_their_cells() {
+    let mut sheet = Sheet::new("Hostile");
+    let put = |sheet: &mut Sheet, a1: &str, formula: String| {
+        sheet
+            .cells
+            .insert(CellRef::parse_a1(a1).unwrap(), CellValue::Formula(formula));
+    };
+    put(
+        &mut sheet,
+        "A1",
+        format!("={}1{}", "(".repeat(10_000), ")".repeat(10_000)),
+    );
+    put(
+        &mut sheet,
+        "A2",
+        format!("={}1{}", "(".repeat(65), ")".repeat(65)),
+    );
+    put(
+        &mut sheet,
+        "A3",
+        format!("={}1{}", "(".repeat(64), ")".repeat(64)),
+    );
+    put(&mut sheet, "A4", format!("={}", "1+".repeat(5000) + "1"));
+    put(&mut sheet, "A5", format!("=1{}", "+1".repeat(300)));
+    let mut longest = String::from("=\"");
+    longest.push_str(&"a".repeat(8189));
+    longest.push('"');
+    assert_eq!(longest.chars().count(), 8192);
+    put(&mut sheet, "A9", longest);
+    put(&mut sheet, "A6", "=SEQUENCE(1048576,16384)".into());
+    put(&mut sheet, "A7", "=REPT(\"x\",1E9)".into());
+    put(&mut sheet, "A8", "=LAMBDA(x,x(x))(LAMBDA(x,x(x)))".into());
+    put(&mut sheet, "B1", "=C1+1".into());
+    put(&mut sheet, "C1", "=D1+1".into());
+    put(&mut sheet, "D1", "=B1+1".into());
+
+    let ss = Spreadsheet::new(vec![sheet]);
+    let page = ss
+        .calculate_cells("Hostile", CellRange::parse_a1("A1:D9").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+
+    for cell in ["A1", "A2", "A4", "A8"] {
+        let got = cell_at(&page, cell);
+        assert_eq!(got.displayed, "#ERROR!", "{cell}");
+        assert_eq!(got.error.as_deref(), Some("#ERROR!"), "{cell}");
+        assert_eq!(got.value_type, rain_core::CellValueType::Error, "{cell}");
+        assert!(got.live, "{cell}");
+    }
+    assert_eq!(cell_at(&page, "A3").displayed, "1");
+    assert_eq!(cell_at(&page, "A5").displayed, "301");
+    assert_eq!(cell_at(&page, "A9").displayed.chars().count(), 8189);
+    let a6 = cell_at(&page, "A6");
+    assert_eq!(a6.displayed, "#ERROR!");
+    assert_eq!(a6.error.as_deref(), Some("#ERROR!"));
+    let a7 = cell_at(&page, "A7");
+    assert_eq!(a7.displayed, "#VALUE!");
+    assert_eq!(a7.error.as_deref(), Some("#VALUE!"));
+    for cell in ["B1", "C1", "D1"] {
+        let got = cell_at(&page, cell);
+        assert_eq!(got.displayed, "#CIRC!", "{cell}");
+        assert_eq!(got.error.as_deref(), Some("#CIRC!"), "{cell}");
+    }
+}
+
+#[test]
+fn engine_panic_is_reported_with_contents_and_other_files_still_read() {
+    let bad = "\
+# rain-spreadsheet 1
+
+@sheet Bad
+@rows 1
+plain\t42\t=TEXT(LAMBDA(x,x),\"0\")\t=1+1
+";
+    let good = "\
+# rain-spreadsheet 1
+
+@sheet Good
+@rows 1
+=1+1\t=2+2
+";
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("Bad.sheet"), bad).unwrap();
+    fs::write(tmp.path().join("Good.sheet"), good).unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    let bad_path = SpreadsheetPath::new("Bad.sheet").unwrap();
+    let got = vault
+        .read_spreadsheet_cells(&bad_path, None, None, None, 2000)
+        .unwrap();
+    assert!(got.problem.is_none(), "panic is not a malformed file");
+    assert!(got.text.is_none());
+    let reason = got
+        .calculation_problem
+        .as_deref()
+        .expect("panic reported as calculation failure");
+    assert!(reason.contains("formula engine failed"), "{reason}");
+    assert_eq!(got.cells.len(), 4);
+    let a1 = got
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 1))
+        .unwrap();
+    assert_eq!(a1.contents, CellValue::Text("plain".into()));
+    assert_eq!(a1.displayed, "plain");
+    assert!(!a1.live);
+    assert!(!a1.calculated);
+    let b1 = got
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 2))
+        .unwrap();
+    assert_eq!(b1.displayed, "42");
+    assert_eq!(b1.value_type, rain_core::CellValueType::Number);
+    let c1 = got
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 3))
+        .unwrap();
+    assert_eq!(
+        c1.contents,
+        CellValue::Formula("=TEXT(LAMBDA(x,x),\"0\")".into())
+    );
+    assert_eq!(c1.displayed, "");
+    assert_eq!(c1.value_type, rain_core::CellValueType::Empty);
+    assert!(!c1.live);
+    assert!(!c1.calculated);
+    let d1 = got
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::new(1, 4))
+        .unwrap();
+    assert_eq!(d1.displayed, "");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Bad.sheet")).unwrap(),
+        bad
+    );
+
+    // The failed calculation is reported again without a new panic or reusing a model.
+    let again = vault
+        .read_spreadsheet_cells(&bad_path, None, None, None, 2000)
+        .unwrap();
+    assert!(again.calculation_problem.is_some());
+
+    let good_path = SpreadsheetPath::new("Good.sheet").unwrap();
+    let good_cells = vault
+        .read_spreadsheet_cells(&good_path, None, None, None, 2000)
+        .unwrap();
+    assert!(good_cells.problem.is_none());
+    assert!(good_cells.calculation_problem.is_none());
+    let values: Vec<&str> = good_cells
+        .cells
+        .iter()
+        .map(|cell| cell.displayed.as_str())
+        .collect();
+    assert_eq!(values, vec!["2", "4"]);
+}
+
+#[test]
+fn refuses_huge_iterated_ranges_upfront_and_keeps_fast_range_functions_working() {
+    let mut huge = Sheet::new("Huge");
+    huge.cells.insert(
+        CellRef::parse_a1("A1").unwrap(),
+        CellValue::Formula("=SUMPRODUCT(A1:XFD1048576,A1:XFD1048576)".into()),
+    );
+    huge.cells.insert(
+        CellRef::parse_a1("A2").unwrap(),
+        CellValue::Formula(
+            "=SUMPRODUCT(INDIRECT(\"A1:XFD1048576\"),INDIRECT(\"A1:XFD1048576\"))".into(),
+        ),
+    );
+    let ss = Spreadsheet::new(vec![huge]);
+    let started = std::time::Instant::now();
+    let page = ss
+        .calculate_cells("Huge", CellRange::parse_a1("A1:A2").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "huge range refusal took {:?}",
+        started.elapsed()
+    );
+    for cell in ["A1", "A2"] {
+        let got = cell_at(&page, cell);
+        assert_eq!(got.displayed, "#ERROR!", "{cell}");
+        assert_eq!(got.error.as_deref(), Some("#ERROR!"), "{cell}");
+    }
+
+    let mut fast = Sheet::new("Fast");
+    let put = |sheet: &mut Sheet, a1: &str, value: CellValue| {
+        sheet.cells.insert(CellRef::parse_a1(a1).unwrap(), value);
+    };
+    for (a1, value) in [("A1", 1.0), ("A2", 2.0), ("A3", 3.0)] {
+        put(&mut fast, a1, CellValue::Number(value));
+    }
+    for (a1, value) in [("B1", 10.0), ("B2", 20.0), ("B3", 30.0)] {
+        put(&mut fast, a1, CellValue::Number(value));
+    }
+    let formulas = [
+        ("C1", "=SUM(A:A)", "6"),
+        ("C2", "=COUNT(A:A)", "3"),
+        ("C3", "=COUNTA(A:A)", "3"),
+        ("C4", "=AVERAGE(A:A)", "2"),
+        ("C5", "=MIN(A:A)", "1"),
+        ("C6", "=MAX(A:A)", "3"),
+        ("C7", "=SUMIFS(B:B,A:A,2)", "20"),
+        ("C8", "=INDEX(A:A,2)", "2"),
+        ("C9", "=VLOOKUP(2,A:B,2,FALSE)", "20"),
+        ("C10", "=INDEX(A:A,2)", "2"),
+    ];
+    for (a1, formula, _) in formulas {
+        put(&mut fast, a1, CellValue::Formula(formula.into()));
+    }
+    let mut totals = Sheet::new("Totals");
+    totals.cells.insert(
+        CellRef::parse_a1("C1").unwrap(),
+        CellValue::Formula("=SUM(Fast!A:XFD)".into()),
+    );
+    totals.cells.insert(
+        CellRef::parse_a1("C2").unwrap(),
+        CellValue::Formula("=INDEX(Fast!A:XFD,2,2)".into()),
+    );
+    let ss = Spreadsheet::new(vec![fast, totals]);
+    let started = std::time::Instant::now();
+    let page = ss
+        .calculate_cells("Fast", CellRange::parse_a1("C1:C10").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    let totals_page = ss
+        .calculate_cells("Totals", CellRange::parse_a1("C1:C2").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cell_at(&totals_page, "C1").displayed, "128");
+    assert_eq!(cell_at(&totals_page, "C2").displayed, "20");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "fast range functions took {:?}",
+        started.elapsed()
+    );
+    for (a1, formula, expected) in formulas {
+        let got = cell_at(&page, a1);
+        assert_eq!(
+            got.displayed, expected,
+            "{a1} {formula} error={:?}",
+            got.error
+        );
+    }
+}
+
+#[test]
+fn failed_calculation_returns_contents_not_calculated_with_reason() {
+    let input = "\
+# rain-spreadsheet 1
+
+@sheet Timeout
+@rows 1
+plain\t42\t=SUMPRODUCT(A100:A900000,B100:B900000)
+";
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("Timeout.sheet"), input).unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    vault.set_spreadsheet_calculation_timeout(std::time::Duration::from_millis(20));
+    let cells = vault
+        .read_spreadsheet_cells(
+            &SpreadsheetPath::new("Timeout.sheet").unwrap(),
+            None,
+            None,
+            None,
+            2000,
+        )
+        .unwrap();
+    assert!(
+        cells.problem.is_none(),
+        "calculation failure is not malformed file"
+    );
+    let reason = cells
+        .calculation_problem
+        .as_deref()
+        .expect("reason reported separately");
+    assert!(reason.contains("took too long to calculate"), "{reason}");
+    assert_eq!(cells.cells.len(), 3);
+    let a1 = cells
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::parse_a1("A1").unwrap())
+        .unwrap();
+    assert_eq!(a1.contents, CellValue::Text("plain".into()));
+    assert_eq!(a1.displayed, "plain");
+    assert_eq!(a1.value_type, rain_core::CellValueType::Text);
+    assert!(!a1.live);
+    assert!(!a1.calculated);
+    let b1 = cells
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::parse_a1("B1").unwrap())
+        .unwrap();
+    assert_eq!(b1.displayed, "42");
+    assert_eq!(b1.value_type, rain_core::CellValueType::Number);
+    assert!(!b1.live);
+    assert!(!b1.calculated);
+    let c1 = cells
+        .cells
+        .iter()
+        .find(|c| c.cell == CellRef::parse_a1("C1").unwrap())
+        .unwrap();
+    assert_eq!(
+        c1.contents,
+        CellValue::Formula("=SUMPRODUCT(A100:A900000,B100:B900000)".into())
+    );
+    assert_eq!(c1.displayed, "");
+    assert_eq!(c1.value_type, rain_core::CellValueType::Empty);
+    assert!(!c1.live);
+    assert!(!c1.calculated);
+    assert!(c1.error.is_none());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Timeout.sheet")).unwrap(),
+        input
+    );
+}
+
+#[test]
+fn uses_configured_timezone_instead_of_machine_or_utc() {
+    let input = "\
+# rain-spreadsheet 1
+
+@sheet Zone
+@rows 1
+=TODAY()
+";
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("Zone.sheet"), input).unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    let path = SpreadsheetPath::new("Zone.sheet").unwrap();
+    let read_day = |zone: &str| {
+        vault.set_spreadsheet_timezone(zone);
+        let cells = vault
+            .read_spreadsheet_cells(&path, None, None, None, 2000)
+            .unwrap();
+        assert!(cells.problem.is_none());
+        cells.cells[0].displayed.clone()
+    };
+    let east = read_day("Pacific/Kiritimati");
+    let west = read_day("Pacific/Pago_Pago");
+    assert_ne!(
+        east, west,
+        "fixed zones 25 hours apart must have different dates"
+    );
+    assert_eq!(east.len(), 10, "{east}");
+    assert_eq!(west.len(), 10, "{west}");
+}
+
+#[test]
+fn formula_date_results_show_iso_without_number_format() {
+    let mut sheet = Sheet::new("Dates");
+    let date = |iso: &str| CellValue::Date(rain_core::SpreadsheetDate::parse(iso).unwrap());
+    sheet
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), date("2026-01-02"));
+    sheet
+        .cells
+        .insert(CellRef::parse_a1("A2").unwrap(), date("2026-01-05"));
+    sheet.cells.insert(
+        CellRef::parse_a1("A3").unwrap(),
+        date("2026-01-01T12:00:00.5"),
+    );
+    let formulas = [
+        ("B1", "=A1"),
+        ("B2", "=A1+1"),
+        ("B3", "=1+A1"),
+        ("B4", "=A1-1"),
+        ("B5", "=A1-A2"),
+        ("B6", "=DATE(2026,1,2)"),
+        ("B7", "=EDATE(DATE(2026,1,31),1)"),
+        ("B8", "=EOMONTH(DATE(2026,1,15),0)"),
+        ("B9", "=TODAY()"),
+        ("B10", "=NOW()"),
+        ("B11", "=DATE(2026,1,2)"),
+        ("B12", "=A1*1"),
+        ("B13", "=B6"),
+        ("B14", "=A3"),
+    ];
+    for (a1, formula) in formulas {
+        sheet.cells.insert(
+            CellRef::parse_a1(a1).unwrap(),
+            CellValue::Formula(formula.into()),
+        );
+    }
+    sheet.formats.push(FormatRule {
+        target: FormatRange::Cells(CellRange::parse_a1("B11").unwrap()),
+        format: CellFormat {
+            number_format: Some("yyyy/mm/dd".into()),
+            ..CellFormat::default()
+        },
+    });
+    let ss = Spreadsheet::new(vec![sheet]);
+    let page = ss
+        .calculate_cells("Dates", CellRange::parse_a1("B1:B14").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    let expect_date = |a1: &str, expected: &str| {
+        let got = cell_at(&page, a1);
+        assert_eq!(got.displayed, expected, "{a1} error={:?}", got.error);
+        assert_eq!(got.value_type, rain_core::CellValueType::Date, "{a1}");
+    };
+    expect_date("B1", "2026-01-02");
+    expect_date("B2", "2026-01-03");
+    expect_date("B3", "2026-01-03");
+    expect_date("B4", "2026-01-01");
+    expect_date("B6", "2026-01-02");
+    expect_date("B7", "2026-02-28");
+    expect_date("B8", "2026-01-31");
+
+    let b5 = cell_at(&page, "B5");
+    assert_eq!(b5.displayed, "-3");
+    assert_eq!(b5.value_type, rain_core::CellValueType::Number);
+    let b9 = cell_at(&page, "B9");
+    assert_eq!(b9.value_type, rain_core::CellValueType::Date);
+    assert_eq!(b9.displayed.len(), 10, "{}", b9.displayed);
+    let b10 = cell_at(&page, "B10");
+    assert_eq!(b10.value_type, rain_core::CellValueType::Date);
+    assert!(b10.displayed.contains('T'), "{}", b10.displayed);
+    assert!(b10.displayed.len() >= 19, "{}", b10.displayed);
+    assert_eq!(cell_at(&page, "B11").displayed, "2026/01/02");
+    assert_eq!(cell_at(&page, "B12").displayed, "46024");
+    expect_date("B13", "2026-01-02");
+    expect_date("B14", "2026-01-01T12:00:00.5");
+}
+
+#[test]
+fn longest_valid_formula_shapes_do_not_overflow_the_worker_stack() {
+    let mut sheet = Sheet::new("Long");
+    let mut put = |a1: &str, formula: String| {
+        assert!(formula.chars().count() <= 8192, "{a1} too long");
+        sheet
+            .cells
+            .insert(CellRef::parse_a1(a1).unwrap(), CellValue::Formula(formula));
+    };
+
+    let mut additions = String::from("=1");
+    while additions.len() + 2 <= 8192 {
+        additions.push_str("+1");
+    }
+    let expected_additions = 1 + (additions.len() - 1) / 2;
+    put("A1", additions);
+
+    let minus_signs = format!("={}1", "-".repeat(8190));
+    assert_eq!(minus_signs.chars().count(), 8192);
+    put("A2", minus_signs);
+
+    let mut brackets = format!("={}\"", "(".repeat(64));
+    let tail = format!("\"{}", ")".repeat(64));
+    let fill = 8192 - brackets.chars().count() - tail.chars().count();
+    brackets.push_str(&"a".repeat(fill));
+    brackets.push_str(&tail);
+    assert_eq!(brackets.chars().count(), 8192);
+    put("A3", brackets);
+
+    let if_prefix = format!("={}", "IF(1,".repeat(64));
+    let if_suffix = ",0)".repeat(64);
+    let if_base = if_prefix.chars().count() + if_suffix.chars().count();
+    let inner_len = 8192 - if_base;
+    let inner = format!("\"{}\"", "b".repeat(inner_len - 2));
+    let nested_if = format!("{if_prefix}{inner}{if_suffix}");
+    assert_eq!(nested_if.chars().count(), 8192);
+    put("A4", nested_if);
+
+    let sum_args = 255;
+    let mut commas = format!("=SUM({}", vec!["1"; sum_args].join(","));
+    commas.push(')');
+    put("A5", commas);
+    let mut longest_sum = String::from("=SUM(");
+    let mut last_was_comma = true;
+    while longest_sum.len() < 8192 {
+        if last_was_comma {
+            longest_sum.push('1');
+            last_was_comma = false;
+        } else if longest_sum.len() + 2 <= 8191 {
+            longest_sum.push_str(",1");
+            last_was_comma = false;
+        } else {
+            break;
+        }
+    }
+    longest_sum.push(')');
+    assert!(longest_sum.len() <= 8192);
+    put("A6", longest_sum);
+
+    let mut comparisons = String::from("=1");
+    while comparisons.len() + 2 <= 8192 {
+        comparisons.push_str("=1");
+    }
+    assert_eq!(comparisons.len(), 8192);
+    put("A7", comparisons);
+
+    let ss = Spreadsheet::new(vec![sheet]);
+    let page = ss
+        .calculate_cells("Long", CellRange::parse_a1("A1:A7").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cell_at(&page, "A1").displayed,
+        expected_additions.to_string()
+    );
+    assert_eq!(cell_at(&page, "A2").displayed, "1");
+    let a3 = cell_at(&page, "A3");
+    assert_eq!(a3.error, None);
+    assert_eq!(a3.displayed.len(), fill);
+    let a4 = cell_at(&page, "A4");
+    assert_eq!(a4.error, None);
+    assert_eq!(a4.displayed.len(), inner_len - 2);
+    assert_eq!(cell_at(&page, "A5").displayed, "255");
+    assert_eq!(cell_at(&page, "A6").error, None);
+    assert_eq!(
+        cell_at(&page, "A6").value_type,
+        rain_core::CellValueType::Number
+    );
+    assert_eq!(cell_at(&page, "A7").error, None);
+    assert_eq!(
+        cell_at(&page, "A7").value_type,
+        rain_core::CellValueType::Boolean
+    );
 }
