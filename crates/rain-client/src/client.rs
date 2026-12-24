@@ -2,9 +2,10 @@
 
 use rain_core::{
     Block, CalendarSource, CellRange, CellRef, CreateSpreadsheetResponse, EditBatch,
-    EditSpreadsheetResponse, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetStats, SpreadsheetSummary, TodoFilter, TodoItem,
+    EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet,
+    FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision, PageSummary, SearchHit,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary,
+    TodoFilter, TodoItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -251,6 +252,70 @@ impl RainClient {
             .send()
             .await?;
         decode_response(resp).await
+    }
+
+    /// GET /v1/spreadsheets/{*path}/export returns exported bytes and the report.
+    pub async fn export_spreadsheet(
+        &self,
+        path: &SpreadsheetPath,
+        format: ExportFormat,
+        sheet: Option<&str>,
+    ) -> Result<ExportedSpreadsheet, ClientError> {
+        self.export_spreadsheet_with_options(path, format, sheet, &ExportOptions::default())
+            .await
+    }
+
+    /// GET /v1/spreadsheets/{*path}/export with explicit export options.
+    pub async fn export_spreadsheet_with_options(
+        &self,
+        path: &SpreadsheetPath,
+        format: ExportFormat,
+        sheet: Option<&str>,
+        options: &ExportOptions,
+    ) -> Result<ExportedSpreadsheet, ClientError> {
+        let mut url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("export"))?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair(
+                "format",
+                match format {
+                    ExportFormat::Xlsx => "xlsx",
+                    ExportFormat::Csv => "csv",
+                },
+            );
+            if let Some(sheet) = sheet {
+                q.append_pair("sheet", sheet);
+            }
+            if options.csv_escape_formulas {
+                q.append_pair("escape_formulas", "true");
+            }
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(decode_error(status, resp).await);
+        }
+        let header = resp
+            .headers()
+            .get("x-rain-export-report")
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| ClientError::Server {
+                status: 500,
+                message: "export response is missing its report".to_owned(),
+            })?;
+        let report_bytes = percent_decode(header).map_err(|message| ClientError::Server {
+            status: 500,
+            message,
+        })?;
+        let report: ExportReport =
+            serde_json::from_slice(&report_bytes).map_err(ClientError::Json)?;
+        let rev = resp
+            .headers()
+            .get("x-rain-export-rev")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let bytes = resp.bytes().await?.to_vec();
+        Ok(ExportedSpreadsheet { bytes, report, rev })
     }
 
     /// `POST /v1/spreadsheets/{*path}/import` saves imported `.sheet` text as a new Spreadsheet.
@@ -853,6 +918,29 @@ impl RainClient {
         }
         Ok(url)
     }
+}
+
+fn percent_decode(text: &str) -> Result<Vec<u8>, String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err("invalid percent encoding in export report".to_owned());
+            }
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3])
+                .map_err(|_| "invalid percent encoding in export report".to_owned())?;
+            let value = u8::from_str_radix(hex, 16)
+                .map_err(|_| "invalid percent encoding in export report".to_owned())?;
+            out.push(value);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Ok(out)
 }
 
 async fn decode_response<T: DeserializeOwned>(resp: Response) -> Result<T, ClientError> {
