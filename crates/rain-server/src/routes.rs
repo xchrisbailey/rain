@@ -588,6 +588,12 @@ async fn apply_spreadsheet_edit(
                     display,
                     full_reindex,
                 );
+            } else {
+                // A later edit already superseded this revision; index its current
+                // contents rather than dropping this edit's cells from search.
+                state
+                    .spreadsheet_indexer
+                    .schedule_reindex(outcome.path.clone());
             }
             Json(outcome).into_response()
         }
@@ -675,11 +681,19 @@ pub(crate) async fn post_spreadsheet_action(
         let mut vault = state.vault.lock().await;
         return match vault.rename_spreadsheet(&from, &req.to, base_rev) {
             Ok(summary) => {
+                let to = req.to.clone();
+                let moved = from != to;
                 let _ = state.events_tx.send(VaultEvent::SpreadsheetRenamed {
                     from,
-                    to: req.to,
+                    to: to.clone(),
                     rev: summary.rev,
                 });
+                if moved {
+                    // Edits committed just before the rename may still be waiting
+                    // to index under the old path; reindex the new path so they
+                    // are not lost from search.
+                    state.spreadsheet_indexer.schedule_reindex(to);
+                }
                 Json(summary).into_response()
             }
             Err(e) => map_vault_error(e),

@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | `vault-concurrent-sync` | Real `RainServer`, two concurrent `RainClient`s, direct external `.md` edits, optimistic `base_rev` concurrency, FTS5/todo/index consistency | `skip-rev-check` |
 | `pairing-auth` | Single-use 128-bit pairing codes, racing `pair/claim` calls, TTL expiry, device auth, immediate revocation | `reuse-pairing-code` |
+| `spreadsheet-concurrent-edit` | Real `RainServer`, three concurrent `RainClient`s, Edit Batches, structure/Sheet changes, external `.sheet` writes, search/events/Trash and server restarts against an independent model | `skip-spreadsheet-conflict`, also `skip-spreadsheet-outside-resync` |
 
 ## Commands
 
