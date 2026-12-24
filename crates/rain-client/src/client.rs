@@ -1,9 +1,10 @@
 //! Typed async HTTP client for `rain-server`.
 
 use rain_core::{
-    Block, CalendarSource, CellRange, CellRef, FolderPath, FolderSummary, Frontmatter, Page,
-    PagePath, PageRevision, PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview,
-    SpreadsheetPath, SpreadsheetSummary, TodoFilter, TodoItem,
+    Block, CalendarSource, CellRange, CellRef, CreateSpreadsheetResponse, EditBatch,
+    EditSpreadsheetResponse, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
+    PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetSummary, TodoFilter, TodoItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -15,11 +16,12 @@ use crate::pairing::parse_pairing_uri;
 use crate::types::{
     AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
     CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope,
-    CreateEventNoteBody, CreateFolderBody, CreatePageBody, DeviceInfo, DeviceListEnvelope,
-    ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope, PairClaimBody, PairClaimInfo,
-    PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody, SearchEnvelope,
-    SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody, UpdateBlocksBody,
-    UpdateCalendarPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
+    CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DeviceInfo,
+    DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, PageListEnvelope,
+    PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
+    SearchEnvelope, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TodoListEnvelope,
+    ToggleTodoBody, UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateFolderMetaBody,
+    UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -163,6 +165,49 @@ impl RainClient {
         }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         decode_response(resp).await
+    }
+
+    /// `POST /v1/spreadsheets` creates a new Spreadsheet with one empty Sheet.
+    pub async fn create_spreadsheet(
+        &self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+    ) -> Result<CreateSpreadsheetResponse, ClientError> {
+        let url = self.endpoint(&["v1", "spreadsheets"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&CreateSpreadsheetBody { path, sheet_name })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/spreadsheets/{*path}/edit` applies an Edit Batch and returns results.
+    pub async fn edit_spreadsheet(
+        &self,
+        path: &SpreadsheetPath,
+        batch: &EditBatch,
+    ) -> Result<EditSpreadsheetResponse, ClientError> {
+        let url = self.path_endpoint(&["v1", "spreadsheets"], path.as_str(), Some("edit"))?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(batch)
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// Alias for [`Self::edit_spreadsheet`] matching the "apply an Edit Batch" seam.
+    pub async fn apply_spreadsheet_edit(
+        &self,
+        path: &SpreadsheetPath,
+        batch: &EditBatch,
+    ) -> Result<EditSpreadsheetResponse, ClientError> {
+        self.edit_spreadsheet(path, batch).await
     }
 
     /// `POST /v1/pages`
@@ -688,6 +733,14 @@ async fn decode_error(status: StatusCode, resp: Response) -> ClientError {
         return ClientError::Conflict {
             current_rev: conflict.current_rev,
             current_page: Box::new(conflict.current_page),
+        };
+    }
+    if status == StatusCode::CONFLICT
+        && let Ok(conflict) = serde_json::from_str::<SpreadsheetConflictEnvelope>(&text)
+    {
+        return ClientError::SpreadsheetConflict {
+            current_rev: conflict.current_rev,
+            cells: conflict.cells,
         };
     }
 

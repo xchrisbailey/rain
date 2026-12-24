@@ -1,9 +1,9 @@
 use std::fs;
 
 use rain_core::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, DomainError, FormatRange,
-    FormatRule, FrozenPanes, NamedColor, PagePath, Sheet, Spreadsheet, SpreadsheetPath, Vault,
-    VaultError,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, DomainError, EditBatch,
+    FormatRange, FormatRule, FrozenPanes, NamedColor, PagePath, Sheet, Spreadsheet,
+    SpreadsheetPath, Vault, VaultError,
 };
 use tempfile::TempDir;
 
@@ -1721,4 +1721,903 @@ fn longest_valid_formula_shapes_do_not_overflow_the_worker_stack() {
         cell_at(&page, "A7").value_type,
         rain_core::CellValueType::Boolean
     );
+}
+
+fn set_cells_op(sheet: &str, pairs: &[(&str, &str)]) -> rain_core::EditOp {
+    rain_core::EditOp::SetCells {
+        sheet: sheet.into(),
+        cells: rain_core::CellAssignments(
+            pairs
+                .iter()
+                .map(|(a1, value)| rain_core::CellAssignment {
+                    cell: CellRef::parse_a1(a1).unwrap(),
+                    value: (*value).into(),
+                    kept: None,
+                })
+                .collect(),
+        ),
+    }
+}
+
+#[test]
+fn edit_batches_type_cells_clear_and_reverse_exactly_and_validate_atomically() {
+    use rain_core::{CellAssignment, CellAssignments, ClearCell, ClearTargets, EditOp};
+    let fixture = "# rain-spreadsheet 1\n\n@sheet Budget\n# keep this comment\n@future kept line\n@kept B2 =SLOW()\n@rows 1\n0100\tlast\n@rows 3\nx\n";
+    let mut sheet = Spreadsheet::parse(fixture).unwrap();
+    let before = sheet.to_text();
+    assert_eq!(before, fixture);
+    let ops = vec![
+        EditOp::SetCells {
+            sheet: "Budget".into(),
+            cells: CellAssignments(vec![
+                CellAssignment {
+                    cell: CellRef::parse_a1("A1").unwrap(),
+                    value: "02139".into(),
+                    kept: None,
+                },
+                CellAssignment {
+                    cell: CellRef::parse_a1("A2").unwrap(),
+                    value: "1450".into(),
+                    kept: None,
+                },
+                CellAssignment {
+                    cell: CellRef::parse_a1("B1").unwrap(),
+                    value: "'=not a formula".into(),
+                    kept: None,
+                },
+                CellAssignment {
+                    cell: CellRef::parse_a1("B3").unwrap(),
+                    value: "=SUM(A1:A2)".into(),
+                    kept: None,
+                },
+                CellAssignment {
+                    cell: CellRef::parse_a1("C1").unwrap(),
+                    value: "TRUE".into(),
+                    kept: None,
+                },
+            ]),
+        },
+        EditOp::ClearCells {
+            sheet: "Budget".into(),
+            cells: ClearTargets(vec![
+                ClearCell {
+                    cell: CellRef::parse_a1("A3").unwrap(),
+                    kept: None,
+                },
+                ClearCell {
+                    cell: CellRef::parse_a1("B2").unwrap(),
+                    kept: None,
+                },
+            ]),
+        },
+    ];
+    let applied = sheet.apply_edit(&ops).unwrap();
+    let budget = sheet.sheet("Budget").unwrap();
+    assert_eq!(
+        budget.cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&CellValue::Text("02139".into()))
+    );
+    assert_eq!(
+        budget.cells.get(&CellRef::parse_a1("A2").unwrap()),
+        Some(&CellValue::Number(1450.0))
+    );
+    assert_eq!(
+        budget.cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&CellValue::Text("=not a formula".into()))
+    );
+    assert_eq!(
+        budget.cells.get(&CellRef::parse_a1("B3").unwrap()),
+        Some(&CellValue::Formula("=SUM(A1:A2)".into()))
+    );
+    assert_eq!(
+        budget.cells.get(&CellRef::parse_a1("C1").unwrap()),
+        Some(&CellValue::Bool(true))
+    );
+    assert!(!budget.cells.contains_key(&CellRef::parse_a1("A3").unwrap()));
+    assert!(
+        !budget
+            .kept_values
+            .contains_key(&CellRef::parse_a1("B2").unwrap())
+    );
+    assert!(sheet.to_text().contains("# keep this comment"));
+    assert!(sheet.to_text().contains("@future kept line"));
+
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(9));
+    sheet.apply_edit(&reverse.ops).unwrap();
+    assert_eq!(sheet.to_text(), before);
+
+    let bad = vec![
+        EditOp::SetCells {
+            sheet: "Budget".into(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: "ok".into(),
+                kept: None,
+            }]),
+        },
+        EditOp::SetCells {
+            sheet: "Missing".into(),
+            cells: CellAssignments(vec![CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: "no".into(),
+                kept: None,
+            }]),
+        },
+    ];
+    let snapshot = sheet.clone();
+    assert!(sheet.apply_edit(&bad).is_err());
+    assert_eq!(sheet.to_text(), snapshot.to_text());
+
+    let huge = EditOp::ClearCells {
+        sheet: "Budget".into(),
+        cells: ClearTargets(
+            (1..=rain_core::MAX_EDIT_CELLS as u32 + 1)
+                .map(|row| ClearCell {
+                    cell: CellRef::new(row, 1),
+                    kept: None,
+                })
+                .collect(),
+        ),
+    };
+    let err = sheet.apply_edit(&[huge]).unwrap_err();
+    assert!(err.to_string().contains("maximum"), "{err}");
+}
+
+#[test]
+fn indirect_and_offset_are_refused_only_inside_iterating_functions() {
+    let mut sheet = Sheet::new("S");
+    for (a1, value) in [
+        ("A1", 1.0),
+        ("A2", 2.0),
+        ("A3", 3.0),
+        ("B1", 10.0),
+        ("B2", 20.0),
+        ("B3", 30.0),
+    ] {
+        sheet
+            .cells
+            .insert(CellRef::parse_a1(a1).unwrap(), CellValue::Number(value));
+    }
+    let formulas = [
+        ("D1", r#"=INDIRECT("B"&A1)"#, Some("10")),
+        ("D2", r#"=SUM(INDIRECT("A1:A"&3))"#, Some("6")),
+        (
+            "D3",
+            r#"=LET(r,"C1:XF"&"D1048576",SUMPRODUCT(INDIRECT(r),INDIRECT(r)))"#,
+            None,
+        ),
+        (
+            "D4",
+            r#"=SUMPRODUCT(INDIRECT("C1:XF"&"D1048576"),INDIRECT("C1:XF"&"D1048576"))"#,
+            None,
+        ),
+        (
+            "D5",
+            r#"=SUMPRODUCT(INDIRECT(A1&":"&A2),INDIRECT(A1&":"&A2))"#,
+            None,
+        ),
+        (
+            "D6",
+            r#"=SUMPRODUCT(OFFSET(A1,0,0,1048576,1),OFFSET(A1,0,0,1048576,1))"#,
+            None,
+        ),
+        ("D7", r#"=SUMPRODUCT(OFFSET(A1,A2,0,1,1))"#, None),
+        ("D8", r#"=SUM(OFFSET(A1,0,0,3,1))"#, Some("6")),
+        ("D9", r#"=IF(TRUE,INDIRECT("B"&A2),0)"#, Some("20")),
+        (
+            "D10",
+            r#"=SUMPRODUCT(INDIRECT("B1:B3"),INDIRECT("B1:B3"))"#,
+            Some("1400"),
+        ),
+    ];
+    for (a1, formula, _) in formulas {
+        sheet.cells.insert(
+            CellRef::parse_a1(a1).unwrap(),
+            CellValue::Formula(formula.to_owned()),
+        );
+    }
+    let ss = Spreadsheet::new(vec![sheet]);
+    let page = ss
+        .calculate_cells("S", CellRange::parse_a1("D1:D10").unwrap(), None, 2000)
+        .unwrap()
+        .unwrap();
+    for cell in page.cells {
+        let a1 = cell.cell.to_a1();
+        let (_, formula, expected) = formulas.iter().find(|(name, _, _)| *name == a1).unwrap();
+        match expected {
+            Some(expected) => {
+                assert_eq!(&cell.displayed, expected, "{a1} {formula} -> {cell:?}");
+                assert!(cell.error.is_none(), "{a1} {formula} -> {cell:?}");
+            }
+            None => {
+                assert_eq!(cell.displayed, "#ERROR!", "{a1} {formula} -> {cell:?}");
+                assert_eq!(cell.error.as_deref(), Some("#ERROR!"), "{a1} {formula}");
+            }
+        }
+    }
+}
+
+#[test]
+fn vault_create_edit_conflicts_restart_and_write_failure() {
+    use rain_core::{
+        ClearCell, ClearTargets, EditBatch, EditOp, SheetCellRef, SpreadsheetRevision,
+    };
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let path = SpreadsheetPath::new("Budget.sheet").unwrap();
+    let created = vault.create_spreadsheet(&path, None).unwrap();
+    assert!(tmp.path().join("Budget.sheet").exists());
+    assert!(!tmp.path().join("Budget.sheet.md").exists());
+    assert!(matches!(
+        vault.create_spreadsheet(&path, None),
+        Err(VaultError::SpreadsheetAlreadyExists(_))
+    ));
+    let before = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
+    assert_eq!(before, "# rain-spreadsheet 1\n\n@sheet Sheet1\n");
+    let rev1 = created.rev;
+
+    let first = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev1,
+                ops: vec![set_cells_op("Sheet1", &[("A1", "1"), ("B1", "=A1+1")])],
+            },
+        )
+        .unwrap();
+    assert!(first.calculated, "{:?}", first.calculation_problem);
+    assert_ne!(first.rev, rev1);
+    let b1 = first
+        .changed
+        .iter()
+        .find(|changed| {
+            changed.sheet == "Sheet1" && changed.cell == CellRef::parse_a1("B1").unwrap()
+        })
+        .expect("B1 result reported");
+    assert_eq!(b1.displayed, "2");
+    let undo = first.reverse.clone();
+    let undone = vault.edit_spreadsheet(&path, &undo).unwrap();
+    assert!(undone.calculated);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        before
+    );
+    let base = undone.rev;
+
+    let rev_c = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: base,
+                ops: vec![set_cells_op("Sheet1", &[("C1", "10")])],
+            },
+        )
+        .unwrap()
+        .rev;
+    let rev_d = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: base,
+                ops: vec![set_cells_op("Sheet1", &[("D1", "11")])],
+            },
+        )
+        .unwrap()
+        .rev;
+    assert_ne!(rev_c, base);
+    let conflict = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: base,
+                ops: vec![set_cells_op("Sheet1", &[("C1", "12")])],
+            },
+        )
+        .unwrap_err();
+    match conflict {
+        VaultError::SpreadsheetConflict {
+            current_rev, cells, ..
+        } => {
+            assert_eq!(current_rev, rev_d);
+            assert_eq!(
+                cells,
+                vec![SheetCellRef {
+                    sheet: "Sheet1".into(),
+                    cell: CellRef::parse_a1("C1").unwrap(),
+                }]
+            );
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+
+    let rev_e = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev_d,
+                ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+            },
+        )
+        .unwrap()
+        .rev;
+    let conflict = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev_d,
+                ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        VaultError::SpreadsheetConflict { current_rev, ref cells, .. }
+            if current_rev == rev_e
+                && cells == &vec![SheetCellRef {
+                    sheet: "Sheet1".into(),
+                    cell: CellRef::parse_a1("E1").unwrap(),
+                }]
+    ));
+    let same = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev_e,
+                ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+            },
+        )
+        .unwrap();
+    assert_ne!(same.rev, rev_e);
+    let conflict = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev_e,
+                ops: vec![set_cells_op("Sheet1", &[("E1", "same")])],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(conflict, VaultError::SpreadsheetConflict { .. }));
+
+    let unknown = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: SpreadsheetRevision::new(999_999),
+                ops: vec![set_cells_op("Sheet1", &[("F1", "x")])],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        unknown,
+        VaultError::SpreadsheetConflict { current_rev, ref cells, .. }
+            if current_rev == same.rev
+                && cells == &vec![SheetCellRef {
+                    sheet: "Sheet1".into(),
+                    cell: CellRef::parse_a1("F1").unwrap(),
+                }]
+    ));
+
+    let clear_and_set = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: same.rev,
+                ops: vec![
+                    EditOp::ClearCells {
+                        sheet: "Sheet1".into(),
+                        cells: ClearTargets(vec![ClearCell {
+                            cell: CellRef::parse_a1("E1").unwrap(),
+                            kept: None,
+                        }]),
+                    },
+                    set_cells_op("Sheet1", &[("H1", "'02139")]),
+                ],
+            },
+        )
+        .unwrap();
+    assert!(clear_and_set.calculated);
+    let h1 = clear_and_set
+        .changed
+        .iter()
+        .find(|changed| changed.cell == CellRef::parse_a1("H1").unwrap())
+        .unwrap();
+    assert_eq!(h1.contents, CellValue::Text("02139".into()));
+
+    let old_rev = clear_and_set.rev;
+    drop(vault);
+    let mut reopened = Vault::open(tmp.path()).unwrap();
+    let overview = reopened.read_spreadsheet_overview(&path).unwrap();
+    assert_ne!(overview.rev, old_rev);
+    let restart_conflict = reopened
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: old_rev,
+                ops: vec![set_cells_op("Sheet1", &[("G1", "x")])],
+            },
+        )
+        .unwrap_err();
+    match restart_conflict {
+        VaultError::SpreadsheetConflict {
+            current_rev, cells, ..
+        } => {
+            assert_eq!(current_rev, overview.rev);
+            assert_eq!(
+                cells,
+                vec![SheetCellRef {
+                    sheet: "Sheet1".into(),
+                    cell: CellRef::parse_a1("G1").unwrap(),
+                }]
+            );
+        }
+        other => panic!("expected conflict after restart, got {other:?}"),
+    }
+
+    let fail_path = SpreadsheetPath::new("Work/Fail.sheet").unwrap();
+    let fail_created = reopened
+        .create_spreadsheet(&fail_path, Some("Data"))
+        .unwrap();
+    let file_before = fs::read_to_string(tmp.path().join("Work/Fail.sheet")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tmp.path().join("Work");
+        fs::set_permissions(&work, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = reopened.edit_spreadsheet(
+            &fail_path,
+            &EditBatch {
+                base_rev: fail_created.rev,
+                ops: vec![set_cells_op("Data", &[("A1", "blocked")])],
+            },
+        );
+        fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "write to read-only directory should fail");
+        assert_eq!(
+            fs::read_to_string(tmp.path().join("Work/Fail.sheet")).unwrap(),
+            file_before
+        );
+        let overview = reopened.read_spreadsheet_overview(&fail_path).unwrap();
+        assert_eq!(overview.rev, fail_created.rev);
+        let retried = reopened
+            .edit_spreadsheet(
+                &fail_path,
+                &EditBatch {
+                    base_rev: fail_created.rev,
+                    ops: vec![set_cells_op("Data", &[("A1", "ok")])],
+                },
+            )
+            .unwrap();
+        assert!(retried.calculated);
+        assert_eq!(
+            reopened
+                .read_spreadsheet_cells(
+                    &fail_path,
+                    Some("Data"),
+                    Some(CellRange::parse_a1("A1").unwrap()),
+                    None,
+                    10
+                )
+                .unwrap()
+                .cells[0]
+                .displayed,
+            "ok"
+        );
+    }
+    // A leftover temporary file from a crash is ignored and never listed.
+    fs::write(tmp.path().join("Work/.rain-tmp-99999-0"), "partial garbage").unwrap();
+    let listed = reopened.list_spreadsheets().unwrap();
+    assert!(!listed.iter().any(|s| s.path.as_str().contains(".rain-tmp")));
+    assert!(listed.iter().any(|s| s.path == fail_path));
+}
+
+#[test]
+fn slow_formula_timeout_edit_replaces_formula_and_saves_without_waiting() {
+    let tmp = TempDir::new().unwrap();
+    let path = SpreadsheetPath::new("Slow.sheet").unwrap();
+    fs::write(
+        tmp.path().join("Slow.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+    )
+    .unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    vault.set_spreadsheet_calculation_timeout(std::time::Duration::from_millis(25));
+    let timed_out = vault
+        .read_spreadsheet_cells(&path, None, None, None, 2000)
+        .unwrap();
+    assert!(
+        timed_out
+            .calculation_problem
+            .as_deref()
+            .is_some_and(|reason| reason.contains("took too long")),
+        "{:?}",
+        timed_out.calculation_problem
+    );
+    let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+    let response = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: rev,
+                ops: vec![set_cells_op("Sheet1", &[("A1", "=1+1")])],
+            },
+        )
+        .unwrap();
+    assert!(response.calculated, "{:?}", response.calculation_problem);
+    let a1 = response
+        .changed
+        .iter()
+        .find(|change| change.cell == CellRef::parse_a1("A1").unwrap())
+        .expect("A1 reported");
+    assert_eq!(a1.displayed, "2");
+    assert!(
+        fs::read_to_string(tmp.path().join("Slow.sheet"))
+            .unwrap()
+            .contains("=1+1")
+    );
+}
+
+#[test]
+fn revision_older_than_bounded_history_is_refused_with_all_touched_cells() {
+    use rain_core::{EditBatch, SheetCellRef};
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let path = SpreadsheetPath::new("History.sheet").unwrap();
+    let created = vault.create_spreadsheet(&path, None).unwrap();
+    let mut current = created.rev;
+    for index in 0..70u32 {
+        let response = vault
+            .edit_spreadsheet(
+                &path,
+                &EditBatch {
+                    base_rev: current,
+                    ops: vec![set_cells_op("Sheet1", &[("A1", &index.to_string())])],
+                },
+            )
+            .unwrap();
+        current = response.rev;
+    }
+    let err = vault
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![set_cells_op("Sheet1", &[("B1", "x")])],
+            },
+        )
+        .unwrap_err();
+    match err {
+        VaultError::SpreadsheetConflict {
+            current_rev, cells, ..
+        } => {
+            assert_eq!(current_rev, current);
+            assert_eq!(
+                cells,
+                vec![SheetCellRef {
+                    sheet: "Sheet1".into(),
+                    cell: CellRef::parse_a1("B1").unwrap(),
+                }]
+            );
+        }
+        other => panic!("expected conflict for too-old revision, got {other:?}"),
+    }
+}
+
+#[test]
+fn listing_many_spreadsheets_keeps_revisions_after_content_cache_eviction() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    for index in 1..=21 {
+        let contents = format!("# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n{index}\n");
+        fs::write(tmp.path().join(format!("S{index}.sheet")), contents).unwrap();
+    }
+    let first = SpreadsheetPath::new("S1.sheet").unwrap();
+    let rev_before = vault.read_spreadsheet_overview(&first).unwrap().rev;
+    let listed = vault.list_spreadsheets().unwrap();
+    assert_eq!(listed.len(), 21);
+    let rev_after = vault.read_spreadsheet_overview(&first).unwrap().rev;
+    assert_eq!(rev_after, rev_before);
+    let response = vault
+        .edit_spreadsheet(
+            &first,
+            &EditBatch {
+                base_rev: rev_before,
+                ops: vec![set_cells_op("Sheet1", &[("A1", "99")])],
+            },
+        )
+        .unwrap();
+    assert!(response.calculated);
+}
+
+#[test]
+fn typed_cells_are_literal_including_backslashes_tabs_newlines_and_apostrophes() {
+    use rain_core::EditOp;
+    let mut sheet = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    let values = [
+        ("A1", "C:\\Users", CellValue::Text("C:\\Users".into())),
+        ("A2", "C:\\new", CellValue::Text("C:\\new".into())),
+        ("A3", "tab\there", CellValue::Text("tab\there".into())),
+        ("A4", "line1\nline2", CellValue::Text("line1\nline2".into())),
+        (
+            "A5",
+            "carriage\rreturn",
+            CellValue::Text("carriage\rreturn".into()),
+        ),
+        (
+            "A6",
+            "'leading works here",
+            CellValue::Text("leading works here".into()),
+        ),
+        (
+            "A7",
+            "''leading apostrophe",
+            CellValue::Text("'leading apostrophe".into()),
+        ),
+        ("A8", "#hash", CellValue::Text("#hash".into())),
+        ("A9", "@at", CellValue::Text("@at".into())),
+        ("A10", "'02139", CellValue::Text("02139".into())),
+        ("A11", "'", CellValue::Text(String::new())),
+        ("A13", "1450", CellValue::Number(1450.0)),
+        ("A14", "=1+1", CellValue::Formula("=1+1".into())),
+        ("A15", "TRUE", CellValue::Bool(true)),
+    ];
+    let before = sheet.to_text();
+    let op = EditOp::SetCells {
+        sheet: "Sheet1".into(),
+        cells: rain_core::CellAssignments(
+            values
+                .iter()
+                .map(|(a1, raw, _)| rain_core::CellAssignment {
+                    cell: CellRef::parse_a1(a1).unwrap(),
+                    value: (*raw).into(),
+                    kept: None,
+                })
+                .collect(),
+        ),
+    };
+    let applied = sheet.apply_edit(&[op]).unwrap();
+    let cell = sheet.sheet("Sheet1").unwrap();
+    for (a1, raw, expected) in values {
+        assert_eq!(
+            cell.cells.get(&CellRef::parse_a1(a1).unwrap()),
+            Some(&expected),
+            "{a1} raw {raw:?}"
+        );
+    }
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    sheet.apply_edit(&reverse.ops).unwrap();
+    assert_eq!(sheet.to_text(), before);
+}
+
+#[test]
+fn json_map_cells_keep_exact_numbers_booleans_null_and_empty_string() {
+    use rain_core::{CellInput, EditBatch, EditOp};
+    let mut sheet = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    sheet.sheets[0].cells.insert(
+        CellRef::parse_a1("F1").unwrap(),
+        CellValue::Text("old".into()),
+    );
+    let batch: EditBatch = serde_json::from_str(
+        r#"{
+            "base_rev": 1,
+            "ops": [{
+                "op": "set_cells",
+                "sheet": "Sheet1",
+                "cells": {
+                    "A1": 1e300,
+                    "A2": 1e-9,
+                    "A3": 0.1,
+                    "A4": 1e21,
+                    "B1": true,
+                    "B2": false,
+                    "C1": null,
+                    "F1": null,
+                    "D1": "'02139",
+                    "E1": "C:\\temp"
+                }
+            }]
+        }"#,
+    )
+    .unwrap();
+    let op = &batch.ops[0];
+    assert!(matches!(
+        op,
+        EditOp::SetCells { cells, .. }
+            if matches!(cells.0[0].value, CellInput::Number(_))
+    ));
+    let applied = sheet.apply_edit(&batch.ops).unwrap();
+    let cells = &sheet.sheet("Sheet1").unwrap().cells;
+    let number = |a1: &str| match cells.get(&CellRef::parse_a1(a1).unwrap()) {
+        Some(CellValue::Number(value)) => *value,
+        other => panic!("expected number at {a1}, got {other:?}"),
+    };
+    assert_eq!(number("A1").to_bits(), 1e300_f64.to_bits());
+    assert_eq!(number("A2").to_bits(), 1e-9_f64.to_bits());
+    assert_eq!(number("A3").to_bits(), 0.1_f64.to_bits());
+    assert_eq!(number("A4").to_bits(), 1e21_f64.to_bits());
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("B1").unwrap()),
+        Some(&CellValue::Bool(true))
+    );
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("B2").unwrap()),
+        Some(&CellValue::Bool(false))
+    );
+    assert!(!cells.contains_key(&CellRef::parse_a1("C1").unwrap()));
+    assert!(!cells.contains_key(&CellRef::parse_a1("F1").unwrap()));
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("D1").unwrap()),
+        Some(&CellValue::Text("02139".into()))
+    );
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("E1").unwrap()),
+        Some(&CellValue::Text("C:\\temp".into()))
+    );
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    sheet.apply_edit(&reverse.ops).unwrap();
+    assert_eq!(
+        sheet
+            .sheet("Sheet1")
+            .unwrap()
+            .cells
+            .get(&CellRef::parse_a1("F1").unwrap()),
+        Some(&CellValue::Text("old".into()))
+    );
+
+    // Setting a cell to the empty string clears it (the file's empty cell).
+    let mut empty = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    empty.sheets[0]
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(1.0));
+    let clear_empty = EditOp::SetCells {
+        sheet: "Sheet1".into(),
+        cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+            cell: CellRef::parse_a1("A1").unwrap(),
+            value: "".into(),
+            kept: None,
+        }]),
+    };
+    empty.apply_edit(&[clear_empty]).unwrap();
+    assert!(empty.sheet("Sheet1").unwrap().cells.is_empty());
+}
+
+#[test]
+fn revisions_stay_below_js_safe_limit_and_generation_files_are_safe() {
+    const JS_SAFE: u64 = 1 << 53;
+    let tmp = TempDir::new().unwrap();
+    let path = SpreadsheetPath::new("Rev.sheet").unwrap();
+    fs::write(
+        tmp.path().join("Rev.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+    )
+    .unwrap();
+    let gen_file = tmp.path().join(".rain/spreadsheet-generation");
+    let backup_file = tmp.path().join(".rain/spreadsheet-generation.bak");
+    {
+        let _vault = Vault::open(tmp.path()).unwrap();
+        assert!(!gen_file.exists(), "opening must not take a generation");
+    }
+    let rev1 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert!(
+            gen_file.exists(),
+            "handing out a revision takes a generation"
+        );
+        rev
+    };
+    let rev2 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert_ne!(rev, rev1);
+        rev
+    };
+    fs::write(&gen_file, "damaged").unwrap();
+    let rev3 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert_ne!(rev, rev2);
+        rev
+    };
+    fs::remove_file(&gen_file).unwrap();
+    fs::remove_file(&backup_file).unwrap();
+    let rev4 = {
+        let vault = Vault::open(tmp.path()).unwrap();
+        let rev = vault.read_spreadsheet_overview(&path).unwrap().rev;
+        assert!(rev.value() < JS_SAFE);
+        assert_ne!(rev, rev3);
+        rev
+    };
+    assert_ne!(rev4, rev1);
+}
+
+#[test]
+fn resync_reports_created_for_new_sheet_and_deleted_for_known_never_read_sheet() {
+    let tmp = TempDir::new().unwrap();
+    fs::write(
+        tmp.path().join("Lost.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+    )
+    .unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let lost = SpreadsheetPath::new("Lost.sheet").unwrap();
+    fs::remove_file(tmp.path().join("Lost.sheet")).unwrap();
+    let deleted = vault
+        .resync_spreadsheets(std::slice::from_ref(&lost))
+        .unwrap();
+    assert!(
+        matches!(deleted.as_slice(), [rain_core::VaultEvent::SpreadsheetDeleted { path }] if *path == lost),
+        "{deleted:?}"
+    );
+    fs::write(
+        tmp.path().join("New.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n2\n",
+    )
+    .unwrap();
+    let new_path = SpreadsheetPath::new("New.sheet").unwrap();
+    let created = vault
+        .resync_spreadsheets(std::slice::from_ref(&new_path))
+        .unwrap();
+    assert!(
+        matches!(
+            created.as_slice(),
+            [rain_core::VaultEvent::SpreadsheetCreated { path, .. }] if *path == new_path
+        ),
+        "{created:?}"
+    );
+    let updated = vault
+        .resync_spreadsheets(std::slice::from_ref(&new_path))
+        .unwrap();
+    assert!(
+        updated.is_empty(),
+        "unchanged resync should emit nothing: {updated:?}"
+    );
+}
+
+#[test]
+fn edit_batches_reverse_by_joining_per_operation_reversals_in_opposite_order() {
+    use rain_core::EditOp;
+    let mut sheet = Spreadsheet::new(vec![Sheet::new("Sheet1")]);
+    let ops = vec![
+        rain_core::EditOp::SetCells {
+            sheet: "Sheet1".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: "1".into(),
+                kept: None,
+            }]),
+        },
+        EditOp::SetCells {
+            sheet: "Sheet1".into(),
+            cells: rain_core::CellAssignments(vec![rain_core::CellAssignment {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                value: "2".into(),
+                kept: None,
+            }]),
+        },
+        EditOp::ClearCells {
+            sheet: "Sheet1".into(),
+            cells: rain_core::ClearTargets(vec![rain_core::ClearCell {
+                cell: CellRef::parse_a1("A1").unwrap(),
+                kept: None,
+            }]),
+        },
+    ];
+    let applied = sheet.apply_edit(&ops).unwrap();
+    // Reverse of clear (sets A1=2), reverse of second set (sets A1=1),
+    // reverse of first set (clears A1).
+    assert!(matches!(
+        applied.reverse_ops.as_slice(),
+        [
+            EditOp::SetCells { .. },
+            EditOp::SetCells { .. },
+            EditOp::ClearCells { .. }
+        ]
+    ));
+    let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(2));
+    sheet.apply_edit(&reverse.ops).unwrap();
+    assert!(sheet.sheets[0].cells.is_empty());
 }

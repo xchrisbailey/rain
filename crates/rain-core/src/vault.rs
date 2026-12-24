@@ -1,10 +1,10 @@
 //! Atomic Markdown vault storage with optimistic revision concurrency and advisory locking.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,11 +15,13 @@ use thiserror::Error;
 use crate::domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource, DomainError,
     FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    SearchHit, SpreadsheetPath, TodoItem, VaultEvent,
+    SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent,
 };
 use crate::spreadsheet::{
-    CellRange, CellRef, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, Spreadsheet,
-    SpreadsheetCalculations, SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary,
+    CalcDigest, CellRange, CellRef, ChangedRange, CommittedSpreadsheetEdit, EditBatch,
+    EditCalculationRequest, EditCellChange, PreparedSpreadsheetRead,
+    PreparedSpreadsheetReadOutcome, Sheet, SheetCellRef, Spreadsheet, SpreadsheetCalculations,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetSummary, file_validator,
 };
 
 enum LoadedSpreadsheet {
@@ -31,14 +33,72 @@ enum LoadedSpreadsheet {
 }
 
 const SPREADSHEET_CACHE_CAPACITY: usize = 16;
+const MAX_REVISION_HISTORY: usize = 64;
+const REVISION_COUNTER_BITS: u32 = 20;
+const MAX_REVISION_COUNTER: u32 = (1 << REVISION_COUNTER_BITS) - 1;
+const GENERATION_FILE: &str = "spreadsheet-generation";
+const GENERATION_BACKUP_FILE: &str = "spreadsheet-generation.bak";
 
 #[derive(Default)]
-struct SpreadsheetCache {
-    entries: HashMap<SpreadsheetPath, CachedSpreadsheet>,
+struct SpreadsheetStore {
+    contents: HashMap<SpreadsheetPath, CachedContent>,
+    revisions: HashMap<SpreadsheetPath, RevisionRecord>,
+    known_paths: HashSet<SpreadsheetPath>,
     tick: u64,
+    generation: Option<u32>,
+    counter: u32,
 }
 
-struct CachedSpreadsheet {
+enum Touched {
+    All,
+    Cells(Vec<SheetCellRef>),
+}
+
+struct RevisionRecord {
+    digest: [u8; 32],
+    rev: SpreadsheetRevision,
+    history: VecDeque<(SpreadsheetRevision, Touched)>,
+}
+
+impl RevisionRecord {
+    fn push_history(&mut self, rev: SpreadsheetRevision, touched: Touched) {
+        self.history.push_back((rev, touched));
+        while self.history.len() > MAX_REVISION_HISTORY {
+            self.history.pop_front();
+        }
+    }
+
+    fn check_conflict(
+        &self,
+        base_rev: SpreadsheetRevision,
+        cells: &[SheetCellRef],
+    ) -> Result<(), Vec<SheetCellRef>> {
+        let Some(index) = self.history.iter().position(|(rev, _)| *rev == base_rev) else {
+            return Err(cells.to_vec());
+        };
+        let wanted: BTreeSet<&SheetCellRef> = cells.iter().collect();
+        let mut conflicts = BTreeSet::new();
+        for (_, touched) in self.history.iter().skip(index + 1) {
+            match touched {
+                Touched::All => return Err(cells.to_vec()),
+                Touched::Cells(list) => {
+                    for cell in list {
+                        if wanted.contains(cell) {
+                            conflicts.insert(cell.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if conflicts.is_empty() {
+            Ok(())
+        } else {
+            Err(conflicts.into_iter().collect())
+        }
+    }
+}
+
+struct CachedContent {
     digest: [u8; 32],
     last_used: u64,
     state: CachedSpreadsheetState,
@@ -54,24 +114,121 @@ enum CachedSpreadsheetState {
     },
 }
 
-impl SpreadsheetCache {
+struct TouchOutcome {
+    digest: [u8; 32],
+    rev: SpreadsheetRevision,
+}
+
+impl SpreadsheetStore {
+    fn new(known_paths: HashSet<SpreadsheetPath>) -> Self {
+        Self {
+            contents: HashMap::new(),
+            revisions: HashMap::new(),
+            known_paths,
+            tick: 0,
+            generation: None,
+            counter: 0,
+        }
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.wrapping_add(1);
         self.tick
     }
 
-    fn evict(&mut self) {
-        while self.entries.len() > SPREADSHEET_CACHE_CAPACITY {
+    fn allocate_rev(&mut self) -> Result<SpreadsheetRevision, VaultError> {
+        let generation = self.generation.ok_or_else(|| {
+            VaultError::Io(std::io::Error::other(
+                "spreadsheet revision generation not initialized",
+            ))
+        })?;
+        let counter = self
+            .counter
+            .checked_add(1)
+            .filter(|counter| *counter <= MAX_REVISION_COUNTER)
+            .ok_or_else(|| {
+                VaultError::Io(std::io::Error::other(
+                    "spreadsheet revision counter exhausted",
+                ))
+            })?;
+        self.counter = counter;
+        Ok(SpreadsheetRevision::new(
+            (u64::from(generation) << REVISION_COUNTER_BITS) | u64::from(counter),
+        ))
+    }
+
+    fn evict_contents(&mut self) {
+        while self.contents.len() > SPREADSHEET_CACHE_CAPACITY {
             let oldest = self
-                .entries
+                .contents
                 .iter()
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(path, _)| path.clone());
             let Some(oldest) = oldest else {
                 break;
             };
-            self.entries.remove(&oldest);
+            self.contents.remove(&oldest);
         }
+    }
+
+    fn touch_and_update(
+        &mut self,
+        path: &SpreadsheetPath,
+        bytes: &[u8],
+    ) -> Result<TouchOutcome, VaultError> {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let tick = self.next_tick();
+        let rev = match self.revisions.get(path) {
+            Some(record) if record.digest == digest => record.rev,
+            Some(_) => {
+                let rev = self.allocate_rev()?;
+                let record = self.revisions.get_mut(path).expect("record exists");
+                record.digest = digest;
+                record.rev = rev;
+                record.push_history(rev, Touched::All);
+                rev
+            }
+            None => {
+                let rev = self.allocate_rev()?;
+                let mut history = VecDeque::new();
+                history.push_back((rev, Touched::All));
+                self.revisions.insert(
+                    path.clone(),
+                    RevisionRecord {
+                        digest,
+                        rev,
+                        history,
+                    },
+                );
+                rev
+            }
+        };
+        let needs_content = self
+            .contents
+            .get(path)
+            .is_none_or(|content| content.digest != digest);
+        if needs_content {
+            let state = match decode_spreadsheet(bytes.to_vec()) {
+                LoadedSpreadsheet::Valid(spreadsheet) => CachedSpreadsheetState::Valid {
+                    spreadsheet: Arc::new(spreadsheet),
+                },
+                LoadedSpreadsheet::Invalid { error, text } => {
+                    CachedSpreadsheetState::Invalid { error, text }
+                }
+            };
+            self.contents.insert(
+                path.clone(),
+                CachedContent {
+                    digest,
+                    last_used: tick,
+                    state,
+                },
+            );
+            self.evict_contents();
+        } else if let Some(content) = self.contents.get_mut(path) {
+            content.last_used = tick;
+        }
+        Ok(TouchOutcome { digest, rev })
     }
 }
 
@@ -94,6 +251,90 @@ fn decode_spreadsheet(bytes: Vec<u8>) -> LoadedSpreadsheet {
         Err(error) => LoadedSpreadsheet::Invalid { error, text },
     }
 }
+
+fn cached_state_used_ranges(state: &CachedSpreadsheetState) -> Vec<ChangedRange> {
+    match state {
+        CachedSpreadsheetState::Valid { spreadsheet } => spreadsheet
+            .sheets
+            .iter()
+            .filter_map(|sheet| {
+                sheet.used_range().map(|range| ChangedRange {
+                    sheet: sheet.name.clone(),
+                    range,
+                })
+            })
+            .collect(),
+        CachedSpreadsheetState::Invalid { .. } => Vec::new(),
+    }
+}
+
+fn parse_generation(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|value| *value > 0)
+}
+
+fn read_stored_generation(root: &Path) -> Option<u32> {
+    let rain_dir = root.join(".rain");
+    [GENERATION_FILE, GENERATION_BACKUP_FILE]
+        .iter()
+        .filter_map(|name| fs::read_to_string(rain_dir.join(name)).ok())
+        .filter_map(|raw| parse_generation(&raw))
+        .max()
+}
+
+fn fallback_generation() -> u32 {
+    let mut bytes = [0u8; 4];
+    let random = if getrandom::fill(&mut bytes).is_ok() {
+        u32::from_le_bytes(bytes)
+    } else {
+        0
+    };
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if seconds > 0 && seconds < u64::from(u32::MAX) {
+        let headroom = u32::MAX - seconds as u32;
+        if headroom > 1 {
+            return seconds as u32 + 1 + (random % (headroom - 1));
+        }
+    }
+    random.max(1)
+}
+
+fn write_generation_file(root: &Path, name: &str, generation: u32) -> Result<(), VaultError> {
+    let rain_dir = root.join(".rain");
+    fs::create_dir_all(&rain_dir)?;
+    let path = rain_dir.join(name);
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = rain_dir.join(format!(".rain-tmp-{}-{seq}", std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(format!("{generation}\n").as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_result?;
+    Ok(())
+}
+
+fn take_next_generation(root: &Path) -> Result<u32, VaultError> {
+    let next = match read_stored_generation(root) {
+        Some(stored) => stored.checked_add(1).unwrap_or_else(fallback_generation),
+        None => fallback_generation(),
+    };
+    write_generation_file(root, GENERATION_FILE, next)?;
+    write_generation_file(root, GENERATION_BACKUP_FILE, next)?;
+    Ok(next)
+}
+
 use crate::index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 use crate::markdown::{parse_frontmatter, parse_markdown, serialize_markdown};
 use crate::seed;
@@ -122,6 +363,30 @@ pub enum VaultError {
     /// Attempted to create or rename onto an existing page path.
     #[error("page already exists: {0}")]
     AlreadyExists(PagePath),
+    /// Attempted to create a Spreadsheet at a path that already exists.
+    #[error("spreadsheet already exists: {0}")]
+    SpreadsheetAlreadyExists(SpreadsheetPath),
+    /// Spreadsheet revision conflict on one or more cells.
+    #[error("revision conflict: current revision is {current_rev}")]
+    SpreadsheetConflict {
+        /// Spreadsheet path.
+        path: SpreadsheetPath,
+        /// Current revision of the Spreadsheet.
+        current_rev: SpreadsheetRevision,
+        /// Cells the batch touched that changed since `base_rev`.
+        cells: Vec<SheetCellRef>,
+    },
+    /// A malformed or newer-version Spreadsheet cannot be edited.
+    #[error("spreadsheet is damaged: {message}")]
+    SpreadsheetDamaged {
+        /// Spreadsheet path.
+        path: SpreadsheetPath,
+        /// First parse problem or `line 0: ...`.
+        message: String,
+    },
+    /// An Edit Batch failed validation; nothing was changed.
+    #[error("{0}")]
+    InvalidEdit(String),
     /// Attempted to create or rename onto an existing folder path.
     #[error("folder already exists: {0}")]
     FolderAlreadyExists(FolderPath),
@@ -158,7 +423,7 @@ pub enum VaultError {
 /// filesystem watcher suppresses echo events from Rain's own writes/deletes.
 #[derive(Default)]
 pub struct SelfWriteCache {
-    entries: HashMap<PagePath, (Option<[u8; 32]>, Instant)>,
+    entries: HashMap<String, (Option<[u8; 32]>, Instant)>,
 }
 
 impl SelfWriteCache {
@@ -168,27 +433,54 @@ impl SelfWriteCache {
         Self::default()
     }
 
-    /// Records a write of `bytes` to `path`.
+    /// Records a write of `bytes` to a Page path.
     pub fn record_write(&mut self, path: &PagePath, bytes: &[u8]) {
+        self.record(path.as_str(), bytes);
+    }
+
+    /// Records a deletion of a Page path.
+    pub fn record_delete(&mut self, path: &PagePath) {
+        self.record_deleted(path.as_str());
+    }
+
+    /// Records a write of `bytes` to a Spreadsheet path.
+    pub fn record_spreadsheet_write(&mut self, path: &SpreadsheetPath, bytes: &[u8]) {
+        self.record(path.as_str(), bytes);
+    }
+
+    /// Records a deletion of a Spreadsheet path.
+    pub fn record_spreadsheet_delete(&mut self, path: &SpreadsheetPath) {
+        self.record_deleted(path.as_str());
+    }
+
+    fn record(&mut self, key: &str, bytes: &[u8]) {
         self.prune_expired();
         let digest: [u8; 32] = Sha256::digest(bytes).into();
         self.entries
-            .insert(path.clone(), (Some(digest), Instant::now()));
+            .insert(key.to_owned(), (Some(digest), Instant::now()));
     }
 
-    /// Records a deletion of `path`.
-    pub fn record_delete(&mut self, path: &PagePath) {
+    fn record_deleted(&mut self, key: &str) {
         self.prune_expired();
-        self.entries.insert(path.clone(), (None, Instant::now()));
+        self.entries.insert(key.to_owned(), (None, Instant::now()));
     }
 
-    /// Returns `true` when the current on-disk state of `path` matches a recent self-write/delete.
+    /// Returns `true` when the current on-disk state of a Page path matches a recent self-write/delete.
     pub fn matches_file(&mut self, vault_root: &Path, path: &PagePath) -> bool {
+        self.matches_key(vault_root, path.as_str(), path.to_relative_path())
+    }
+
+    /// Returns `true` when the current on-disk state of a Spreadsheet path matches a recent self-write/delete.
+    pub fn matches_spreadsheet_file(&mut self, vault_root: &Path, path: &SpreadsheetPath) -> bool {
+        self.matches_key(vault_root, path.as_str(), path.to_relative_path())
+    }
+
+    fn matches_key(&mut self, vault_root: &Path, key: &str, relative: &Path) -> bool {
         self.prune_expired();
-        let Some((expected, _)) = self.entries.get(path) else {
+        let Some((expected, _)) = self.entries.get(key) else {
             return false;
         };
-        let abs = vault_root.join(path.to_relative_path());
+        let abs = vault_root.join(relative);
         match expected {
             Some(expected_hash) => match fs::read(&abs) {
                 Ok(bytes) => {
@@ -223,8 +515,9 @@ pub struct Vault {
     root: PathBuf,
     index: VaultIndex,
     self_writes: Arc<Mutex<SelfWriteCache>>,
-    spreadsheets: Mutex<SpreadsheetCache>,
+    spreadsheets: Mutex<Box<SpreadsheetStore>>,
     calculations: Arc<SpreadsheetCalculations>,
+    take_generation_on_read: AtomicBool,
 }
 
 impl Vault {
@@ -238,14 +531,76 @@ impl Vault {
         let db_path = rain_dir.join("index.db");
         let (mut index, _rebuilt) = VaultIndex::open(&db_path)?;
         index.sync_vault(&root)?;
+        let mut initial_paths = Vec::new();
+        collect_spreadsheet_paths(&root, &root, &mut initial_paths)?;
+        let known_paths = initial_paths.into_iter().collect();
 
         Ok(Self {
             root,
             index,
             self_writes: Arc::new(Mutex::new(SelfWriteCache::new())),
-            spreadsheets: Mutex::new(SpreadsheetCache::default()),
+            spreadsheets: Mutex::new(Box::new(SpreadsheetStore::new(known_paths))),
             calculations: Arc::new(SpreadsheetCalculations::default()),
+            take_generation_on_read: AtomicBool::new(true),
         })
+    }
+
+    /// Makes revision reads use the stored generation without taking a new one.
+    ///
+    /// Offline read-only CLI commands use this so polling them never consumes
+    /// generations. Writes still take a generation as usual.
+    pub fn set_read_only_revisions(&self, read_only: bool) {
+        self.take_generation_on_read
+            .store(!read_only, Ordering::SeqCst);
+    }
+
+    fn prepare_revisions(&self, take_generation: bool, lock_held: bool) -> Result<(), VaultError> {
+        let take = take_generation || self.take_generation_on_read.load(Ordering::SeqCst);
+        {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let needs_new = match store.generation {
+                None if take => true,
+                None => {
+                    store.generation = Some(
+                        read_stored_generation(&self.root).unwrap_or_else(fallback_generation),
+                    );
+                    store.counter = 0;
+                    return Ok(());
+                }
+                Some(_) if store.counter >= MAX_REVISION_COUNTER => {
+                    if !take {
+                        store.counter = 0;
+                        return Ok(());
+                    }
+                    true
+                }
+                Some(_) => false,
+            };
+            if !needs_new {
+                return Ok(());
+            }
+        }
+        let _guard = if lock_held {
+            None
+        } else {
+            Some(self.acquire_lock()?)
+        };
+        let mut store = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(_generation) = store.generation
+            && store.counter < MAX_REVISION_COUNTER
+        {
+            return Ok(());
+        }
+        let next = take_next_generation(&self.root)?;
+        store.generation = Some(next);
+        store.counter = 0;
+        Ok(())
     }
 
     /// Seeds the starter 3-page vault if `root` contains no `.md` files, then opens it.
@@ -262,29 +617,255 @@ impl Vault {
         &self.root
     }
 
+    fn read_spreadsheet_bytes(&self, path: &SpreadsheetPath) -> Result<Vec<u8>, VaultError> {
+        let abs = self.root.join(path.to_relative_path());
+        match fs::read(&abs) {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(VaultError::NotFound(path.to_string()))
+            }
+            Err(e) => Err(VaultError::Io(e)),
+        }
+    }
+
     /// Lists all `.sheet` files in the vault (including malformed/newer ones) sorted by path.
     pub fn list_spreadsheets(&self) -> Result<Vec<SpreadsheetSummary>, VaultError> {
         let mut paths = Vec::new();
         collect_spreadsheet_paths(&self.root, &self.root, &mut paths)?;
         paths.sort();
         paths.dedup();
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.prepare_revisions(false, false)?;
         let mut summaries = Vec::with_capacity(paths.len());
         for path in paths {
-            let loaded = self.load_spreadsheet(&path)?;
-            match loaded {
-                LoadedSpreadsheet::Valid(spreadsheet) => summaries.push(SpreadsheetSummary {
-                    path,
+            let bytes = self.read_spreadsheet_bytes(&path)?;
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = store.touch_and_update(&path, &bytes)?;
+            let Some(content) = store.contents.get(&path) else {
+                continue;
+            };
+            let rev = outcome.rev;
+            let summary = match &content.state {
+                CachedSpreadsheetState::Valid { spreadsheet } => SpreadsheetSummary {
+                    path: path.clone(),
+                    rev,
                     sheets: spreadsheet.sheet_names(),
                     problem: None,
-                }),
-                LoadedSpreadsheet::Invalid { error, .. } => summaries.push(SpreadsheetSummary {
-                    path,
+                },
+                CachedSpreadsheetState::Invalid { error, .. } => SpreadsheetSummary {
+                    path: path.clone(),
+                    rev,
                     sheets: Vec::new(),
-                    problem: Some(error),
-                }),
-            }
+                    problem: Some(error.clone()),
+                },
+            };
+            summaries.push(summary);
         }
         Ok(summaries)
+    }
+
+    /// Creates a new Spreadsheet with one empty Sheet, refusing to overwrite an existing file.
+    pub fn create_spreadsheet(
+        &mut self,
+        path: &SpreadsheetPath,
+        sheet_name: Option<&str>,
+    ) -> Result<crate::spreadsheet::CreateSpreadsheetResponse, VaultError> {
+        let _lock = self.acquire_lock()?;
+        self.prepare_revisions(true, true)?;
+        let abs = self.root.join(path.to_relative_path());
+        if fs::symlink_metadata(&abs).is_ok() {
+            return Err(VaultError::SpreadsheetAlreadyExists(path.clone()));
+        }
+        let name = sheet_name.unwrap_or("Sheet1");
+        if name.is_empty() || name.trim() != name {
+            return Err(VaultError::InvalidEdit(
+                "sheet name cannot be empty or have leading/trailing whitespace".to_owned(),
+            ));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(VaultError::InvalidEdit(
+                "sheet name cannot contain control characters".to_owned(),
+            ));
+        }
+        let spreadsheet = Spreadsheet::new(vec![Sheet::new(name)]);
+        let bytes = spreadsheet.to_text().into_bytes();
+        let digest: CalcDigest = Sha256::digest(&bytes).into();
+        self.write_spreadsheet_atomic(path, &bytes)?;
+        let rev = {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rev = store.allocate_rev()?;
+            let tick = store.next_tick();
+            let mut history = VecDeque::new();
+            history.push_back((rev, Touched::All));
+            store.revisions.insert(
+                path.clone(),
+                RevisionRecord {
+                    digest,
+                    rev,
+                    history,
+                },
+            );
+            store.contents.insert(
+                path.clone(),
+                CachedContent {
+                    digest,
+                    last_used: tick,
+                    state: CachedSpreadsheetState::Valid {
+                        spreadsheet: Arc::new(spreadsheet),
+                    },
+                },
+            );
+            store.known_paths.insert(path.clone());
+            store.evict_contents();
+            rev
+        };
+        Ok(crate::spreadsheet::CreateSpreadsheetResponse {
+            path: path.clone(),
+            rev,
+        })
+    }
+
+    /// Checks, applies to a copy, writes atomically, then publishes the new state.
+    ///
+    /// The returned edit has not been calculated yet; call
+    /// [`CommittedSpreadsheetEdit::calculate`] outside the vault lock.
+    pub fn commit_spreadsheet_edit(
+        &mut self,
+        path: &SpreadsheetPath,
+        batch: &EditBatch,
+    ) -> Result<CommittedSpreadsheetEdit, VaultError> {
+        let _lock = self.acquire_lock()?;
+        self.prepare_revisions(true, true)?;
+        let bytes = self.read_spreadsheet_bytes(path)?;
+        let touched_raw = batch.touched_cells();
+        let (old_spreadsheet, old_digest) = {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let outcome = store.touch_and_update(path, &bytes)?;
+            let Some(content) = store.contents.get(path) else {
+                return Err(VaultError::NotFound(path.to_string()));
+            };
+            let Some(record) = store.revisions.get(path) else {
+                return Err(VaultError::NotFound(path.to_string()));
+            };
+            if let Err(cells) = record.check_conflict(batch.base_rev, &touched_raw) {
+                return Err(VaultError::SpreadsheetConflict {
+                    path: path.clone(),
+                    current_rev: outcome.rev,
+                    cells,
+                });
+            }
+            match &content.state {
+                CachedSpreadsheetState::Valid { spreadsheet } => {
+                    (Arc::clone(spreadsheet), outcome.digest)
+                }
+                CachedSpreadsheetState::Invalid { error, .. } => {
+                    return Err(VaultError::SpreadsheetDamaged {
+                        path: path.clone(),
+                        message: error.to_string(),
+                    });
+                }
+            }
+        };
+        let mut updated = (*old_spreadsheet).clone();
+        let applied = updated
+            .apply_edit_in_place(&batch.ops)
+            .map_err(|error| VaultError::InvalidEdit(error.to_string()))?;
+        let new_bytes = updated.to_text().into_bytes();
+        let new_digest: CalcDigest = Sha256::digest(&new_bytes).into();
+        let changes: Vec<EditCellChange> = applied
+            .touched
+            .iter()
+            .map(|item| EditCellChange {
+                sheet: item.sheet.clone(),
+                cell: item.cell,
+                value: updated
+                    .sheets
+                    .iter()
+                    .find(|sheet| sheet.name == item.sheet)
+                    .and_then(|sheet| sheet.cells.get(&item.cell))
+                    .cloned(),
+            })
+            .collect();
+        self.write_spreadsheet_atomic(path, &new_bytes)?;
+        let updated = Arc::new(updated);
+        let new_rev = {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let rev = store.allocate_rev()?;
+            let tick = store.next_tick();
+            if let Some(record) = store.revisions.get_mut(path) {
+                record.digest = new_digest;
+                record.rev = rev;
+                record.push_history(rev, Touched::Cells(applied.touched.clone()));
+            } else {
+                let mut history = VecDeque::new();
+                history.push_back((rev, Touched::Cells(applied.touched.clone())));
+                store.revisions.insert(
+                    path.clone(),
+                    RevisionRecord {
+                        digest: new_digest,
+                        rev,
+                        history,
+                    },
+                );
+            }
+            store.contents.insert(
+                path.clone(),
+                CachedContent {
+                    digest: new_digest,
+                    last_used: tick,
+                    state: CachedSpreadsheetState::Valid {
+                        spreadsheet: Arc::clone(&updated),
+                    },
+                },
+            );
+            store.known_paths.insert(path.clone());
+            store.evict_contents();
+            rev
+        };
+        let reverse = applied.reverse_batch(new_rev);
+        let validator = file_validator(self.root.join(path.to_relative_path()));
+        let request = EditCalculationRequest {
+            old_digest,
+            new_digest,
+            old_spreadsheet,
+            new_spreadsheet: updated,
+            touched: applied.touched.clone(),
+            changes,
+            validator,
+        };
+        Ok(CommittedSpreadsheetEdit::new(
+            path.clone(),
+            new_rev,
+            reverse,
+            Arc::clone(&self.calculations),
+            request,
+        ))
+    }
+
+    /// Applies an Edit Batch to an existing Spreadsheet and calculates results.
+    ///
+    /// Server callers should commit under the vault lock and calculate outside it.
+    pub fn edit_spreadsheet(
+        &mut self,
+        path: &SpreadsheetPath,
+        batch: &EditBatch,
+    ) -> Result<crate::spreadsheet::EditSpreadsheetResponse, VaultError> {
+        let committed = self.commit_spreadsheet_edit(path, batch)?;
+        Ok(committed.calculate())
     }
 
     /// Reads a spreadsheet overview without modifying the file.
@@ -294,13 +875,27 @@ impl Vault {
         &self,
         path: &SpreadsheetPath,
     ) -> Result<SpreadsheetOverview, VaultError> {
-        match self.load_spreadsheet(path)? {
-            LoadedSpreadsheet::Valid(spreadsheet) => Ok(spreadsheet.overview(path.clone())),
-            LoadedSpreadsheet::Invalid { error, text } => Ok(SpreadsheetOverview {
+        self.prepare_revisions(false, false)?;
+        let bytes = self.read_spreadsheet_bytes(path)?;
+        let mut store = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcome = store.touch_and_update(path, &bytes)?;
+        let Some(content) = store.contents.get(path) else {
+            return Err(VaultError::NotFound(path.to_string()));
+        };
+        let rev = outcome.rev;
+        match &content.state {
+            CachedSpreadsheetState::Valid { spreadsheet } => {
+                Ok(spreadsheet.overview(path.clone(), rev))
+            }
+            CachedSpreadsheetState::Invalid { error, text } => Ok(SpreadsheetOverview {
                 path: path.clone(),
+                rev,
                 sheets: Vec::new(),
-                problem: Some(error),
-                text: Some(text),
+                problem: Some(error.clone()),
+                text: Some(text.clone()),
             }),
         }
     }
@@ -325,49 +920,20 @@ impl Vault {
         from: Option<CellRef>,
         limit: usize,
     ) -> Result<PreparedSpreadsheetRead, VaultError> {
+        self.prepare_revisions(false, false)?;
         let abs = self.root.join(path.to_relative_path());
-        let bytes = match fs::read(&abs) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(VaultError::NotFound(path.to_string()));
-            }
-            Err(e) => return Err(VaultError::Io(e)),
-        };
-        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        let bytes = self.read_spreadsheet_bytes(path)?;
+        let digest: CalcDigest = Sha256::digest(&bytes).into();
         let spreadsheet = {
-            let mut cache = self
+            let mut store = self
                 .spreadsheets
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let tick = cache.next_tick();
-            let needs_load = cache
-                .entries
-                .get(path)
-                .is_none_or(|entry| entry.digest != digest);
-            if needs_load {
-                let state = match decode_spreadsheet(bytes) {
-                    LoadedSpreadsheet::Valid(spreadsheet) => CachedSpreadsheetState::Valid {
-                        spreadsheet: Arc::new(spreadsheet),
-                    },
-                    LoadedSpreadsheet::Invalid { error, text } => {
-                        CachedSpreadsheetState::Invalid { error, text }
-                    }
-                };
-                cache.entries.insert(
-                    path.clone(),
-                    CachedSpreadsheet {
-                        digest,
-                        last_used: tick,
-                        state,
-                    },
-                );
-                cache.evict();
-            }
-            let Some(entry) = cache.entries.get_mut(path) else {
+            store.touch_and_update(path, &bytes)?;
+            let Some(content) = store.contents.get(path) else {
                 return Err(VaultError::NotFound(path.to_string()));
             };
-            entry.last_used = tick;
-            match &entry.state {
+            match &content.state {
                 CachedSpreadsheetState::Invalid { error, text } => {
                     let cells = SpreadsheetCells {
                         path: path.clone(),
@@ -403,12 +969,7 @@ impl Vault {
                 "sheet '{name}' not found in {path}"
             )));
         };
-        let validator_path = abs;
-        let validator = Arc::new(move || {
-            fs::read(&validator_path)
-                .ok()
-                .map(|bytes| Sha256::digest(&bytes).into())
-        });
+        let validator = file_validator(abs);
         Ok(PreparedSpreadsheetRead::calculation(
             Arc::clone(&self.calculations),
             path.clone(),
@@ -445,16 +1006,137 @@ impl Vault {
         )))
     }
 
-    fn load_spreadsheet(&self, path: &SpreadsheetPath) -> Result<LoadedSpreadsheet, VaultError> {
-        let abs = self.root.join(path.to_relative_path());
-        let bytes = match fs::read(&abs) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(VaultError::NotFound(path.to_string()));
-            }
-            Err(e) => return Err(VaultError::Io(e)),
+    /// Reloads Spreadsheet paths reported by the filesystem watcher.
+    ///
+    /// Changed files receive a new revision and count as everything having
+    /// moved; new files report created, and deleted files report deleted.
+    pub fn resync_spreadsheets(
+        &mut self,
+        paths: &[SpreadsheetPath],
+    ) -> Result<Vec<VaultEvent>, VaultError> {
+        self.resync_spreadsheets_with_lock(paths, true)
+    }
+
+    fn resync_spreadsheets_with_lock(
+        &mut self,
+        paths: &[SpreadsheetPath],
+        acquire_lock: bool,
+    ) -> Result<Vec<VaultEvent>, VaultError> {
+        let _lock = if acquire_lock {
+            Some(self.acquire_lock()?)
+        } else {
+            None
         };
-        Ok(decode_spreadsheet(bytes))
+        let mut events = Vec::new();
+        for path in paths {
+            let abs = self.root.join(path.to_relative_path());
+            match fs::read(&abs) {
+                Ok(bytes) => {
+                    self.prepare_revisions(true, true)?;
+                    let (was_known, before_digest, before_ranges) = {
+                        let store = self
+                            .spreadsheets
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let known =
+                            store.known_paths.contains(path) || store.revisions.contains_key(path);
+                        let before_digest = store.revisions.get(path).map(|record| record.digest);
+                        let before_ranges = store
+                            .contents
+                            .get(path)
+                            .map(|content| cached_state_used_ranges(&content.state))
+                            .unwrap_or_default();
+                        (known, before_digest, before_ranges)
+                    };
+                    let (outcome, new_ranges) = {
+                        let mut store = self
+                            .spreadsheets
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let outcome = store.touch_and_update(path, &bytes)?;
+                        store.known_paths.insert(path.clone());
+                        let new_ranges = store
+                            .contents
+                            .get(path)
+                            .map(|content| cached_state_used_ranges(&content.state))
+                            .unwrap_or_default();
+                        (outcome, new_ranges)
+                    };
+                    if !was_known {
+                        events.push(VaultEvent::SpreadsheetCreated {
+                            path: path.clone(),
+                            rev: outcome.rev,
+                        });
+                    } else if before_digest != Some(outcome.digest) {
+                        let mut changed_ranges = new_ranges;
+                        if changed_ranges.is_empty() {
+                            changed_ranges = before_ranges;
+                        }
+                        events.push(VaultEvent::SpreadsheetUpdated {
+                            path: path.clone(),
+                            rev: outcome.rev,
+                            changed_ranges,
+                        });
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    let removed = {
+                        let mut store = self
+                            .spreadsheets
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let known =
+                            store.known_paths.remove(path) || store.revisions.contains_key(path);
+                        store.contents.remove(path);
+                        store.revisions.remove(path);
+                        known
+                    };
+                    if removed {
+                        events.push(VaultEvent::SpreadsheetDeleted { path: path.clone() });
+                    }
+                }
+                Err(error) => return Err(VaultError::Io(error)),
+            }
+        }
+        Ok(events)
+    }
+
+    /// Rescans every Spreadsheet for outside changes and deletions.
+    pub fn resync_all_spreadsheets(&mut self) -> Result<Vec<VaultEvent>, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let mut paths = Vec::new();
+        collect_spreadsheet_paths(&self.root, &self.root, &mut paths)?;
+        paths.sort();
+        paths.dedup();
+        let mut events = Vec::new();
+        let missing: Vec<SpreadsheetPath> = {
+            let store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store
+                .known_paths
+                .iter()
+                .filter(|path| {
+                    !paths.contains(path) && !self.root.join(path.to_relative_path()).exists()
+                })
+                .cloned()
+                .collect()
+        };
+        if !missing.is_empty() {
+            let mut store = self
+                .spreadsheets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in missing {
+                store.known_paths.remove(&path);
+                store.contents.remove(&path);
+                store.revisions.remove(&path);
+                events.push(VaultEvent::SpreadsheetDeleted { path });
+            }
+        }
+        events.extend(self.resync_spreadsheets_with_lock(&paths, false)?);
+        Ok(events)
     }
 
     /// Returns the shared self-write cache handle for wiring into [`crate::VaultWatcher`].
@@ -1440,6 +2122,42 @@ impl Vault {
         Ok(())
     }
 
+    fn write_spreadsheet_atomic(
+        &self,
+        path: &SpreadsheetPath,
+        bytes: &[u8],
+    ) -> Result<(), VaultError> {
+        let abs = self.root.join(path.to_relative_path());
+        let parent = abs.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+
+        if let Ok(mut cache) = self.self_writes.lock() {
+            cache.record_spreadsheet_write(path, bytes);
+        }
+
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".rain-tmp-{}-{seq}", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&tmp_path, &abs)?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_result?;
+        Ok(())
+    }
+
     fn record_self_delete(&self, path: &PagePath) {
         if let Ok(mut cache) = self.self_writes.lock() {
             cache.record_delete(path);
@@ -1778,5 +2496,60 @@ mod tests {
         .unwrap();
         assert_eq!(read_value(&vault), "23");
         assert_eq!(vault.calculations.spawned_workers(), 2);
+    }
+
+    #[test]
+    fn generation_rolls_over_when_counter_is_exhausted() {
+        let tmp = TempDir::new().unwrap();
+        let path = SpreadsheetPath::new("Roll.sheet").unwrap();
+        fs::write(
+            tmp.path().join("Roll.sheet"),
+            "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\n",
+        )
+        .unwrap();
+        let vault = Vault::open(tmp.path()).unwrap();
+        write_generation_file(tmp.path(), GENERATION_FILE, 1).unwrap();
+        write_generation_file(tmp.path(), GENERATION_BACKUP_FILE, 1).unwrap();
+        {
+            let mut store = vault.spreadsheets.lock().unwrap();
+            store.generation = Some(1);
+            store.counter = MAX_REVISION_COUNTER;
+        }
+        let overview = vault.read_spreadsheet_overview(&path).unwrap();
+        assert_eq!(overview.rev.value() >> REVISION_COUNTER_BITS, 2);
+        assert_eq!(overview.rev.value() & u64::from(MAX_REVISION_COUNTER), 1);
+        assert!(overview.rev.value() < (1 << 53));
+    }
+
+    #[test]
+    fn concurrent_vaults_take_distinct_generations() {
+        use std::sync::Barrier;
+
+        let tmp = TempDir::new().unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let vault_a = Vault::open(tmp.path()).unwrap();
+        let vault_b = Vault::open(tmp.path()).unwrap();
+        let handles: Vec<_> = [("A.sheet", vault_a), ("B.sheet", vault_b)]
+            .into_iter()
+            .map(|(name, mut vault)| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    vault
+                        .create_spreadsheet(&SpreadsheetPath::new(name).unwrap(), None)
+                        .unwrap()
+                        .rev
+                })
+            })
+            .collect();
+        let revisions: Vec<u64> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap().value())
+            .collect();
+        assert_ne!(
+            revisions[0] >> REVISION_COUNTER_BITS,
+            revisions[1] >> REVISION_COUNTER_BITS
+        );
+        assert!(revisions.iter().all(|rev| *rev < (1 << 53)));
     }
 }

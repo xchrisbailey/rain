@@ -361,6 +361,12 @@ impl SpreadsheetPath {
             if seg.eq_ignore_ascii_case(".rain") {
                 return Err(invalid("path cannot reference '.rain'"));
             }
+            if seg.eq_ignore_ascii_case(".git") {
+                return Err(invalid("path cannot reference '.git'"));
+            }
+            if seg.starts_with('.') {
+                return Err(invalid("path cannot contain hidden segments"));
+            }
         }
 
         if !s.ends_with(".sheet") {
@@ -478,6 +484,42 @@ impl From<u64> for PageRevision {
 }
 
 impl fmt::Display for PageRevision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Monotonic per-Spreadsheet revision used for optimistic concurrency (`base_rev`).
+///
+/// The high bits carry a vault generation that changes on every restart so a
+/// revision from a previous run can never collide with a current one.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct SpreadsheetRevision(pub u64);
+
+impl SpreadsheetRevision {
+    /// Creates a new [`SpreadsheetRevision`] from a raw counter value.
+    #[must_use]
+    pub const fn new(rev: u64) -> Self {
+        Self(rev)
+    }
+
+    /// Returns the underlying revision number.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+impl From<u64> for SpreadsheetRevision {
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl fmt::Display for SpreadsheetRevision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
@@ -701,6 +743,27 @@ pub enum VaultEvent {
         to: PagePath,
         /// Revision of the renamed page.
         rev: PageRevision,
+    },
+    /// A new Spreadsheet was created.
+    SpreadsheetCreated {
+        /// Created Spreadsheet path.
+        path: SpreadsheetPath,
+        /// Initial revision.
+        rev: SpreadsheetRevision,
+    },
+    /// An existing Spreadsheet was updated (by an edit or an outside change).
+    SpreadsheetUpdated {
+        /// Updated Spreadsheet path.
+        path: SpreadsheetPath,
+        /// New revision after the update.
+        rev: SpreadsheetRevision,
+        /// Compact ranges covering edited cells and results that changed.
+        changed_ranges: Vec<crate::spreadsheet::ChangedRange>,
+    },
+    /// A Spreadsheet file was removed outside Rain.
+    SpreadsheetDeleted {
+        /// Deleted Spreadsheet path.
+        path: SpreadsheetPath,
     },
     /// A full vault rescan completed.
     VaultRescanned,

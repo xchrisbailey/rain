@@ -16,7 +16,7 @@ pub use domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarPermission,
     CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus, DomainError,
     FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    SearchHit, SpreadsheetPath, TodoItem, VaultEvent, Wikilink,
+    SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent, Wikilink,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{
@@ -29,11 +29,15 @@ pub use paths::{
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::{
-    Alignment, CellFormat, CellPage, CellRange, CellRef, CellValue, CellValueType, ColorChoice,
-    FormatRange, FormatRule, FrozenPanes, MAX_COLUMNS, MAX_READ_CELLS, MAX_ROWS, NamedColor,
-    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, ResolvedCellFormat, Sheet, SheetCell,
-    SheetOverview, Spreadsheet, SpreadsheetCells, SpreadsheetDate, SpreadsheetOverview,
-    SpreadsheetParseError, SpreadsheetSummary,
+    Alignment, AppliedEdit, CellAssignment, CellAssignments, CellFormat, CellInput, CellPage,
+    CellRange, CellRef, CellValue, CellValueType, ChangedRange, ChangedResult, ClearCell,
+    ClearTargets, ColorChoice, CommittedSpreadsheetEdit, CreateSpreadsheetResponse, EditBatch,
+    EditError, EditOp, EditSpreadsheetResponse, FormatRange, FormatRule, FrozenPanes,
+    MAX_CHANGED_RESULTS, MAX_COLUMNS, MAX_EDIT_BODY_BYTES, MAX_EDIT_CELLS, MAX_READ_CELLS,
+    MAX_ROWS, NamedColor, NewCellError, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
+    ResolvedCellFormat, Sheet, SheetCell, SheetCellRef, SheetOverview, Spreadsheet,
+    SpreadsheetCells, SpreadsheetDate, SpreadsheetOverview, SpreadsheetParseError,
+    SpreadsheetSummary, encode_typed_cell, parse_typed_cell,
 };
 pub use vault::{SelfWriteCache, Vault, VaultError};
 pub use watcher::{VaultWatchEvent, VaultWatcher};

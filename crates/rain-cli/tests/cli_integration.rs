@@ -701,3 +701,454 @@ plain\t42\t=TEXT(LAMBDA(x,x),\"0\")
         input
     );
 }
+
+#[test]
+fn cli_sheet_create_set_edit_offline_json_and_reverse() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let created_file = "# rain-spreadsheet 1\n\n@sheet Sheet1\n";
+
+    let (ok, val) = run_json(&["--vault", v, "--json", "sheet", "create", "Budget"], None);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Budget.sheet");
+    let rev = val["data"]["rev"].as_u64().unwrap();
+    assert!(rev < (1 << 53));
+    assert!(tmp.path().join("Budget.sheet").is_file());
+    assert!(!tmp.path().join("Budget.sheet.md").exists());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        created_file
+    );
+    let gen_path = tmp.path().join(".rain/spreadsheet-generation");
+    let backup_path = tmp.path().join(".rain/spreadsheet-generation.bak");
+    let gen_before = fs::read(&gen_path).unwrap();
+    let backup_before = fs::read(&backup_path).unwrap();
+
+    // Read-only CLI commands must not consume a generation.
+    let (ok, _) = run_json(&["--vault", v, "--json", "sheet", "list"], None);
+    assert!(ok);
+    let (ok, info) = run_json(&["--vault", v, "--json", "sheet", "info", "Budget"], None);
+    assert!(ok && info["data"]["rev"].as_u64().unwrap() < (1 << 53));
+    let (ok, _) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "read", "Budget", "--range", "A1",
+        ],
+        None,
+    );
+    assert!(ok);
+    assert_eq!(fs::read(&gen_path).unwrap(), gen_before);
+    assert_eq!(fs::read(&backup_path).unwrap(), backup_before);
+
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "create", "Budget.sheet"],
+        None,
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    assert!(
+        val["error"].as_str().unwrap().contains("already exists"),
+        "{val}"
+    );
+
+    for bad in ["../Escape", "/abs/Abs", ".rain/Cache", ".git/Secret"] {
+        let (ok, val) = run_json(&["--vault", v, "--json", "sheet", "create", bad], None);
+        assert!(!ok && val["ok"] == false, "{bad} -> {val}");
+    }
+
+    // A supplied base_rev offline is refused as from before a restart.
+    let stale_batch = serde_json::json!({
+        "base_rev": rev,
+        "ops": [{"op": "set_cells", "sheet": "Sheet1", "cells": {"A1": "1"}}]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&stale_batch.to_string()),
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    let error = val["error"].as_str().unwrap();
+    assert!(error.contains("running Rain server"), "{error}");
+    assert!(error.contains("leaving base_rev out"), "{error}");
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "sheet",
+            "set",
+            "Budget",
+            "Sheet1",
+            "A1=1",
+            "--base-rev",
+            &rev.to_string(),
+        ],
+        None,
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    let error = val["error"].as_str().unwrap();
+    assert!(error.contains("running Rain server"), "{error}");
+    assert!(error.contains("leaving base_rev out"), "{error}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        created_file
+    );
+
+    // Without base_rev the batch applies to the file as it is now.
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "set", "Budget", "Sheet1", "A1=1", "B1==A1+1",
+            "C1=02139",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["calculated"], true);
+    assert_eq!(val["data"]["changed_results_known"], true);
+    let changes = val["data"]["changed"].as_array().unwrap();
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["cell"] == "B1" && c["displayed"] == "2"),
+        "{val}"
+    );
+    assert!(
+        changes.iter().any(|c| c["cell"] == "C1"
+            && c["contents"]["type"] == "text"
+            && c["contents"]["value"] == "02139"),
+        "{val}"
+    );
+    let set_file = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n1\t=A1+1\t02139\n";
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        set_file
+    );
+    let reverse = val["data"]["reverse"].clone();
+    let reverse_without_rev = {
+        let mut value = reverse.clone();
+        value.as_object_mut().unwrap().remove("base_rev");
+        serde_json::to_string(&value).unwrap()
+    };
+
+    // Live read sees the calculated result.
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "read", "Budget", "--range", "B1",
+        ],
+        None,
+    );
+    assert!(ok && val["data"]["cells"][0]["displayed"] == "2", "{val}");
+
+    // Applying the reversing batch from stdin restores the file byte for byte.
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&reverse_without_rev),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        created_file
+    );
+
+    let set_again = serde_json::json!({
+        "ops": [{
+            "op": "set_cells",
+            "sheet": "Sheet1",
+            "cells": {
+                "A1": "1",
+                "B1": "=A1+1",
+                "C1": "02139"
+            }
+        }]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&set_again.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let set_file = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
+
+    let clear_batch = serde_json::json!({
+        "ops": [
+            {"op": "clear_cells", "sheet": "Sheet1", "cells": ["A1"]},
+            {"op": "set_cells", "sheet": "Sheet1", "cells": {"A2": "'02139"}}
+        ]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&clear_batch.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["calculated"], true);
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1 B\n=A1+1\t02139\n@rows 2\n02139\n"
+    );
+    let clear_reverse = {
+        let mut value = val["data"]["reverse"].clone();
+        value.as_object_mut().unwrap().remove("base_rev");
+        serde_json::to_string(&value).unwrap()
+    };
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&clear_reverse),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        set_file
+    );
+
+    // set can clear cells; human output works too.
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "set", "Budget", "Sheet1", "D1=hello",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "set", "Budget", "Sheet1", "--clear", "D1",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap(),
+        set_file
+    );
+
+    // Typed text is literal (no file escapes); JSON map numbers/bools/null work.
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "sheet",
+            "set",
+            "Budget",
+            "Sheet1",
+            "F1=C:\\Users",
+            "G1=C:\\new",
+            "H1=1",
+            "H2=FALSE",
+            "H3=old",
+            "H4=old",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let map_batch = serde_json::json!({
+        "ops": [{
+            "op": "set_cells",
+            "sheet": "Sheet1",
+            "cells": {
+                "H1": 1e300,
+                "H2": true,
+                "H3": null,
+                "H4": ""
+            }
+        }]
+    });
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some(&map_batch.to_string()),
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "sheet", "read", "Budget", "--range", "F1:H4",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    let cells = val["data"]["cells"].as_array().unwrap();
+    let cell = |a1: &str| {
+        cells
+            .iter()
+            .find(|cell| cell["cell"] == a1)
+            .unwrap_or_else(|| panic!("missing {a1}: {cells:?}"))
+    };
+    assert_eq!(cell("F1")["contents"]["value"], "C:\\Users");
+    assert_eq!(cell("G1")["contents"]["value"], "C:\\new");
+    assert_eq!(cell("H1")["contents"]["type"], "number");
+    assert_eq!(cell("H2")["contents"]["type"], "bool");
+    assert_eq!(cell("H2")["contents"]["value"], true);
+    assert!(cells.iter().all(|c| c["cell"] != "H3" && c["cell"] != "H4"));
+
+    let out = rain_cmd()
+        .args(["--vault", v, "sheet", "set", "Budget", "Sheet1", "E1=human"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("Saved Budget.sheet"), "{stdout}");
+
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "edit", "Budget"],
+        Some("{not json"),
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+}
+
+#[tokio::test]
+async fn cli_sheet_create_set_edit_live_server_and_two_writers() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let token = handle.local_token().to_owned();
+    let vault = tmp.path().to_str().unwrap().to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        let base_args = |json_out: bool| {
+            let mut args = vec![
+                "--vault",
+                vault.as_str(),
+                "--server",
+                url.as_str(),
+                "--token",
+                token.as_str(),
+            ];
+            if json_out {
+                args.push("--json");
+            }
+            args
+        };
+        let mut create_args = base_args(true);
+        create_args.extend(["sheet", "create", "Live"]);
+        let (ok, val) = run_json(&create_args, None);
+        assert!(ok && val["ok"] == true, "{val}");
+        let rev = val["data"]["rev"].as_u64().unwrap();
+        assert_eq!(val["data"]["path"], "Live.sheet");
+
+        let mut set_args = base_args(true);
+        let rev_str = rev.to_string();
+        set_args.extend([
+            "sheet",
+            "set",
+            "Live.sheet",
+            "Sheet1",
+            "A1=10",
+            "B1==A1*2",
+            "--base-rev",
+            &rev_str,
+        ]);
+        let (ok, val) = run_json(&set_args, None);
+        assert!(ok && val["ok"] == true, "{val}");
+        assert!(
+            val["data"]["changed"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["cell"] == "B1" && c["displayed"] == "20"),
+            "{val}"
+        );
+        let base = val["data"]["rev"].as_u64().unwrap();
+        let base_str = base.to_string();
+
+        // Two CLI writers at once, different cells from the same base: both succeed.
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| {
+                let mut args = base_args(true);
+                args.extend([
+                    "sheet",
+                    "set",
+                    "Live",
+                    "Sheet1",
+                    "C1=left",
+                    "--base-rev",
+                    &base_str,
+                ]);
+                run_json(&args, None)
+            });
+            let right = scope.spawn(|| {
+                let mut args = base_args(true);
+                args.extend([
+                    "sheet",
+                    "set",
+                    "Live",
+                    "Sheet1",
+                    "D1=right",
+                    "--base-rev",
+                    &base_str,
+                ]);
+                run_json(&args, None)
+            });
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        assert!(left.0 && left.1["ok"] == true, "{:?}", left);
+        assert!(right.0 && right.1["ok"] == true, "{:?}", right);
+        let latest = left.1["data"]["rev"]
+            .as_u64()
+            .unwrap()
+            .max(right.1["data"]["rev"].as_u64().unwrap());
+        let latest_str = latest.to_string();
+
+        // Two CLI writers at once, same cell: one wins, one is refused.
+        let (one, two) = std::thread::scope(|scope| {
+            let one = scope.spawn(|| {
+                let mut args = base_args(true);
+                args.extend([
+                    "sheet",
+                    "set",
+                    "Live",
+                    "Sheet1",
+                    "E1=one",
+                    "--base-rev",
+                    &latest_str,
+                ]);
+                run_json(&args, None)
+            });
+            let two = scope.spawn(|| {
+                let mut args = base_args(true);
+                args.extend([
+                    "sheet",
+                    "set",
+                    "Live",
+                    "Sheet1",
+                    "E1=two",
+                    "--base-rev",
+                    &latest_str,
+                ]);
+                run_json(&args, None)
+            });
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        let wins = [&one, &two]
+            .iter()
+            .filter(|(ok, val)| *ok && val["ok"] == true)
+            .count();
+        assert_eq!(wins, 1, "one={one:?} two={two:?}");
+        let refused = if one.0 { &two } else { &one };
+        assert!(!refused.0 && refused.1["ok"] == false, "{refused:?}");
+        assert!(
+            refused.1["error"]
+                .as_str()
+                .unwrap()
+                .contains("revision conflict"),
+            "{refused:?}"
+        );
+
+        // edit from stdin against the live server, including the reverse batch.
+        let mut read_args = base_args(true);
+        read_args.extend(["sheet", "info", "Live"]);
+        let (ok, info) = run_json(&read_args, None);
+        assert!(ok && info["ok"] == true, "{info}");
+        let current = info["data"]["rev"].as_u64().unwrap();
+        let batch = serde_json::json!({
+            "base_rev": current,
+            "ops": [{"op": "clear_cells", "sheet": "Sheet1", "cells": ["A1"]}]
+        });
+        let mut edit_args = base_args(true);
+        edit_args.extend(["sheet", "edit", "Live"]);
+        let (ok, val) = run_json(&edit_args, Some(&batch.to_string()));
+        assert!(ok && val["ok"] == true, "{val}");
+        let reverse = serde_json::to_string(&val["data"]["reverse"]).unwrap();
+        let (ok, val) = run_json(&edit_args, Some(&reverse));
+        assert!(ok && val["ok"] == true, "{val}");
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}

@@ -12,8 +12,9 @@ use std::process::ExitCode;
 
 use clap::Parser as _;
 use rain_core::{
-    CellRange, CellRef, FolderPath, MAX_READ_CELLS, PagePath, SpreadsheetPath, TodoFilter,
-    serialize_page,
+    CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
+    EditOp, EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PagePath, SpreadsheetPath,
+    SpreadsheetRevision, TodoFilter, VaultError, serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -300,7 +301,148 @@ async fn handle_sheet_cmd(
     cmd: SheetCmd,
     json_out: bool,
 ) -> Result<(), String> {
+    if let Backend::Local(vault) = backend {
+        vault.set_read_only_revisions(true);
+    }
     match cmd {
+        SheetCmd::Create { target, sheet } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
+            let path =
+                SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
+            let created = match backend {
+                Backend::Remote(client) => client
+                    .create_spreadsheet(&path, sheet.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .create_spreadsheet(&path, sheet.as_deref())
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&created);
+            } else {
+                println!(
+                    "Created {} at revision {}",
+                    created.path,
+                    created.rev.value()
+                );
+            }
+            Ok(())
+        }
+        SheetCmd::Set {
+            target,
+            sheet,
+            cells,
+            clear,
+            base_rev,
+        } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
+            let path =
+                SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
+            let assignments = cells
+                .iter()
+                .map(|raw| {
+                    let Some((cell_raw, value)) = raw.split_once('=') else {
+                        return Err(format!("expected CELL=VALUE, got '{raw}'"));
+                    };
+                    let cell = CellRef::parse_a1(cell_raw)?;
+                    Ok(CellAssignment {
+                        cell,
+                        value: value.to_owned().into(),
+                        kept: None,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let clears = clear
+                .iter()
+                .map(|raw| CellRef::parse_a1(raw).map(|cell| ClearCell { cell, kept: None }))
+                .collect::<Result<Vec<_>, String>>()?;
+            if assignments.is_empty() && clears.is_empty() {
+                return Err("set needs at least one CELL=VALUE or --clear CELL".to_owned());
+            }
+            let base_given = base_rev.is_some();
+            let base_rev = match base_rev {
+                Some(rev) => SpreadsheetRevision::new(rev),
+                None => {
+                    let overview = match backend {
+                        Backend::Remote(client) => client
+                            .read_spreadsheet(&path)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                        Backend::Local(vault) => vault
+                            .read_spreadsheet_overview(&path)
+                            .map_err(|e| e.to_string())?,
+                    };
+                    overview.rev
+                }
+            };
+            let mut ops = Vec::new();
+            if !assignments.is_empty() {
+                ops.push(EditOp::SetCells {
+                    sheet: sheet.clone(),
+                    cells: CellAssignments(assignments),
+                });
+            }
+            if !clears.is_empty() {
+                ops.push(EditOp::ClearCells {
+                    sheet,
+                    cells: ClearTargets(clears),
+                });
+            }
+            let batch = EditBatch { base_rev, ops };
+            emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
+        }
+        SheetCmd::Edit { target, base_rev } => {
+            if let Backend::Local(vault) = backend {
+                vault.set_read_only_revisions(false);
+            }
+            let path =
+                SpreadsheetPath::normalize_with_extension(&target).map_err(|e| e.to_string())?;
+            let mut raw = String::new();
+            std::io::stdin()
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("stdin read failed: {e}"))?;
+            let parsed: Value =
+                serde_json::from_str(&raw).map_err(|e| format!("invalid edit batch JSON: {e}"))?;
+            let mut value = if parsed.is_array() {
+                json!({ "ops": parsed })
+            } else {
+                parsed
+            };
+            let base_given = base_rev.is_some()
+                || value
+                    .as_object()
+                    .is_some_and(|object| object.contains_key("base_rev"));
+            if let Some(rev) = base_rev
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("base_rev".to_owned(), json!(rev));
+            }
+            let needs_rev = value
+                .as_object()
+                .is_some_and(|object| !object.contains_key("base_rev"));
+            if needs_rev {
+                let overview = match backend {
+                    Backend::Remote(client) => client
+                        .read_spreadsheet(&path)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    Backend::Local(vault) => vault
+                        .read_spreadsheet_overview(&path)
+                        .map_err(|e| e.to_string())?,
+                };
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("base_rev".to_owned(), json!(overview.rev.value()));
+                }
+            }
+            let batch: EditBatch =
+                serde_json::from_value(value).map_err(|e| format!("invalid edit batch: {e}"))?;
+            emit_sheet_edit(backend, &path, &batch, json_out, base_given).await
+        }
         SheetCmd::List => {
             let spreadsheets = match backend {
                 Backend::Remote(client) => client
@@ -461,6 +603,58 @@ async fn handle_sheet_cmd(
             Ok(())
         }
     }
+}
+
+async fn emit_sheet_edit(
+    backend: &mut Backend,
+    path: &SpreadsheetPath,
+    batch: &EditBatch,
+    json_out: bool,
+    base_given: bool,
+) -> Result<(), String> {
+    let response: EditSpreadsheetResponse = match backend {
+        Backend::Remote(client) => client
+            .edit_spreadsheet(path, batch)
+            .await
+            .map_err(|e| e.to_string())?,
+        Backend::Local(vault) => match vault.edit_spreadsheet(path, batch) {
+            Ok(response) => response,
+            Err(VaultError::SpreadsheetConflict { current_rev, .. }) if base_given => {
+                return Err(format!(
+                    "base_rev {} is from before a restart: checking stale revisions needs a running Rain server; leaving base_rev out applies the batch to the file as it is now (current revision is {})",
+                    batch.base_rev.value(),
+                    current_rev.value()
+                ));
+            }
+            Err(error) => return Err(error.to_string()),
+        },
+    };
+    if json_out {
+        emit_json_ok(&response);
+    } else {
+        println!(
+            "Saved {} at revision {} ({} changed results, {} new errors)",
+            response.path,
+            response.rev.value(),
+            response.changed_total,
+            response.new_errors.len()
+        );
+        for change in &response.changed {
+            match &change.error {
+                Some(error) => println!("  {}!{}	{error}", change.sheet, change.cell.to_a1()),
+                None => println!(
+                    "  {}!{}	{}",
+                    change.sheet,
+                    change.cell.to_a1(),
+                    change.displayed
+                ),
+            }
+        }
+        if let Some(reason) = &response.calculation_problem {
+            println!("Results not calculated: {reason}");
+        }
+    }
+    Ok(())
 }
 
 async fn handle_folder_cmd(

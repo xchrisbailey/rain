@@ -675,3 +675,143 @@ fn random_formulas_give_the_same_results_after_save_and_reopen() {
     })
     .check();
 }
+
+type EditSpecCell = (u32, u32, String);
+type EditSpecOp = (bool, usize, Vec<EditSpecCell>);
+
+fn edit_spec_gen() -> Gen<Vec<EditSpecOp>> {
+    let mut raw_tokens: Vec<String> = token_catalog().into_iter().map(|(raw, _)| raw).collect();
+    raw_tokens.extend(
+        [
+            "C:\\Users",
+            "C:\\new",
+            "tab\there",
+            "line1\nline2",
+            "carriage\rreturn",
+            "'apostrophe",
+            "''already",
+            "#hash",
+            "@first",
+            "",
+            "1e3",
+            "=SUM(A1:A2)",
+        ]
+        .map(str::to_owned),
+    );
+    let cell = pbt_gen::tuple((row_gen(), column_gen(), pbt_gen::constant_from(raw_tokens)));
+    pbt_gen::vec(
+        pbt_gen::tuple((
+            pbt_gen::bool(),
+            pbt_gen::usize_range(0..=2),
+            pbt_gen::vec(cell, 1..=4),
+        )),
+        1..=3,
+    )
+}
+
+fn insert_extras(text: &str, extras: &[String]) -> String {
+    let mut modified = String::new();
+    let lines: Vec<&str> = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
+        .collect();
+    let mut seen_rows = false;
+    for line in lines {
+        if line.starts_with("@sheet ") {
+            seen_rows = false;
+            modified.push_str(line);
+            modified.push('\n');
+            for extra in extras {
+                modified.push_str(extra);
+                modified.push('\n');
+            }
+        } else if line.starts_with("@rows ") && !seen_rows {
+            seen_rows = true;
+            for extra in extras {
+                modified.push_str(extra);
+                modified.push('\n');
+            }
+            modified.push_str(line);
+            modified.push('\n');
+        } else {
+            modified.push_str(line);
+            modified.push('\n');
+        }
+    }
+    modified
+}
+
+#[tear_pbt::test(runs = 120)]
+fn applying_an_edit_batch_then_its_reverse_restores_canonical_bytes() {
+    property(
+        pbt_gen::tuple((spreadsheet_gen(), extras_gen(), edit_spec_gen())),
+        |cx, (spreadsheet, extras, spec)| {
+            let base_text = spreadsheet.to_text();
+            let with_extras = insert_extras(&base_text, &extras);
+            let mut before = match Spreadsheet::parse(&with_extras) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    prop_assert!(
+                        false,
+                        "failed to parse fixture at {}: {err}\n{with_extras}",
+                        err.line
+                    );
+                    return;
+                }
+            };
+            let canonical_before = before.to_text();
+            prop_assert_eq!(&canonical_before, &with_extras);
+            let sheet_count = before.sheets.len();
+            let mut ops = Vec::new();
+            for (is_set, sheet_idx, cells) in &spec {
+                let sheet = format!("Sheet {}", sheet_idx % sheet_count + 1);
+                if *is_set {
+                    ops.push(rain_core::EditOp::SetCells {
+                        sheet,
+                        cells: rain_core::CellAssignments(
+                            cells
+                                .iter()
+                                .map(|(row, column, value)| rain_core::CellAssignment {
+                                    cell: CellRef::new(*row, *column),
+                                    value: value.clone().into(),
+                                    kept: None,
+                                })
+                                .collect(),
+                        ),
+                    });
+                } else {
+                    ops.push(rain_core::EditOp::ClearCells {
+                        sheet,
+                        cells: rain_core::ClearTargets(
+                            cells
+                                .iter()
+                                .map(|(row, column, _)| rain_core::ClearCell {
+                                    cell: CellRef::new(*row, *column),
+                                    kept: None,
+                                })
+                                .collect(),
+                        ),
+                    });
+                }
+            }
+            let applied = match before.apply_edit(&ops) {
+                Ok(applied) => applied,
+                Err(err) => {
+                    prop_assert!(false, "valid batch rejected: {err}");
+                    return;
+                }
+            };
+            let reverse = applied.reverse_batch(rain_core::SpreadsheetRevision::new(1));
+            let restored = before.apply_edit(&reverse.ops);
+            prop_assert!(restored.is_ok(), "reverse rejected: {:?}", restored.err());
+            prop_assert_eq!(&before.to_text(), &canonical_before);
+            cx.collect(if reverse.ops.is_empty() {
+                "empty-reverse"
+            } else {
+                "reverse-ops"
+            });
+        },
+    )
+    .check();
+}
