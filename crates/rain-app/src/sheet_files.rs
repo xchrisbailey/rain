@@ -5,12 +5,9 @@
 //! Mac, so the same flow works against an embedded or a remote server.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use rain_client::ClientError;
 use rain_core::{
@@ -438,8 +435,6 @@ pub fn resolve_export_choice(choice: &SaveFileChoice) -> Option<(ExportFormat, P
     Some((format, path))
 }
 
-static EXPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 fn write_export_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = dest
         .parent()
@@ -448,28 +443,8 @@ fn write_export_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     if !parent.is_dir() {
         return Err(format!("the folder {} does not exist", parent.display()));
     }
-    let pid = std::process::id();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let counter = EXPORT_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let temp = parent.join(format!(".rain-export-{pid}-{nanos}-{counter}.tmp"));
-    let write_result = (|| -> Result<(), std::io::Error> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, dest)?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(format!("could not write {}: {error}", dest.display()));
-    }
-    Ok(())
+    rain_core::atomic::write_atomic(dest, bytes, ".rain-export", None)
+        .map_err(|error| format!("could not write {}: {error}", dest.display()))
 }
 
 fn human_export_size(bytes: usize) -> String {

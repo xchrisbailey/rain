@@ -1,6 +1,7 @@
 //! Core domain types, Markdown <-> Block codec, atomic vault storage,
 //! derived SQLite WAL + FTS5 index, and FSEvents watcher for Rain.
 
+pub mod atomic;
 pub mod config;
 pub mod domain;
 pub mod index;
