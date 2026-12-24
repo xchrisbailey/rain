@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::super::engine::Engine;
-use super::super::{CellRange, CellRef, CellValue, CellValueType, Spreadsheet, build_sheet_cell};
+use super::super::{
+    CellRange, CellRef, CellValue, CellValueType, Spreadsheet, build_sheet_cell, panic_message,
+};
 use super::ExportError;
 
 /// One cell's calculated result, independent of the engine.
@@ -212,15 +214,5 @@ pub(crate) fn calculate_in_worker_cancellable(
                 return Err("calculation worker stopped unexpectedly".to_owned());
             }
         }
-    }
-}
-
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic".to_owned()
     }
 }

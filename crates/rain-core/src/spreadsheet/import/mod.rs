@@ -19,7 +19,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::{CellRef, CellValue, Spreadsheet, SpreadsheetDate, format_number};
+use super::{CellRef, CellValue, Spreadsheet, SpreadsheetDate, format_number, panic_message};
 use crate::domain::SpreadsheetPath;
 
 /// Maximum source file size accepted for import (50 MB).
@@ -558,16 +558,6 @@ pub fn plan_import_bytes_with_options(
             "import refused after an internal parser failure: {}",
             panic_message(&*payload)
         ))),
-    }
-}
-
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic".to_owned()
     }
 }
 

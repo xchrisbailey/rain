@@ -6,13 +6,13 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::edit::{EditError, EditOp, validate_cell_ref, validate_kept};
+use super::edit::{EditError, EditOp, validate_cell_ref, validate_kept, validate_range};
 use super::engine::Engine;
 use super::formula::{ReferenceEdit, rewrite_formula};
 use super::structure::{validate_cell_value, validate_formats, validate_preserved};
 use super::{
     Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
-    FormatsRestore, MAX_COLUMNS, MAX_ROWS, Sheet, Spreadsheet,
+    FormatsRestore, MAX_COLUMNS, MAX_ROWS, Sheet, Spreadsheet, is_false,
 };
 
 /// Maximum cells one paste, fill or restore batch may cover.
@@ -37,10 +37,6 @@ pub struct ClipboardCell {
     /// True when this cell was a spilled result copied as its current value.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spilled: bool,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// One clipped format rule inside a clipboard block, using 0-based inclusive offsets.
@@ -295,17 +291,6 @@ pub(crate) fn copy_block_with_engine(
     }
     block.cells = cells_by_offset.into_values().collect();
     Ok(block)
-}
-
-fn validate_range(range: CellRange) -> Result<(), EditError> {
-    validate_cell_ref(range.start)?;
-    validate_cell_ref(range.end)?;
-    if range.start.row > range.end.row || range.start.column > range.end.column {
-        return Err(EditError(
-            "range start must be before or equal to range end".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 pub(crate) fn clip_formats(rules: &[FormatRule], range: CellRange) -> Vec<ClipboardFormatRule> {

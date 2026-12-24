@@ -5,6 +5,9 @@
 //! LET/LAMBDA variables. The function table is IronCalc's, the same one the
 //! importer strips prefixes with.
 
+use super::super::formula_text::{
+    copy_brackets, copy_double_quoted, copy_single_quoted, is_identifier_char, read_identifier,
+};
 use std::collections::HashMap;
 
 use ironcalc_base::expressions::parser::static_analysis::add_implicit_intersection;
@@ -472,81 +475,4 @@ fn parse_call(chars: &[char], open: usize, end: usize) -> Option<(Vec<(usize, us
         index += 1;
     }
     None
-}
-
-fn read_identifier(chars: &[char], start: usize, end: usize) -> Option<usize> {
-    if start >= end {
-        return None;
-    }
-    let first = chars[start];
-    if !(first.is_alphabetic() || first == '_' || first == '\\') {
-        return None;
-    }
-    let mut index = start + 1;
-    while index < end && is_identifier_char(chars[index]) {
-        index += 1;
-    }
-    Some(index)
-}
-
-fn is_identifier_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\' | '$')
-}
-
-fn copy_double_quoted(chars: &[char], index: &mut usize, end: usize, out: &mut String) {
-    out.push('"');
-    *index += 1;
-    while *index < end {
-        let ch = chars[*index];
-        out.push(ch);
-        *index += 1;
-        if ch == '"' {
-            if *index < end && chars[*index] == '"' {
-                out.push('"');
-                *index += 1;
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn copy_single_quoted(chars: &[char], index: &mut usize, end: usize, out: &mut String) {
-    out.push('\'');
-    *index += 1;
-    while *index < end {
-        let ch = chars[*index];
-        out.push(ch);
-        *index += 1;
-        if ch == '\'' {
-            if *index < end && chars[*index] == '\'' {
-                out.push('\'');
-                *index += 1;
-            } else {
-                break;
-            }
-        }
-    }
-}
-
-fn copy_brackets(chars: &[char], index: &mut usize, end: usize, out: &mut String) {
-    let mut depth = 0usize;
-    while *index < end {
-        let ch = chars[*index];
-        out.push(ch);
-        *index += 1;
-        if ch == '\'' && *index < end {
-            out.push(chars[*index]);
-            *index += 1;
-            continue;
-        }
-        if ch == '[' {
-            depth += 1;
-        } else if ch == ']' {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                break;
-            }
-        }
-    }
 }

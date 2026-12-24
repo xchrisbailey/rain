@@ -4,7 +4,6 @@
 //! server to keep a calculated Spreadsheet loaded, change cells, recalculate,
 //! and list which results changed.
 
-use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -26,7 +25,7 @@ use super::formula::formula_result_may_change;
 use super::structure::RewriteRecord;
 use super::{
     CellRange, CellRef, CellValue, CellValueType, MAX_COLUMNS, MAX_ROWS, ResultChange, Sheet,
-    Spreadsheet, SpreadsheetDate,
+    Spreadsheet, SpreadsheetDate, panic_message,
 };
 
 /// Maximum formula length Rain passes to the engine (Excel's limit).
@@ -908,16 +907,6 @@ pub(super) fn guarded<T>(operation: impl FnOnce() -> Result<T, String>) -> Resul
         Ok(Ok(value)) => Ok(value),
         Ok(Err(message)) => Err(EngineError::Failed(message)),
         Err(payload) => Err(EngineError::Panicked(panic_message(&*payload))),
-    }
-}
-
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_owned()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic".to_owned()
     }
 }
 

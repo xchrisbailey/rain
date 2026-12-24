@@ -277,11 +277,6 @@ fn value_type_name(value_type: CellValueType) -> &'static str {
     }
 }
 
-fn column_letter(column: u32) -> String {
-    let a1 = CellRef::new(1, column).to_a1();
-    a1.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned()
-}
-
 fn is_kept_cell(cell: &SheetCell, calculation_problem: bool) -> bool {
     !calculation_problem && !cell.live && !cell.calculated
 }
@@ -1498,7 +1493,7 @@ fn build_read_spreadsheet_response(
         let column_widths: Map<String, Value> = sheet
             .column_widths
             .iter()
-            .map(|(column, width)| (column_letter(*column), json!(width)))
+            .map(|(column, width)| (rain_core::column_letters(*column), json!(width)))
             .collect();
         let kept_cells: Vec<String> = sheet
             .kept_cells
