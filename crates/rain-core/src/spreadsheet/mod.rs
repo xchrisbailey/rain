@@ -56,8 +56,10 @@ mod calc;
 mod codec;
 mod edit;
 mod engine;
+mod formula;
+mod structure;
 
-pub(crate) use calc::CalcQuery;
+pub(crate) use calc::{CalcQuery, PrecomputedStructural};
 pub use calc::{
     CommittedSpreadsheetEdit, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
     SpreadsheetDisplaySnapshot,
@@ -71,7 +73,12 @@ pub use edit::{
     EditError, EditOp, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell,
     typed_cell_text,
 };
-pub(crate) use engine::{Engine, EngineError, EngineResult};
+pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
+pub use structure::{
+    ColumnsRestore, FormulaOverride, FormulaRestore, RowsRestore, SheetRestore, SheetSnapshot,
+    StructureChange,
+};
+pub(crate) use structure::{apply_structural, is_structural, validate_structural};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -90,8 +97,8 @@ pub const MAX_ROWS: u32 = 1_048_576;
 pub const MAX_COLUMNS: u32 = 16_384;
 /// Maximum cells returned by one range read.
 pub const MAX_READ_CELLS: usize = 2_000;
-/// Maximum JSON body size accepted for one Edit Batch.
-pub const MAX_EDIT_BODY_BYTES: usize = 1_000_000;
+/// Maximum JSON body size accepted for one Edit Batch (64 MiB).
+pub const MAX_EDIT_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Current on-disk format version.
 pub const FILE_VERSION: u32 = 1;
 /// Maximum characters allowed in one cell value.
@@ -563,14 +570,14 @@ pub struct ResolvedCellFormat {
 pub enum FormatRange {
     /// Cell or rectangular range.
     Cells(CellRange),
-    /// Whole columns `from..=to`.
+    /// Whole columns \`from..=to\`.
     Columns {
         /// First column (1-based).
         from: u32,
         /// Last column (1-based).
         to: u32,
     },
-    /// Whole rows `from..=to`.
+    /// Whole rows \`from..=to\`.
     Rows {
         /// First row (1-based).
         from: u32,
@@ -684,14 +691,14 @@ pub struct FormatRule {
 }
 
 /// A comment or unknown `@` line retained verbatim.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PreservedLine {
     pub(super) text: String,
     pub(super) anchor: ExtraAnchor,
 }
 
 /// Placement anchor inside a sheet's canonical line order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum ExtraAnchor {
     AfterSheet,
     AfterColumns,
@@ -1145,6 +1152,21 @@ pub struct ChangedResult {
     pub spilled: bool,
 }
 
+/// One cell whose result would change without a legitimate cause.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultChange {
+    /// Sheet name.
+    pub sheet: String,
+    /// Cell address.
+    pub cell: CellRef,
+    /// Displayed result before the edit.
+    pub old: String,
+    /// Displayed result after the edit.
+    pub new: String,
+    /// Why the result changed.
+    pub reason: String,
+}
+
 /// One new formula error introduced by an edit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewCellError {
@@ -1181,6 +1203,19 @@ pub struct EditSpreadsheetResponse {
     pub reverse: EditBatch,
     /// Compact ranges covering edited cells and results that changed.
     pub changed_ranges: Vec<ChangedRange>,
+    /// Structural changes made by this edit, when rows, columns or Sheets changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<StructureChange>,
+    /// False when the structural result comparison was skipped (timeout or calculation failure).
+    #[serde(default = "default_true")]
+    pub results_compared: bool,
+    /// Why results were not compared, when results_compared is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_problem: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Reply to creating a Spreadsheet.
@@ -1334,6 +1369,55 @@ pub(crate) fn formula_sheet_ranges(spreadsheet: &Spreadsheet) -> Vec<ChangedRang
             })
         })
         .collect()
+}
+
+/// Compact ranges covering everything a structural edit moved or rewrote.
+pub(crate) fn structural_changed_ranges(
+    old: &Spreadsheet,
+    new: &Spreadsheet,
+    structure: &StructureChange,
+    structure_cells: &[SheetCellRef],
+) -> Vec<ChangedRange> {
+    let mut ranges = Vec::new();
+    for sheet_name in &structure.rows_or_columns_moved {
+        let new_range = new.sheet(sheet_name).and_then(Sheet::used_range);
+        let old_range = old.sheet(sheet_name).and_then(Sheet::used_range);
+        if let Some(range) = merge_ranges(old_range, new_range) {
+            ranges.push(ChangedRange {
+                sheet: sheet_name.clone(),
+                range,
+            });
+        }
+    }
+    for range in compact_changed_ranges(structure_cells) {
+        let covered = ranges.iter().any(|existing| {
+            existing.sheet == range.sheet
+                && existing.range.contains(range.range.start)
+                && existing.range.contains(range.range.end)
+        });
+        if !covered {
+            ranges.push(range);
+        }
+    }
+    ranges
+}
+
+/// Appends structural ranges to a reply's changed ranges without duplicating covered ones.
+pub(crate) fn append_changed_ranges(
+    mut ranges: Vec<ChangedRange>,
+    extra: &[ChangedRange],
+) -> Vec<ChangedRange> {
+    for range in extra {
+        let covered = ranges.iter().any(|existing| {
+            existing.sheet == range.sheet
+                && existing.range.contains(range.range.start)
+                && existing.range.contains(range.range.end)
+        });
+        if !covered {
+            ranges.push(range.clone());
+        }
+    }
+    ranges
 }
 
 /// Ranges for a reply/event whose changed results are not known.

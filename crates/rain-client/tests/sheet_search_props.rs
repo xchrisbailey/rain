@@ -50,6 +50,50 @@ async fn settle(client: &RainClient) {
     }
 }
 
+async fn edit_batch(
+    client: &RainClient,
+    path: &SpreadsheetPath,
+    base_rev: rain_core::SpreadsheetRevision,
+    ops: Vec<EditOp>,
+) -> rain_core::EditSpreadsheetResponse {
+    let batch = EditBatch {
+        base_rev,
+        ops,
+        allow_changed_results: false,
+    };
+    match client.edit_spreadsheet(path, &batch).await {
+        Ok(response) => response,
+        Err(rain_client::ClientError::ResultChangeRefused { .. }) => {
+            let mut accepted = batch;
+            accepted.allow_changed_results = true;
+            client.edit_spreadsheet(path, &accepted).await.unwrap()
+        }
+        Err(error) => panic!("edit failed: {error:?}"),
+    }
+}
+
+fn normalized_hit(hit: &SearchHit) -> serde_json::Value {
+    let mut value = serde_json::to_value(hit).expect("hit serializes");
+    value.as_object_mut().expect("hit object").remove("score");
+    value
+}
+
+fn assert_hits_match(server: &[SearchHit], fresh: &[SearchHit], context: &str) {
+    assert_eq!(
+        server.iter().map(normalized_hit).collect::<Vec<_>>(),
+        fresh.iter().map(normalized_hit).collect::<Vec<_>>(),
+        "{context} differed from fresh index"
+    );
+    for (left, right) in server.iter().zip(fresh) {
+        assert!(
+            (left.score() - right.score()).abs() < 1e-9,
+            "{context} score differed: {} vs {}",
+            left.score(),
+            right.score()
+        );
+    }
+}
+
 fn spreadsheet_hits(hits: Vec<SearchHit>, path: &SpreadsheetPath) -> Vec<SearchHit> {
     hits.into_iter()
         .filter(|hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path == *path))
@@ -101,7 +145,82 @@ async fn search_index_matches_fresh_index_after_random_edit_series() {
     }
 
     let mut seed = 0x5eed_1234u32;
+    let mut shadow: Vec<String> = vec!["Data".to_owned()];
+    historical.insert("Data".to_owned());
     for iteration in 0..8u32 {
+        let structural = match iteration {
+            0 => Some(EditOp::InsertRows {
+                sheet: "Data".into(),
+                row: 2,
+                count: 1,
+                restore: None,
+            }),
+            1 => Some(EditOp::DeleteRows {
+                sheet: "Data".into(),
+                row: 2,
+                count: 1,
+                restore: None,
+            }),
+            2 => Some(EditOp::InsertColumns {
+                sheet: "Data".into(),
+                column: 2,
+                count: 1,
+                restore: None,
+            }),
+            3 => Some(EditOp::DeleteColumns {
+                sheet: "Data".into(),
+                column: 2,
+                count: 1,
+                restore: None,
+            }),
+            4 => {
+                let name = "Added".to_owned();
+                shadow.push(name.clone());
+                historical.insert(name.clone());
+                Some(EditOp::AddSheet {
+                    name,
+                    index: None,
+                    restore: None,
+                })
+            }
+            5 => {
+                let old = shadow.remove(0);
+                let new = format!("Renamed {iteration}");
+                shadow.push(new.clone());
+                historical.insert(old.clone());
+                historical.insert(new.clone());
+                Some(EditOp::RenameSheet {
+                    sheet: old,
+                    name: new,
+                    restore: None,
+                })
+            }
+            6 => {
+                let from = 0;
+                let to = 1 % shadow.len();
+                let name = shadow.remove(from);
+                shadow.insert(to, name.clone());
+                Some(EditOp::MoveSheet {
+                    sheet: name,
+                    index: to as u32,
+                })
+            }
+            7 => {
+                let name = shadow.pop().expect("more than one Sheet");
+                historical.insert(name.clone());
+                Some(EditOp::DeleteSheet {
+                    sheet: name,
+                    restore: None,
+                })
+            }
+            _ => None,
+        };
+        if let Some(op) = structural {
+            let response = edit_batch(&client, &path, rev, vec![op]).await;
+            assert!(response.calculated, "{:?}", response.calculation_problem);
+            rev = response.rev;
+        }
+
         let edit_count = 1 + next(&mut seed) % 4;
         for _ in 0..edit_count {
             let value = 1000 + next(&mut seed) % 9000;
@@ -110,33 +229,33 @@ async fn search_index_matches_fresh_index_after_random_edit_series() {
             } else {
                 "D1"
             };
+            let sheet = shadow[next(&mut seed) as usize % shadow.len()].clone();
             let text = value.to_string();
             historical.insert(text.clone());
-            let response = client
-                .edit_spreadsheet(
-                    &path,
-                    &EditBatch {
-                        base_rev: rev,
-                        ops: vec![sheet_set("Data", &[(cell, text.as_str())])],
-                    },
-                )
-                .await
-                .unwrap();
+            let response = edit_batch(
+                &client,
+                &path,
+                rev,
+                vec![sheet_set(&sheet, &[(cell, text.as_str())])],
+            )
+            .await;
             assert!(response.calculated, "{:?}", response.calculation_problem);
             rev = response.rev;
         }
         settle(&client).await;
 
-        let cells = client
-            .read_spreadsheet_cells(&path, Some("Data"), None, None, Some(2000))
-            .await
-            .unwrap();
         let mut queries = historical.clone();
-        for cell in &cells.cells {
-            let displayed = cell.displayed.trim();
-            if !displayed.is_empty() {
-                queries.insert(displayed.to_owned());
-                historical.insert(displayed.to_owned());
+        for sheet in &shadow {
+            let cells = client
+                .read_spreadsheet_cells(&path, Some(sheet), None, None, Some(2000))
+                .await
+                .unwrap();
+            for cell in &cells.cells {
+                let displayed = cell.displayed.trim();
+                if !displayed.is_empty() {
+                    queries.insert(displayed.to_owned());
+                    historical.insert(displayed.to_owned());
+                }
             }
         }
 
@@ -155,9 +274,10 @@ async fn search_index_matches_fresh_index_after_random_edit_series() {
             );
             let server_hits = spreadsheet_hits(server_results.hits, &path);
             let fresh_hits = spreadsheet_hits(fresh.search(&query, 100).unwrap(), &path);
-            assert_eq!(
-                server_hits, fresh_hits,
-                "iteration {iteration} query {query:?} differed from fresh index"
+            assert_hits_match(
+                &server_hits,
+                &fresh_hits,
+                &format!("iteration {iteration} query {query:?}"),
             );
         }
     }
