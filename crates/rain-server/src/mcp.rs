@@ -200,7 +200,7 @@ pub fn tool_specs() -> Vec<Value> {
     vec![
         json!({
             "name": "list_pages",
-            "description": "List pages in the Rain vault, optionally filtered by folder.",
+            "description": "List pages and spreadsheets in the Rain vault, optionally filtered by folder.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -367,7 +367,7 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "delete_folder",
-            "description": "Delete a folder, moving contained pages to .rain/trash/ by default.",
+            "description": "Delete a folder, moving contained Pages and Spreadsheets to .rain/trash/ by default.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -417,7 +417,10 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
         "list_pages" => {
             let folder = args.get("folder").and_then(Value::as_str);
             let pages = vault.list_pages(folder).map_err(|e| e.to_string())?;
-            Ok(json!({ "pages": pages }))
+            let spreadsheets = vault
+                .list_spreadsheets_in(folder)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "pages": pages, "spreadsheets": spreadsheets }))
         }
         "read_page" => {
             let target = args

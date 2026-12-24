@@ -1837,7 +1837,8 @@ impl RainApp {
                         }
                         VaultEvent::SpreadsheetCreated { .. }
                         | VaultEvent::SpreadsheetUpdated { .. }
-                        | VaultEvent::SpreadsheetDeleted { .. } => {}
+                        | VaultEvent::SpreadsheetDeleted { .. }
+                        | VaultEvent::SpreadsheetRenamed { .. } => {}
                     }
                 }
                 AppMsg::WsStatus(connected) => {
