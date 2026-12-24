@@ -798,6 +798,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     );
 
     let scroll_area = col()
+        .key("sidebar-scroll")
         .grow(1.0)
         .min_h(0.0)
         .w_full()

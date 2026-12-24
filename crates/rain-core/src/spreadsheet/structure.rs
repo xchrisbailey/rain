@@ -110,6 +110,73 @@ pub struct StructureChange {
     /// True when Sheets were added, renamed, reordered or deleted.
     #[serde(default)]
     pub sheets_changed: bool,
+    /// Ordered moves that let a client carry pending cell text to its new address.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<StructureMove>,
+}
+
+/// One structural move, in the order it was applied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StructureMove {
+    /// Rows inserted before the 1-based row.
+    InsertRows {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based row where the new rows start.
+        row: u32,
+        /// Number of rows inserted.
+        count: u32,
+    },
+    /// Rows deleted starting at the 1-based row.
+    DeleteRows {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based first deleted row.
+        row: u32,
+        /// Number of rows deleted.
+        count: u32,
+    },
+    /// Columns inserted before the 1-based column.
+    InsertColumns {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based column where the new columns start.
+        column: u32,
+        /// Number of columns inserted.
+        count: u32,
+    },
+    /// Columns deleted starting at the 1-based column.
+    DeleteColumns {
+        /// Sheet name.
+        sheet: String,
+        /// 1-based first deleted column.
+        column: u32,
+        /// Number of columns deleted.
+        count: u32,
+    },
+    /// Sheet renamed.
+    RenameSheet {
+        /// Previous Sheet name.
+        sheet: String,
+        /// New Sheet name.
+        name: String,
+    },
+    /// Sheet added; no existing cell moves.
+    AddSheet {
+        /// New Sheet name.
+        name: String,
+    },
+    /// Sheet moved in tab order; cells stay at their addresses.
+    MoveSheet {
+        /// Sheet name.
+        sheet: String,
+    },
+    /// Sheet deleted.
+    DeleteSheet {
+        /// Deleted Sheet name.
+        sheet: String,
+    },
 }
 
 impl StructureChange {
@@ -120,6 +187,7 @@ impl StructureChange {
             }
         }
         self.sheets_changed |= other.sheets_changed;
+        self.moves.extend(other.moves.iter().cloned());
     }
 }
 
@@ -904,7 +972,7 @@ pub(crate) fn apply_structural(
     op: &EditOp,
     spreadsheet: &mut Spreadsheet,
 ) -> Result<StructuralOutcome, EditError> {
-    match op {
+    let mut outcome = match op {
         EditOp::InsertRows {
             sheet,
             row,
@@ -984,7 +1052,61 @@ pub(crate) fn apply_structural(
             apply_delete_sheet(spreadsheet, sheet, restore.as_deref())
         }
         _ => Err(EditError("not a structural operation".to_owned())),
+    }?;
+    let movement = match op {
+        EditOp::InsertRows {
+            sheet, row, count, ..
+        } => Some(StructureMove::InsertRows {
+            sheet: sheet.clone(),
+            row: *row,
+            count: *count,
+        }),
+        EditOp::DeleteRows {
+            sheet, row, count, ..
+        } => Some(StructureMove::DeleteRows {
+            sheet: sheet.clone(),
+            row: *row,
+            count: *count,
+        }),
+        EditOp::InsertColumns {
+            sheet,
+            column,
+            count,
+            ..
+        } => Some(StructureMove::InsertColumns {
+            sheet: sheet.clone(),
+            column: *column,
+            count: *count,
+        }),
+        EditOp::DeleteColumns {
+            sheet,
+            column,
+            count,
+            ..
+        } => Some(StructureMove::DeleteColumns {
+            sheet: sheet.clone(),
+            column: *column,
+            count: *count,
+        }),
+        EditOp::RenameSheet { sheet, name, .. } => Some(StructureMove::RenameSheet {
+            sheet: sheet.clone(),
+            name: name.trim().to_owned(),
+        }),
+        EditOp::AddSheet { name, .. } => Some(StructureMove::AddSheet {
+            name: name.trim().to_owned(),
+        }),
+        EditOp::MoveSheet { sheet, .. } => Some(StructureMove::MoveSheet {
+            sheet: sheet.clone(),
+        }),
+        EditOp::DeleteSheet { sheet, .. } => Some(StructureMove::DeleteSheet {
+            sheet: sheet.clone(),
+        }),
+        _ => None,
+    };
+    if let Some(movement) = movement {
+        outcome.structure.moves.push(movement);
     }
+    Ok(outcome)
 }
 
 enum AxisRestore<'a> {
@@ -1409,6 +1531,7 @@ fn apply_axis(
         structure: StructureChange {
             rows_or_columns_moved: vec![target_name],
             sheets_changed: false,
+            moves: Vec::new(),
         },
         rewrites,
         structure_cells,
@@ -1696,6 +1819,7 @@ fn apply_add_sheet(
         structure: StructureChange {
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
+            moves: Vec::new(),
         },
         rewrites: Vec::new(),
         structure_cells,
@@ -1733,6 +1857,7 @@ fn apply_rename_sheet(
             structure: StructureChange {
                 rows_or_columns_moved: Vec::new(),
                 sheets_changed: true,
+                moves: Vec::new(),
             },
             rewrites: Vec::new(),
             structure_cells: Vec::new(),
@@ -1844,6 +1969,7 @@ fn apply_rename_sheet(
         structure: StructureChange {
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
+            moves: Vec::new(),
         },
         rewrites,
         structure_cells,
@@ -1873,6 +1999,7 @@ fn apply_move_sheet(
         structure: StructureChange {
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
+            moves: Vec::new(),
         },
         rewrites: Vec::new(),
         structure_cells: Vec::new(),
@@ -1996,6 +2123,7 @@ fn apply_delete_sheet(
         structure: StructureChange {
             rows_or_columns_moved: Vec::new(),
             sheets_changed: true,
+            moves: Vec::new(),
         },
         rewrites,
         structure_cells,
