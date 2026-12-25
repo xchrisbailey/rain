@@ -45,11 +45,19 @@ fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
 
 fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
     pump_until(rt, label, |app| {
+        let clipboard = &app.spreadsheet.clipboard;
         app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
             && app.spreadsheet.edit.pending_conflict_check.is_none()
             && app.spreadsheet.edit.notice.is_none()
             && app.spreadsheet.edit.failed_edits.is_empty()
+            && clipboard.pending_copy.is_none()
+            && clipboard.copy_request.is_none()
+            && clipboard.pending_write.is_none()
+            && !clipboard.write_dispatched
+            && clipboard.pending_pastes.is_empty()
+            && clipboard.paste_reads_pending == 0
+            && clipboard.pending_fill_to_data.is_none()
     });
     pump_until(rt, label, |app| {
         !app.spreadsheet.loading_overview
