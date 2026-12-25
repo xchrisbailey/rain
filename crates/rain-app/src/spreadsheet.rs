@@ -1664,7 +1664,17 @@ impl SpreadsheetState {
         };
         let started_rev = self.rev.map(|r| r.0).unwrap_or(0);
         let now = Instant::now();
-        for block in self.visible_blocks() {
+        let mut wanted = self.visible_blocks();
+        // The selected cell can be scrolled out of view, and an edit of it waits for its contents.
+        let anchor = self.selection.anchor;
+        let selected = BlockKey {
+            row: anchor.row / BLOCK_ROWS,
+            col: anchor.col / BLOCK_COLS,
+        };
+        if !wanted.is_empty() && wanted.len() < MAX_LOADED_BLOCKS && !wanted.contains(&selected) {
+            wanted.push(selected);
+        }
+        for block in wanted {
             let info = self.blocks.entry(block).or_default();
             if info.in_flight.is_some() {
                 continue;

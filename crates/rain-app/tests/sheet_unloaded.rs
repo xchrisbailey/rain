@@ -801,3 +801,40 @@ fn double_click_and_formula_focus_use_real_pointer_and_focus_paths() {
     assert_eq!(app.rt.state.spreadsheet.edit.buffer.text, "hellox");
     stop(app);
 }
+
+#[test]
+fn a_selected_cell_scrolled_out_of_view_still_loads_so_typing_is_not_stuck() {
+    let rows: String = (1..=3000).map(|row| format!("r{row}\n")).collect();
+    let file = format!("# rain-spreadsheet 1\n\n@sheet S\n@rows 1\n{rows}");
+    let mut app = start_gated_app(&[("S.sheet", &file)], true);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    // Selected without scrolling to it, as after scrolling far away from a selection.
+    select(&mut app.rt, "A2500");
+    pump_until(&mut app.rt, "off-screen contents shown", |app| {
+        app.spreadsheet.formula_contents() == "r2500"
+    });
+    send_key(&mut app.rt, Key::Enter);
+    type_text(&mut app.rt, "!");
+    pump_until(&mut app.rt, "editor open", |app| {
+        app.spreadsheet.edit.mode == EditMode::Edit
+    });
+    send_key(&mut app.rt, Key::Enter);
+    wait_saved(&mut app.rt);
+
+    select(&mut app.rt, "A1200");
+    type_text(&mut app.rt, "new");
+    pump_until(&mut app.rt, "replace started", |app| {
+        app.spreadsheet.edit.mode == EditMode::Replace
+    });
+    send_key(&mut app.rt, Key::Enter);
+    wait_saved(&mut app.rt);
+
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    assert_eq!(
+        disk,
+        file.replace("\nr2500\n", "\nr2500!\n")
+            .replace("\nr1200\n", "\nnew\n")
+    );
+    stop(app);
+}
