@@ -351,10 +351,14 @@ fn sidebar_tree_holds_both_kinds_rename_move_pin_delete() {
     rt.click("sidebar-delete-btn-Spending.sheet");
     rt.frame(1.0 / 60.0);
     rt.click("delete-modal-confirm");
+    // The refreshed list can arrive before the reply that closes the dialog and unpins.
     pump_until(&mut rt, "deleted sheet", |app| {
-        !app.spreadsheets
-            .iter()
-            .any(|s| s.path.as_str() == "Spending.sheet")
+        app.delete_modal.is_none()
+            && !app.pinned_pages.iter().any(|p| p == "Spending.sheet")
+            && !app
+                .spreadsheets
+                .iter()
+                .any(|s| s.path.as_str() == "Spending.sheet")
     });
     assert!(!tmp.path().join("Spending.sheet").exists());
     assert!(!rt.state.pinned_pages.iter().any(|p| p == "Spending.sheet"));
