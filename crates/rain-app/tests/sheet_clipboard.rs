@@ -353,6 +353,14 @@ fn fill_handle_double_click_fills_as_far_as_neighbouring_data() {
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
     rt.frame(1.0 / 60.0);
+    // The app first asks the server how far the neighbouring data goes.
+    pump_until(&mut rt, "double-click fill sent", |app| {
+        app.spreadsheet.edit.in_flight.is_some()
+            || app
+                .spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A5").unwrap())
+    });
     wait_idle(&mut rt, "double-click fill");
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
