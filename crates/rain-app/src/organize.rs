@@ -507,6 +507,12 @@ impl RainApp {
         {
             return false;
         }
+        if self.spreadsheet.overview.is_some()
+            && (self.sheet_has_pending_saves_for(&pending.path)
+                || !self.spreadsheet.overview_is_current())
+        {
+            return false;
+        }
         if self.spreadsheet.overview.is_none() || self.spreadsheet.damaged_problem.is_some() {
             return false;
         }
@@ -687,8 +693,49 @@ impl RainApp {
         });
     }
 
-    /// Deletes a Spreadsheet to Trash after confirmation.
+    /// Deletes a Spreadsheet to Trash after confirmation, after its earlier edits save.
     pub fn delete_spreadsheet(&mut self, path: SpreadsheetPath) {
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            let _ = self.msg_tx.send(AppMsg::DeleteFailed {
+                target: DeleteTarget::Spreadsheet(path),
+                message: reason,
+            });
+            return;
+        }
+        if self.sheet_has_pending_saves_for(&path) {
+            if !self.spreadsheet.pending_deletes.contains(&path) {
+                self.spreadsheet.pending_deletes.push(path);
+            }
+            return;
+        }
+        self.spawn_delete_spreadsheet(path);
+    }
+
+    pub(crate) fn tick_pending_spreadsheet_deletes(&mut self) -> bool {
+        if self.spreadsheet.pending_deletes.is_empty() {
+            return false;
+        }
+        let pending = std::mem::take(&mut self.spreadsheet.pending_deletes);
+        let mut kept = Vec::new();
+        for path in pending {
+            if let Some(reason) = self.sheet_save_failure_for(&path) {
+                let _ = self.msg_tx.send(AppMsg::DeleteFailed {
+                    target: DeleteTarget::Spreadsheet(path),
+                    message: reason,
+                });
+                continue;
+            }
+            if self.sheet_has_pending_saves_for(&path) {
+                kept.push(path);
+                continue;
+            }
+            self.spawn_delete_spreadsheet(path);
+        }
+        self.spreadsheet.pending_deletes = kept;
+        true
+    }
+
+    fn spawn_delete_spreadsheet(&mut self, path: SpreadsheetPath) {
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();

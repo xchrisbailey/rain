@@ -375,6 +375,20 @@ impl SheetEditState {
         }
     }
 
+    /// True while edits or history requests for `path` have not finished saving.
+    #[must_use]
+    pub fn has_queued_saves_for(&self, path: &SpreadsheetPath) -> bool {
+        self.pending_conflict_check.is_some()
+            || self
+                .in_flight
+                .as_ref()
+                .is_some_and(|flight| &flight.entry.path == path)
+            || self.queue.iter().any(|item| match item {
+                QueueItem::Edit(entry) => &entry.path == path,
+                QueueItem::HistoryRequest { path: queued, .. } => queued == path,
+            })
+    }
+
     #[must_use]
     pub fn has_pending_for(&self, path: &SpreadsheetPath) -> bool {
         if self.draft_path.as_ref() == Some(path)
@@ -822,6 +836,7 @@ impl RainApp {
             || self.spreadsheet.edit.failed_edit.is_some()
             || !self.spreadsheet.edit.failed_edits.is_empty()
             || !self.spreadsheet.edit.conflicts.is_empty()
+            || self.spreadsheet.edit.pending_conflict_check.is_some()
     }
 
     /// Processes one committed revision for drafts, queued edits, failed
@@ -978,6 +993,7 @@ impl RainApp {
                 pending.cell.to_a1()
             ));
         }
+        self.map_pending_clipboard_through_structure(path, structure);
         self.apply_sheet_structure_to_chrome(path, structure);
         if structure.moves.is_empty() {
             // An edit outside Rain or a rescan: every cell counts as changed, so
@@ -1897,6 +1913,56 @@ impl RainApp {
         self.spreadsheet.sheet_region = self.sheet_region;
     }
 
+    /// True while the window's own edits for `path` are still queued or in flight.
+    pub(crate) fn sheet_has_pending_saves_for(&self, path: &SpreadsheetPath) -> bool {
+        self.spreadsheet.edit.has_queued_saves_for(path)
+    }
+
+    /// Why an edit of `path` is not saved, if one failed or was refused.
+    pub(crate) fn sheet_save_failure_for(&self, path: &SpreadsheetPath) -> Option<String> {
+        if let Some(refusal) = self
+            .spreadsheet
+            .chrome
+            .result_refusal
+            .as_ref()
+            .filter(|refusal| &refusal.path == path)
+        {
+            return Some(format!("a change was refused: {}", refusal.message));
+        }
+        if self
+            .spreadsheet
+            .edit
+            .conflicts
+            .iter()
+            .any(|conflict| &conflict.path == path)
+        {
+            return Some("a change conflicted with someone else's change".to_owned());
+        }
+        if let Some(message) = self.spreadsheet.edit.failure_messages.get(path) {
+            return Some(message.clone());
+        }
+        if self
+            .spreadsheet
+            .edit
+            .failed_edit
+            .as_ref()
+            .is_some_and(|entry| &entry.path == path)
+        {
+            return Some(
+                self.spreadsheet
+                    .edit
+                    .failure
+                    .clone()
+                    .unwrap_or_else(|| "a change could not be saved".to_owned()),
+            );
+        }
+        self.spreadsheet
+            .edit
+            .failed_edits
+            .contains_key(path)
+            .then(|| "a change could not be saved".to_owned())
+    }
+
     /// Records the revision the person was viewing when this draft began.
     fn capture_sheet_edit_base(&mut self, path: &SpreadsheetPath) {
         if self.spreadsheet.edit.edit_base_rev.is_none() {
@@ -1909,7 +1975,7 @@ impl RainApp {
         self.spreadsheet.edit.restore_select_buffer();
     }
 
-    fn set_edit_notice(&mut self, text: impl Into<String>) {
+    pub(crate) fn set_edit_notice(&mut self, text: impl Into<String>) {
         self.spreadsheet.edit.notice = Some(text.into());
     }
 
@@ -3371,6 +3437,16 @@ impl RainApp {
         let Some(path) = self.spreadsheet.path.clone() else {
             return;
         };
+        if self.spreadsheet.clipboard.paste_reads_pending > 0
+            || !self.spreadsheet.clipboard.pending_pastes.is_empty()
+            || !self.spreadsheet.clipboard.deferred_history.is_empty()
+        {
+            self.spreadsheet
+                .clipboard
+                .deferred_history
+                .push_back((path, redo));
+            return;
+        }
         self.spreadsheet
             .edit
             .queue
