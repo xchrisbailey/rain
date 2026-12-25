@@ -1626,6 +1626,19 @@ impl RainApp {
         let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
             return;
         };
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            self.spreadsheet.edit.notice = Some(format!("Could not filter because {reason}."));
+            return;
+        }
+        if self.sheet_has_pending_saves_for(&path) || !self.spreadsheet.overview_is_current() {
+            self.spreadsheet.pending_dialog =
+                Some(crate::spreadsheet::PendingSheetDialog::Filter {
+                    path,
+                    sheet,
+                    column0: col0,
+                });
+            return;
+        }
         let Some(detected) = detect_table(&self.spreadsheet, col0) else {
             self.spreadsheet.edit.notice =
                 Some("Select a cell or column in a table to filter.".to_owned());

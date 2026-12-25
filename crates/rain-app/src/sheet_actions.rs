@@ -1035,16 +1035,13 @@ impl RainApp {
             return;
         };
         let raw = rename.edit.text.trim().to_owned();
+        let mut reserved = self.reserved_sheet_names();
+        reserved.remove(&rename.sheet.to_lowercase());
         let error = if raw.is_empty() {
             Some("A Sheet name cannot be empty.".to_owned())
         } else if raw.chars().any(char::is_control) {
             Some("A Sheet name cannot contain control characters.".to_owned())
-        } else if self.spreadsheet.overview.as_ref().is_some_and(|overview| {
-            overview
-                .sheets
-                .iter()
-                .any(|sheet| sheet.name != rename.sheet && sheet.name.eq_ignore_ascii_case(&raw))
-        }) {
+        } else if reserved.contains(&raw.to_lowercase()) {
             Some(format!("A Sheet named \"{raw}\" already exists."))
         } else {
             None
