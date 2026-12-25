@@ -2717,3 +2717,104 @@ fn unreachable_server_switch_does_not_freeze_and_lets_the_person_stay_or_switch(
     assert_eq!(rt.state.active_view, ActiveView::Home);
     stop(rt, &tokio_rt);
 }
+
+fn cell_center(rt: &Runtime<RainApp>, row: usize, col: usize) -> (f32, f32) {
+    let key = format!("sheet-grid-cell-{row}-{col}");
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key.as_str()))
+        .unwrap_or_else(|| panic!("{key} missing"))
+        .rect;
+    (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+}
+
+fn settle_frames(rt: &mut Runtime<RainApp>) {
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+#[test]
+fn the_selected_cell_takes_drags_and_double_clicks_like_any_other() {
+    let (_tmp, tokio_rt, _client, mut rt) = start_app(&[(
+        "Pick.sheet",
+        "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na1\tb1\tc1\na2\tb2\tc2\na3\tb3\tc3\n",
+    )]);
+    let path = SpreadsheetPath::new("Pick.sheet").unwrap();
+    open_sheet(&mut rt, &path);
+    select(&mut rt, 0, 0);
+    settle_frames(&mut rt);
+
+    let (ax, ay) = cell_center(&rt, 0, 0);
+    let (bx, by) = cell_center(&rt, 2, 1);
+    rt.pointer_move(ax, ay);
+    rt.pointer_down(ax, ay);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(bx, by);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(bx, by);
+    settle_frames(&mut rt);
+    let selection = rt.state.spreadsheet.selection;
+    assert_eq!(selection.anchor, rain_app::ui::grid::GridCellPos::new(0, 0));
+    assert_eq!(selection.focus, rain_app::ui::grid::GridCellPos::new(2, 1));
+
+    // Typing still reaches the selected cell.
+    select(&mut rt, 1, 1);
+    settle_frames(&mut rt);
+    type_and_commit(&mut rt, "typed");
+    wait_idle(&mut rt, "typed text saved");
+    assert_eq!(
+        rt.state.spreadsheet.cells[&CellRef::parse_a1("B2").unwrap()].displayed,
+        "typed"
+    );
+
+    select(&mut rt, 1, 1);
+    settle_frames(&mut rt);
+    let (x, y) = cell_center(&rt, 1, 1);
+    rt.pointer_move(x, y);
+    for _ in 0..2 {
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.spreadsheet.edit.mode,
+        rain_app::spreadsheet_edit::EditMode::Edit
+    );
+    assert_eq!(rt.state.spreadsheet.edit.buffer.text, "typed");
+    // While editing, the text field is on top and takes the click.
+    settle_frames(&mut rt);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.spreadsheet.edit.mode,
+        rain_app::spreadsheet_edit::EditMode::Edit
+    );
+    stop(rt, &tokio_rt);
+}
+
+#[test]
+fn a_page_that_arrives_late_does_not_replace_the_spreadsheet_opened_after_it() {
+    let (_tmp, tokio_rt, client, mut rt) = start_app(&[
+        (
+            "Late.sheet",
+            "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\na1\n",
+        ),
+        ("Slow.md", "Slow page\n"),
+    ]);
+    let page = tokio_rt.block_on(client.read_page("Slow")).unwrap();
+    let path = SpreadsheetPath::new("Late.sheet").unwrap();
+    rt.update(|app, _tx| app.open_page("Slow"));
+    open_sheet(&mut rt, &path);
+    let request = rt.state.page_request;
+    rt.update(move |app, _tx| {
+        let _ = app.msg_tx.send(AppMsg::PageLoaded { request, page });
+        app.drain_messages();
+    });
+    assert!(rt.state.active_view == ActiveView::Spreadsheet);
+    stop(rt, &tokio_rt);
+}

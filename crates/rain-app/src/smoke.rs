@@ -2853,9 +2853,10 @@ fn scenario_10_sheet_formatting(
             .and_then(|sheet| sheet.column_widths.get(&1).copied())
             == Some(136)
     })?;
-    if !read_file()?.contains("@columns A=136") {
-        return Err("scenario 10: dragged width not in file".into());
-    }
+    // The grid shows the new width before the server has saved it.
+    pump_until(rt, "scenario 10: dragged width in file", |_| {
+        read_file().is_ok_and(|text| text.contains("@columns A=136"))
+    })?;
 
     // Several selected columns all change together.
     select(

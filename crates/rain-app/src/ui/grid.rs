@@ -1296,6 +1296,8 @@ pub struct Grid<S: 'static> {
     used_bounds: UsedBoundsFn<S>,
     data_edge: Option<DataEdgeFn<S>>,
     overlay: Option<OverlayFn<S>>,
+    cell_editor: Option<OverlayFn<S>>,
+    cell_editor_on_top: bool,
     reference_layer: Option<OverlayFn<S>>,
     pointer_pick: Option<PointerPickFn<S>>,
     hide_selection: Option<GateFn<S>>,
@@ -1329,6 +1331,8 @@ impl<S: 'static> Grid<S> {
             used_bounds: Rc::new(|_: &S| None),
             data_edge: None,
             overlay: None,
+            cell_editor: None,
+            cell_editor_on_top: false,
             reference_layer: None,
             pointer_pick: None,
             hide_selection: None,
@@ -1402,6 +1406,17 @@ impl<S: 'static> Grid<S> {
     #[must_use]
     pub fn overlay(mut self, f: impl Fn(&S) -> Option<El> + 'static) -> Self {
         self.overlay = Some(Rc::new(f));
+        self
+    }
+
+    /// Text field of the active cell, placed over the grid only when `on_top`.
+    ///
+    /// Below the grid it still receives typing, while clicks and drags on its cell
+    /// reach the grid.
+    #[must_use]
+    pub fn cell_editor(mut self, on_top: bool, f: impl Fn(&S) -> Option<El> + 'static) -> Self {
+        self.cell_editor = Some(Rc::new(f));
+        self.cell_editor_on_top = on_top;
         self
     }
 
@@ -1539,6 +1554,8 @@ impl<S: 'static> Grid<S> {
             used_bounds,
             data_edge,
             overlay,
+            cell_editor,
+            cell_editor_on_top,
             reference_layer,
             pointer_pick,
             hide_selection,
@@ -2011,6 +2028,12 @@ impl<S: 'static> Grid<S> {
             true
         });
         let nav_key_preview = Rc::clone(&nav);
+        let editor = cell_editor.and_then(|build| build(s));
+        let (editor_below, editor_above) = if cell_editor_on_top {
+            (None, editor)
+        } else {
+            (editor, None)
+        };
         let mut root = aria_table(
             col()
                 .key(key)
@@ -2026,8 +2049,11 @@ impl<S: 'static> Grid<S> {
         )
         .focusable(root_focusable)
         .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| nav_key_preview(s, ev, tx))
-        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| nav(s, ev, tx))
-        .child(viewport);
+        .on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| nav(s, ev, tx));
+        if let Some(editor) = editor_below {
+            root = root.child(editor);
+        }
+        root = root.child(viewport);
         if let Some(layer) = reference_layer
             && let Some(extra) = layer(s)
         {
@@ -2037,6 +2063,9 @@ impl<S: 'static> Grid<S> {
             && let Some(extra) = overlay(s)
         {
             root = root.child(extra);
+        }
+        if let Some(editor) = editor_above {
+            root = root.child(editor);
         }
         root
     }

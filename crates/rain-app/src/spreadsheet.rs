@@ -3340,6 +3340,12 @@ impl RainApp {
             .overlay(move |app: &RainApp| {
                 crate::ui::spreadsheet_view::build_grid_overlays(app, &palette_copy)
             })
+            .cell_editor(
+                self.spreadsheet.edit.mode != EditMode::Select,
+                move |app: &RainApp| {
+                    crate::ui::spreadsheet_view::build_cell_editor(app, &palette_copy)
+                },
+            )
             .used_bounds(|app: &RainApp| app.spreadsheet.display_used_bounds())
             .data_edge(|app: &mut RainApp, from, dir, extend| {
                 let sheet_from =

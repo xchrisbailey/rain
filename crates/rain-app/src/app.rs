@@ -261,7 +261,10 @@ pub enum AppMsg {
         to: FolderPath,
     },
     FolderDeleted(FolderPath),
-    PageLoaded(Page),
+    PageLoaded {
+        request: u64,
+        page: Page,
+    },
     PageReloaded(Page),
     PageSaved(Page),
     PageConflict {
@@ -376,6 +379,8 @@ pub struct RainApp {
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
     pub pending_focus_block: Option<usize>,
+    /// Number of the newest request to open a Page; replies to older ones are ignored.
+    pub page_request: u64,
     pub collapsed_folders: BTreeSet<String>,
     pub pinned_pages: Vec<String>,
     pub recent_items: Vec<String>,
@@ -599,6 +604,7 @@ impl RainApp {
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
             pending_focus_block: None,
+            page_request: 0,
             collapsed_folders,
             pinned_pages,
             recent_items,
@@ -682,6 +688,8 @@ impl RainApp {
     pub fn open_page(&mut self, target: &str) {
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Editor;
+        self.page_request += 1;
+        let request = self.page_request;
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
@@ -689,7 +697,7 @@ impl RainApp {
         self.rt.spawn(async move {
             match client.read_page(&tgt).await {
                 Ok(page) => {
-                    let _ = tx.send(AppMsg::PageLoaded(page));
+                    let _ = tx.send(AppMsg::PageLoaded { request, page });
                 }
                 Err(e) => {
                     let _ = tx.send(AppMsg::Notice(format!("open failed: {e}")));
@@ -2067,7 +2075,11 @@ impl RainApp {
                     self.refresh_pages();
                     self.refresh_home_todos();
                 }
-                AppMsg::PageLoaded(page) => {
+                // Something else was opened while this Page loaded; showing it now would put
+                // the next keystrokes in the wrong document.
+                AppMsg::PageLoaded { request, .. }
+                    if request != self.page_request || self.active_view != ActiveView::Editor => {}
+                AppMsg::PageLoaded { page, .. } => {
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
