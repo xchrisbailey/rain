@@ -545,21 +545,68 @@ impl RainApp {
     }
 
     fn request_sheet_paste_now(&mut self, tx: &mut Tx) {
+        let (Some(path), Some(sheet)) = (
+            self.spreadsheet.path.clone(),
+            self.spreadsheet.active_sheet_name().map(str::to_owned),
+        ) else {
+            return;
+        };
+        let place = PendingPaste {
+            path,
+            sheet,
+            selection: self.spreadsheet.selection,
+        };
+        let format_place = place.clone();
+        let text_place = place.clone();
         self.spreadsheet.clipboard.paste_reads_pending += 1;
-        tx.read_clipboard_format(RAIN_SHEET_CLIPBOARD_MIME, |app: &mut RainApp, data, tx| {
-            if let Some(bytes) = data
-                && let Ok(block) = serde_json::from_slice::<ClipboardBlock>(&bytes)
-            {
-                app.start_paste_block(block);
-                app.finish_paste_read();
-                return;
-            }
-            tx.read_clipboard(|app: &mut RainApp, content, _tx| {
-                let text = content.text().to_owned();
-                app.start_paste_external_text(&text);
-                app.finish_paste_read();
-            });
-        });
+        tx.read_clipboard_format(
+            RAIN_SHEET_CLIPBOARD_MIME,
+            move |app: &mut RainApp, data, tx| {
+                if !app.paste_place_is_current(&format_place) {
+                    app.note_paste_place_changed(&format_place);
+                    app.finish_paste_read();
+                    return;
+                }
+                if let Some(bytes) = data
+                    && let Ok(block) = serde_json::from_slice::<ClipboardBlock>(&bytes)
+                {
+                    app.start_paste_block(block);
+                    app.finish_paste_read();
+                    return;
+                }
+                tx.read_clipboard(move |app: &mut RainApp, content, _tx| {
+                    if app.paste_place_is_current(&text_place) {
+                        let text = content.text().to_owned();
+                        app.start_paste_external_text(&text);
+                    } else {
+                        app.note_paste_place_changed(&text_place);
+                    }
+                    app.finish_paste_read();
+                });
+            },
+        );
+    }
+
+    fn paste_place_is_current(&self, place: &PendingPaste) -> bool {
+        self.active_view == crate::app::ActiveView::Spreadsheet
+            && self.spreadsheet.path.as_ref() == Some(&place.path)
+            && self.spreadsheet.active_sheet_name() == Some(place.sheet.as_str())
+            && self.spreadsheet.selection == place.selection
+    }
+
+    fn note_paste_place_changed(&mut self, place: &PendingPaste) {
+        let reason = if self.active_view != crate::app::ActiveView::Spreadsheet
+            || self.spreadsheet.path.as_ref() != Some(&place.path)
+        {
+            "the file changed"
+        } else if self.spreadsheet.active_sheet_name() != Some(place.sheet.as_str()) {
+            "the Sheet changed"
+        } else {
+            "the selection moved"
+        };
+        self.spreadsheet.edit.notice = Some(format!(
+            "Nothing was pasted because {reason} while copying."
+        ));
     }
 
     fn finish_paste_read(&mut self) {

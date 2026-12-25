@@ -262,6 +262,8 @@ pub struct SheetEditState {
     pub kept_paste_next_id: u64,
     /// True while kept input is being applied through the normal handlers.
     pub replaying_kept: bool,
+    /// Editor focus flag set by replay before the runtime focused that field.
+    pub kept_marked_focus: Option<EditOrigin>,
     pub notice: Option<String>,
     pub failure: Option<String>,
     pub failed_path: Option<SpreadsheetPath>,
@@ -312,6 +314,7 @@ impl Default for SheetEditState {
             kept_paste_ready: None,
             kept_paste_next_id: 0,
             replaying_kept: false,
+            kept_marked_focus: None,
             notice: None,
             failure: None,
             failed_path: None,
@@ -345,6 +348,7 @@ impl SheetEditState {
         self.kept_input.clear();
         self.kept_paste_wait = None;
         self.kept_paste_ready = None;
+        self.kept_marked_focus = None;
         self.origin = EditOrigin::Cell;
         self.arrow_pick_mode = false;
         self.buffer = TextEdit::new("");
@@ -2326,9 +2330,27 @@ impl RainApp {
     /// Marks the editor TextEdit focused before replay so a later focus sync does not
     /// break the undo group between replayed typing and keys that arrive afterwards.
     fn mark_kept_replay_editor_focused(&mut self) {
-        match self.active_edit_origin() {
-            EditOrigin::Cell => self.spreadsheet.edit.buffer.focused = true,
-            EditOrigin::FormulaBar => self.spreadsheet.edit.formula_buffer.focused = true,
+        let origin = self.active_edit_origin();
+        let target = match origin {
+            EditOrigin::Cell => &mut self.spreadsheet.edit.buffer,
+            EditOrigin::FormulaBar => &mut self.spreadsheet.edit.formula_buffer,
+        };
+        if !target.focused {
+            target.focused = true;
+            self.spreadsheet.edit.kept_marked_focus = Some(origin);
+        }
+        match origin {
+            EditOrigin::Cell => self.spreadsheet.edit.formula_buffer.focused = false,
+            EditOrigin::FormulaBar => self.spreadsheet.edit.buffer.focused = false,
+        }
+    }
+
+    fn clear_kept_replay_editor_focus_when_selecting(&mut self) {
+        if self.spreadsheet.edit.mode == EditMode::Select
+            && let Some(origin) = self.spreadsheet.edit.kept_marked_focus.take()
+            && origin == EditOrigin::FormulaBar
+        {
+            self.spreadsheet.edit.formula_buffer.focused = false;
         }
     }
 
@@ -2862,7 +2884,9 @@ impl RainApp {
         if self.spreadsheet.edit.pending_load.is_some() {
             return changed;
         }
-        if self.spreadsheet.edit.kept_paste_wait.is_some() {
+        if self.spreadsheet.edit.kept_paste_wait.is_some()
+            || self.spreadsheet.clipboard.paste_reads_pending > 0
+        {
             return changed;
         }
         if self.current_sheet_save_failure().is_some() {
@@ -2888,11 +2912,15 @@ impl RainApp {
                     self.process_sheet_history(redo);
                 }
             }
+            self.clear_kept_replay_editor_focus_when_selecting();
             if pause_paste {
                 break;
             }
             if self.spreadsheet.edit.pending_load.is_some() {
                 self.show_kept_input_on_pending();
+                break;
+            }
+            if self.spreadsheet.clipboard.paste_reads_pending > 0 {
                 break;
             }
             if self.stop_kept_input_if_needed(
@@ -4082,7 +4110,8 @@ impl RainApp {
         }
         if !self.spreadsheet.edit.replaying_kept
             && (self.spreadsheet.edit.kept_paste_wait.is_some()
-                || !self.spreadsheet.edit.kept_input.is_empty())
+                || !self.spreadsheet.edit.kept_input.is_empty()
+                || self.spreadsheet.clipboard.paste_reads_pending > 0)
         {
             let _ = self.push_kept_sheet_input(KeptSheetInput::Key(ev.clone()));
             return true;
