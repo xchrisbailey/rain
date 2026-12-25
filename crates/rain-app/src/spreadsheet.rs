@@ -132,6 +132,8 @@ pub struct StatsRequest {
 struct BlockInfo {
     loaded: bool,
     needs_refresh: bool,
+    stale_all: bool,
+    stale_ranges: Vec<CellRange>,
     next_from: Option<CellRef>,
     in_flight: Option<(u64, u64)>,
     shown_rev: u64,
@@ -907,7 +909,31 @@ impl SpreadsheetState {
         }
         let row = cell.row.saturating_sub(1) as usize;
         let col = cell.column.saturating_sub(1) as usize;
-        row < MAX_ROWS_USIZE && col < MAX_COLS_USIZE && self.block_loaded_at(row, col)
+        if row >= MAX_ROWS_USIZE || col >= MAX_COLS_USIZE {
+            return false;
+        }
+        let key = BlockKey {
+            row: row / BLOCK_ROWS,
+            col: col / BLOCK_COLS,
+        };
+        let Some(info) = self.blocks.get(&key) else {
+            return false;
+        };
+        if !info.loaded {
+            return false;
+        }
+        if !info.needs_refresh {
+            return true;
+        }
+        if info.stale_all {
+            return false;
+        }
+        !info.stale_ranges.iter().any(|range| {
+            cell.row >= range.start.row
+                && cell.row <= range.end.row
+                && cell.column >= range.start.column
+                && cell.column <= range.end.column
+        })
     }
 
     /// True when every visible block has its latest cells and no read is outstanding.
@@ -1898,13 +1924,27 @@ impl SpreadsheetState {
         }
         let block_keys: Vec<BlockKey> = self.blocks.keys().copied().collect();
         for key in block_keys {
-            let intersects = mark_all || ranges.iter().any(|range| key.intersects(*range));
-            if !intersects {
+            let affecting: Vec<CellRange> = if mark_all {
+                Vec::new()
+            } else {
+                ranges
+                    .iter()
+                    .copied()
+                    .filter(|range| key.intersects(*range))
+                    .collect()
+            };
+            if !mark_all && affecting.is_empty() {
                 continue;
             }
             if let Some(info) = self.blocks.get_mut(&key) {
                 info.needs_refresh = true;
                 info.required_gen = self.fetch_gen;
+                if mark_all {
+                    info.stale_all = true;
+                    info.stale_ranges.clear();
+                } else {
+                    info.stale_ranges.extend(affecting);
+                }
             }
         }
         self.reset_stats_schedule();
@@ -1920,6 +1960,8 @@ impl SpreadsheetState {
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         for info in self.blocks.values_mut() {
             info.needs_refresh = true;
+            info.stale_all = true;
+            info.stale_ranges.clear();
             info.required_gen = self.fetch_gen;
             info.in_flight = None;
             info.next_from = None;
@@ -2013,6 +2055,10 @@ impl SpreadsheetState {
                     info.retry_at = None;
                     let latest = request.fetch_gen >= info.required_gen;
                     info.needs_refresh = !done || !latest || info.required_gen > current_gen;
+                    if !info.needs_refresh {
+                        info.stale_all = false;
+                        info.stale_ranges.clear();
+                    }
                 }
                 if done {
                     self.lru.retain(|key| *key != request.block);

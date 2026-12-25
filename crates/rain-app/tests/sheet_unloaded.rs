@@ -593,6 +593,13 @@ fn refreshed_cell_still_showing_old_contents_waits_for_new_value() {
     });
     app.rt.frame(1.0 / 60.0);
     assert_eq!(app.rt.state.spreadsheet.formula_contents(), "");
+    assert!(
+        app.rt
+            .state
+            .spreadsheet
+            .cell_contents_known(CellRef::parse_a1("B1").unwrap()),
+        "a cell outside the changed range is still known while the block refreshes"
+    );
     send_key(&mut app.rt, Key::Function(2));
     assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
     app.gate.open();
@@ -685,13 +692,19 @@ fn failed_load_shows_existing_message_and_keeps_typed_text_until_retry() {
 
 #[test]
 fn formula_bar_loading_placeholder_waits_to_avoid_flicker() {
-    let mut app = start_gated_app(&[("S.sheet", HELLO)], false);
+    let two_sheets =
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nhello\n\n@sheet Other\n@rows 1\n9\n";
+    let mut app = start_gated_app(&[("S.sheet", two_sheets)], false);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
     open_overview(&mut app.rt, &path);
     wait_reads(&app.gate, &mut app.rt, 1);
+    app.gate.open();
+    pump_until(&mut app.rt, "first cells loaded", |app| {
+        app.spreadsheet.cell(0, 0).is_some() && !app.spreadsheet.selected_cell_loading_indicator()
+    });
+    app.gate.close();
     app.rt.update(|app, _tx| {
-        app.spreadsheet.set_selection(GridSelection::single(0, 0));
-        app.spreadsheet.sync_edit_to_selection();
+        app.switch_sheet(1);
         assert!(!app.spreadsheet.selected_cell_loading_indicator());
     });
     pump_until(&mut app.rt, "loading indicator", |app| {
@@ -709,11 +722,10 @@ fn formula_bar_loading_placeholder_waits_to_avoid_flicker() {
         Some("Loading...")
     );
     app.gate.open();
-    pump_until(&mut app.rt, "cells loaded", |app| {
-        app.spreadsheet.cell(0, 0).is_some()
+    pump_until(&mut app.rt, "other cells loaded", |app| {
+        app.spreadsheet.cell(0, 0).is_some() && !app.spreadsheet.selected_cell_loading_indicator()
     });
-    assert!(!app.rt.state.spreadsheet.selected_cell_loading_indicator());
-    assert_eq!(app.rt.state.spreadsheet.formula_contents(), "hello");
+    assert_eq!(app.rt.state.spreadsheet.formula_contents(), "9");
     stop(app);
 }
 
@@ -780,9 +792,12 @@ fn double_click_and_formula_focus_use_real_pointer_and_focus_paths() {
     app.rt.frame(1.0 / 60.0);
     assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
     assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
+    type_text(&mut app.rt, "x");
+    assert_eq!(app.rt.state.spreadsheet.formula_contents(), "x");
     app.gate.open();
     pump_until(&mut app.rt, "formula edit", |app| {
         app.spreadsheet.edit.pending_load.is_none() && app.spreadsheet.edit.mode == EditMode::Edit
     });
+    assert_eq!(app.rt.state.spreadsheet.edit.buffer.text, "hellox");
     stop(app);
 }
