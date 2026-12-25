@@ -235,5 +235,8 @@ pub fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
             && app.spreadsheet.overview.is_some()
             && app.spreadsheet.active_sheet_name().is_some()
     });
+    pump_until_with(rt, "visible cells loaded", Duration::from_secs(8), |app| {
+        app.spreadsheet.visible_cells_loaded()
+    });
     rt.frame(1.0 / 60.0);
 }

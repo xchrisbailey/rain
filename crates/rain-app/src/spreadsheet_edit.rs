@@ -2,6 +2,7 @@
 //! edits, save ordering, conflicts and this window's undo history.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::time::Instant;
 
 use rain_client::ClientError;
 use rain_core::{
@@ -98,6 +99,25 @@ pub enum KeptAction {
     Clear { cells: Vec<PendingCell> },
 }
 
+/// What the person asked to do with a cell whose contents had not loaded yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingStart {
+    Edit,
+    Replace,
+}
+
+/// An edit gesture waiting for the selected cell's contents before it starts.
+#[derive(Clone, Debug)]
+pub struct PendingLoadEdit {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub cell: CellRef,
+    pub start: PendingStart,
+    pub origin: EditOrigin,
+    pub text: String,
+    pub since: Instant,
+}
+
 /// Warning shown before editing or clearing a Kept Value.
 #[derive(Clone, Debug)]
 pub struct KeptWarning {
@@ -107,6 +127,8 @@ pub struct KeptWarning {
     pub title: String,
     pub detail: String,
     pub action: KeptAction,
+    /// Text typed while the cell was still loading, appended when editing starts.
+    pub append_text: String,
     /// Revision the view showed when the edit or clear began.
     pub base_rev: Option<SpreadsheetRevision>,
 }
@@ -199,6 +221,7 @@ pub struct SheetEditState {
     pub overlays: HashMap<SpreadsheetPath, HashMap<String, HashMap<CellRef, OptimisticCell>>>,
     pub conflicts: Vec<CellConflict>,
     pub kept_warning: Option<KeptWarning>,
+    pub pending_load: Option<PendingLoadEdit>,
     pub notice: Option<String>,
     pub failure: Option<String>,
     pub failed_path: Option<SpreadsheetPath>,
@@ -241,6 +264,7 @@ impl Default for SheetEditState {
             overlays: HashMap::new(),
             conflicts: Vec::new(),
             kept_warning: None,
+            pending_load: None,
             notice: None,
             failure: None,
             failed_path: None,
@@ -261,6 +285,7 @@ impl Default for SheetEditState {
 impl SheetEditState {
     pub fn reset_editor(&mut self) {
         self.mode = EditMode::Select;
+        self.pending_load = None;
         self.origin = EditOrigin::Cell;
         self.arrow_pick_mode = false;
         self.buffer = TextEdit::new("");
@@ -604,9 +629,22 @@ impl SpreadsheetState {
             self.selection.anchor.row.saturating_add(1) as u32,
             self.selection.anchor.col.saturating_add(1) as u32,
         );
+        let known = self.cell_contents_known(cell);
+        if known {
+            self.reset_loading_indicator();
+        } else if self
+            .loading_cell
+            .as_ref()
+            .is_none_or(|(loading, _)| *loading != cell)
+        {
+            self.loading_cell = Some((cell, Instant::now()));
+            self.loading_indicator_shown = false;
+        }
         let (raw, value) = if let Some(overlay) = self.edit.overlay(&path, &sheet, cell) {
             let value = parse_typed_cell(&overlay.typed);
             (overlay.raw.clone(), value)
+        } else if !known {
+            (String::new(), None)
         } else if let Some(cell_data) = self.cells.get(&cell) {
             let number_format = self.prepared_formats.resolve(cell).number_format.clone();
             (
@@ -701,7 +739,11 @@ impl SpreadsheetState {
         let address = cell.to_a1();
         let text = self.edit.buffer.text.clone();
         let shown = if text.is_empty() {
-            "empty".to_owned()
+            if self.selected_cell_loading_indicator() {
+                "loading".to_owned()
+            } else {
+                "empty".to_owned()
+            }
         } else {
             text
         };
@@ -715,8 +757,22 @@ impl SpreadsheetState {
             .edit_cell
             .unwrap_or_else(|| self.selected_cell_ref());
         let address = cell.to_a1();
-        let text = if self.edit.buffer.text.is_empty() {
-            "empty".to_owned()
+        let text = if let Some(pending) = &self.edit.pending_load {
+            if pending.text.is_empty() {
+                if self.selected_cell_loading_indicator() {
+                    "loading".to_owned()
+                } else {
+                    "empty".to_owned()
+                }
+            } else {
+                pending.text.clone()
+            }
+        } else if self.edit.buffer.text.is_empty() {
+            if self.selected_cell_loading_indicator() {
+                "loading".to_owned()
+            } else {
+                "empty".to_owned()
+            }
         } else {
             self.edit.buffer.text.clone()
         };
@@ -743,10 +799,14 @@ impl SpreadsheetState {
         if self.active_sheet_name() != Some(conflict.sheet.as_str()) {
             return "another Sheet".to_owned();
         }
-        self.cells
-            .get(&conflict.cell)
-            .map(|cell| cell.displayed.clone())
-            .unwrap_or_else(|| "empty".to_owned())
+        if self.cell_contents_known(conflict.cell) {
+            self.cells
+                .get(&conflict.cell)
+                .map(|cell| cell.displayed.clone())
+                .unwrap_or_else(|| "empty".to_owned())
+        } else {
+            "still loading".to_owned()
+        }
     }
 }
 
@@ -909,6 +969,15 @@ impl RainApp {
             .edit
             .applied_structure_revs
             .insert(path.clone(), rev);
+        if self.spreadsheet.path.as_ref() == Some(path)
+            && let Some(pending) = self.spreadsheet.edit.pending_load.take()
+            && !pending.text.is_empty()
+        {
+            self.spreadsheet.edit.notice = Some(format!(
+                "{} was still loading; the text you typed was not applied.",
+                pending.cell.to_a1()
+            ));
+        }
         self.apply_sheet_structure_to_chrome(path, structure);
         if structure.moves.is_empty() {
             // An edit outside Rain or a rescan: every cell counts as changed, so
@@ -1849,6 +1918,182 @@ impl RainApp {
         tx.focus_when_shown(SHEET_CELL_EDITOR_KEY, false);
     }
 
+    fn start_pending_load(
+        &mut self,
+        path: SpreadsheetPath,
+        sheet: String,
+        cell: CellRef,
+        start: PendingStart,
+        origin: EditOrigin,
+        text: String,
+    ) {
+        self.spreadsheet.edit.set_both_buffers(&text, false);
+        let len = text.len();
+        self.spreadsheet.edit.buffer.set_caret(len);
+        self.spreadsheet.edit.formula_buffer.set_caret(len);
+        self.spreadsheet.edit.pending_load = Some(PendingLoadEdit {
+            path,
+            sheet,
+            cell,
+            start,
+            origin,
+            text,
+            since: Instant::now(),
+        });
+        self.spreadsheet.edit.arrow_pick_mode = false;
+        self.spreadsheet.edit.notice = None;
+    }
+
+    fn update_pending_load_text(&mut self, text: String) {
+        if let Some(pending) = self.spreadsheet.edit.pending_load.as_mut() {
+            pending.text = text.clone();
+        }
+        self.spreadsheet.edit.set_both_buffers(&text, false);
+        let len = text.len();
+        self.spreadsheet.edit.buffer.set_caret(len);
+        self.spreadsheet.edit.formula_buffer.set_caret(len);
+    }
+
+    fn append_pending_load_text(&mut self, more: &str) {
+        let mut text = self
+            .spreadsheet
+            .edit
+            .pending_load
+            .as_ref()
+            .map(|pending| pending.text.clone())
+            .unwrap_or_default();
+        text.push_str(more);
+        self.update_pending_load_text(text);
+    }
+
+    fn cancel_pending_load_key(&mut self, tx: &mut Tx) {
+        self.spreadsheet.edit.pending_load = None;
+        self.spreadsheet.edit.kept_warning = None;
+        self.spreadsheet.sync_edit_to_selection();
+        tx.focus_when_shown(SHEET_GRID_KEY, false);
+    }
+
+    fn handle_pending_load_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match &ev.key {
+            Key::Escape => {
+                self.cancel_pending_load_key(tx);
+            }
+            Key::Text(text) if !ev.mods.cmd => {
+                let text = text.clone();
+                self.append_pending_load_text(&text);
+            }
+            Key::Backspace => {
+                let mut text = self
+                    .spreadsheet
+                    .edit
+                    .pending_load
+                    .as_ref()
+                    .map(|pending| pending.text.clone())
+                    .unwrap_or_default();
+                text.pop();
+                self.update_pending_load_text(text);
+            }
+            Key::Enter | Key::Tab | Key::Left | Key::Right | Key::Up | Key::Down | Key::Delete => {}
+            _ => {}
+        }
+        true
+    }
+
+    /// Starts an edit that was waiting for the selected cell's contents, once they exist.
+    pub(crate) fn advance_pending_sheet_load(&mut self) -> bool {
+        let Some(pending) = self.spreadsheet.edit.pending_load.clone() else {
+            return false;
+        };
+        let same_sheet = self.spreadsheet.path.as_ref() == Some(&pending.path)
+            && self.spreadsheet.active_sheet_name() == Some(pending.sheet.as_str());
+        let selected = (
+            self.spreadsheet.selection.anchor.row.saturating_add(1) as u32,
+            self.spreadsheet.selection.anchor.col.saturating_add(1) as u32,
+        );
+        if !same_sheet || selected != (pending.cell.row, pending.cell.column) {
+            self.spreadsheet.edit.pending_load = None;
+            if !pending.text.is_empty() {
+                self.set_edit_notice(format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                ));
+            }
+            self.spreadsheet.sync_edit_to_selection();
+            return true;
+        }
+        if !self.spreadsheet.cell_contents_known(pending.cell) {
+            return false;
+        }
+        self.spreadsheet.edit.pending_load = None;
+        self.spreadsheet.sync_edit_to_selection();
+        match pending.start {
+            PendingStart::Edit => {
+                let path = pending.path;
+                let sheet = pending.sheet;
+                let cell = pending.cell;
+                if self
+                    .spreadsheet
+                    .cells
+                    .get(&cell)
+                    .is_some_and(|cell| cell.spilled)
+                    && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
+                {
+                    self.set_edit_notice(format!(
+                        "{} is a spilled result; edit the formula that spills it.",
+                        cell.to_a1()
+                    ));
+                    self.spreadsheet.focus_pending = true;
+                    return true;
+                }
+                if self.spreadsheet.is_kept(cell)
+                    && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
+                {
+                    let base_rev = self
+                        .spreadsheet
+                        .edit
+                        .edit_base_rev
+                        .or_else(|| self.sheet_base_rev(&path));
+                    self.spreadsheet.edit.kept_warning = Some(KeptWarning {
+                        path,
+                        sheet,
+                        cell,
+                        title: format!("{} holds a Kept Value", cell.to_a1()),
+                        detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
+                        action: KeptAction::Edit,
+                        append_text: pending.text,
+                        base_rev,
+                    });
+                    self.restore_select_buffer();
+                    self.spreadsheet.focus_pending = true;
+                    return true;
+                }
+                self.capture_sheet_edit_base(&path);
+                self.spreadsheet.edit.mode = EditMode::Edit;
+                self.spreadsheet.edit.origin = pending.origin;
+                if !pending.text.is_empty() {
+                    let mut combined = self.spreadsheet.edit.buffer.text.clone();
+                    combined.push_str(&pending.text);
+                    self.spreadsheet.edit.set_both_buffers(&combined, false);
+                    let len = combined.len();
+                    self.spreadsheet.edit.buffer.set_caret(len);
+                    self.spreadsheet.edit.formula_buffer.set_caret(len);
+                    self.update_arrow_picking_after_typing(pending.origin);
+                } else {
+                    let len = self.spreadsheet.edit.buffer.text.len();
+                    self.spreadsheet.edit.buffer.set_caret(len);
+                    self.spreadsheet.edit.formula_buffer.set_caret(len);
+                }
+                self.spreadsheet.edit.notice = None;
+                self.spreadsheet.focus_pending = true;
+            }
+            PendingStart::Replace => {
+                self.start_replace_with_text(pending.text);
+                self.spreadsheet.focus_pending = true;
+            }
+        }
+        true
+    }
+
     fn start_replace_with_text(&mut self, text: String) {
         self.sync_sheet_region();
         if !self.sheet_can_edit() {
@@ -1865,6 +2110,17 @@ impl RainApp {
             .edit
             .edit_cell
             .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+        if !self.spreadsheet.cell_contents_known(cell) {
+            self.start_pending_load(
+                path,
+                sheet,
+                cell,
+                PendingStart::Replace,
+                EditOrigin::Cell,
+                text,
+            );
+            return;
+        }
         if self
             .spreadsheet
             .cells
@@ -1894,6 +2150,7 @@ impl RainApp {
                 title: format!("{} holds a Kept Value", cell.to_a1()),
                 detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
                 action: KeptAction::Replace { text },
+                append_text: String::new(),
                 base_rev,
             });
             self.restore_select_buffer();
@@ -1942,6 +2199,14 @@ impl RainApp {
                 }
             }
         }
+        if self.spreadsheet.edit.pending_load.is_some() {
+            if new_raw != self.spreadsheet.edit.buffer.text {
+                self.append_pending_load_text(&new_raw);
+            } else if let Some(pending) = self.spreadsheet.edit.pending_load.as_mut() {
+                pending.text = new_raw;
+            }
+            return;
+        }
         if !self.sheet_can_edit() {
             self.restore_select_buffer();
             return;
@@ -1963,6 +2228,17 @@ impl RainApp {
             .edit
             .edit_cell
             .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+        if !self.spreadsheet.cell_contents_known(cell) {
+            self.start_pending_load(
+                path,
+                sheet,
+                cell,
+                PendingStart::Replace,
+                EditOrigin::Cell,
+                new_raw,
+            );
+            return;
+        }
         if self
             .spreadsheet
             .cells
@@ -1992,6 +2268,7 @@ impl RainApp {
                 title: format!("{} holds a Kept Value", cell.to_a1()),
                 detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
                 action: KeptAction::Replace { text: new_raw },
+                append_text: String::new(),
                 base_rev,
             });
             self.restore_select_buffer();
@@ -2024,7 +2301,24 @@ impl RainApp {
                     .edit
                     .edit_cell
                     .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+                if let Some(pending) = self.spreadsheet.edit.pending_load.as_mut() {
+                    if pending.start == PendingStart::Edit {
+                        pending.origin = EditOrigin::FormulaBar;
+                    }
+                    return;
+                }
                 if self.spreadsheet.edit.mode == EditMode::Select {
+                    if !self.spreadsheet.cell_contents_known(cell) {
+                        self.start_pending_load(
+                            path,
+                            sheet,
+                            cell,
+                            PendingStart::Edit,
+                            EditOrigin::FormulaBar,
+                            String::new(),
+                        );
+                        return;
+                    }
                     if self
                         .spreadsheet
                         .cells
@@ -2055,6 +2349,7 @@ impl RainApp {
                             detail: "Editing replaces the Kept Value and its saved formula."
                                 .to_owned(),
                             action: KeptAction::Edit,
+                            append_text: String::new(),
                             base_rev,
                         });
                         self.restore_select_buffer();
@@ -2109,6 +2404,17 @@ impl RainApp {
             .edit
             .edit_cell
             .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+        if !self.spreadsheet.cell_contents_known(cell) {
+            self.start_pending_load(
+                path,
+                sheet,
+                cell,
+                PendingStart::Edit,
+                EditOrigin::Cell,
+                String::new(),
+            );
+            return false;
+        }
         if self
             .spreadsheet
             .cells
@@ -2137,6 +2443,7 @@ impl RainApp {
                 title: format!("{} holds a Kept Value", cell.to_a1()),
                 detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
                 action: KeptAction::Edit,
+                append_text: String::new(),
                 base_rev,
             });
             return false;
@@ -2501,6 +2808,7 @@ impl RainApp {
                 title: "The selection includes a Kept Value".to_owned(),
                 detail: "Clearing removes Kept Values and their saved formulas.".to_owned(),
                 action: KeptAction::Clear { cells },
+                append_text: String::new(),
                 base_rev,
             });
             return;
@@ -2849,6 +3157,11 @@ impl RainApp {
                 self.spreadsheet.edit.edit_base_rev = warning.base_rev;
                 self.spreadsheet.edit.mode = EditMode::Edit;
                 self.spreadsheet.edit.origin = EditOrigin::Cell;
+                if !warning.append_text.is_empty() {
+                    let mut combined = self.spreadsheet.edit.buffer.text.clone();
+                    combined.push_str(&warning.append_text);
+                    self.spreadsheet.edit.set_both_buffers(&combined, false);
+                }
                 let len = self.spreadsheet.edit.buffer.text.len();
                 self.spreadsheet.edit.buffer.set_caret(len);
                 self.spreadsheet.edit.formula_buffer.set_caret(len);
@@ -2932,6 +3245,7 @@ impl RainApp {
         if ev.key == Key::Escape
             && self.spreadsheet.edit.mode == EditMode::Select
             && self.spreadsheet.edit.kept_warning.is_none()
+            && self.spreadsheet.edit.pending_load.is_none()
         {
             self.clear_sheet_clipboard();
             tx.focus_when_shown(SHEET_GRID_KEY, false);
@@ -2942,6 +3256,9 @@ impl RainApp {
                 self.cancel_sheet_kept_warning(tx);
             }
             return true;
+        }
+        if self.spreadsheet.edit.pending_load.is_some() {
+            return self.handle_pending_load_key(ev, tx);
         }
         let mode = self.spreadsheet.edit.mode;
         if mode == EditMode::Select {

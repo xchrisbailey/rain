@@ -2428,6 +2428,9 @@ impl RainApp {
                 }
             }
         }
+        if self.advance_pending_sheet_load() {
+            changed = true;
+        }
         changed
     }
 

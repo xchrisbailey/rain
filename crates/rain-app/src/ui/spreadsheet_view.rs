@@ -197,7 +197,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let mono_small = TextStyle::new(11.5, 500.0).family(Family::Mono);
     let address_width = (address.chars().count() as f32 * 7.0 + 24.0).max(70.0);
     let formula_highlights = crate::ui::formula_outline::formula_text_highlights(state, palette);
-    let formula_input = text_input(&state.spreadsheet.edit.formula_buffer, mono)
+    let mut formula_input = text_input(&state.spreadsheet.edit.formula_buffer, mono)
         .key(SHEET_FORMULA_INPUT_KEY)
         .text_highlights(formula_highlights)
         .label(state.spreadsheet.formula_a11y_label())
@@ -214,6 +214,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .on_focus_change(|app: &mut RainApp, focused: bool, tx: &mut Tx| {
             app.handle_sheet_editor_focus(focused, EditOrigin::FormulaBar, tx)
         });
+    if state.spreadsheet.selected_cell_loading_indicator() {
+        formula_input = formula_input.placeholder("Loading...", palette.fg_subtle);
+    }
     let (grid_width, _) = state.spreadsheet.grid.viewport_size();
     let narrow = grid_width > 0.0 && grid_width < 900.0;
     let mut formula_row = row()

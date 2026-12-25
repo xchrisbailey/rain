@@ -179,12 +179,25 @@ fn looks_like_iso_date(value: &str) -> bool {
 }
 
 pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -> ColumnKind {
+    column_kind_known(state, table, column0).unwrap_or(ColumnKind::Text)
+}
+
+/// Column kind when every scanned cell has loaded contents; None while any is unknown.
+pub fn column_kind_known(
+    state: &SpreadsheetState,
+    table: TableBounds,
+    column0: u32,
+) -> Option<ColumnKind> {
     let mut numbers = 0usize;
     let mut dates = 0usize;
     let mut others = 0usize;
     let data_start = table.data_start_row();
     for row in data_start..=table.data_end_row().min(data_start.saturating_add(120)) {
-        if let Some(cell) = state.cells.get(&CellRef::new(row + 1, column0 + 1)) {
+        let cell_ref = CellRef::new(row + 1, column0 + 1);
+        if !state.cell_contents_known(cell_ref) {
+            return None;
+        }
+        if let Some(cell) = state.cells.get(&cell_ref) {
             let displayed = cell.displayed.trim();
             if displayed.is_empty() && cell.value_type == CellValueType::Empty {
                 continue;
@@ -217,13 +230,13 @@ pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -
             }
         }
     }
-    if numbers > 0 && others == 0 && dates == 0 {
+    Some(if numbers > 0 && others == 0 && dates == 0 {
         ColumnKind::Number
     } else if dates > 0 && others == 0 && numbers == 0 {
         ColumnKind::Date
     } else {
         ColumnKind::Text
-    }
+    })
 }
 
 /// Heading text shown in the first table row for this column, when there is one.

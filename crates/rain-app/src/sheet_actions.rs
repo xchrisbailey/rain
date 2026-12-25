@@ -255,9 +255,9 @@ impl RainApp {
     fn column_tool_entries(&self, left: u32, entries: &mut Vec<SheetMenuEntry>) {
         let col0 = left.saturating_sub(1) as usize;
         let table = crate::sheet_sort::sort_table_around(&self.spreadsheet, col0);
-        let kind = table
-            .map(|table| crate::sheet_filter::column_kind(&self.spreadsheet, table, col0 as u32))
-            .unwrap_or(crate::sheet_filter::ColumnKind::Text);
+        let kind = table.and_then(|table| {
+            crate::sheet_filter::column_kind_known(&self.spreadsheet, table, col0 as u32)
+        });
         let has_table = table.is_some();
         let reason = (!has_table)
             .then(|| "Select a cell or column in a table to sort or filter.".to_owned());

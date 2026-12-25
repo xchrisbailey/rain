@@ -50,6 +50,8 @@ const STATS_RETRY_MAX: Duration = Duration::from_secs(8);
 const OVERVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
 const OVERVIEW_RETRY_BASE: Duration = Duration::from_millis(500);
 const OVERVIEW_RETRY_MAX: Duration = Duration::from_secs(8);
+/// How long a selected cell may be unknown before the formula bar says it is loading.
+pub const LOADING_INDICATOR_DELAY: Duration = Duration::from_millis(200);
 
 pub(crate) const MAX_ROWS_USIZE: usize = MAX_ROWS as usize;
 pub(crate) const MAX_COLS_USIZE: usize = MAX_COLUMNS as usize;
@@ -170,6 +172,10 @@ pub struct SpreadsheetState {
     pub damaged_text: Option<String>,
     pub active_sheet: usize,
     pub cells: HashMap<CellRef, SheetCell>,
+    /// Cells whose shown contents came straight from this window's latest edit reply.
+    fresh_cells: HashMap<CellRef, SpreadsheetRevision>,
+    pub(crate) loading_cell: Option<(CellRef, Instant)>,
+    pub(crate) loading_indicator_shown: bool,
     pub selection: GridSelection,
     pub grid: GridState,
     pub col_offsets: Vec<f32>,
@@ -223,6 +229,9 @@ impl Default for SpreadsheetState {
             damaged_text: None,
             active_sheet: 0,
             cells: HashMap::new(),
+            fresh_cells: HashMap::new(),
+            loading_cell: None,
+            loading_indicator_shown: false,
             selection: GridSelection::single(0, 0),
             grid: GridState::new(),
             col_offsets: default_col_offsets(),
@@ -280,6 +289,14 @@ fn default_col_offsets() -> Vec<f32> {
 impl SpreadsheetState {
     pub fn begin_open(&mut self, path: SpreadsheetPath) -> u64 {
         let closed_hidden = self.filters.pending_hidden.take().is_some();
+        let discarded = self.edit.pending_load.take().and_then(|pending| {
+            (!pending.text.is_empty()).then(|| {
+                format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                )
+            })
+        });
         self.epoch = self.epoch.wrapping_add(1);
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.path = Some(path.clone());
@@ -291,6 +308,8 @@ impl SpreadsheetState {
         self.damaged_text = None;
         self.active_sheet = 0;
         self.cells.clear();
+        self.fresh_cells.clear();
+        self.reset_loading_indicator();
         self.blocks.clear();
         self.lru.clear();
         self.selection = GridSelection::single(0, 0);
@@ -320,6 +339,9 @@ impl SpreadsheetState {
             self.edit.notice = Some(
                 "The Spreadsheet changed, so the hidden-row change was not applied.".to_owned(),
             );
+        }
+        if let Some(discarded) = discarded {
+            self.edit.notice = Some(discarded);
         }
         self.sort_dialog = None;
         self.filtered_stats_inflight = None;
@@ -619,6 +641,14 @@ impl SpreadsheetState {
             return;
         }
         let new_sheet_name = overview.sheets[index].name.clone();
+        if let Some(pending) = self.edit.pending_load.take()
+            && !pending.text.is_empty()
+        {
+            self.edit.notice = Some(format!(
+                "{} was still loading; the text you typed was not applied.",
+                pending.cell.to_a1()
+            ));
+        }
         let had_hidden_warning = self
             .filters
             .pending_hidden
@@ -641,6 +671,8 @@ impl SpreadsheetState {
         self.chrome.add_focused = false;
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.cells.clear();
+        self.fresh_cells.clear();
+        self.reset_loading_indicator();
         self.blocks.clear();
         self.lru.clear();
         self.selection = GridSelection::single(0, 0);
@@ -861,6 +893,68 @@ impl SpreadsheetState {
         self.cells.get(&cell)
     }
 
+    /// True when the shown contents of `cell` are the current contents: locally typed,
+    /// loaded from a fresh block, or updated by this window's latest edit reply.
+    #[must_use]
+    pub fn cell_contents_known(&self, cell: CellRef) -> bool {
+        if let (Some(path), Some(sheet)) = (self.path.as_ref(), self.active_sheet_name())
+            && self.edit.overlay(path, sheet, cell).is_some()
+        {
+            return true;
+        }
+        if self.fresh_cells.contains_key(&cell) && self.cells.contains_key(&cell) {
+            return true;
+        }
+        let row = cell.row.saturating_sub(1) as usize;
+        let col = cell.column.saturating_sub(1) as usize;
+        row < MAX_ROWS_USIZE && col < MAX_COLS_USIZE && self.block_loaded_at(row, col)
+    }
+
+    /// True when every visible block has its latest cells and no read is outstanding.
+    #[must_use]
+    pub fn visible_cells_loaded(&self) -> bool {
+        if self.overview.is_none()
+            || self.damaged_problem.is_some()
+            || self.active_sheet_overview().is_none()
+        {
+            return false;
+        }
+        let blocks = self.visible_blocks();
+        !blocks.is_empty()
+            && blocks.iter().all(|key| {
+                self.blocks.get(key).is_some_and(|info| {
+                    info.loaded
+                        && !info.needs_refresh
+                        && info.in_flight.is_none()
+                        && info.failed_attempts == 0
+                })
+            })
+    }
+
+    /// True once the selected cell has been unknown long enough for the formula bar to say so.
+    #[must_use]
+    pub fn selected_cell_loading_indicator(&self) -> bool {
+        self.loading_indicator_shown
+    }
+
+    pub(crate) fn reset_loading_indicator(&mut self) {
+        self.loading_cell = None;
+        self.loading_indicator_shown = false;
+    }
+
+    pub(crate) fn tick_loading_indicator(&mut self) -> bool {
+        let should_show = self
+            .loading_cell
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= LOADING_INDICATOR_DELAY);
+        if should_show != self.loading_indicator_shown {
+            self.loading_indicator_shown = should_show;
+            true
+        } else {
+            false
+        }
+    }
+
     #[must_use]
     pub fn selected_cell_ref(&self) -> CellRef {
         let pos = self.selection.anchor;
@@ -994,7 +1088,13 @@ impl SpreadsheetState {
         if self.edit.mode != EditMode::Select {
             return self.edit.buffer.text.clone();
         }
+        if let Some(pending) = &self.edit.pending_load {
+            return pending.text.clone();
+        }
         let cell_ref = self.selected_cell_ref();
+        if !self.cell_contents_known(cell_ref) {
+            return String::new();
+        }
         if let Some(path) = self.path.as_ref()
             && let Some(sheet) = self.active_sheet_name()
             && let Some(overlay) = self.edit.overlay(path, sheet, cell_ref)
@@ -1018,6 +1118,9 @@ impl SpreadsheetState {
     pub fn formula_reason(&self) -> Option<String> {
         if let Some(problem) = &self.damaged_problem {
             return Some(problem.to_string());
+        }
+        if self.loading_indicator_shown {
+            return Some("Loading...".to_owned());
         }
         let Some(cell) = self.selected_cell() else {
             return self
@@ -1113,6 +1216,15 @@ impl SpreadsheetState {
                 style.align = GridAlign::Right;
             }
             return GridCell::styled(overlay.raw.clone(), style);
+        }
+        if let Some(pending) = &self.edit.pending_load
+            && pending.cell == cell_ref
+            && self.path.as_ref() == Some(&pending.path)
+            && self.active_sheet_name() == Some(pending.sheet.as_str())
+            && !pending.text.is_empty()
+        {
+            style.mark = Some(GridMark::Unsaved);
+            return GridCell::styled(pending.text.clone(), style);
         }
         let Some(cell) = self.cells.get(&cell_ref) else {
             return GridCell::styled(String::new(), style);
@@ -1222,6 +1334,14 @@ impl SpreadsheetState {
 
     pub fn set_selection(&mut self, selection: GridSelection) {
         if selection != self.selection {
+            if let Some(pending) = self.edit.pending_load.take()
+                && !pending.text.is_empty()
+            {
+                self.edit.notice = Some(format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                ));
+            }
             self.selection = selection;
             self.stats = None;
             self.stats_inflight = None;
@@ -1660,6 +1780,13 @@ impl SpreadsheetState {
             &response.changed_ranges,
             response.structure.as_ref(),
         );
+        if let Some(active) = self.active_sheet_name().map(str::to_owned) {
+            for changed in &response.changed {
+                if changed.sheet == active && self.cells.contains_key(&changed.cell) {
+                    self.fresh_cells.insert(changed.cell, response.rev);
+                }
+            }
+        }
         if self.edit.mode == EditMode::Select {
             self.sync_edit_to_selection();
         }
@@ -1752,6 +1879,22 @@ impl SpreadsheetState {
         let mark_all = changed_ranges.is_empty() || active_moved;
         if active_moved {
             self.cells.clear();
+            self.fresh_cells.clear();
+        } else {
+            self.fresh_cells.retain(|cell, fresh_rev| {
+                if *fresh_rev >= rev {
+                    return true;
+                }
+                if mark_all {
+                    return false;
+                }
+                !ranges.iter().any(|range| {
+                    cell.row >= range.start.row
+                        && cell.row <= range.end.row
+                        && cell.column >= range.start.column
+                        && cell.column <= range.end.column
+                })
+            });
         }
         let block_keys: Vec<BlockKey> = self.blocks.keys().copied().collect();
         for key in block_keys {
@@ -1890,6 +2033,7 @@ impl SpreadsheetState {
                             && (info.loaded || info.next_from.is_some())
                         {
                             self.cells.retain(|cell, _| !oldest.contains(*cell));
+                            self.fresh_cells.retain(|cell, _| !oldest.contains(*cell));
                         }
                     }
                 }
@@ -2076,6 +2220,8 @@ impl SpreadsheetState {
                     self.chrome.rename = None;
                     self.chrome.drag = Default::default();
                     self.cells.clear();
+                    self.fresh_cells.clear();
+                    self.reset_loading_indicator();
                     self.blocks.clear();
                     self.lru.clear();
                     if let Some(cell) = self.edit.edit_cell
@@ -2426,6 +2572,14 @@ impl RainApp {
         {
             return;
         }
+        if let Some(pending) = self.spreadsheet.edit.pending_load.take()
+            && !pending.text.is_empty()
+        {
+            self.spreadsheet.edit.notice = Some(format!(
+                "{} was still loading; the text you typed was not applied.",
+                pending.cell.to_a1()
+            ));
+        }
         self.spreadsheet.epoch = self.spreadsheet.epoch.wrapping_add(1);
         self.spreadsheet.fetch_gen = self.spreadsheet.fetch_gen.wrapping_add(1);
         self.spreadsheet.rev = Some(rev);
@@ -2438,6 +2592,8 @@ impl RainApp {
         self.spreadsheet.sheet_notice = None;
         self.spreadsheet.open_error = None;
         self.spreadsheet.cells.clear();
+        self.spreadsheet.fresh_cells.clear();
+        self.spreadsheet.reset_loading_indicator();
         self.spreadsheet.blocks.clear();
         self.spreadsheet.lru.clear();
         self.spreadsheet.pending_edge = None;
@@ -2535,6 +2691,12 @@ impl RainApp {
         let mut changed = self.tick_sheet_clipboard(tx);
         if self.active_view != ActiveView::Spreadsheet {
             return changed;
+        }
+        if self.advance_pending_sheet_load() {
+            changed = true;
+        }
+        if self.spreadsheet.tick_loading_indicator() {
+            changed = true;
         }
         if let Some(index) = self.spreadsheet.chrome.tab_scroll_target {
             let ready = self

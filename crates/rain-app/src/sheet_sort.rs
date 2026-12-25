@@ -4,7 +4,7 @@ use rain_core::{CellRange, CellRef, EditOp, SortColumn, SortDirection, Spreadshe
 use rune::{Key, KeyEvent, Tx};
 
 use crate::app::RainApp;
-use crate::sheet_filter::{ColumnKind, TableBounds, column_kind, detect_table};
+use crate::sheet_filter::{ColumnKind, TableBounds, column_kind, column_kind_known, detect_table};
 use crate::spreadsheet::SpreadsheetState;
 use crate::spreadsheet_edit::EditMode;
 
@@ -122,9 +122,13 @@ impl SortDialogState {
             .map(|entry| entry.direction)
     }
 
-    pub fn column_kind_for_level(&self, state: &SpreadsheetState, level: usize) -> ColumnKind {
-        self.order.get(level).map_or(ColumnKind::Text, |entry| {
-            column_kind(state, self.table_bounds(), entry.column.saturating_sub(1))
+    pub fn column_kind_for_level(
+        &self,
+        state: &SpreadsheetState,
+        level: usize,
+    ) -> Option<ColumnKind> {
+        self.order.get(level).and_then(|entry| {
+            column_kind_known(state, self.table_bounds(), entry.column.saturating_sub(1))
         })
     }
 
@@ -198,32 +202,42 @@ impl SortDialogState {
     }
 }
 
-/// Direction wording shown inside the sort dialog.
-pub fn sort_direction_label(kind: ColumnKind, direction: SortDirection) -> &'static str {
+/// Direction wording shown inside the sort dialog. Unknown kinds use neutral words.
+pub fn sort_direction_label(kind: Option<ColumnKind>, direction: SortDirection) -> &'static str {
     match (kind, direction) {
-        (ColumnKind::Number, SortDirection::Asc) => "Smallest first",
-        (ColumnKind::Number, SortDirection::Desc) => "Largest first",
-        (ColumnKind::Date, SortDirection::Asc) => "Oldest first",
-        (ColumnKind::Date, SortDirection::Desc) => "Newest first",
-        (ColumnKind::Text, SortDirection::Asc) => "A to Z",
-        (ColumnKind::Text, SortDirection::Desc) => "Z to A",
+        (Some(ColumnKind::Number), SortDirection::Asc) => "Smallest first",
+        (Some(ColumnKind::Number), SortDirection::Desc) => "Largest first",
+        (Some(ColumnKind::Date), SortDirection::Asc) => "Oldest first",
+        (Some(ColumnKind::Date), SortDirection::Desc) => "Newest first",
+        (Some(ColumnKind::Text), SortDirection::Asc) => "A to Z",
+        (Some(ColumnKind::Text), SortDirection::Desc) => "Z to A",
+        (None, SortDirection::Asc) => "Ascending",
+        (None, SortDirection::Desc) => "Descending",
     }
 }
 
-/// Column-menu wording: a complete action sentence.
-pub fn sort_menu_label(kind: ColumnKind, direction: SortDirection) -> &'static str {
+/// Column-menu wording: a complete action sentence. Unknown kinds use neutral words.
+pub fn sort_menu_label(kind: Option<ColumnKind>, direction: SortDirection) -> &'static str {
     match (kind, direction) {
-        (ColumnKind::Number, SortDirection::Asc) => "Sort smallest first",
-        (ColumnKind::Number, SortDirection::Desc) => "Sort largest first",
-        (ColumnKind::Date, SortDirection::Asc) => "Sort oldest first",
-        (ColumnKind::Date, SortDirection::Desc) => "Sort newest first",
-        (ColumnKind::Text, SortDirection::Asc) => "Sort A to Z",
-        (ColumnKind::Text, SortDirection::Desc) => "Sort Z to A",
+        (Some(ColumnKind::Number), SortDirection::Asc) => "Sort smallest first",
+        (Some(ColumnKind::Number), SortDirection::Desc) => "Sort largest first",
+        (Some(ColumnKind::Date), SortDirection::Asc) => "Sort oldest first",
+        (Some(ColumnKind::Date), SortDirection::Desc) => "Sort newest first",
+        (Some(ColumnKind::Text), SortDirection::Asc) => "Sort A to Z",
+        (Some(ColumnKind::Text), SortDirection::Desc) => "Sort Z to A",
+        (None, SortDirection::Asc) => "Sort ascending",
+        (None, SortDirection::Desc) => "Sort descending",
     }
 }
 
-pub fn sort_column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -> ColumnKind {
-    column_kind(state, table, column0)
+pub fn sort_column_kind(
+    state: &SpreadsheetState,
+    table: TableBounds,
+    column0: u32,
+) -> Option<ColumnKind> {
+    column_kind_known(state, table, column0).or_else(|| {
+        Some(column_kind(state, table, column0)).filter(|kind| *kind != ColumnKind::Text)
+    })
 }
 
 /// Detects the table around a selected column/cell for sorting.
