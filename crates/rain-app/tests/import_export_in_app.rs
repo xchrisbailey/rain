@@ -1092,6 +1092,9 @@ fn open_spreadsheet(h: &mut Harness, path: &str) {
             && app.spreadsheet.overview.is_some()
             && app.spreadsheet.active_sheet_name().is_some()
     });
+    pump_until(&mut h.rt, "visible cells loaded", |app| {
+        app.spreadsheet.visible_cells_loaded()
+    });
     h.rt.frame(1.0 / 60.0);
 }
 

@@ -232,6 +232,24 @@ fn hundred_quick_edits_with_slow_server_save_in_order() {
             && app.spreadsheet.cell(0, 0).is_some()
     });
 
+    // Load the blocks holding rows 2-101 first so every edit targets known cells.
+    for y in [1000.0, 2400.0, 0.0] {
+        rt.update(|_app, tx| {
+            tx.scroll_to_instant_f64(
+                rain_app::ui::grid::viewport_key(rain_app::spreadsheet::SHEET_GRID_KEY),
+                0.0,
+                y,
+            );
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        pump_until(
+            &mut rt,
+            "scrolled cells loaded",
+            Duration::from_secs(4),
+            |app| app.spreadsheet.visible_cells_loaded(),
+        );
+    }
     rt.update(|app, _tx| {
         app.spreadsheet
             .set_selection(rain_app::ui::grid::GridSelection::single(1, 0));
@@ -405,6 +423,9 @@ fn open_slow_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
             && app.spreadsheet.path.as_ref() == Some(path)
             && app.spreadsheet.active_sheet_name().is_some()
             && app.spreadsheet.cell(0, 0).is_some()
+    });
+    pump_until(rt, "visible cells loaded", Duration::from_secs(4), |app| {
+        app.spreadsheet.visible_cells_loaded()
     });
 }
 
