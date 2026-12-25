@@ -216,6 +216,10 @@ pub struct SheetEditState {
     pub seen_revs: HashMap<SpreadsheetPath, SpreadsheetRevision>,
     /// Highest revision observed anywhere in the vault, to notice missed events.
     pub last_vault_rev: Option<SpreadsheetRevision>,
+    /// True while the server's events reach this window.
+    events_connected: bool,
+    /// Paths whose every later revision is announced by an event.
+    live_paths: HashSet<SpreadsheetPath>,
     /// Last revision whose structural moves were applied to pending cells.
     pub applied_structure_revs: HashMap<SpreadsheetPath, SpreadsheetRevision>,
     pub overlays: HashMap<SpreadsheetPath, HashMap<String, HashMap<CellRef, OptimisticCell>>>,
@@ -260,6 +264,8 @@ impl Default for SheetEditState {
             base_revs: HashMap::new(),
             seen_revs: HashMap::new(),
             last_vault_rev: None,
+            events_connected: false,
+            live_paths: HashSet::new(),
             applied_structure_revs: HashMap::new(),
             overlays: HashMap::new(),
             conflicts: Vec::new(),
@@ -418,6 +424,7 @@ impl SheetEditState {
     }
 
     pub fn rename_path(&mut self, from: &SpreadsheetPath, to: &SpreadsheetPath) {
+        self.expect_missed_events(from);
         if let Some(history) = self.histories.remove(from) {
             self.histories.insert(to.clone(), history);
         }
@@ -507,12 +514,36 @@ impl SheetEditState {
         gap
     }
 
+    /// Records whether events arrive. After a break some may have been missed.
+    pub(crate) fn set_events_connected(&mut self, connected: bool) {
+        self.events_connected = connected;
+        self.live_paths.clear();
+    }
+
+    /// Lets the next overview of `path` set its revision without waiting for an event.
+    pub(crate) fn expect_missed_events(&mut self, path: &SpreadsheetPath) {
+        self.live_paths.remove(path);
+    }
+
+    /// Notes the revision of a freshly read overview.
+    ///
+    /// An overview says that something changed but not what. While events arrive, a newer
+    /// revision is left to its event: taking it over here would make the window ignore
+    /// the rows that event moves, and base new edits on places that have shifted.
     pub fn observe_rev_idle(
         &mut self,
         path: &SpreadsheetPath,
         rev: SpreadsheetRevision,
         drafting: bool,
     ) {
+        if self.live_paths.contains(path)
+            && self.seen_revs.get(path).is_some_and(|seen| rev > *seen)
+        {
+            return;
+        }
+        if self.events_connected {
+            self.live_paths.insert(path.clone());
+        }
         if drafting || self.has_pending_for(path) {
             // A revision learned without its event (for example after a
             // reconnect) breaks the chain pending entries may advance along.

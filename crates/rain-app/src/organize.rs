@@ -1255,4 +1255,47 @@ mod tests {
         assert!(app.pinned_pages.iter().any(|p| p == "Fin/Budget.sheet"));
         assert!(!app.pinned_pages.iter().any(|p| p == "Copy/Budget.sheet"));
     }
+
+    #[test]
+    fn an_overview_ahead_of_its_event_does_not_hide_moved_rows() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp);
+        let path = SpreadsheetPath::new("Budget.sheet").unwrap();
+        let (before, after) = (SpreadsheetRevision::new(10), SpreadsheetRevision::new(11));
+        let range = |a1: &str| rain_core::CellRange::parse_a1(a1).unwrap();
+        let row_inserted = rain_core::StructureChange {
+            rows_or_columns_moved: vec!["Sheet1".to_owned()],
+            moves: vec![rain_core::StructureMove::InsertRows {
+                sheet: "Sheet1".to_owned(),
+                row: 1,
+                count: 1,
+            }],
+            ..Default::default()
+        };
+
+        app.spreadsheet.edit.set_events_connected(true);
+        app.spreadsheet.edit.observe_rev_idle(&path, before, false);
+        app.spreadsheet.clipboard.pending_copy = Some(crate::sheet_clipboard::PendingCopy {
+            path: path.clone(),
+            sheet: "Sheet1".to_owned(),
+            range: range("A1:A2"),
+            cut: false,
+        });
+
+        // The refreshed overview has the new row already; the event is still on its way.
+        app.spreadsheet.edit.observe_rev_idle(&path, after, false);
+        assert_eq!(app.sheet_base_rev(&path), Some(before));
+
+        app.apply_sheet_revision(&path, after, &[], Some(&row_inserted));
+        assert_eq!(app.sheet_base_rev(&path), Some(after));
+        let copy = app.spreadsheet.clipboard.pending_copy.as_ref().unwrap();
+        assert_eq!(copy.range, range("A2:A3"));
+
+        // Events may have been missed while disconnected, so the overview counts again.
+        app.spreadsheet.edit.set_events_connected(false);
+        app.spreadsheet.edit.set_events_connected(true);
+        let later = SpreadsheetRevision::new(15);
+        app.spreadsheet.edit.observe_rev_idle(&path, later, false);
+        assert_eq!(app.sheet_base_rev(&path), Some(later));
+    }
 }

@@ -2810,6 +2810,7 @@ impl RainApp {
         rev: SpreadsheetRevision,
     ) {
         let _ = self.note_vault_revision(rev);
+        self.spreadsheet.edit.expect_missed_events(&path);
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
