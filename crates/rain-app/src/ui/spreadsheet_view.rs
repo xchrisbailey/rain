@@ -821,7 +821,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     shell
 }
 
-/// Builds copy/fill outlines, the fill handle and the inline cell editor.
+/// Builds copy/fill outlines and the fill handle.
 pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Option<El> {
     let mut overlay = el()
         .key("sheet-grid-overlays")
@@ -917,9 +917,6 @@ pub(crate) fn build_grid_overlays(state: &RainApp, palette: &ThemePalette) -> Op
     }
     if let Some(outline) = crate::ui::sheet_tools::sort_outline(state, palette) {
         overlay = overlay.child(outline);
-    }
-    if let Some(editor) = build_cell_editor(state, palette) {
-        overlay = overlay.child(editor);
     }
     Some(overlay)
 }
