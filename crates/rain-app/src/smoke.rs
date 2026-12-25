@@ -2128,6 +2128,14 @@ fn scenario_9_sheet_editing(
 
     // Undo scrolls to the cell it changed.
     select(rt, 59, 0);
+    rt.update(|app, _tx| {
+        app.spreadsheet.reveal_pending = true;
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 9: far cell ready", |app| {
+        app.spreadsheet.visible_cells_loaded()
+            && app.spreadsheet.cell_contents_known(CellRef::new(60, 1))
+    })?;
     type_text(rt, "far");
     send_key(rt, Key::Enter, Mods::default());
     pump_until(rt, "scenario 9: far cell saved", |app| {
