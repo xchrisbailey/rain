@@ -1224,6 +1224,7 @@ fn switching_server_saves_old_page_and_clears_old_vault_state_keeping_pins() {
                 .spreadsheets
                 .iter()
                 .any(|s| s.path.as_str() == "Copy/Budget.sheet")
+            && app.folders.iter().any(|f| f.path.as_str() == "Archive")
     });
     // Dirty Page was saved to the old server before switching.
     let old_note = fs::read_to_string(tmp_a.path().join("Note.md")).unwrap();
