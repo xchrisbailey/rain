@@ -115,6 +115,7 @@ fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
             && edit.pending_conflict_check.is_none()
             && edit.failed_edits.is_empty()
             && edit.conflicts.is_empty()
+            && !edit.awaiting_sheet_input()
     });
 }
 
@@ -1132,7 +1133,9 @@ fn settle_app(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath, label: &str) {
             && edit.in_flight.is_none()
             && edit.pending_conflict_check.is_none()
             && edit.failed_edits.is_empty()
+            && !edit.awaiting_sheet_input()
     });
+    let mut rounds = 0usize;
     loop {
         let ids: Vec<u64> = rt
             .state
@@ -1146,6 +1149,11 @@ fn settle_app(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath, label: &str) {
         if ids.is_empty() {
             break;
         }
+        rounds += 1;
+        assert!(
+            rounds < 20,
+            "conflicts kept returning while settling {label}: ids={ids:?}"
+        );
         rt.update(|app, tx| {
             for id in ids {
                 app.resolve_sheet_conflict_theirs(id, tx);
@@ -1355,6 +1363,7 @@ fn property_two_clients_random_edits_clears_undos_and_redos_never_overwrite_newe
                 }
             }
         }
+        let mut undos = 0;
         loop {
             let has_undo = rt
                 .state
@@ -1366,6 +1375,19 @@ fn property_two_clients_random_edits_clears_undos_and_redos_never_overwrite_newe
             if !has_undo {
                 break;
             }
+            undos += 1;
+            assert!(
+                undos < 200,
+                "seed {seed}: final undo loop did not finish after {undos}: mode={:?} pending_load={} kept_input={} paste_wait={} notice={:?} failure={:?} queue={} inflight={}",
+                rt.state.spreadsheet.edit.mode,
+                rt.state.spreadsheet.edit.pending_load.is_some(),
+                rt.state.spreadsheet.edit.kept_input.len(),
+                rt.state.spreadsheet.edit.kept_paste_wait.is_some(),
+                rt.state.spreadsheet.edit.notice,
+                rt.state.spreadsheet.edit.failure,
+                rt.state.spreadsheet.edit.queue.len(),
+                rt.state.spreadsheet.edit.in_flight.is_some(),
+            );
             rt.update(|app, _tx| app.request_sheet_history(false));
             wait_idle(&mut rt, "final undo");
         }

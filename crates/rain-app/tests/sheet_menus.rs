@@ -60,11 +60,13 @@ fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
             && app.spreadsheet.edit.failed_edits.is_empty()
             && app.spreadsheet.edit.notice.is_none()
             && app.spreadsheet.chrome.result_refusal.is_none()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
     });
     pump_until(rt, label, |app| {
         !app.spreadsheet.loading_overview
             && app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
             && app
                 .spreadsheet
                 .overview
@@ -1503,6 +1505,7 @@ fn settle_inner(rt: &mut Runtime<RainApp>, label: &str, allow_hidden_notice: boo
                 && spread.clipboard.pending_fill_to_data.is_none()
                 && spread.clipboard.paste_reads_pending == 0
                 && spread.visible_cells_loaded()
+                && !spread.edit.awaiting_sheet_input()
         };
         if idle {
             for _ in 0..2 {
@@ -2178,7 +2181,8 @@ fn run_random_round(seed: u64) {
                     });
                     rt.frame(1.0 / 60.0);
                     let idle = rt.state.spreadsheet.edit.in_flight.is_none()
-                        && rt.state.spreadsheet.edit.queue.is_empty();
+                        && rt.state.spreadsheet.edit.queue.is_empty()
+                        && !rt.state.spreadsheet.edit.awaiting_sheet_input();
                     if idle || Instant::now() >= deadline {
                         break;
                     }
@@ -3302,6 +3306,7 @@ fn settle_second_writer(rt: &mut Runtime<RainApp>, label: &str, target_rev: Opti
                 && spread.edit.in_flight.is_none()
                 && spread.edit.queue.is_empty()
                 && spread.edit.failed_edits.is_empty()
+                && !spread.edit.awaiting_sheet_input()
                 && spread.edit.conflicts.is_empty()
                 && spread.edit.notice.is_none()
                 && spread.chrome.result_refusal.is_none()
@@ -3740,7 +3745,8 @@ fn run_second_writer_round(seed: u64) {
         // Act again on the other side when it did not act while the app was busy.
         if choice >= 6 || rng.range(2) == 1 {
             let idle = rt.state.spreadsheet.edit.in_flight.is_none()
-                && rt.state.spreadsheet.edit.queue.is_empty();
+                && rt.state.spreadsheet.edit.queue.is_empty()
+                && !rt.state.spreadsheet.edit.awaiting_sheet_input();
             let outcome = other_writer_action(
                 &client,
                 &tokio_rt,

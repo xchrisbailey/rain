@@ -10,12 +10,13 @@ use rain_core::{
     EditBatch, EditOp, EditSpreadsheetResponse, MAX_COLUMNS, MAX_ROWS, SheetCellRef,
     SpreadsheetPath, SpreadsheetRevision, StructureChange, parse_typed_cell,
 };
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use rune::{Key, KeyEvent, KeyPlatform, Mods, TextEdit, Tx};
 
 use crate::app::{ActiveView, AppMsg, RainApp};
 use crate::reference_pick::{BracketCompletion, complete_formula_brackets};
 use crate::spreadsheet::{
-    HEADING_HEIGHT, HEADING_WIDTH, ROW_HEIGHT, SHEET_GRID_KEY, SpreadsheetState,
+    HEADING_HEIGHT, HEADING_WIDTH, MAX_COLS_USIZE, MAX_ROWS_USIZE, ROW_HEIGHT, SHEET_GRID_KEY,
+    SpreadsheetState,
 };
 use crate::ui::grid::GridSelection;
 
@@ -24,6 +25,8 @@ pub const SHEET_CELL_EDITOR_KEY: &str = "sheet-cell-editor";
 /// Element key for the formula bar input sharing the cell editor text.
 pub const SHEET_FORMULA_INPUT_KEY: &str = "sheet-formula-input";
 const MAX_UNDO_ENTRIES: usize = 100;
+/// Largest number of key presses kept while an edit waits for cell contents.
+const MAX_KEPT_SHEET_INPUTS: usize = 256;
 
 pub(crate) use crate::sheet_region::parse_edit_cell_text;
 pub use crate::sheet_region::{
@@ -106,6 +109,29 @@ pub enum PendingStart {
     Replace,
 }
 
+/// One input kept while the selected cell's contents load, replayed in order afterwards.
+#[derive(Clone, Debug)]
+pub enum KeptSheetInput {
+    Key(KeyEvent),
+    /// Text inserted through the editor field or an input method rather than a key event.
+    Text(String),
+    /// Sheet undo or redo pressed from a toolbar or menu while editing waits.
+    History {
+        redo: bool,
+    },
+}
+
+/// A text paste whose clipboard read is still out while kept keys replay.
+#[derive(Clone, Debug)]
+pub struct KeptPasteWait {
+    pub id: u64,
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub cell: CellRef,
+    pub origin: EditOrigin,
+    pub mode: EditMode,
+}
+
 /// An edit gesture waiting for the selected cell's contents before it starts.
 #[derive(Clone, Debug)]
 pub struct PendingLoadEdit {
@@ -114,7 +140,10 @@ pub struct PendingLoadEdit {
     pub cell: CellRef,
     pub start: PendingStart,
     pub origin: EditOrigin,
+    /// Text shown typed so far while waiting.
     pub text: String,
+    /// Text that seeds the pending start itself (typing over a cell).
+    pub start_text: String,
     pub since: Instant,
 }
 
@@ -226,6 +255,13 @@ pub struct SheetEditState {
     pub conflicts: Vec<CellConflict>,
     pub kept_warning: Option<KeptWarning>,
     pub pending_load: Option<PendingLoadEdit>,
+    /// Keys and text kept in order while the selected cell loads or a paste is read.
+    pub kept_input: VecDeque<KeptSheetInput>,
+    pub kept_paste_wait: Option<KeptPasteWait>,
+    pub kept_paste_ready: Option<Option<String>>,
+    pub kept_paste_next_id: u64,
+    /// True while kept input is being applied through the normal handlers.
+    pub replaying_kept: bool,
     pub notice: Option<String>,
     pub failure: Option<String>,
     pub failed_path: Option<SpreadsheetPath>,
@@ -271,6 +307,11 @@ impl Default for SheetEditState {
             conflicts: Vec::new(),
             kept_warning: None,
             pending_load: None,
+            kept_input: VecDeque::new(),
+            kept_paste_wait: None,
+            kept_paste_ready: None,
+            kept_paste_next_id: 0,
+            replaying_kept: false,
             notice: None,
             failure: None,
             failed_path: None,
@@ -289,9 +330,21 @@ impl Default for SheetEditState {
 }
 
 impl SheetEditState {
+    /// True while a cell edit waits for contents or kept keys still replay.
+    #[must_use]
+    pub fn awaiting_sheet_input(&self) -> bool {
+        self.pending_load.is_some()
+            || !self.kept_input.is_empty()
+            || self.kept_paste_wait.is_some()
+            || self.replaying_kept
+    }
+
     pub fn reset_editor(&mut self) {
         self.mode = EditMode::Select;
         self.pending_load = None;
+        self.kept_input.clear();
+        self.kept_paste_wait = None;
+        self.kept_paste_ready = None;
         self.origin = EditOrigin::Cell;
         self.arrow_pick_mode = false;
         self.buffer = TextEdit::new("");
@@ -1017,12 +1070,16 @@ impl RainApp {
             .insert(path.clone(), rev);
         if self.spreadsheet.path.as_ref() == Some(path)
             && let Some(pending) = self.spreadsheet.edit.pending_load.take()
-            && !pending.text.is_empty()
         {
-            self.spreadsheet.edit.notice = Some(format!(
-                "{} was still loading; the text you typed was not applied.",
-                pending.cell.to_a1()
-            ));
+            self.spreadsheet.edit.kept_input.clear();
+            self.spreadsheet.edit.kept_paste_wait = None;
+            self.spreadsheet.edit.kept_paste_ready = None;
+            if !pending.text.is_empty() {
+                self.spreadsheet.edit.notice = Some(format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                ));
+            }
         }
         self.map_pending_clipboard_through_structure(path, structure);
         self.apply_sheet_structure_to_chrome(path, structure);
@@ -1812,6 +1869,47 @@ fn push_unsaved_item(
     }
 }
 
+fn diff_kept_text(old: &str, new: &str) -> Vec<KeptSheetInput> {
+    if new == old {
+        return Vec::new();
+    }
+    if let Some(added) = new.strip_prefix(old) {
+        if added.is_empty() {
+            return Vec::new();
+        }
+        return vec![KeptSheetInput::Text(added.to_owned())];
+    }
+    if let Some(removed) = old.strip_prefix(new) {
+        return removed
+            .chars()
+            .map(|_| {
+                KeptSheetInput::Key(KeyEvent {
+                    key: Key::Backspace,
+                    mods: Mods::default(),
+                })
+            })
+            .collect();
+    }
+    let mut prefix = 0usize;
+    for ((_, a), (_, b)) in old.char_indices().zip(new.char_indices()) {
+        if a != b {
+            break;
+        }
+        prefix += a.len_utf8();
+    }
+    let mut out = Vec::new();
+    for _ in old[prefix..].chars() {
+        out.push(KeptSheetInput::Key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        }));
+    }
+    if !new[prefix..].is_empty() {
+        out.push(KeptSheetInput::Text(new[prefix..].to_owned()));
+    }
+    out
+}
+
 fn command_letter(ev: &KeyEvent) -> Option<char> {
     match &ev.key {
         Key::Command(c) => Some(c.to_ascii_lowercase()),
@@ -2022,10 +2120,10 @@ impl RainApp {
         cell: CellRef,
         start: PendingStart,
         origin: EditOrigin,
-        text: String,
+        start_text: String,
     ) {
-        self.spreadsheet.edit.set_both_buffers(&text, false);
-        let len = text.len();
+        self.spreadsheet.edit.set_both_buffers(&start_text, false);
+        let len = start_text.len();
         self.spreadsheet.edit.buffer.set_caret(len);
         self.spreadsheet.edit.formula_buffer.set_caret(len);
         self.spreadsheet.edit.pending_load = Some(PendingLoadEdit {
@@ -2034,7 +2132,8 @@ impl RainApp {
             cell,
             start,
             origin,
-            text,
+            text: start_text.clone(),
+            start_text,
             since: Instant::now(),
         });
         self.spreadsheet.edit.arrow_pick_mode = false;
@@ -2051,49 +2150,177 @@ impl RainApp {
         self.spreadsheet.edit.formula_buffer.set_caret(len);
     }
 
-    fn append_pending_load_text(&mut self, more: &str) {
-        let mut text = self
-            .spreadsheet
+    fn kept_input_cell(&self) -> CellRef {
+        self.spreadsheet
             .edit
             .pending_load
             .as_ref()
-            .map(|pending| pending.text.clone())
-            .unwrap_or_default();
-        text.push_str(more);
-        self.update_pending_load_text(text);
+            .map(|pending| pending.cell)
+            .or_else(|| {
+                self.spreadsheet
+                    .edit
+                    .kept_paste_wait
+                    .as_ref()
+                    .map(|wait| wait.cell)
+            })
+            .unwrap_or_else(|| self.spreadsheet.selected_cell_ref())
+    }
+
+    fn push_kept_sheet_input(&mut self, input: KeptSheetInput) -> bool {
+        if self.spreadsheet.edit.kept_input.len() >= MAX_KEPT_SHEET_INPUTS {
+            let cell = self.kept_input_cell();
+            self.set_edit_notice(format!(
+                "Too many keys were pressed while {} was loading; only the first {} were kept.",
+                cell.to_a1(),
+                MAX_KEPT_SHEET_INPUTS
+            ));
+            return false;
+        }
+        self.spreadsheet.edit.kept_input.push_back(input);
+        true
+    }
+
+    fn kept_input_is_text(input: &KeptSheetInput) -> bool {
+        match input {
+            KeptSheetInput::Key(ev) => {
+                matches!(&ev.key, Key::Text(text) if !ev.mods.cmd && !text.is_empty())
+            }
+            KeptSheetInput::Text(text) => !text.is_empty(),
+            KeptSheetInput::History { .. } => false,
+        }
+    }
+
+    fn kept_input_has_text(&self) -> bool {
+        self.spreadsheet
+            .edit
+            .kept_input
+            .iter()
+            .any(Self::kept_input_is_text)
+    }
+
+    fn show_kept_input_on_pending(&mut self) {
+        let Some(pending) = self.spreadsheet.edit.pending_load.as_mut() else {
+            return;
+        };
+        let mut text = pending.text.clone();
+        for input in &self.spreadsheet.edit.kept_input {
+            match input {
+                KeptSheetInput::Key(ev) => match &ev.key {
+                    Key::Text(more) if !ev.mods.cmd => text.push_str(more),
+                    Key::Backspace => {
+                        text.pop();
+                    }
+                    _ => {}
+                },
+                KeptSheetInput::Text(more) => text.push_str(more),
+                KeptSheetInput::History { .. } => {}
+            }
+        }
+        if text != pending.text {
+            self.update_pending_load_text(text);
+        }
     }
 
     fn cancel_pending_load_key(&mut self, tx: &mut Tx) {
         self.spreadsheet.edit.pending_load = None;
+        self.spreadsheet.edit.kept_input.clear();
         self.spreadsheet.edit.kept_warning = None;
         self.spreadsheet.sync_edit_to_selection();
         tx.focus_when_shown(SHEET_GRID_KEY, false);
     }
 
     fn handle_pending_load_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        match &ev.key {
-            Key::Escape => {
-                self.cancel_pending_load_key(tx);
+        if ev.key == Key::Escape {
+            self.cancel_pending_load_key(tx);
+            return true;
+        }
+        if self.spreadsheet.edit.kept_input.len() >= MAX_KEPT_SHEET_INPUTS {
+            let cell = self.kept_input_cell();
+            self.set_edit_notice(format!(
+                "Too many keys were pressed while {} was loading; only the first {} were kept.",
+                cell.to_a1(),
+                MAX_KEPT_SHEET_INPUTS
+            ));
+            return true;
+        }
+        let visual = match &ev.key {
+            Key::Text(text) if !ev.mods.cmd => Some((true, text.clone())),
+            Key::Backspace => Some((false, String::new())),
+            _ => None,
+        };
+        self.spreadsheet
+            .edit
+            .kept_input
+            .push_back(KeptSheetInput::Key(ev.clone()));
+        if let Some((append, text)) = visual {
+            let mut shown = self
+                .spreadsheet
+                .edit
+                .pending_load
+                .as_ref()
+                .map(|pending| pending.text.clone())
+                .unwrap_or_default();
+            if append {
+                shown.push_str(&text);
+            } else {
+                shown.pop();
             }
-            Key::Text(text) if !ev.mods.cmd => {
-                let text = text.clone();
-                self.append_pending_load_text(&text);
-            }
-            Key::Backspace => {
-                let mut text = self
-                    .spreadsheet
-                    .edit
-                    .pending_load
-                    .as_ref()
-                    .map(|pending| pending.text.clone())
-                    .unwrap_or_default();
-                text.pop();
-                self.update_pending_load_text(text);
-            }
-            Key::Enter | Key::Tab | Key::Left | Key::Right | Key::Up | Key::Down | Key::Delete => {}
-            _ => {}
+            self.update_pending_load_text(shown);
         }
         true
+    }
+
+    fn note_typed_text_not_applied(&mut self, cell: CellRef) {
+        let current = self.spreadsheet.edit.notice.take();
+        let msg = match current {
+            Some(msg) if msg.contains("the text you typed was not applied") => msg,
+            Some(msg) => format!("{msg} The text you typed was not applied."),
+            None => format!("{}: the text you typed was not applied.", cell.to_a1()),
+        };
+        self.set_edit_notice(msg);
+    }
+
+    fn current_sheet_save_failure(&self) -> Option<String> {
+        let path = self.spreadsheet.path.as_ref()?;
+        self.sheet_save_failure_for(path)
+    }
+
+    fn kept_stop_triggered(
+        &self,
+        before_notice: Option<&str>,
+        before_warning: bool,
+        before_failure: Option<&str>,
+    ) -> bool {
+        if self.spreadsheet.edit.kept_warning.is_some() && !before_warning {
+            return true;
+        }
+        let failure = self.current_sheet_save_failure();
+        if failure.as_deref().is_some() && failure.as_deref() != before_failure {
+            return true;
+        }
+        if let Some(notice) = self.spreadsheet.edit.notice.as_deref()
+            && Some(notice) != before_notice
+        {
+            let lower = notice.to_ascii_lowercase();
+            if lower.contains("spilled result")
+                || notice.contains("not saved")
+                || notice.contains("not applied")
+                || lower.contains("could not")
+                || lower.contains("cannot")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn stop_kept_input_after_refusal(&mut self, current_input_text: bool) {
+        let dropped_text = current_input_text || self.kept_input_has_text();
+        let cell = self.kept_input_cell();
+        self.spreadsheet.edit.kept_input.clear();
+        if dropped_text {
+            self.note_typed_text_not_applied(cell);
+        }
     }
 
     /// Starts an edit that was waiting for the selected cell's contents, once they exist.
@@ -2109,6 +2336,7 @@ impl RainApp {
         );
         if !same_sheet || selected != (pending.cell.row, pending.cell.column) {
             self.spreadsheet.edit.pending_load = None;
+            self.spreadsheet.edit.kept_input.clear();
             if !pending.text.is_empty() {
                 self.set_edit_notice(format!(
                     "{} was still loading; the text you typed was not applied.",
@@ -2121,12 +2349,22 @@ impl RainApp {
         if !self.spreadsheet.cell_contents_known(pending.cell) {
             return false;
         }
+        if self.sheet_save_failure_for(&pending.path).is_some() {
+            let had_text = !pending.text.is_empty() || self.kept_input_has_text();
+            self.spreadsheet.edit.pending_load = None;
+            self.spreadsheet.edit.kept_input.clear();
+            self.spreadsheet.sync_edit_to_selection();
+            if had_text {
+                self.note_typed_text_not_applied(pending.cell);
+            }
+            return true;
+        }
         self.spreadsheet.edit.pending_load = None;
         self.spreadsheet.sync_edit_to_selection();
         match pending.start {
             PendingStart::Edit => {
-                let path = pending.path;
-                let sheet = pending.sheet;
+                let path = pending.path.clone();
+                let sheet = pending.sheet.clone();
                 let cell = pending.cell;
                 if self
                     .spreadsheet
@@ -2135,16 +2373,24 @@ impl RainApp {
                     .is_some_and(|cell| cell.spilled)
                     && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
                 {
+                    let had_text = !pending.text.is_empty() || self.kept_input_has_text();
+                    self.spreadsheet.edit.kept_input.clear();
                     self.set_edit_notice(format!(
                         "{} is a spilled result; edit the formula that spills it.",
                         cell.to_a1()
                     ));
+                    if had_text {
+                        self.note_typed_text_not_applied(cell);
+                    }
                     self.spreadsheet.focus_pending = true;
                     return true;
                 }
                 if self.spreadsheet.is_kept(cell)
                     && self.spreadsheet.edit.overlay(&path, &sheet, cell).is_none()
                 {
+                    let had_text = self.kept_input_has_text()
+                        || (pending.text != pending.start_text && !pending.text.is_empty());
+                    self.spreadsheet.edit.kept_input.clear();
                     let base_rev = self
                         .spreadsheet
                         .edit
@@ -2157,38 +2403,498 @@ impl RainApp {
                         title: format!("{} holds a Kept Value", cell.to_a1()),
                         detail: "Editing replaces the Kept Value and its saved formula.".to_owned(),
                         action: KeptAction::Edit,
-                        append_text: pending.text,
+                        append_text: String::new(),
                         base_rev,
                     });
                     self.restore_select_buffer();
+                    if had_text {
+                        self.note_typed_text_not_applied(cell);
+                    }
                     self.spreadsheet.focus_pending = true;
                     return true;
                 }
                 self.capture_sheet_edit_base(&path);
                 self.spreadsheet.edit.mode = EditMode::Edit;
                 self.spreadsheet.edit.origin = pending.origin;
-                if !pending.text.is_empty() {
-                    let mut combined = self.spreadsheet.edit.buffer.text.clone();
-                    combined.push_str(&pending.text);
-                    self.spreadsheet.edit.set_both_buffers(&combined, false);
-                    let len = combined.len();
-                    self.spreadsheet.edit.buffer.set_caret(len);
-                    self.spreadsheet.edit.formula_buffer.set_caret(len);
-                    self.update_arrow_picking_after_typing(pending.origin);
-                } else {
-                    let len = self.spreadsheet.edit.buffer.text.len();
-                    self.spreadsheet.edit.buffer.set_caret(len);
-                    self.spreadsheet.edit.formula_buffer.set_caret(len);
-                }
+                self.spreadsheet.edit.arrow_pick_mode = false;
+                let len = self.spreadsheet.edit.buffer.text.len();
+                self.spreadsheet.edit.buffer.set_caret(len);
+                self.spreadsheet.edit.formula_buffer.set_caret(len);
                 self.spreadsheet.edit.notice = None;
                 self.spreadsheet.focus_pending = true;
             }
             PendingStart::Replace => {
-                self.start_replace_with_text(pending.text);
+                self.start_replace_with_text(pending.start_text.clone());
                 self.spreadsheet.focus_pending = true;
+                let stopped = self.spreadsheet.edit.kept_warning.is_some()
+                    || self
+                        .spreadsheet
+                        .edit
+                        .notice
+                        .as_deref()
+                        .is_some_and(|notice| {
+                            notice.to_ascii_lowercase().contains("spilled result")
+                                || notice.contains("not saved")
+                                || notice.contains("not applied")
+                        })
+                    || self.current_sheet_save_failure().is_some();
+                if stopped {
+                    let kept_keeps_text =
+                        self.spreadsheet
+                            .edit
+                            .kept_warning
+                            .as_ref()
+                            .is_some_and(|warning| {
+                                matches!(warning.action, KeptAction::Replace { .. })
+                            });
+                    let had_text = if kept_keeps_text {
+                        self.kept_input_has_text() || (pending.text != pending.start_text)
+                    } else {
+                        !pending.text.is_empty() || self.kept_input_has_text()
+                    };
+                    self.spreadsheet.edit.kept_input.clear();
+                    if had_text {
+                        self.note_typed_text_not_applied(pending.cell);
+                    }
+                    return true;
+                }
             }
         }
         true
+    }
+
+    fn active_edit_origin(&self) -> EditOrigin {
+        if self.spreadsheet.edit.origin == EditOrigin::FormulaBar {
+            EditOrigin::FormulaBar
+        } else {
+            EditOrigin::Cell
+        }
+    }
+
+    fn start_kept_text_paste(&mut self, tx: &mut Tx) {
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        let cell = self
+            .spreadsheet
+            .edit
+            .edit_cell
+            .unwrap_or_else(|| self.spreadsheet.selected_cell_ref());
+        let origin = self.active_edit_origin();
+        let mode = self.spreadsheet.edit.mode;
+        if mode == EditMode::Select {
+            return;
+        }
+        self.spreadsheet.edit.kept_paste_next_id = self
+            .spreadsheet
+            .edit
+            .kept_paste_next_id
+            .wrapping_add(1)
+            .max(1);
+        let id = self.spreadsheet.edit.kept_paste_next_id;
+        self.spreadsheet.edit.kept_paste_wait = Some(KeptPasteWait {
+            id,
+            path,
+            sheet,
+            cell,
+            origin,
+            mode,
+        });
+        self.spreadsheet.edit.kept_paste_ready = None;
+        tx.read_clipboard(move |app: &mut RainApp, content, _tx| {
+            let matches = app
+                .spreadsheet
+                .edit
+                .kept_paste_wait
+                .as_ref()
+                .is_some_and(|wait| wait.id == id);
+            if matches {
+                app.spreadsheet.edit.kept_paste_ready =
+                    Some(content.has_plain().then(|| content.text().to_owned()));
+            }
+        });
+    }
+
+    fn kept_paste_still_valid(&self, wait: &KeptPasteWait) -> bool {
+        self.active_view == ActiveView::Spreadsheet
+            && self.spreadsheet.path.as_ref() == Some(&wait.path)
+            && self.spreadsheet.active_sheet_name() == Some(wait.sheet.as_str())
+            && self.spreadsheet.edit.mode == wait.mode
+            && self.spreadsheet.edit.mode != EditMode::Select
+            && self.active_edit_origin() == wait.origin
+            && self
+                .spreadsheet
+                .edit
+                .edit_cell
+                .unwrap_or_else(|| self.spreadsheet.selected_cell_ref())
+                == wait.cell
+    }
+
+    fn apply_kept_text_paste(&mut self, wait: &KeptPasteWait, text: Option<&str>) {
+        if !self.kept_paste_still_valid(wait) {
+            return;
+        }
+        let Some(text) = text else {
+            return;
+        };
+        let edit = match wait.origin {
+            EditOrigin::Cell => &mut self.spreadsheet.edit.buffer,
+            EditOrigin::FormulaBar => &mut self.spreadsheet.edit.formula_buffer,
+        };
+        let before = edit.text.clone();
+        edit.paste(text);
+        if edit.text != before {
+            self.handle_sheet_editor_changed_from(wait.origin);
+        }
+    }
+
+    fn apply_kept_text(&mut self, text: &str, tx: &mut Tx) {
+        if self.spreadsheet.edit.mode == EditMode::Select {
+            self.start_replace_with_text(text.to_owned());
+            if self.spreadsheet.edit.mode != EditMode::Select {
+                self.focus_sheet_editor(tx);
+            }
+            return;
+        }
+        let origin = self.active_edit_origin();
+        let edit = match origin {
+            EditOrigin::Cell => &mut self.spreadsheet.edit.buffer,
+            EditOrigin::FormulaBar => &mut self.spreadsheet.edit.formula_buffer,
+        };
+        let before = edit.text.clone();
+        edit.paste(text);
+        if edit.text != before {
+            self.handle_sheet_editor_changed_from(origin);
+        }
+    }
+
+    fn grid_arrow_target(
+        &mut self,
+        base: crate::ui::grid::GridCellPos,
+        direction: crate::ui::grid::GridDirection,
+        cmd: bool,
+        shift: bool,
+        rows_n: usize,
+        cols_n: usize,
+    ) -> Option<crate::ui::grid::GridCellPos> {
+        use crate::ui::grid::{GridCellPos, GridDirection, GridEdge};
+        let step = |pos: GridCellPos, dr: isize, dc: isize| {
+            let row = (pos.row as isize + dr).clamp(0, rows_n as isize - 1) as usize;
+            let col = (pos.col as isize + dc).clamp(0, cols_n as isize - 1) as usize;
+            GridCellPos::new(row, col)
+        };
+        if !cmd {
+            let (dr, dc) = match direction {
+                GridDirection::Up => (-1, 0),
+                GridDirection::Down => (1, 0),
+                GridDirection::Left => (0, -1),
+                GridDirection::Right => (0, 1),
+            };
+            return Some(step(base, dr, dc));
+        }
+        let sheet_from =
+            GridCellPos::new(self.spreadsheet.display_to_sheet_row(base.row), base.col);
+        match self.spreadsheet_edge_decision(sheet_from, direction, shift) {
+            GridEdge::Move(target) => {
+                let display_row = self
+                    .spreadsheet
+                    .sheet_to_display_row(target.row)
+                    .unwrap_or(base.row);
+                Some(GridCellPos::new(
+                    display_row.min(rows_n - 1),
+                    target.col.min(cols_n - 1),
+                ))
+            }
+            GridEdge::Deferred => None,
+        }
+    }
+
+    fn replay_sheet_grid_nav(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        use crate::ui::grid::{GridCellPos, GridDirection, GridSelection};
+        let current = self
+            .spreadsheet
+            .display_selection(self.spreadsheet.selection);
+        let cols_n = MAX_COLS_USIZE.max(1);
+        let rows_n = MAX_ROWS_USIZE.max(1);
+        let shift = ev.mods.shift;
+        let cmd = ev.mods.cmd;
+        let clamp =
+            |pos: GridCellPos| GridCellPos::new(pos.row.min(rows_n - 1), pos.col.min(cols_n - 1));
+        let base = if shift { current.focus } else { current.anchor };
+        let extend_cells = |target: GridCellPos, keep: GridCellPos| {
+            let target = clamp(target);
+            if shift {
+                GridSelection::cells(keep, target)
+            } else {
+                GridSelection::single(target.row, target.col)
+            }
+        };
+        let step = |pos: GridCellPos, dr: isize, dc: isize| -> GridCellPos {
+            let row = (pos.row as isize + dr).clamp(0, rows_n as isize - 1) as usize;
+            let col = (pos.col as isize + dc).clamp(0, cols_n as isize - 1) as usize;
+            GridCellPos::new(row, col)
+        };
+        let select_all = ev.is_command('a')
+            || (cmd && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("a")));
+        let next = if select_all {
+            GridSelection::cells(
+                GridCellPos::new(0, 0),
+                GridCellPos::new(rows_n - 1, cols_n - 1),
+            )
+        } else {
+            match &ev.key {
+                Key::Left => match self.grid_arrow_target(
+                    base,
+                    GridDirection::Left,
+                    cmd,
+                    shift,
+                    rows_n,
+                    cols_n,
+                ) {
+                    Some(target) => extend_cells(target, current.anchor),
+                    None => return true,
+                },
+                Key::Right => match self.grid_arrow_target(
+                    base,
+                    GridDirection::Right,
+                    cmd,
+                    shift,
+                    rows_n,
+                    cols_n,
+                ) {
+                    Some(target) => extend_cells(target, current.anchor),
+                    None => return true,
+                },
+                Key::Up => match self.grid_arrow_target(
+                    base,
+                    GridDirection::Up,
+                    cmd,
+                    shift,
+                    rows_n,
+                    cols_n,
+                ) {
+                    Some(target) => extend_cells(target, current.anchor),
+                    None => return true,
+                },
+                Key::Down => match self.grid_arrow_target(
+                    base,
+                    GridDirection::Down,
+                    cmd,
+                    shift,
+                    rows_n,
+                    cols_n,
+                ) {
+                    Some(target) => extend_cells(target, current.anchor),
+                    None => return true,
+                },
+                Key::Tab => {
+                    let target = step(base, 0, if shift { -1 } else { 1 });
+                    extend_cells(target, current.anchor)
+                }
+                Key::Enter => {
+                    let target = step(base, if shift { -1 } else { 1 }, 0);
+                    extend_cells(target, current.anchor)
+                }
+                Key::PageUp | Key::PageDown => {
+                    let sticky_top =
+                        HEADING_HEIGHT + self.spreadsheet.frozen().rows as f32 * ROW_HEIGHT;
+                    let (_, vp_h) = self.spreadsheet.grid.viewport_size();
+                    let page = (((vp_h - sticky_top).max(ROW_HEIGHT) / ROW_HEIGHT)
+                        .floor()
+                        .max(1.0)) as usize;
+                    let delta = if matches!(ev.key, Key::PageUp) {
+                        -(page as isize)
+                    } else {
+                        page as isize
+                    };
+                    let target = step(base, delta, 0);
+                    extend_cells(target, current.anchor)
+                }
+                Key::Home => {
+                    if cmd {
+                        GridSelection::single(0, 0)
+                    } else {
+                        extend_cells(GridCellPos::new(base.row, 0), current.anchor)
+                    }
+                }
+                Key::End => {
+                    let end_col = self
+                        .spreadsheet
+                        .display_used_bounds()
+                        .map_or(cols_n - 1, |(_, col)| col.min(cols_n - 1));
+                    if cmd {
+                        let (end_row, end_col) = self
+                            .spreadsheet
+                            .display_used_bounds()
+                            .map(|(row, col)| (row.min(rows_n - 1), col.min(cols_n - 1)))
+                            .unwrap_or((rows_n - 1, cols_n - 1));
+                        extend_cells(GridCellPos::new(end_row, end_col), current.anchor)
+                    } else {
+                        extend_cells(GridCellPos::new(base.row, end_col), current.anchor)
+                    }
+                }
+                _ => return false,
+            }
+        };
+        let sheet_selection = self.spreadsheet.selection_from_display(next);
+        self.on_sheet_selection(sheet_selection, tx);
+        true
+    }
+
+    /// Replays one kept key through the same handlers a freshly pressed key uses.
+    /// Returns true when a text paste was queued and the rest waits for its clipboard read.
+    fn apply_kept_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if self.handle_sheet_key_preview(ev, tx) {
+            return false;
+        }
+        if self.spreadsheet.edit.mode == EditMode::Select {
+            let _ = self.replay_sheet_grid_nav(ev, tx);
+            return false;
+        }
+        if ev.edit_command_on(KeyPlatform::current()) == Some('v') {
+            self.start_kept_text_paste(tx);
+            return self.spreadsheet.edit.kept_paste_wait.is_some();
+        }
+        let origin = self.active_edit_origin();
+        let single_line = true;
+        let (before, had_selection, out) = {
+            let edit = match origin {
+                EditOrigin::Cell => &mut self.spreadsheet.edit.buffer,
+                EditOrigin::FormulaBar => &mut self.spreadsheet.edit.formula_buffer,
+            };
+            let before = edit.text.clone();
+            let had_selection = edit.has_any_selection();
+            let was_single = edit.is_single_line();
+            edit.set_single_line(single_line);
+            let out = edit.key_in_on(ev, None, KeyPlatform::current());
+            edit.set_single_line(was_single);
+            (before, had_selection, out)
+        };
+        let copy = out.copy.filter(|_| had_selection);
+        let changed = match origin {
+            EditOrigin::Cell => self.spreadsheet.edit.buffer.text != before,
+            EditOrigin::FormulaBar => self.spreadsheet.edit.formula_buffer.text != before,
+        };
+        if let Some(text) = copy {
+            tx.copy(text);
+        }
+        if changed {
+            self.handle_sheet_editor_changed_from(origin);
+        }
+        false
+    }
+
+    fn stop_kept_input_if_needed(
+        &mut self,
+        before_notice: Option<&str>,
+        before_warning: bool,
+        before_failure: Option<&str>,
+        current_input_text: bool,
+    ) -> bool {
+        if !self.kept_stop_triggered(before_notice, before_warning, before_failure) {
+            return false;
+        }
+        self.stop_kept_input_after_refusal(current_input_text);
+        true
+    }
+
+    /// Applies kept keys and text in order once the cell contents are known.
+    pub(crate) fn resume_kept_sheet_input(&mut self, tx: &mut Tx) -> bool {
+        if self.spreadsheet.edit.replaying_kept {
+            return false;
+        }
+        if self.spreadsheet.edit.pending_load.is_some() {
+            return false;
+        }
+        if self.active_view != ActiveView::Spreadsheet {
+            self.spreadsheet.edit.kept_input.clear();
+            self.spreadsheet.edit.kept_paste_wait = None;
+            self.spreadsheet.edit.kept_paste_ready = None;
+            return false;
+        }
+        let mut changed = false;
+        if self.spreadsheet.edit.kept_paste_wait.is_some() {
+            let Some(ready) = self.spreadsheet.edit.kept_paste_ready.take() else {
+                return false;
+            };
+            let wait = self
+                .spreadsheet
+                .edit
+                .kept_paste_wait
+                .take()
+                .expect("paste wait checked above");
+            if !self.kept_paste_still_valid(&wait) {
+                self.spreadsheet.edit.kept_input.clear();
+                return true;
+            }
+            let before_notice = self.spreadsheet.edit.notice.clone();
+            let before_warning = self.spreadsheet.edit.kept_warning.is_some();
+            let before_failure = self.current_sheet_save_failure();
+            self.apply_kept_text_paste(&wait, ready.as_deref());
+            changed = true;
+            let applied_text = ready.is_some_and(|text| !text.is_empty());
+            if self.stop_kept_input_if_needed(
+                before_notice.as_deref(),
+                before_warning,
+                before_failure.as_deref(),
+                applied_text,
+            ) {
+                return true;
+            }
+        }
+        if self.spreadsheet.edit.kept_input.is_empty() {
+            return changed;
+        }
+        if self.spreadsheet.edit.pending_load.is_some() {
+            return changed;
+        }
+        if self.spreadsheet.edit.kept_paste_wait.is_some() {
+            return changed;
+        }
+        if self.current_sheet_save_failure().is_some() {
+            self.stop_kept_input_after_refusal(false);
+            return true;
+        }
+        self.spreadsheet.edit.replaying_kept = true;
+        while let Some(input) = self.spreadsheet.edit.kept_input.pop_front() {
+            changed = true;
+            let input_text = Self::kept_input_is_text(&input);
+            let before_notice = self.spreadsheet.edit.notice.clone();
+            let before_warning = self.spreadsheet.edit.kept_warning.is_some();
+            let before_failure = self.current_sheet_save_failure();
+            let mut pause_paste = false;
+            match input {
+                KeptSheetInput::Key(ref ev) => {
+                    pause_paste = self.apply_kept_key(ev, tx);
+                }
+                KeptSheetInput::Text(text) => {
+                    self.apply_kept_text(&text, tx);
+                }
+                KeptSheetInput::History { redo } => {
+                    self.process_sheet_history(redo);
+                }
+            }
+            if pause_paste {
+                break;
+            }
+            if self.spreadsheet.edit.pending_load.is_some() {
+                self.show_kept_input_on_pending();
+                break;
+            }
+            if self.stop_kept_input_if_needed(
+                before_notice.as_deref(),
+                before_warning,
+                before_failure.as_deref(),
+                input_text,
+            ) {
+                break;
+            }
+        }
+        self.spreadsheet.edit.replaying_kept = false;
+        changed
     }
 
     fn start_replace_with_text(&mut self, text: String) {
@@ -2296,11 +3002,17 @@ impl RainApp {
                 }
             }
         }
-        if self.spreadsheet.edit.pending_load.is_some() {
-            if new_raw != self.spreadsheet.edit.buffer.text {
-                self.append_pending_load_text(&new_raw);
-            } else if let Some(pending) = self.spreadsheet.edit.pending_load.as_mut() {
-                pending.text = new_raw;
+        if let Some(pending) = self.spreadsheet.edit.pending_load.as_mut() {
+            let old = pending.text.clone();
+            if new_raw != old {
+                for input in diff_kept_text(&old, &new_raw) {
+                    if !self.push_kept_sheet_input(input) {
+                        break;
+                    }
+                }
+                if let Some(pending) = self.spreadsheet.edit.pending_load.as_mut() {
+                    pending.text = new_raw;
+                }
             }
             return;
         }
@@ -3357,6 +4069,13 @@ impl RainApp {
         if self.spreadsheet.edit.pending_load.is_some() {
             return self.handle_pending_load_key(ev, tx);
         }
+        if !self.spreadsheet.edit.replaying_kept
+            && (self.spreadsheet.edit.kept_paste_wait.is_some()
+                || !self.spreadsheet.edit.kept_input.is_empty())
+        {
+            let _ = self.push_kept_sheet_input(KeptSheetInput::Key(ev.clone()));
+            return true;
+        }
         let mode = self.spreadsheet.edit.mode;
         if mode == EditMode::Select {
             match &ev.key {
@@ -3461,6 +4180,18 @@ impl RainApp {
     }
 
     pub fn request_sheet_history(&mut self, redo: bool) {
+        let waiting = self.spreadsheet.edit.pending_load.is_some()
+            || (!self.spreadsheet.edit.replaying_kept
+                && (!self.spreadsheet.edit.kept_input.is_empty()
+                    || self.spreadsheet.edit.kept_paste_wait.is_some()));
+        if waiting {
+            let _ = self.push_kept_sheet_input(KeptSheetInput::History { redo });
+            return;
+        }
+        self.process_sheet_history(redo);
+    }
+
+    pub(crate) fn process_sheet_history(&mut self, redo: bool) {
         self.sync_sheet_region();
         if self.spreadsheet.edit.mode != EditMode::Select {
             return;

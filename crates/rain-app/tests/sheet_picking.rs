@@ -63,6 +63,7 @@ fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
             && app.spreadsheet.edit.pending_conflict_check.is_none()
             && app.spreadsheet.edit.failed_edits.is_empty()
             && app.spreadsheet.edit.conflicts.is_empty()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
     });
 }
 

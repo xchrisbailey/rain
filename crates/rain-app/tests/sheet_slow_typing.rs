@@ -469,6 +469,7 @@ fn wait_sheet_idle(rt: &mut Runtime<RainApp>, label: &str) {
             && edit.in_flight.is_none()
             && edit.failed_edits.is_empty()
             && edit.conflicts.is_empty()
+            && !edit.awaiting_sheet_input()
         {
             return;
         }

@@ -1,8 +1,8 @@
 mod common;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rain_app::app::{ActiveView, AppMsg, ConnectionInfo, RainApp, app_spec, app_titlebar};
@@ -68,20 +68,42 @@ impl Switch {
     }
 }
 
+struct RandomReadHold {
+    state: Mutex<u64>,
+}
+
+impl RandomReadHold {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: Mutex::new(seed ^ 0x9e37_79b9_7f4a_7c15),
+        }
+    }
+
+    fn next_delay_ms(&self) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        2 + ((*state >> 33) % 24)
+    }
+}
+
 struct Gate {
     reads: Switch,
     edits: Switch,
     clipboards: Switch,
     exports: Switch,
+    random_reads: Option<RandomReadHold>,
 }
 
 impl Gate {
-    fn new(open_reads: bool) -> Arc<Self> {
+    fn with_random_reads(open_reads: bool, random_seed: Option<u64>) -> Arc<Self> {
         Arc::new(Self {
             reads: Switch::new(open_reads),
             edits: Switch::new(true),
             clipboards: Switch::new(true),
             exports: Switch::new(true),
+            random_reads: random_seed.map(RandomReadHold::new),
         })
     }
 
@@ -236,6 +258,12 @@ async fn handle_proxy_conn(
         .split('?')
         .next()
         .unwrap_or("");
+    if first_line.starts_with("GET ")
+        && path.ends_with("/read")
+        && let Some(hold) = &gate.random_reads
+    {
+        tokio::time::sleep(Duration::from_millis(hold.next_delay_ms())).await;
+    }
     let switch = if first_line.starts_with("GET ") && path.ends_with("/read") {
         Some(&gate.reads)
     } else if first_line.starts_with("POST ") && path.ends_with("/edit") {
@@ -290,6 +318,15 @@ struct GatedApp {
 }
 
 fn start_gated_app(files: &[(&str, &str)], open_reads: bool) -> GatedApp {
+    start_gated_app_with(files, open_reads, None, true)
+}
+
+fn start_gated_app_with(
+    files: &[(&str, &str)],
+    open_reads: bool,
+    random_read_seed: Option<u64>,
+    settle: bool,
+) -> GatedApp {
     let tmp = TempDir::new().unwrap();
     for (path, contents) in files {
         let abs = tmp.path().join(path);
@@ -317,7 +354,7 @@ fn start_gated_app(files: &[(&str, &str)], open_reads: bool) -> GatedApp {
         .unwrap()
         .parse()
         .unwrap();
-    let gate = Gate::new(open_reads);
+    let gate = Gate::with_random_reads(open_reads, random_read_seed);
     let proxy_addr = tokio_rt
         .block_on(gated_proxy(target, Arc::clone(&gate)))
         .unwrap();
@@ -345,7 +382,9 @@ fn start_gated_app(files: &[(&str, &str)], open_reads: bool) -> GatedApp {
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
     rt.frame(1.0 / 60.0);
-    std::thread::sleep(Duration::from_millis(120));
+    if settle {
+        std::thread::sleep(Duration::from_millis(120));
+    }
     rt.update(|app, _tx| {
         app.sheet_region = SheetRegion::fixed(DateOrder::Mdy, DecimalMark::Dot);
     });
@@ -452,6 +491,11 @@ fn send_key(rt: &mut Runtime<RainApp>, key: Key) {
     rt.frame(1.0 / 60.0);
 }
 
+fn send_key_with(rt: &mut Runtime<RainApp>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+}
+
 fn type_text(rt: &mut Runtime<RainApp>, text: &str) {
     for ch in text.chars() {
         rt.key(KeyEvent {
@@ -464,10 +508,14 @@ fn type_text(rt: &mut Runtime<RainApp>, text: &str) {
 
 fn wait_saved(rt: &mut Runtime<RainApp>) {
     pump_until(rt, "saved", |app| {
-        app.spreadsheet.edit.in_flight.is_none()
-            && app.spreadsheet.edit.queue.is_empty()
-            && app.spreadsheet.edit.mode == EditMode::Select
-            && app.spreadsheet.edit.pending_load.is_none()
+        let edit = &app.spreadsheet.edit;
+        edit.in_flight.is_none()
+            && edit.queue.is_empty()
+            && edit.mode == EditMode::Select
+            && edit.pending_load.is_none()
+            && edit.kept_input.is_empty()
+            && edit.kept_paste_wait.is_none()
+            && !edit.replaying_kept
     });
     rt.frame(1.0 / 60.0);
 }
@@ -494,23 +542,16 @@ fn return_waits_for_contents_keeps_typed_text_after_them_and_saves_once() {
         HELLO
     );
     app.gate.open();
-    pump_until(&mut app.rt, "edit started", |app| {
-        app.spreadsheet.edit.pending_load.is_none() && app.spreadsheet.edit.mode == EditMode::Edit
-    });
-    assert_eq!(
-        app.rt.state.spreadsheet.edit.buffer.text, "hello there",
-        "typed text arrives after the loaded contents"
-    );
-    assert_eq!(
-        app.rt.state.spreadsheet.edit.original_value,
-        Some(rain_core::CellValue::Text("hello".into()))
-    );
-    send_key(&mut app.rt, Key::Enter);
     wait_saved(&mut app.rt);
     let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
     assert!(
         disk.contains("hello there\tworld"),
-        "saved text should keep the original cell contents: {disk}"
+        "replayed text and Return keep the original cell contents and save: {disk}"
+    );
+    assert_eq!(
+        app.rt.state.spreadsheet.selection,
+        GridSelection::single(1, 0),
+        "Return after the edit moves to the cell below"
     );
     stop(app);
 }
@@ -606,8 +647,11 @@ fn escape_and_commit_keys_wait_without_saving_or_moving() {
         fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap(),
         HELLO
     );
+    assert_eq!(app.rt.state.spreadsheet.edit.kept_input.len(), 4);
     send_key(&mut app.rt, Key::Escape);
     assert!(app.rt.state.spreadsheet.edit.pending_load.is_none());
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
+    assert!(app.rt.state.spreadsheet.edit.notice.is_none());
     assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
     app.gate.open();
     pump_until(&mut app.rt, "cells loaded", |app| {
@@ -643,6 +687,7 @@ fn selecting_elsewhere_and_switching_sheet_cancel_and_mention_typed_text() {
     type_text(&mut app.rt, "x");
     select(&mut app.rt, "B2");
     assert!(app.rt.state.spreadsheet.edit.pending_load.is_none());
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
     let notice = app.rt.state.spreadsheet.edit.notice.clone().unwrap();
     assert!(notice.contains("still loading"), "{notice}");
     assert!(app.rt.state.spreadsheet.selection == GridSelection::single(1, 1));
@@ -651,6 +696,7 @@ fn selecting_elsewhere_and_switching_sheet_cancel_and_mention_typed_text() {
     app.rt.update(|app, _tx| app.switch_sheet(1));
     app.rt.frame(1.0 / 60.0);
     assert!(app.rt.state.spreadsheet.edit.pending_load.is_none());
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
     let notice = app.rt.state.spreadsheet.edit.notice.clone().unwrap();
     assert!(notice.contains("still loading"), "{notice}");
     app.gate.open();
@@ -680,7 +726,351 @@ fn selecting_elsewhere_and_switching_sheet_cancel_and_mention_typed_text() {
 }
 
 #[test]
-fn kept_value_f2_warning_keeps_typed_text_after_contents() {
+fn five_return_six_return_replays_two_cells_in_order() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nold\n";
+    let mut app = start_gated_app(&[("S.sheet", initial)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "5");
+    send_key(&mut app.rt, Key::Enter);
+    type_text(&mut app.rt, "6");
+    send_key(&mut app.rt, Key::Enter);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
+    assert_eq!(
+        app.rt.state.spreadsheet.selection,
+        GridSelection::single(0, 0)
+    );
+    app.gate.open();
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let cells = &parsed.sheet("S").unwrap().cells;
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&rain_core::CellValue::Number(5.0))
+    );
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("A2").unwrap()),
+        Some(&rain_core::CellValue::Number(6.0))
+    );
+    assert_eq!(
+        app.rt.state.spreadsheet.selection,
+        GridSelection::single(2, 0)
+    );
+    assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
+    stop(app);
+}
+
+#[test]
+fn type_ahead_edit_keys_replay_in_order_in_the_text_editor() {
+    let mut app = start_gated_app(&[("S.sheet", HELLO)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    send_key(&mut app.rt, Key::Enter);
+    type_text(&mut app.rt, "x");
+    send_key(&mut app.rt, Key::Left);
+    type_text(&mut app.rt, "y");
+    send_key(&mut app.rt, Key::Backspace);
+    send_key(&mut app.rt, Key::End);
+    type_text(&mut app.rt, "z");
+    send_key(&mut app.rt, Key::Enter);
+    assert_eq!(app.rt.state.spreadsheet.formula_contents(), "xz");
+    app.gate.open();
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    assert!(disk.contains("helloxz\tworld"), "{disk}");
+    assert_eq!(
+        app.rt.state.spreadsheet.selection,
+        GridSelection::single(1, 0)
+    );
+    stop(app);
+}
+
+#[test]
+fn type_ahead_f2_shift_tab_shift_return_tab_delete_and_arrows_replay() {
+    let table = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\na\tb\nc\td\ne\tf\n";
+    let mut app = start_gated_app(&[("S.sheet", table)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "B2");
+    send_key(&mut app.rt, Key::Function(2));
+    type_text(&mut app.rt, "!");
+    send_key(&mut app.rt, Key::Left);
+    send_key(&mut app.rt, Key::Delete);
+    type_text(&mut app.rt, "X");
+    send_key_with(
+        &mut app.rt,
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    type_text(&mut app.rt, "Y");
+    send_key_with(
+        &mut app.rt,
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    type_text(&mut app.rt, "Z");
+    send_key(&mut app.rt, Key::Tab);
+    type_text(&mut app.rt, "Q");
+    send_key(&mut app.rt, Key::Enter);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    app.gate.open();
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let cells = &parsed.sheet("S").unwrap().cells;
+    let text = |a1: &str| cells.get(&CellRef::parse_a1(a1).unwrap()).cloned();
+    assert_eq!(text("B2"), Some(rain_core::CellValue::Text("dX".into())));
+    assert_eq!(text("A2"), Some(rain_core::CellValue::Text("Y".into())));
+    assert_eq!(text("A1"), Some(rain_core::CellValue::Text("Z".into())));
+    assert_eq!(text("B1"), Some(rain_core::CellValue::Text("Q".into())));
+    assert_eq!(
+        app.rt.state.spreadsheet.selection,
+        GridSelection::single(1, 1)
+    );
+    assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
+    stop(app);
+}
+
+#[test]
+fn type_ahead_down_and_right_replay_after_a_commit() {
+    let table = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\na\tb\nc\td\ne\tf\n";
+    let mut app = start_gated_app(&[("S.sheet", table)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "1");
+    send_key(&mut app.rt, Key::Enter);
+    send_key(&mut app.rt, Key::Down);
+    type_text(&mut app.rt, "2");
+    send_key(&mut app.rt, Key::Right);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    app.gate.open();
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let cells = &parsed.sheet("S").unwrap().cells;
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&rain_core::CellValue::Number(1.0))
+    );
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("A3").unwrap()),
+        Some(&rain_core::CellValue::Number(2.0))
+    );
+    assert_eq!(
+        app.rt.state.spreadsheet.selection,
+        GridSelection::single(2, 1)
+    );
+    stop(app);
+}
+
+#[test]
+fn type_ahead_copy_then_paste_replays_in_order() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\none\ttwo\nthree\tfour\n";
+    let mut app = start_gated_app(&[("S.sheet", initial)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "new");
+    send_key(&mut app.rt, Key::Tab);
+    send_cmd(&mut app.rt, 'c', false);
+    send_key(&mut app.rt, Key::Down);
+    send_cmd(&mut app.rt, 'v', false);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    app.gate.open();
+    pump_until(&mut app.rt, "copied cell pasted", |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app.spreadsheet.edit.pending_load.is_none()
+            && app.spreadsheet.edit.kept_input.is_empty()
+            && app.spreadsheet.clipboard.pending_copy.is_none()
+            && app.spreadsheet.clipboard.pending_pastes.is_empty()
+            && app.spreadsheet.clipboard.paste_reads_pending == 0
+            && app
+                .spreadsheet
+                .cell(1, 1)
+                .is_some_and(|cell| cell.displayed == "two")
+    });
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();
+    let cells = &parsed.sheet("S").unwrap().cells;
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("A1").unwrap()),
+        Some(&rain_core::CellValue::Text("new".into()))
+    );
+    assert_eq!(
+        cells.get(&CellRef::parse_a1("B2").unwrap()),
+        Some(&rain_core::CellValue::Text("two".into()))
+    );
+    stop(app);
+}
+
+#[test]
+fn type_ahead_text_from_the_formula_field_replays_after_contents() {
+    let mut app = start_gated_app(&[("S.sheet", HELLO)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    app.rt.update(|app, tx| {
+        app.handle_sheet_editor_focus(true, EditOrigin::FormulaBar, tx);
+    });
+    app.rt.frame(1.0 / 60.0);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    app.rt.update(|app, _tx| {
+        app.spreadsheet
+            .edit
+            .formula_buffer
+            .replace_text("abc".to_owned());
+        app.handle_sheet_editor_changed_from(EditOrigin::FormulaBar);
+    });
+    assert_eq!(app.rt.state.spreadsheet.formula_contents(), "abc");
+    send_key(&mut app.rt, Key::Enter);
+    app.gate.open();
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    assert!(disk.contains("helloabc\tworld"), "{disk}");
+    stop(app);
+}
+
+#[test]
+fn type_ahead_clipboard_commands_and_undo_paste_in_order() {
+    let mut app = start_gated_app(&[("S.sheet", HELLO)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    app.clipboard.set_text("CLIP");
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    send_key(&mut app.rt, Key::Enter);
+    send_cmd(&mut app.rt, 'v', false);
+    type_text(&mut app.rt, "!");
+    send_key(&mut app.rt, Key::Home);
+    send_key(&mut app.rt, Key::Delete);
+    send_cmd(&mut app.rt, 'z', false);
+    send_cmd(&mut app.rt, 'z', true);
+    send_cmd(&mut app.rt, 'a', false);
+    send_cmd(&mut app.rt, 'x', false);
+    send_cmd(&mut app.rt, 'v', false);
+    type_text(&mut app.rt, "Z");
+    send_key(&mut app.rt, Key::Enter);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    app.gate.open();
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    assert!(disk.contains("elloCLIP!Z\tworld"), "{disk}");
+    stop(app);
+}
+
+#[test]
+fn kept_replace_warning_drops_queued_keys_and_keeps_start_text() {
+    let kept = "# rain-spreadsheet 1\n\n@sheet S\n@kept A1 =SLOW()\n@rows 1\n42\n";
+    let mut app = start_gated_app(&[("S.sheet", kept)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "x");
+    send_key(&mut app.rt, Key::Enter);
+    type_text(&mut app.rt, "y");
+    send_key(&mut app.rt, Key::Enter);
+    app.gate.open();
+    pump_until(&mut app.rt, "kept replace warning", |app| {
+        app.spreadsheet.edit.kept_warning.is_some()
+    });
+    let warning = app.rt.state.spreadsheet.edit.kept_warning.clone().unwrap();
+    assert!(matches!(warning.action, KeptAction::Replace { ref text } if text == "x"));
+    assert_eq!(warning.append_text, "");
+    let notice = app.rt.state.spreadsheet.edit.notice.clone().unwrap();
+    assert!(
+        notice.contains("text you typed was not applied"),
+        "{notice}"
+    );
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
+    assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
+    assert_eq!(
+        fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap(),
+        kept
+    );
+    app.rt.update(|app, tx| app.confirm_sheet_kept_warning(tx));
+    assert_eq!(app.rt.state.spreadsheet.edit.buffer.text, "x");
+    stop(app);
+}
+
+#[test]
+fn undo_requested_while_waiting_runs_after_a_queued_commit() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nold\n";
+    let mut app = start_gated_app(&[("S.sheet", initial)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "new");
+    send_key(&mut app.rt, Key::Enter);
+    app.rt.update(|app, _tx| app.request_sheet_history(false));
+    app.rt.frame(1.0 / 60.0);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    assert_eq!(app.rt.state.spreadsheet.edit.kept_input.len(), 4);
+    app.gate.open();
+    pump_until(&mut app.rt, "queued undo saved", |app| {
+        app.spreadsheet.edit.in_flight.is_none()
+            && app.spreadsheet.edit.queue.is_empty()
+            && app.spreadsheet.edit.pending_load.is_none()
+            && app.spreadsheet.edit.kept_input.is_empty()
+            && app
+                .spreadsheet
+                .edit
+                .histories
+                .get(&path)
+                .is_some_and(|history| history.redo.len() == 1)
+    });
+    assert_eq!(
+        fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap(),
+        initial
+    );
+    stop(app);
+}
+
+#[test]
+fn kept_keys_are_bounded_with_a_notice() {
+    let mut app = start_gated_app(&[("S.sheet", HELLO)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "x");
+    for _ in 0..300 {
+        app.rt.key(KeyEvent {
+            key: Key::Text("a".to_owned()),
+            mods: Mods::default(),
+        });
+    }
+    app.rt.frame(1.0 / 60.0);
+    assert!(app.rt.state.spreadsheet.edit.kept_input.len() <= 256);
+    let notice = app.rt.state.spreadsheet.edit.notice.clone().unwrap();
+    assert!(notice.contains("Too many keys"), "{notice}");
+    send_key(&mut app.rt, Key::Escape);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_none());
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
+    stop(app);
+}
+
+#[test]
+fn kept_value_warning_stops_replay_and_drops_typed_text() {
     let kept = "# rain-spreadsheet 1\n\n@sheet S\n@kept A1 =SLOW()\n@rows 1\n42\n";
     let mut app = start_gated_app(&[("S.sheet", kept)], false);
     let path = SpreadsheetPath::new("S.sheet").unwrap();
@@ -689,15 +1079,28 @@ fn kept_value_f2_warning_keeps_typed_text_after_contents() {
     select(&mut app.rt, "A1");
     send_key(&mut app.rt, Key::Enter);
     type_text(&mut app.rt, "x");
+    send_key(&mut app.rt, Key::Enter);
+    type_text(&mut app.rt, "y");
+    send_key(&mut app.rt, Key::Enter);
     app.gate.open();
     pump_until(&mut app.rt, "kept edit warning", |app| {
         app.spreadsheet.edit.kept_warning.is_some()
     });
     let warning = app.rt.state.spreadsheet.edit.kept_warning.clone().unwrap();
     assert!(matches!(warning.action, KeptAction::Edit));
-    assert_eq!(warning.append_text, "x");
+    assert_eq!(
+        warning.append_text, "",
+        "typed keys after the warning are dropped"
+    );
+    let notice = app.rt.state.spreadsheet.edit.notice.clone().unwrap();
+    assert!(
+        notice.contains("text you typed was not applied"),
+        "{notice}"
+    );
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
+    assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
     app.rt.update(|app, tx| app.confirm_sheet_kept_warning(tx));
-    assert_eq!(app.rt.state.spreadsheet.edit.buffer.text, "=SLOW()x");
+    assert_eq!(app.rt.state.spreadsheet.edit.buffer.text, "=SLOW()");
     assert_eq!(
         fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap(),
         kept
@@ -807,6 +1210,9 @@ fn spilled_result_refusal_appears_after_contents_load() {
     wait_reads(&app.gate, &mut app.rt, 1);
     select(&mut app.rt, "B1");
     type_text(&mut app.rt, "z");
+    send_key(&mut app.rt, Key::Enter);
+    type_text(&mut app.rt, "y");
+    send_key(&mut app.rt, Key::Enter);
     assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
     app.gate.open();
     pump_until(&mut app.rt, "spill refusal", |app| {
@@ -814,10 +1220,76 @@ fn spilled_result_refusal_appears_after_contents_load() {
     });
     let notice = app.rt.state.spreadsheet.edit.notice.clone().unwrap();
     assert!(notice.to_ascii_lowercase().contains("spill"), "{notice}");
+    assert!(
+        notice.contains("text you typed was not applied"),
+        "{notice}"
+    );
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
     assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
+    assert_eq!(
+        app.rt.state.spreadsheet.selection,
+        GridSelection::single(0, 1),
+        "dropped keys do not move to another cell"
+    );
     assert_eq!(
         fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap(),
         spilled
+    );
+    stop(app);
+}
+
+#[test]
+fn failed_save_stops_pending_replay_and_says_text_was_not_applied() {
+    let two_sheets =
+        "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nhello\n\n@sheet Other\n@rows 1\nother\n";
+    let mut app = start_gated_app(&[("S.sheet", two_sheets)], true);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    pump_until(&mut app.rt, "cells loaded", |app| {
+        app.spreadsheet.visible_cells_loaded()
+    });
+    app.gate.fail_edits(1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "bad");
+    send_key(&mut app.rt, Key::Enter);
+    wait_edits(&app.gate, &mut app.rt, 1);
+    pump_until(&mut app.rt, "failed save", |app| {
+        app.spreadsheet.edit.has_failed_for(&path)
+    });
+    app.gate.close();
+    app.rt.update(|app, _tx| app.switch_sheet(1));
+    app.rt.frame(1.0 / 60.0);
+    pump_until(&mut app.rt, "other sheet loading", |app| {
+        !app.spreadsheet
+            .cell_contents_known(CellRef::parse_a1("A1").unwrap())
+    });
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "z");
+    send_key(&mut app.rt, Key::Enter);
+    type_text(&mut app.rt, "w");
+    send_key(&mut app.rt, Key::Enter);
+    assert!(app.rt.state.spreadsheet.edit.pending_load.is_some());
+    app.gate.open();
+    pump_until(&mut app.rt, "failed save stopped replay", |app| {
+        app.spreadsheet.edit.pending_load.is_none()
+    });
+    assert!(app.rt.state.spreadsheet.edit.kept_input.is_empty());
+    assert_eq!(app.rt.state.spreadsheet.edit.mode, EditMode::Select);
+    let notice = app
+        .rt
+        .state
+        .spreadsheet
+        .edit
+        .notice
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        notice.contains("text you typed was not applied"),
+        "{notice}"
+    );
+    assert_eq!(
+        fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap(),
+        two_sheets
     );
     stop(app);
 }
@@ -2033,4 +2505,323 @@ fn two_quick_pastes_and_cut_then_paste_twice_do_not_error() {
         Some(&rain_core::CellValue::Number(5.0))
     );
     stop(app);
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn parse_random_seed(raw: &str) -> Result<u64, String> {
+    let raw = raw.trim();
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|err| format!("invalid seed {raw:?}: {err}"))
+    } else {
+        raw.parse::<u64>()
+            .map_err(|err| format!("invalid seed {raw:?}: {err}"))
+    }
+}
+
+fn random_action_sequence(seed: u64) -> Vec<(Key, Mods)> {
+    let mut state = seed;
+    let mut next = || splitmix64(&mut state);
+    let len = 5 + (next() % 18) as usize;
+    let words = [
+        "5", "7", "12", "42", "a", "b", "cat", "word", "hello", "0", "3.5",
+    ];
+    let mut actions = Vec::new();
+    while actions.len() < len {
+        match next() % 100 {
+            0..=24 => {
+                let word = words[(next() % words.len() as u64) as usize];
+                if next() % 4 == 0 {
+                    actions.push((Key::Text(word.to_owned()), Mods::default()));
+                } else {
+                    for ch in word.chars() {
+                        actions.push((Key::Text(ch.to_string()), Mods::default()));
+                    }
+                }
+            }
+            25..=31 => {
+                let shift = next() % 4 == 0;
+                actions.push((
+                    Key::Enter,
+                    Mods {
+                        shift,
+                        ..Mods::default()
+                    },
+                ));
+            }
+            32..=37 => {
+                let shift = next() % 4 == 0;
+                actions.push((
+                    Key::Tab,
+                    Mods {
+                        shift,
+                        ..Mods::default()
+                    },
+                ));
+            }
+            38..=52 => {
+                let key = match next() % 4 {
+                    0 => Key::Left,
+                    1 => Key::Right,
+                    2 => Key::Up,
+                    _ => Key::Down,
+                };
+                let shift = next() % 4 == 0;
+                actions.push((
+                    key,
+                    Mods {
+                        shift,
+                        ..Mods::default()
+                    },
+                ));
+            }
+            53..=60 => actions.push((Key::Backspace, Mods::default())),
+            61..=64 => actions.push((Key::Delete, Mods::default())),
+            65..=68 => actions.push((Key::Function(2), Mods::default())),
+            69..=71 => actions.push((Key::Home, Mods::default())),
+            72..=74 => actions.push((Key::End, Mods::default())),
+            75..=80 => actions.push((
+                Key::Command('c'),
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            )),
+            81..=85 => actions.push((
+                Key::Command('x'),
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            )),
+            86..=92 => actions.push((
+                Key::Command('v'),
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            )),
+            93..=97 => actions.push((
+                Key::Command('z'),
+                Mods {
+                    cmd: true,
+                    shift: next() % 3 == 0,
+                    ..Mods::default()
+                },
+            )),
+            _ => actions.push((
+                Key::Command('a'),
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                },
+            )),
+        }
+    }
+    actions
+}
+
+fn random_table() -> String {
+    let mut out = "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\n".to_owned();
+    for row in 0..50 {
+        let mut cells = Vec::new();
+        for col in 0..6 {
+            let cell = match (row, col) {
+                (0..=5, 5) => format!("=B{}+{}", row + 1, col + 1),
+                (_, 5) => format!("=SUM(B{}:B{})", row + 1, row + 1),
+                (_, 1) => format!("{}", row * 10 + col),
+                (_, 3) => format!("{}", row + col),
+                (_, 0) | (_, 2) | (_, 4) => {
+                    if row % 2 == 0 {
+                        format!("text{row}c{col}")
+                    } else {
+                        format!("w{row}-{col}")
+                    }
+                }
+                _ => String::new(),
+            };
+            cells.push(cell);
+        }
+        out.push_str(&cells.join("\t"));
+        out.push('\n');
+    }
+    out
+}
+
+fn sheet_compare_idle(app: &RainApp) -> bool {
+    let edit = &app.spreadsheet.edit;
+    let clip = &app.spreadsheet.clipboard;
+    edit.queue.is_empty()
+        && edit.in_flight.is_none()
+        && edit.pending_conflict_check.is_none()
+        && edit.pending_load.is_none()
+        && edit.kept_input.is_empty()
+        && edit.kept_paste_wait.is_none()
+        && edit.kept_paste_ready.is_none()
+        && !edit.replaying_kept
+        && clip.pending_copy.is_none()
+        && clip.copy_request.is_none()
+        && clip.pending_write.is_none()
+        && !clip.write_dispatched
+        && clip.pending_pastes.is_empty()
+        && clip.paste_reads_pending == 0
+        && clip.deferred_history.is_empty()
+        && edit.failed_edits.is_empty()
+        && edit.conflicts.is_empty()
+        && app.spreadsheet.chrome.result_refusal.is_none()
+}
+
+#[test]
+fn random_type_ahead_matches_fully_loaded_app() {
+    let seed_env = std::env::var("RAIN_SHEET_RANDOM_SEED").ok();
+    let runs_env = std::env::var("RAIN_SHEET_RANDOM_RUNS").ok();
+    let configured_seed = seed_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_random_seed(raw).unwrap_or_else(|err| panic!("{err}")));
+    let runs = runs_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| {
+            raw.parse::<usize>()
+                .unwrap_or_else(|err| panic!("invalid RAIN_SHEET_RANDOM_RUNS {raw:?}: {err}"))
+        })
+        .unwrap_or_else(|| if configured_seed.is_some() { 1 } else { 4 })
+        .max(1);
+    let base_seed = configured_seed.unwrap_or(0x7f4a_7c15_3c6e_f372);
+    let table = random_table();
+    let mut seeds = Vec::with_capacity(runs);
+    let mut mix_state = base_seed;
+    for index in 0..runs {
+        let seed = if index == 0 {
+            base_seed
+        } else {
+            splitmix64(&mut mix_state)
+        };
+        seeds.push(seed);
+    }
+    for seed in seeds {
+        let mut seq_state = seed ^ 0xa5a5_5a5a_1234_5678;
+        let start_row = 36 + (splitmix64(&mut seq_state) % 14) as usize;
+        let start_col = (splitmix64(&mut seq_state) % 5) as usize;
+        let actions = random_action_sequence(splitmix64(&mut seq_state));
+        let start_addr = CellRef::new(start_row as u32 + 1, start_col as u32 + 1).to_a1();
+        let files = [("Data.sheet", table.as_str())];
+
+        let mut loaded = start_gated_app_with(&files, true, None, false);
+        let loaded_path = SpreadsheetPath::new("Data.sheet").unwrap();
+        open_overview(&mut loaded.rt, &loaded_path);
+        pump_until(&mut loaded.rt, "loaded visible cells", |app| {
+            app.spreadsheet.visible_cells_loaded()
+        });
+        select(&mut loaded.rt, "A41");
+        pump_until(&mut loaded.rt, "loaded second block", |app| {
+            app.spreadsheet
+                .cell_contents_known(CellRef::parse_a1("A41").unwrap())
+        });
+        select(&mut loaded.rt, &start_addr);
+        pump_until(&mut loaded.rt, "loaded start cell", |app| {
+            app.spreadsheet
+                .cell_contents_known(CellRef::parse_a1(&start_addr).unwrap())
+        });
+
+        let mut gated = start_gated_app_with(&files, true, Some(seed), false);
+        let gated_path = SpreadsheetPath::new("Data.sheet").unwrap();
+        open_overview(&mut gated.rt, &gated_path);
+        select(&mut gated.rt, &start_addr);
+
+        loaded.clipboard.set_text("7");
+        gated.clipboard.set_text("7");
+        loaded.rt.frame(1.0 / 60.0);
+
+        for (index, (key, mods)) in actions.iter().enumerate() {
+            loaded.rt.key(KeyEvent {
+                key: key.clone(),
+                mods: *mods,
+            });
+            loaded.rt.frame(1.0 / 60.0);
+            gated.rt.key(KeyEvent {
+                key: key.clone(),
+                mods: *mods,
+            });
+            gated.rt.frame(1.0 / 60.0);
+            if index + 2 < actions.len() && splitmix64(&mut seq_state).is_multiple_of(3) {
+                std::thread::sleep(Duration::from_millis(splitmix64(&mut seq_state) % 5));
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            loaded.rt.update(|state, _tx| {
+                state.drain_messages();
+                state.pump_sheet_edits();
+            });
+            loaded.rt.frame(1.0 / 60.0);
+            gated.rt.update(|state, _tx| {
+                state.drain_messages();
+                state.pump_sheet_edits();
+            });
+            gated.rt.frame(1.0 / 60.0);
+            if sheet_compare_idle(&loaded.rt.state) && sheet_compare_idle(&gated.rt.state) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "seed {seed} did not settle: start={start_addr} actions={actions:?} loaded(pending={} kept={} paste_wait={} mode={:?} queue={} inflight={}) gated(pending={} kept={} paste_wait={} mode={:?} queue={} inflight={})",
+                    loaded.rt.state.spreadsheet.edit.pending_load.is_some(),
+                    loaded.rt.state.spreadsheet.edit.kept_input.len(),
+                    loaded.rt.state.spreadsheet.edit.kept_paste_wait.is_some(),
+                    loaded.rt.state.spreadsheet.edit.mode,
+                    loaded.rt.state.spreadsheet.edit.queue.len(),
+                    loaded.rt.state.spreadsheet.edit.in_flight.is_some(),
+                    gated.rt.state.spreadsheet.edit.pending_load.is_some(),
+                    gated.rt.state.spreadsheet.edit.kept_input.len(),
+                    gated.rt.state.spreadsheet.edit.kept_paste_wait.is_some(),
+                    gated.rt.state.spreadsheet.edit.mode,
+                    gated.rt.state.spreadsheet.edit.queue.len(),
+                    gated.rt.state.spreadsheet.edit.in_flight.is_some(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let loaded_disk = fs::read_to_string(loaded.tmp.path().join("Data.sheet")).unwrap();
+        let gated_disk = fs::read_to_string(gated.tmp.path().join("Data.sheet")).unwrap();
+        assert_eq!(
+            gated_disk, loaded_disk,
+            "seed {seed} start {start_addr} actions {actions:?}: files differ"
+        );
+        let le = &loaded.rt.state.spreadsheet.edit;
+        let ge = &gated.rt.state.spreadsheet.edit;
+        assert_eq!(
+            gated.rt.state.spreadsheet.selection, loaded.rt.state.spreadsheet.selection,
+            "seed {seed} start {start_addr} actions {actions:?}: selection differs"
+        );
+        assert_eq!(
+            (
+                ge.mode,
+                ge.origin,
+                ge.buffer.text.clone(),
+                ge.formula_buffer.text.clone(),
+                ge.edit_cell
+            ),
+            (
+                le.mode,
+                le.origin,
+                le.buffer.text.clone(),
+                le.formula_buffer.text.clone(),
+                le.edit_cell
+            ),
+            "seed {seed} start {start_addr} actions {actions:?}: mode/text differs"
+        );
+        stop(gated);
+        stop(loaded);
+    }
 }

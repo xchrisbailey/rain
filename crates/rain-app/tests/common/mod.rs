@@ -210,10 +210,13 @@ pub fn pump_until_with(
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {label}: path={:?} rev={:?} mode={:?} notice={:?} failure={:?} conflicts={} failed={} queue={} inflight={}",
+            "timed out waiting for {label}: path={:?} rev={:?} mode={:?} pending_load={} kept_input={} paste_wait={} notice={:?} failure={:?} conflicts={} failed={} queue={} inflight={}",
             rt.state.spreadsheet.path,
             rt.state.spreadsheet.rev,
             rt.state.spreadsheet.edit.mode,
+            rt.state.spreadsheet.edit.pending_load.is_some(),
+            rt.state.spreadsheet.edit.kept_input.len(),
+            rt.state.spreadsheet.edit.kept_paste_wait.is_some(),
             rt.state.spreadsheet.edit.notice,
             rt.state.spreadsheet.edit.failure,
             rt.state.spreadsheet.edit.conflicts.len(),

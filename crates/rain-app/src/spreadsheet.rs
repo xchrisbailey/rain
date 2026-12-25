@@ -696,13 +696,16 @@ impl SpreadsheetState {
             self.edit.notice =
                 Some("Nothing was pasted because the Sheet changed while copying.".to_owned());
         }
-        if let Some(pending) = self.edit.pending_load.take()
-            && !pending.text.is_empty()
-        {
-            self.edit.notice = Some(format!(
-                "{} was still loading; the text you typed was not applied.",
-                pending.cell.to_a1()
-            ));
+        if let Some(pending) = self.edit.pending_load.take() {
+            self.edit.kept_input.clear();
+            self.edit.kept_paste_wait = None;
+            self.edit.kept_paste_ready = None;
+            if !pending.text.is_empty() {
+                self.edit.notice = Some(format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                ));
+            }
         }
         let had_hidden_warning = self
             .filters
@@ -1448,13 +1451,16 @@ impl SpreadsheetState {
                     "Nothing was pasted because the selection moved while copying.".to_owned(),
                 );
             }
-            if let Some(pending) = self.edit.pending_load.take()
-                && !pending.text.is_empty()
-            {
-                self.edit.notice = Some(format!(
-                    "{} was still loading; the text you typed was not applied.",
-                    pending.cell.to_a1()
-                ));
+            if let Some(pending) = self.edit.pending_load.take() {
+                self.edit.kept_input.clear();
+                self.edit.kept_paste_wait = None;
+                self.edit.kept_paste_ready = None;
+                if !pending.text.is_empty() {
+                    self.edit.notice = Some(format!(
+                        "{} was still loading; the text you typed was not applied.",
+                        pending.cell.to_a1()
+                    ));
+                }
             }
             self.selection = selection;
             self.stats = None;
@@ -2684,7 +2690,7 @@ impl RainApp {
         }
     }
 
-    fn spreadsheet_edge_decision(
+    pub(crate) fn spreadsheet_edge_decision(
         &mut self,
         from: GridCellPos,
         direction: GridDirection,
@@ -2819,13 +2825,16 @@ impl RainApp {
         {
             return;
         }
-        if let Some(pending) = self.spreadsheet.edit.pending_load.take()
-            && !pending.text.is_empty()
-        {
-            self.spreadsheet.edit.notice = Some(format!(
-                "{} was still loading; the text you typed was not applied.",
-                pending.cell.to_a1()
-            ));
+        if let Some(pending) = self.spreadsheet.edit.pending_load.take() {
+            self.spreadsheet.edit.kept_input.clear();
+            self.spreadsheet.edit.kept_paste_wait = None;
+            self.spreadsheet.edit.kept_paste_ready = None;
+            if !pending.text.is_empty() {
+                self.spreadsheet.edit.notice = Some(format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                ));
+            }
         }
         self.spreadsheet.epoch = self.spreadsheet.epoch.wrapping_add(1);
         self.spreadsheet.fetch_gen = self.spreadsheet.fetch_gen.wrapping_add(1);
@@ -2944,6 +2953,9 @@ impl RainApp {
             return changed;
         }
         if self.advance_pending_sheet_load() {
+            changed = true;
+        }
+        if self.resume_kept_sheet_input(tx) {
             changed = true;
         }
         if self.flush_pending_sheet_dialog(tx) {
