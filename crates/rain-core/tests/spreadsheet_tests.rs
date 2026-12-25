@@ -1099,6 +1099,7 @@ fn volatile_formulas_refresh_without_writing_the_file() {
     let vault = Vault::open(tmp.path()).unwrap();
     let sheet = SpreadsheetPath::new("Live.sheet").unwrap();
     let range = CellRange::parse_a1("A1:D1").unwrap();
+    let local_before = chrono::Local::now().date_naive();
 
     let first = vault
         .read_spreadsheet_cells(&sheet, None, Some(range), None, 2000)
@@ -1123,11 +1124,24 @@ fn volatile_formulas_refresh_without_writing_the_file() {
         .iter()
         .find(|c| c.cell == CellRef::new(1, 4))
         .unwrap();
-    let today = chrono::Utc::now()
-        .date_naive()
-        .format("%Y-%m-%d")
-        .to_string();
-    assert_eq!(a1_first.displayed, today);
+    let local_after = chrono::Local::now().date_naive();
+    // TODAY() and NOW() use the machine's local time, and midnight may pass between reads.
+    let allowed_dates: Vec<String> = [local_before, local_after]
+        .into_iter()
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .collect();
+    assert!(
+        allowed_dates.contains(&a1_first.displayed),
+        "TODAY() showed {} but local dates are {allowed_dates:?}",
+        a1_first.displayed
+    );
+    assert!(
+        allowed_dates
+            .iter()
+            .any(|date| a2_first.displayed.starts_with(date)),
+        "NOW() showed {} but local dates are {allowed_dates:?}",
+        a2_first.displayed
+    );
     assert_eq!(a4_first.displayed, "2");
     assert_eq!(a4_first.contents, CellValue::Formula("=1+1".into()));
 

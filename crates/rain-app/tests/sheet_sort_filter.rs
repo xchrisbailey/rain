@@ -48,11 +48,13 @@ fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
         app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
             && app.spreadsheet.edit.failed_edits.is_empty()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
     });
     pump_until(rt, label, |app| {
         !app.spreadsheet.loading_overview
             && app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
             && app
                 .spreadsheet
                 .overview

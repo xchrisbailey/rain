@@ -507,6 +507,12 @@ impl RainApp {
         {
             return false;
         }
+        if self.spreadsheet.overview.is_some()
+            && (self.sheet_has_pending_saves_for(&pending.path)
+                || !self.spreadsheet.overview_is_current())
+        {
+            return false;
+        }
         if self.spreadsheet.overview.is_none() || self.spreadsheet.damaged_problem.is_some() {
             return false;
         }
@@ -687,8 +693,49 @@ impl RainApp {
         });
     }
 
-    /// Deletes a Spreadsheet to Trash after confirmation.
+    /// Deletes a Spreadsheet to Trash after confirmation, after its earlier edits save.
     pub fn delete_spreadsheet(&mut self, path: SpreadsheetPath) {
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            let _ = self.msg_tx.send(AppMsg::DeleteFailed {
+                target: DeleteTarget::Spreadsheet(path),
+                message: reason,
+            });
+            return;
+        }
+        if self.sheet_has_pending_saves_for(&path) {
+            if !self.spreadsheet.pending_deletes.contains(&path) {
+                self.spreadsheet.pending_deletes.push(path);
+            }
+            return;
+        }
+        self.spawn_delete_spreadsheet(path);
+    }
+
+    pub(crate) fn tick_pending_spreadsheet_deletes(&mut self) -> bool {
+        if self.spreadsheet.pending_deletes.is_empty() {
+            return false;
+        }
+        let pending = std::mem::take(&mut self.spreadsheet.pending_deletes);
+        let mut kept = Vec::new();
+        for path in pending {
+            if let Some(reason) = self.sheet_save_failure_for(&path) {
+                let _ = self.msg_tx.send(AppMsg::DeleteFailed {
+                    target: DeleteTarget::Spreadsheet(path),
+                    message: reason,
+                });
+                continue;
+            }
+            if self.sheet_has_pending_saves_for(&path) {
+                kept.push(path);
+                continue;
+            }
+            self.spawn_delete_spreadsheet(path);
+        }
+        self.spreadsheet.pending_deletes = kept;
+        true
+    }
+
+    fn spawn_delete_spreadsheet(&mut self, path: SpreadsheetPath) {
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
@@ -1207,5 +1254,48 @@ mod tests {
         assert_eq!(app.spreadsheet.path.as_ref(), Some(&fin.path));
         assert!(app.pinned_pages.iter().any(|p| p == "Fin/Budget.sheet"));
         assert!(!app.pinned_pages.iter().any(|p| p == "Copy/Budget.sheet"));
+    }
+
+    #[test]
+    fn an_overview_ahead_of_its_event_does_not_hide_moved_rows() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = make_app(&tmp);
+        let path = SpreadsheetPath::new("Budget.sheet").unwrap();
+        let (before, after) = (SpreadsheetRevision::new(10), SpreadsheetRevision::new(11));
+        let range = |a1: &str| rain_core::CellRange::parse_a1(a1).unwrap();
+        let row_inserted = rain_core::StructureChange {
+            rows_or_columns_moved: vec!["Sheet1".to_owned()],
+            moves: vec![rain_core::StructureMove::InsertRows {
+                sheet: "Sheet1".to_owned(),
+                row: 1,
+                count: 1,
+            }],
+            ..Default::default()
+        };
+
+        app.spreadsheet.edit.set_events_connected(true);
+        app.spreadsheet.edit.observe_rev_idle(&path, before, false);
+        app.spreadsheet.clipboard.pending_copy = Some(crate::sheet_clipboard::PendingCopy {
+            path: path.clone(),
+            sheet: "Sheet1".to_owned(),
+            range: range("A1:A2"),
+            cut: false,
+        });
+
+        // The refreshed overview has the new row already; the event is still on its way.
+        app.spreadsheet.edit.observe_rev_idle(&path, after, false);
+        assert_eq!(app.sheet_base_rev(&path), Some(before));
+
+        app.apply_sheet_revision(&path, after, &[], Some(&row_inserted));
+        assert_eq!(app.sheet_base_rev(&path), Some(after));
+        let copy = app.spreadsheet.clipboard.pending_copy.as_ref().unwrap();
+        assert_eq!(copy.range, range("A2:A3"));
+
+        // Events may have been missed while disconnected, so the overview counts again.
+        app.spreadsheet.edit.set_events_connected(false);
+        app.spreadsheet.edit.set_events_connected(true);
+        let later = SpreadsheetRevision::new(15);
+        app.spreadsheet.edit.observe_rev_idle(&path, later, false);
+        assert_eq!(app.sheet_base_rev(&path), Some(later));
     }
 }

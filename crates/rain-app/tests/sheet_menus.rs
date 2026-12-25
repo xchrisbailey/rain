@@ -60,11 +60,13 @@ fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
             && app.spreadsheet.edit.failed_edits.is_empty()
             && app.spreadsheet.edit.notice.is_none()
             && app.spreadsheet.chrome.result_refusal.is_none()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
     });
     pump_until(rt, label, |app| {
         !app.spreadsheet.loading_overview
             && app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
             && app
                 .spreadsheet
                 .overview
@@ -1498,6 +1500,12 @@ fn settle_inner(rt: &mut Runtime<RainApp>, label: &str, allow_hidden_notice: boo
                 && spread.clipboard.copy_request.is_none()
                 && spread.clipboard.pending_write.is_none()
                 && spread.clipboard.fill_drag.is_none()
+                && spread.clipboard.pending_copy.is_none()
+                && spread.clipboard.pending_pastes.is_empty()
+                && spread.clipboard.pending_fill_to_data.is_none()
+                && spread.clipboard.paste_reads_pending == 0
+                && spread.visible_cells_loaded()
+                && !spread.edit.awaiting_sheet_input()
         };
         if idle {
             for _ in 0..2 {
@@ -1606,6 +1614,9 @@ fn random_steps() -> Vec<String> {
 fn random_focus_grid(rt: &mut Runtime<RainApp>) {
     rt.update(|_app, tx| tx.focus("sheet-grid", false));
     rt.frame(1.0 / 60.0);
+    pump_until(rt, "random cells loaded", |app| {
+        app.spreadsheet.visible_cells_loaded()
+    });
 }
 
 fn random_text_key(rt: &mut Runtime<RainApp>, ch: char) {
@@ -1647,7 +1658,7 @@ fn run_random_round(seed: u64) {
     let mut step = 0usize;
     for _ in 0..36 {
         step += 1;
-        let kind = rng.range(142);
+        let kind = rng.range(150);
         record_random_step(format!(
             "step {step} kind {kind} mode={:?}",
             rt.state.spreadsheet.edit.mode
@@ -1672,6 +1683,9 @@ fn run_random_round(seed: u64) {
                 app.spreadsheet.sync_edit_to_selection();
             });
             rt.frame(1.0 / 60.0);
+            pump_until(&mut rt, "typed cell ready", |app| {
+                app.spreadsheet.visible_cells_loaded()
+            });
             let text = match rng.range(4) {
                 0 => format!("{}", rng.range(1000)),
                 1 => format!("t{step}"),
@@ -2167,7 +2181,8 @@ fn run_random_round(seed: u64) {
                     });
                     rt.frame(1.0 / 60.0);
                     let idle = rt.state.spreadsheet.edit.in_flight.is_none()
-                        && rt.state.spreadsheet.edit.queue.is_empty();
+                        && rt.state.spreadsheet.edit.queue.is_empty()
+                        && !rt.state.spreadsheet.edit.awaiting_sheet_input();
                     if idle || Instant::now() >= deadline {
                         break;
                     }
@@ -2196,7 +2211,7 @@ fn run_random_round(seed: u64) {
                 app.spreadsheet.edit.failed_path = None;
             });
             settle(&mut rt, &format!("step {step} sort"));
-        } else {
+        } else if kind < 142 {
             let target = rng.range(2).min(
                 rt.state
                     .spreadsheet
@@ -2334,6 +2349,38 @@ fn run_random_round(seed: u64) {
                 app.spreadsheet.edit.notice = None;
             });
             settle(&mut rt, &format!("step {step} filter"));
+        } else {
+            let sheet_count = rt
+                .state
+                .spreadsheet
+                .overview
+                .as_ref()
+                .map(|o| o.sheets.len())
+                .unwrap_or(1);
+            let target = rng.range(sheet_count);
+            let src_r = rng.range(4);
+            let src_c = rng.range(3);
+            let dst_r = rng.range(5);
+            let dst_c = rng.range(4);
+            rt.update(move |app, _tx| {
+                if app.spreadsheet.active_sheet != target {
+                    app.switch_sheet(target);
+                }
+                app.spreadsheet
+                    .set_selection(GridSelection::single(src_r, src_c));
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            send_cmd(&mut rt, 'c', false);
+            rt.update(move |app, _tx| {
+                app.spreadsheet
+                    .set_selection(GridSelection::single(dst_r, dst_c));
+                app.spreadsheet.sync_edit_to_selection();
+            });
+            rt.frame(1.0 / 60.0);
+            send_cmd(&mut rt, 'v', false);
+            send_cmd(&mut rt, 'z', false);
+            settle(&mut rt, &format!("step {step} quick copy paste undo"));
         }
     }
     rt.update(|app, _tx| {
@@ -3259,6 +3306,7 @@ fn settle_second_writer(rt: &mut Runtime<RainApp>, label: &str, target_rev: Opti
                 && spread.edit.in_flight.is_none()
                 && spread.edit.queue.is_empty()
                 && spread.edit.failed_edits.is_empty()
+                && !spread.edit.awaiting_sheet_input()
                 && spread.edit.conflicts.is_empty()
                 && spread.edit.notice.is_none()
                 && spread.chrome.result_refusal.is_none()
@@ -3697,7 +3745,8 @@ fn run_second_writer_round(seed: u64) {
         // Act again on the other side when it did not act while the app was busy.
         if choice >= 6 || rng.range(2) == 1 {
             let idle = rt.state.spreadsheet.edit.in_flight.is_none()
-                && rt.state.spreadsheet.edit.queue.is_empty();
+                && rt.state.spreadsheet.edit.queue.is_empty()
+                && !rt.state.spreadsheet.edit.awaiting_sheet_input();
             let outcome = other_writer_action(
                 &client,
                 &tokio_rt,

@@ -958,9 +958,16 @@ impl RainApp {
         let Some(path) = self.spreadsheet.path.clone() else {
             return false;
         };
+        let result_refusal = self
+            .spreadsheet
+            .chrome
+            .result_refusal
+            .as_ref()
+            .filter(|refusal| refusal.path == path);
         if self.spreadsheet.edit.kept_warning.is_some()
             || !self.spreadsheet.edit.conflicts.is_empty()
             || self.spreadsheet.edit.failed_edit.is_some()
+            || result_refusal.is_some()
         {
             let reason = if let Some(warning) = &self.spreadsheet.edit.kept_warning {
                 format!(
@@ -970,6 +977,8 @@ impl RainApp {
                 )
             } else if !self.spreadsheet.edit.conflicts.is_empty() {
                 "Resolve the Spreadsheet cell conflict first.".to_owned()
+            } else if let Some(refusal) = result_refusal {
+                format!("A Spreadsheet change was refused: {}", refusal.message)
             } else {
                 self.spreadsheet
                     .edit
@@ -1218,15 +1227,39 @@ impl RainApp {
                 && self.file_transfer.modal.is_none();
             if !self.export_applicable() || !same_sheet {
                 self.file_transfer.export_wait = None;
-            } else if self.spreadsheet.edit.failed_edit.is_some()
+            } else if self.spreadsheet.edit.kept_warning.is_some()
+                || !self.spreadsheet.edit.conflicts.is_empty()
+                || self.spreadsheet.edit.failed_edit.is_some()
                 || self.spreadsheet.edit.has_failed_for(&wait.path)
-            {
-                let reason = self
+                || self
                     .spreadsheet
-                    .edit
-                    .failure
-                    .clone()
-                    .unwrap_or_else(|| "The last Spreadsheet change was not saved.".to_owned());
+                    .chrome
+                    .result_refusal
+                    .as_ref()
+                    .is_some_and(|refusal| refusal.path == wait.path)
+            {
+                let reason =
+                    if let Some(warning) = &self.spreadsheet.edit.kept_warning {
+                        format!(
+                            "{}!{} would change another formula's result; resolve it first.",
+                            warning.sheet,
+                            warning.cell.to_a1()
+                        )
+                    } else if !self.spreadsheet.edit.conflicts.is_empty() {
+                        "Resolve the Spreadsheet cell conflict first.".to_owned()
+                    } else if let Some(refusal) = self
+                        .spreadsheet
+                        .chrome
+                        .result_refusal
+                        .as_ref()
+                        .filter(|refusal| refusal.path == wait.path)
+                    {
+                        format!("A Spreadsheet change was refused: {}", refusal.message)
+                    } else {
+                        self.spreadsheet.edit.failure.clone().unwrap_or_else(|| {
+                            "The last Spreadsheet change was not saved.".to_owned()
+                        })
+                    };
                 self.file_transfer.export_wait = None;
                 self.show_file_message(
                     "Export needs your changes saved",

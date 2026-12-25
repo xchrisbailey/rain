@@ -1,6 +1,6 @@
 //! Spreadsheet copy, cut, paste and fill interactions in the app.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use rain_client::ClientError;
 use rain_core::{
@@ -14,7 +14,7 @@ use crate::spreadsheet::{
     HEADING_HEIGHT, HEADING_WIDTH, MAX_COLS_USIZE, MAX_ROWS_USIZE, ROW_HEIGHT, SHEET_GRID_KEY,
 };
 use crate::spreadsheet_edit::{EditMode, display_cell_text, parse_edit_cell_text};
-use crate::ui::grid::viewport_key;
+use crate::ui::grid::{GridSelection, viewport_key};
 
 const TSV_EXACT_AREA: u64 = 100_000;
 
@@ -46,12 +46,48 @@ pub struct FillPreview {
     pub label: String,
 }
 
+/// One copy or cut waiting for the window's earlier edits of the Spreadsheet to save.
+#[derive(Clone, Debug)]
+pub struct PendingCopy {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub range: CellRange,
+    pub cut: bool,
+}
+
+/// One paste waiting for a copy, with the place selected when it was pressed.
+#[derive(Clone, Debug)]
+pub struct PendingPaste {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub selection: GridSelection,
+}
+
+/// One fill-to-data request waiting for earlier edits and the refreshed overview.
+#[derive(Clone, Debug)]
+pub struct PendingFillToData {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
+    pub source: CellRange,
+}
+
 /// Clipboard and fill gesture state owned by the Spreadsheet screen.
 #[derive(Default)]
 pub struct SheetClipboardState {
     pub active: Option<ActiveSheetClipboard>,
     pub copy_request: Option<(u64, bool)>,
     pub pending_write: Option<ClipboardContent>,
+    /// True for one tick after the clipboard write was handed to the runtime.
+    pub write_dispatched: bool,
+    /// True when a pending paste was cancelled and its notice must survive copy completion.
+    pub keep_copy_notice: bool,
+    pub pending_copy: Option<PendingCopy>,
+    pub pending_pastes: Vec<PendingPaste>,
+    /// Clipboard reads still waiting for the system clipboard callback.
+    pub paste_reads_pending: usize,
+    /// Undo/redo pressed after a paste whose read has not queued yet.
+    pub deferred_history: VecDeque<(SpreadsheetPath, bool)>,
+    pub pending_fill_to_data: Option<PendingFillToData>,
     pub next_id: u64,
     pub fill_drag: Option<FillDragState>,
     pub fill_preview: Option<FillPreview>,
@@ -119,11 +155,46 @@ pub(crate) fn ops_are_clipboard(ops: &[EditOp]) -> bool {
 }
 
 impl RainApp {
-    /// Ticks pending clipboard writes and fill auto-scroll once per frame.
+    /// True until a requested copy has reached the system clipboard.
+    fn clipboard_copy_pending(&self) -> bool {
+        let clipboard = &self.spreadsheet.clipboard;
+        clipboard.pending_copy.is_some()
+            || clipboard.copy_request.is_some()
+            || clipboard.pending_write.is_some()
+            || clipboard.write_dispatched
+    }
+
+    fn report_copy_failure(&mut self, base: String) {
+        self.spreadsheet.clipboard.pending_copy = None;
+        self.spreadsheet.clipboard.keep_copy_notice = false;
+        let pasted_waiting = !self.spreadsheet.clipboard.pending_pastes.is_empty();
+        self.spreadsheet.clipboard.pending_pastes.clear();
+        self.spreadsheet.edit.notice = Some(if pasted_waiting {
+            format!("Nothing was pasted because the copy failed. {base}")
+        } else {
+            base
+        });
+    }
+
+    /// Ticks pending clipboard writes, pending copies and fill auto-scroll once per frame.
     pub(crate) fn tick_sheet_clipboard(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
+        if self.tick_pending_sheet_copy() {
+            changed = true;
+        }
+        let write_finished = self.spreadsheet.clipboard.write_dispatched;
         if let Some(content) = self.spreadsheet.clipboard.pending_write.take() {
             tx.copy_rich(content);
+            self.spreadsheet.clipboard.write_dispatched = true;
+            changed = true;
+        }
+        if write_finished {
+            self.spreadsheet.clipboard.write_dispatched = false;
+            if !self.clipboard_copy_pending() && self.flush_pending_pastes(tx) {
+                changed = true;
+            }
+        }
+        if self.flush_deferred_history() {
             changed = true;
         }
         if self.spreadsheet.clipboard.fill_drag.is_some() {
@@ -132,6 +203,23 @@ impl RainApp {
         changed
     }
 
+    fn tick_pending_sheet_copy(&mut self) -> bool {
+        let Some(pending) = self.spreadsheet.clipboard.pending_copy.clone() else {
+            return false;
+        };
+        if let Some(reason) = self.sheet_save_failure_for(&pending.path) {
+            self.report_copy_failure(format!("Could not copy because {reason}."));
+            return true;
+        }
+        if self.sheet_has_pending_saves_for(&pending.path) {
+            return false;
+        }
+        self.spreadsheet.clipboard.pending_copy = None;
+        self.start_sheet_copy_read(pending.path, pending.sheet, pending.range, pending.cut);
+        true
+    }
+
+    /// Copies at the selected range, waiting for earlier saves of the Spreadsheet first.
     pub(crate) fn start_sheet_copy(&mut self, cut: bool, _tx: &mut Tx) {
         if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
             return;
@@ -145,6 +233,32 @@ impl RainApp {
         let Some(range) = range_from_selection(self) else {
             return;
         };
+        self.spreadsheet.clipboard.clear_gestures();
+        self.spreadsheet.clipboard.keep_copy_notice = false;
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            self.report_copy_failure(format!("Could not copy because {reason}."));
+            return;
+        }
+        if self.sheet_has_pending_saves_for(&path) {
+            self.spreadsheet.clipboard.pending_copy = Some(PendingCopy {
+                path,
+                sheet,
+                range,
+                cut,
+            });
+            return;
+        }
+        self.spreadsheet.clipboard.pending_copy = None;
+        self.start_sheet_copy_read(path, sheet, range, cut);
+    }
+
+    fn start_sheet_copy_read(
+        &mut self,
+        path: SpreadsheetPath,
+        sheet: String,
+        range: CellRange,
+        cut: bool,
+    ) {
         let top0 = range.start.row - 1;
         let bottom0 = range.end.row - 1;
         let hidden_rows = self
@@ -154,7 +268,7 @@ impl RainApp {
             .map(|filter| filter.hidden_rows_in_span(top0, bottom0))
             .unwrap_or_default();
         if cut && !hidden_rows.is_empty() {
-            self.spreadsheet.edit.notice = Some(
+            self.report_copy_failure(
                 "Cannot cut while rows are hidden by a filter. Copy the shown rows instead."
                     .to_owned(),
             );
@@ -230,7 +344,7 @@ impl RainApp {
             Ok((mut block, tsv)) => {
                 if cut && (block.cells.iter().any(|cell| cell.spilled) || block.partial_spill) {
                     self.spreadsheet.clipboard.active = None;
-                    self.spreadsheet.edit.notice = Some(
+                    self.report_copy_failure(
                         "Cannot cut part of a spilled result; copy it or cut the formula cell instead."
                             .to_owned(),
                     );
@@ -256,31 +370,271 @@ impl RainApp {
                     range,
                     cut,
                 });
-                self.spreadsheet.edit.notice = None;
+                if !self.spreadsheet.clipboard.keep_copy_notice {
+                    self.spreadsheet.edit.notice = None;
+                }
+                self.spreadsheet.clipboard.keep_copy_notice = false;
             }
             Err(error) => {
-                self.spreadsheet.edit.notice = Some(format!("Could not copy: {error}"));
+                self.report_copy_failure(format!("Could not copy: {error}"));
             }
         }
         true
+    }
+
+    /// Carries pending clipboard work along when the Spreadsheet file is renamed.
+    pub(crate) fn rename_clipboard_path(&mut self, from: &SpreadsheetPath, to: &SpreadsheetPath) {
+        if let Some(copy) = self.spreadsheet.clipboard.pending_copy.as_mut()
+            && &copy.path == from
+        {
+            copy.path = to.clone();
+        }
+        for paste in &mut self.spreadsheet.clipboard.pending_pastes {
+            if &paste.path == from {
+                paste.path = to.clone();
+            }
+        }
+        if let Some(fill) = self.spreadsheet.clipboard.pending_fill_to_data.as_mut()
+            && &fill.path == from
+        {
+            fill.path = to.clone();
+        }
+        if let Some(active) = self.spreadsheet.clipboard.active.as_mut()
+            && &active.path == from
+        {
+            active.path = to.clone();
+        }
+    }
+
+    /// Carries pending clipboard ranges and targets through a structure change.
+    pub(crate) fn map_pending_clipboard_through_structure(
+        &mut self,
+        path: &SpreadsheetPath,
+        structure: &rain_core::StructureChange,
+    ) {
+        if let Some(active) = &mut self.spreadsheet.clipboard.active
+            && &active.path == path
+        {
+            match crate::sheet_map::map_sheet(&active.sheet, structure).and_then(|sheet| {
+                crate::sheet_map::map_range(&active.sheet, active.range, structure)
+                    .map(|range| (sheet, range))
+            }) {
+                Some((sheet, range)) => {
+                    active.sheet = sheet;
+                    active.range = range;
+                }
+                None => self.spreadsheet.clipboard.active = None,
+            }
+        }
+        if let Some(pending) = self.spreadsheet.clipboard.pending_copy.clone()
+            && &pending.path == path
+        {
+            match crate::sheet_map::map_sheet(&pending.sheet, structure).and_then(|sheet| {
+                crate::sheet_map::map_range(&pending.sheet, pending.range, structure)
+                    .map(|range| (sheet, range))
+            }) {
+                Some((sheet, range)) => {
+                    if let Some(copy) = self.spreadsheet.clipboard.pending_copy.as_mut() {
+                        copy.sheet = sheet;
+                        copy.range = range;
+                    }
+                }
+                None => {
+                    self.report_copy_failure(
+                        "Could not copy because the cells changed.".to_owned(),
+                    );
+                }
+            }
+        }
+        if self
+            .spreadsheet
+            .clipboard
+            .pending_pastes
+            .iter()
+            .any(|paste| &paste.path == path)
+        {
+            let pastes = std::mem::take(&mut self.spreadsheet.clipboard.pending_pastes);
+            let mut kept = Vec::new();
+            let mut cancelled = false;
+            for mut paste in pastes {
+                if &paste.path != path {
+                    kept.push(paste);
+                    continue;
+                }
+                let Some(sheet) = crate::sheet_map::map_sheet(&paste.sheet, structure) else {
+                    cancelled = true;
+                    continue;
+                };
+                paste.selection =
+                    crate::sheet_map::map_selection(&paste.sheet, paste.selection, structure);
+                paste.sheet = sheet;
+                kept.push(paste);
+            }
+            if cancelled {
+                self.spreadsheet.edit.notice =
+                    Some("Nothing was pasted because the Sheet changed while copying.".to_owned());
+                self.spreadsheet.clipboard.keep_copy_notice = true;
+            }
+            self.spreadsheet.clipboard.pending_pastes = kept;
+        }
+        if let Some(pending) = self.spreadsheet.clipboard.pending_fill_to_data.clone()
+            && &pending.path == path
+        {
+            let mapped = crate::sheet_map::map_sheet(&pending.sheet, structure).and_then(|sheet| {
+                crate::sheet_map::map_range(&pending.sheet, pending.source, structure)
+                    .map(|source| (sheet, source))
+            });
+            match mapped {
+                Some((sheet, source)) => {
+                    if let Some(fill) = self.spreadsheet.clipboard.pending_fill_to_data.as_mut() {
+                        fill.sheet = sheet;
+                        fill.source = source;
+                    }
+                }
+                None => self.spreadsheet.clipboard.pending_fill_to_data = None,
+            }
+        }
+    }
+
+    fn flush_pending_pastes(&mut self, tx: &mut Tx) -> bool {
+        if self.spreadsheet.clipboard.pending_pastes.is_empty() {
+            return false;
+        }
+        let pastes = std::mem::take(&mut self.spreadsheet.clipboard.pending_pastes);
+        let mut changed = false;
+        let active_sheet = self.spreadsheet.active_sheet_name().map(str::to_owned);
+        for paste in pastes {
+            if self.active_view != crate::app::ActiveView::Spreadsheet
+                || self.spreadsheet.path.as_ref() != Some(&paste.path)
+                || active_sheet.as_deref() != Some(paste.sheet.as_str())
+                || self.spreadsheet.selection != paste.selection
+            {
+                self.spreadsheet.edit.notice = Some(
+                    "Nothing was pasted because the selection, Sheet or file changed while copying."
+                        .to_owned(),
+                );
+                continue;
+            }
+            self.request_sheet_paste_now(tx);
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn request_sheet_paste(&mut self, tx: &mut Tx) {
         if self.spreadsheet.edit.mode != EditMode::Select || !self.sheet_can_edit() {
             return;
         }
-        tx.read_clipboard_format(RAIN_SHEET_CLIPBOARD_MIME, |app: &mut RainApp, data, tx| {
-            if let Some(bytes) = data
-                && let Ok(block) = serde_json::from_slice::<ClipboardBlock>(&bytes)
-            {
-                app.start_paste_block(block);
-                return;
+        if self.clipboard_copy_pending() {
+            if let (Some(path), Some(sheet)) = (
+                self.spreadsheet.path.clone(),
+                self.spreadsheet.active_sheet_name().map(str::to_owned),
+            ) {
+                self.spreadsheet
+                    .clipboard
+                    .pending_pastes
+                    .push(PendingPaste {
+                        path,
+                        sheet,
+                        selection: self.spreadsheet.selection,
+                    });
             }
-            tx.read_clipboard(|app: &mut RainApp, content, _tx| {
-                let text = content.text().to_owned();
-                app.start_paste_external_text(&text);
-            });
-        });
+            return;
+        }
+        self.request_sheet_paste_now(tx);
+    }
+
+    fn request_sheet_paste_now(&mut self, tx: &mut Tx) {
+        let (Some(path), Some(sheet)) = (
+            self.spreadsheet.path.clone(),
+            self.spreadsheet.active_sheet_name().map(str::to_owned),
+        ) else {
+            return;
+        };
+        let place = PendingPaste {
+            path,
+            sheet,
+            selection: self.spreadsheet.selection,
+        };
+        let format_place = place.clone();
+        let text_place = place.clone();
+        self.spreadsheet.clipboard.paste_reads_pending += 1;
+        tx.read_clipboard_format(
+            RAIN_SHEET_CLIPBOARD_MIME,
+            move |app: &mut RainApp, data, tx| {
+                if !app.paste_place_is_current(&format_place) {
+                    app.note_paste_place_changed(&format_place);
+                    app.finish_paste_read();
+                    return;
+                }
+                if let Some(bytes) = data
+                    && let Ok(block) = serde_json::from_slice::<ClipboardBlock>(&bytes)
+                {
+                    app.start_paste_block(block);
+                    app.finish_paste_read();
+                    return;
+                }
+                tx.read_clipboard(move |app: &mut RainApp, content, _tx| {
+                    if app.paste_place_is_current(&text_place) {
+                        let text = content.text().to_owned();
+                        app.start_paste_external_text(&text);
+                    } else {
+                        app.note_paste_place_changed(&text_place);
+                    }
+                    app.finish_paste_read();
+                });
+            },
+        );
+    }
+
+    fn paste_place_is_current(&self, place: &PendingPaste) -> bool {
+        self.active_view == crate::app::ActiveView::Spreadsheet
+            && self.spreadsheet.path.as_ref() == Some(&place.path)
+            && self.spreadsheet.active_sheet_name() == Some(place.sheet.as_str())
+            && self.spreadsheet.selection == place.selection
+    }
+
+    fn note_paste_place_changed(&mut self, place: &PendingPaste) {
+        let reason = if self.active_view != crate::app::ActiveView::Spreadsheet
+            || self.spreadsheet.path.as_ref() != Some(&place.path)
+        {
+            "the file changed"
+        } else if self.spreadsheet.active_sheet_name() != Some(place.sheet.as_str()) {
+            "the Sheet changed"
+        } else {
+            "the selection moved"
+        };
+        self.spreadsheet.edit.notice = Some(format!(
+            "Nothing was pasted because {reason} while copying."
+        ));
+    }
+
+    fn finish_paste_read(&mut self) {
+        self.spreadsheet.clipboard.paste_reads_pending = self
+            .spreadsheet
+            .clipboard
+            .paste_reads_pending
+            .saturating_sub(1);
+        let _ = self.flush_deferred_history();
+    }
+
+    /// Starts undo or redo that was pressed after a paste still reading the clipboard.
+    pub(crate) fn flush_deferred_history(&mut self) -> bool {
+        if self.spreadsheet.clipboard.paste_reads_pending > 0
+            || !self.spreadsheet.clipboard.pending_pastes.is_empty()
+            || self.spreadsheet.clipboard.deferred_history.is_empty()
+        {
+            return false;
+        }
+        let deferred = std::mem::take(&mut self.spreadsheet.clipboard.deferred_history);
+        for (path, redo) in deferred {
+            self.spreadsheet
+                .edit
+                .queue
+                .push_back(crate::spreadsheet_edit::QueueItem::HistoryRequest { path, redo });
+        }
+        self.pump_sheet_edits();
+        true
     }
 
     fn paste_target(&self, block: &ClipboardBlock) -> Result<(CellRef, u32, u32, u64), String> {
@@ -374,6 +728,10 @@ impl RainApp {
             self.spreadsheet.edit.notice =
                 Some("A cut range can only be pasted once at a time.".to_owned());
             return;
+        }
+        if block.source.as_ref().is_some_and(|source| source.cut) {
+            // A second quick paste must be a copy, not another cut of cells already moved.
+            self.spreadsheet.clipboard.cancel_cut();
         }
         let block_cells = block.cells.len();
         let op = EditOp::Paste {
@@ -708,23 +1066,22 @@ impl RainApp {
     }
 
     fn fill_preview_label(&self, source: CellRange, target: CellRange, vertical: bool) -> String {
+        let value_at = |cell: CellRef| -> Option<CellValue> {
+            if let Some(overlay) = self.spreadsheet.active_overlay(cell) {
+                return rain_core::parse_typed_cell(&overlay.typed);
+            }
+            self.spreadsheet
+                .cells
+                .get(&cell)
+                .map(|cell| cell.contents.clone())
+        };
         let values: Vec<Option<CellValue>> = if vertical {
             (source.start.row..=source.end.row)
-                .map(|row| {
-                    self.spreadsheet
-                        .cells
-                        .get(&CellRef::new(row, target.end.column))
-                        .map(|cell| cell.contents.clone())
-                })
+                .map(|row| value_at(CellRef::new(row, target.end.column)))
                 .collect()
         } else {
             (source.start.column..=source.end.column)
-                .map(|col| {
-                    self.spreadsheet
-                        .cells
-                        .get(&CellRef::new(target.end.row, col))
-                        .map(|cell| cell.contents.clone())
-                })
+                .map(|col| value_at(CellRef::new(target.end.row, col)))
                 .collect()
         };
         let offset = if vertical {
@@ -905,12 +1262,52 @@ impl RainApp {
         if source.end.row >= rain_core::MAX_ROWS {
             return;
         }
-        let request_id = {
-            let state = &mut self.spreadsheet.clipboard;
-            let id = state.next_id();
-            state.fill_to_data_request = Some(id);
-            id
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            self.set_edit_notice(format!("Could not fill because {reason}."));
+            return;
+        }
+        if self.sheet_has_pending_saves_for(&path) || !self.spreadsheet.overview_is_current() {
+            self.spreadsheet.clipboard.pending_fill_to_data = Some(PendingFillToData {
+                path,
+                sheet,
+                source,
+            });
+            return;
+        }
+        self.begin_fill_to_data(path, sheet, source);
+    }
+
+    pub(crate) fn tick_pending_fill_to_data(&mut self) -> bool {
+        let Some(pending) = self.spreadsheet.clipboard.pending_fill_to_data.clone() else {
+            return false;
         };
+        if self.spreadsheet.path.as_ref() != Some(&pending.path)
+            || self.spreadsheet.active_sheet_name() != Some(pending.sheet.as_str())
+            || range_from_selection(self) != Some(pending.source)
+        {
+            self.spreadsheet.clipboard.pending_fill_to_data = None;
+            self.set_edit_notice("Nothing was filled because the selection or Sheet changed.");
+            return true;
+        }
+        if let Some(reason) = self.sheet_save_failure_for(&pending.path) {
+            self.spreadsheet.clipboard.pending_fill_to_data = None;
+            self.set_edit_notice(format!("Could not fill because {reason}."));
+            return true;
+        }
+        if self.sheet_has_pending_saves_for(&pending.path)
+            || !self.spreadsheet.overview_is_current()
+        {
+            return false;
+        }
+        self.spreadsheet.clipboard.pending_fill_to_data = None;
+        self.begin_fill_to_data(pending.path, pending.sheet, pending.source);
+        true
+    }
+
+    fn begin_fill_to_data(&mut self, path: SpreadsheetPath, sheet: String, source: CellRange) {
+        if source.end.row >= rain_core::MAX_ROWS {
+            return;
+        }
         let used_end = self
             .spreadsheet
             .active_sheet_overview()
@@ -921,6 +1318,12 @@ impl RainApp {
         if used_end <= source.end.row {
             return;
         }
+        let request_id = {
+            let state = &mut self.spreadsheet.clipboard;
+            let id = state.next_id();
+            state.fill_to_data_request = Some(id);
+            id
+        };
         let client = self.client.clone();
         let tx_msg = self.msg_tx.clone();
         let waker = self.waker.clone();

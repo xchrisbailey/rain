@@ -255,9 +255,9 @@ impl RainApp {
     fn column_tool_entries(&self, left: u32, entries: &mut Vec<SheetMenuEntry>) {
         let col0 = left.saturating_sub(1) as usize;
         let table = crate::sheet_sort::sort_table_around(&self.spreadsheet, col0);
-        let kind = table
-            .map(|table| crate::sheet_filter::column_kind(&self.spreadsheet, table, col0 as u32))
-            .unwrap_or(crate::sheet_filter::ColumnKind::Text);
+        let kind = table.and_then(|table| {
+            crate::sheet_filter::column_kind_known(&self.spreadsheet, table, col0 as u32)
+        });
         let has_table = table.is_some();
         let reason = (!has_table)
             .then(|| "Select a cell or column in a table to sort or filter.".to_owned());
@@ -1035,16 +1035,13 @@ impl RainApp {
             return;
         };
         let raw = rename.edit.text.trim().to_owned();
+        let mut reserved = self.reserved_sheet_names();
+        reserved.remove(&rename.sheet.to_lowercase());
         let error = if raw.is_empty() {
             Some("A Sheet name cannot be empty.".to_owned())
         } else if raw.chars().any(char::is_control) {
             Some("A Sheet name cannot contain control characters.".to_owned())
-        } else if self.spreadsheet.overview.as_ref().is_some_and(|overview| {
-            overview
-                .sheets
-                .iter()
-                .any(|sheet| sheet.name != rename.sheet && sheet.name.eq_ignore_ascii_case(&raw))
-        }) {
+        } else if reserved.contains(&raw.to_lowercase()) {
             Some(format!("A Sheet named \"{raw}\" already exists."))
         } else {
             None

@@ -50,6 +50,8 @@ const STATS_RETRY_MAX: Duration = Duration::from_secs(8);
 const OVERVIEW_DEBOUNCE: Duration = Duration::from_millis(200);
 const OVERVIEW_RETRY_BASE: Duration = Duration::from_millis(500);
 const OVERVIEW_RETRY_MAX: Duration = Duration::from_secs(8);
+/// How long a selected cell may be unknown before the formula bar says it is loading.
+pub const LOADING_INDICATOR_DELAY: Duration = Duration::from_millis(200);
 
 pub(crate) const MAX_ROWS_USIZE: usize = MAX_ROWS as usize;
 pub(crate) const MAX_COLS_USIZE: usize = MAX_COLUMNS as usize;
@@ -130,6 +132,8 @@ pub struct StatsRequest {
 struct BlockInfo {
     loaded: bool,
     needs_refresh: bool,
+    stale_all: bool,
+    stale_ranges: Vec<CellRange>,
     next_from: Option<CellRef>,
     in_flight: Option<(u64, u64)>,
     shown_rev: u64,
@@ -146,6 +150,34 @@ pub struct EdgeRequest {
     pub path: SpreadsheetPath,
     pub sheet: String,
     pub epoch: u64,
+    pub selection: GridSelection,
+    pub from: GridCellPos,
+    pub direction: GridDirection,
+    pub extend: bool,
+}
+
+/// A sort or filter dialog waiting for earlier edits and the refreshed overview.
+#[derive(Clone, Debug)]
+pub enum PendingSheetDialog {
+    Sort {
+        path: SpreadsheetPath,
+        sheet: String,
+        column0: usize,
+        direction: rain_core::SortDirection,
+        multi: bool,
+    },
+    Filter {
+        path: SpreadsheetPath,
+        sheet: String,
+        column0: usize,
+    },
+}
+
+/// A Cmd-arrow jump waiting for the window's earlier edits to finish saving.
+#[derive(Clone, Debug)]
+pub struct DeferredEdge {
+    pub path: SpreadsheetPath,
+    pub sheet: String,
     pub selection: GridSelection,
     pub from: GridCellPos,
     pub direction: GridDirection,
@@ -170,6 +202,10 @@ pub struct SpreadsheetState {
     pub damaged_text: Option<String>,
     pub active_sheet: usize,
     pub cells: HashMap<CellRef, SheetCell>,
+    /// Cells whose shown contents came straight from this window's latest edit reply.
+    fresh_cells: HashMap<CellRef, SpreadsheetRevision>,
+    pub(crate) loading_cell: Option<(CellRef, Instant)>,
+    pub(crate) loading_indicator_shown: bool,
     pub selection: GridSelection,
     pub grid: GridState,
     pub col_offsets: Vec<f32>,
@@ -197,6 +233,9 @@ pub struct SpreadsheetState {
     pub filtered_stats_inflight: Option<FilteredStatsRequest>,
     applied_structure_selection_rev: Option<rain_core::SpreadsheetRevision>,
     pub pending_edge: Option<EdgeRequest>,
+    pub deferred_edge: Option<DeferredEdge>,
+    pub pending_dialog: Option<PendingSheetDialog>,
+    pub pending_deletes: Vec<SpreadsheetPath>,
     pub next_edge_request: u64,
     pub reveal_pending: bool,
     pub stats_failed: bool,
@@ -223,6 +262,9 @@ impl Default for SpreadsheetState {
             damaged_text: None,
             active_sheet: 0,
             cells: HashMap::new(),
+            fresh_cells: HashMap::new(),
+            loading_cell: None,
+            loading_indicator_shown: false,
             selection: GridSelection::single(0, 0),
             grid: GridState::new(),
             col_offsets: default_col_offsets(),
@@ -250,6 +292,9 @@ impl Default for SpreadsheetState {
             filtered_stats_inflight: None,
             applied_structure_selection_rev: None,
             pending_edge: None,
+            deferred_edge: None,
+            pending_dialog: None,
+            pending_deletes: Vec::new(),
             next_edge_request: 0,
             reveal_pending: false,
             stats_failed: false,
@@ -280,6 +325,19 @@ fn default_col_offsets() -> Vec<f32> {
 impl SpreadsheetState {
     pub fn begin_open(&mut self, path: SpreadsheetPath) -> u64 {
         let closed_hidden = self.filters.pending_hidden.take().is_some();
+        let paste_cancelled = !self.clipboard.pending_pastes.is_empty();
+        self.clipboard.pending_pastes.clear();
+        if paste_cancelled {
+            self.clipboard.keep_copy_notice = true;
+        }
+        let discarded = self.edit.pending_load.take().and_then(|pending| {
+            (!pending.text.is_empty()).then(|| {
+                format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                )
+            })
+        });
         self.epoch = self.epoch.wrapping_add(1);
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.path = Some(path.clone());
@@ -291,6 +349,8 @@ impl SpreadsheetState {
         self.damaged_text = None;
         self.active_sheet = 0;
         self.cells.clear();
+        self.fresh_cells.clear();
+        self.reset_loading_indicator();
         self.blocks.clear();
         self.lru.clear();
         self.selection = GridSelection::single(0, 0);
@@ -313,7 +373,6 @@ impl SpreadsheetState {
         self.toolbar.focused = false;
         self.chrome = crate::sheet_actions::SheetChromeState::default();
         self.clipboard.clear_gestures();
-        self.clipboard.copy_request = None;
         self.clipboard.fill_to_data_request = None;
         self.filters.reset();
         if closed_hidden {
@@ -321,11 +380,20 @@ impl SpreadsheetState {
                 "The Spreadsheet changed, so the hidden-row change was not applied.".to_owned(),
             );
         }
+        if let Some(discarded) = discarded {
+            self.edit.notice = Some(discarded);
+        }
+        if paste_cancelled {
+            self.edit.notice =
+                Some("Nothing was pasted because the file changed while copying.".to_owned());
+        }
         self.sort_dialog = None;
         self.filtered_stats_inflight = None;
         self.applied_structure_selection_rev = None;
         self.column_resize = None;
         self.pending_edge = None;
+        self.deferred_edge = None;
+        self.pending_dialog = None;
         self.reveal_pending = false;
         self.overview_refresh_failed = false;
         self.overview_inflight = false;
@@ -484,6 +552,9 @@ impl SpreadsheetState {
     pub fn plan_filtered_stats(&mut self) -> Option<FilteredStatsRequest> {
         self.active_sheet_filter()?;
         let path = self.path.clone()?;
+        if self.edit.has_queued_saves_for(&path) {
+            return None;
+        }
         let sheet = self.active_sheet_name()?.to_owned();
         let rev = self.rev.map(|r| r.0).unwrap_or(0);
         let range = self.selection_range()?;
@@ -619,6 +690,23 @@ impl SpreadsheetState {
             return;
         }
         let new_sheet_name = overview.sheets[index].name.clone();
+        if !self.clipboard.pending_pastes.is_empty() {
+            self.clipboard.pending_pastes.clear();
+            self.clipboard.keep_copy_notice = true;
+            self.edit.notice =
+                Some("Nothing was pasted because the Sheet changed while copying.".to_owned());
+        }
+        if let Some(pending) = self.edit.pending_load.take() {
+            self.edit.kept_input.clear();
+            self.edit.kept_paste_wait = None;
+            self.edit.kept_paste_ready = None;
+            if !pending.text.is_empty() {
+                self.edit.notice = Some(format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                ));
+            }
+        }
         let had_hidden_warning = self
             .filters
             .pending_hidden
@@ -641,6 +729,8 @@ impl SpreadsheetState {
         self.chrome.add_focused = false;
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.cells.clear();
+        self.fresh_cells.clear();
+        self.reset_loading_indicator();
         self.blocks.clear();
         self.lru.clear();
         self.selection = GridSelection::single(0, 0);
@@ -651,6 +741,8 @@ impl SpreadsheetState {
         self.reset_scroll = true;
         self.focus_pending = true;
         self.pending_edge = None;
+        self.deferred_edge = None;
+        self.pending_dialog = None;
         self.reveal_pending = false;
         self.toolbar.menu = None;
         self.toolbar.focused = false;
@@ -861,6 +953,117 @@ impl SpreadsheetState {
         self.cells.get(&cell)
     }
 
+    /// True when the shown contents of `cell` are the current contents: locally typed,
+    /// loaded from a fresh block, or updated by this window's latest edit reply.
+    #[must_use]
+    pub fn cell_contents_known(&self, cell: CellRef) -> bool {
+        if let (Some(path), Some(sheet)) = (self.path.as_ref(), self.active_sheet_name())
+            && self.edit.overlay(path, sheet, cell).is_some()
+        {
+            return true;
+        }
+        if self.fresh_cells.contains_key(&cell) && self.cells.contains_key(&cell) {
+            return true;
+        }
+        // An overview that currently reports no cells makes every cell known empty.
+        if self.overview_is_current()
+            && let Some(sheet) = self.active_sheet_overview()
+            && sheet.cells == 0
+            && sheet.kept_values == 0
+        {
+            return true;
+        }
+        let row = cell.row.saturating_sub(1) as usize;
+        let col = cell.column.saturating_sub(1) as usize;
+        if row >= MAX_ROWS_USIZE || col >= MAX_COLS_USIZE {
+            return false;
+        }
+        let key = BlockKey {
+            row: row / BLOCK_ROWS,
+            col: col / BLOCK_COLS,
+        };
+        let Some(info) = self.blocks.get(&key) else {
+            return false;
+        };
+        if !info.loaded {
+            return false;
+        }
+        if !info.needs_refresh {
+            return true;
+        }
+        if info.stale_all {
+            return false;
+        }
+        !info.stale_ranges.iter().any(|range| {
+            cell.row >= range.start.row
+                && cell.row <= range.end.row
+                && cell.column >= range.start.column
+                && cell.column <= range.end.column
+        })
+    }
+
+    /// True when every visible block has its latest cells and no read is outstanding.
+    #[must_use]
+    pub fn visible_cells_loaded(&self) -> bool {
+        if self.overview.is_none()
+            || self.damaged_problem.is_some()
+            || self.active_sheet_overview().is_none()
+        {
+            return false;
+        }
+        let blocks = self.visible_blocks();
+        !blocks.is_empty()
+            && blocks.iter().all(|key| {
+                self.blocks.get(key).is_some_and(|info| {
+                    info.loaded
+                        && !info.needs_refresh
+                        && info.in_flight.is_none()
+                        && info.failed_attempts == 0
+                })
+            })
+    }
+
+    /// True when the overview has caught up with the shown revision and no refresh is owed.
+    #[must_use]
+    pub fn overview_is_current(&self) -> bool {
+        let Some(overview) = self.overview.as_ref() else {
+            return false;
+        };
+        !self.overview_dirty
+            && !self.overview_inflight
+            && self.rev.is_none_or(|rev| overview.rev >= rev)
+    }
+
+    /// True when table detection can read fresh overview bounds and shown cell contents.
+    #[must_use]
+    pub fn sheet_ready_for_table(&self) -> bool {
+        self.overview_is_current() && self.visible_cells_loaded()
+    }
+
+    /// True once the selected cell has been unknown long enough for the formula bar to say so.
+    #[must_use]
+    pub fn selected_cell_loading_indicator(&self) -> bool {
+        self.loading_indicator_shown
+    }
+
+    pub(crate) fn reset_loading_indicator(&mut self) {
+        self.loading_cell = None;
+        self.loading_indicator_shown = false;
+    }
+
+    pub(crate) fn tick_loading_indicator(&mut self) -> bool {
+        let should_show = self
+            .loading_cell
+            .as_ref()
+            .is_some_and(|(_, since)| since.elapsed() >= LOADING_INDICATOR_DELAY);
+        if should_show != self.loading_indicator_shown {
+            self.loading_indicator_shown = should_show;
+            true
+        } else {
+            false
+        }
+    }
+
     #[must_use]
     pub fn selected_cell_ref(&self) -> CellRef {
         let pos = self.selection.anchor;
@@ -994,7 +1197,13 @@ impl SpreadsheetState {
         if self.edit.mode != EditMode::Select {
             return self.edit.buffer.text.clone();
         }
+        if let Some(pending) = &self.edit.pending_load {
+            return pending.text.clone();
+        }
         let cell_ref = self.selected_cell_ref();
+        if !self.cell_contents_known(cell_ref) {
+            return String::new();
+        }
         if let Some(path) = self.path.as_ref()
             && let Some(sheet) = self.active_sheet_name()
             && let Some(overlay) = self.edit.overlay(path, sheet, cell_ref)
@@ -1018,6 +1227,9 @@ impl SpreadsheetState {
     pub fn formula_reason(&self) -> Option<String> {
         if let Some(problem) = &self.damaged_problem {
             return Some(problem.to_string());
+        }
+        if self.loading_indicator_shown {
+            return Some("Loading...".to_owned());
         }
         let Some(cell) = self.selected_cell() else {
             return self
@@ -1113,6 +1325,15 @@ impl SpreadsheetState {
                 style.align = GridAlign::Right;
             }
             return GridCell::styled(overlay.raw.clone(), style);
+        }
+        if let Some(pending) = &self.edit.pending_load
+            && pending.cell == cell_ref
+            && self.path.as_ref() == Some(&pending.path)
+            && self.active_sheet_name() == Some(pending.sheet.as_str())
+            && !pending.text.is_empty()
+        {
+            style.mark = Some(GridMark::Unsaved);
+            return GridCell::styled(pending.text.clone(), style);
         }
         let Some(cell) = self.cells.get(&cell_ref) else {
             return GridCell::styled(String::new(), style);
@@ -1222,6 +1443,25 @@ impl SpreadsheetState {
 
     pub fn set_selection(&mut self, selection: GridSelection) {
         if selection != self.selection {
+            self.deferred_edge = None;
+            if !self.clipboard.pending_pastes.is_empty() {
+                self.clipboard.pending_pastes.clear();
+                self.clipboard.keep_copy_notice = true;
+                self.edit.notice = Some(
+                    "Nothing was pasted because the selection moved while copying.".to_owned(),
+                );
+            }
+            if let Some(pending) = self.edit.pending_load.take() {
+                self.edit.kept_input.clear();
+                self.edit.kept_paste_wait = None;
+                self.edit.kept_paste_ready = None;
+                if !pending.text.is_empty() {
+                    self.edit.notice = Some(format!(
+                        "{} was still loading; the text you typed was not applied.",
+                        pending.cell.to_a1()
+                    ));
+                }
+            }
             self.selection = selection;
             self.stats = None;
             self.stats_inflight = None;
@@ -1518,7 +1758,17 @@ impl SpreadsheetState {
         };
         let started_rev = self.rev.map(|r| r.0).unwrap_or(0);
         let now = Instant::now();
-        for block in self.visible_blocks() {
+        let mut wanted = self.visible_blocks();
+        // The selected cell can be scrolled out of view, and an edit of it waits for its contents.
+        let anchor = self.selection.anchor;
+        let selected = BlockKey {
+            row: anchor.row / BLOCK_ROWS,
+            col: anchor.col / BLOCK_COLS,
+        };
+        if !wanted.is_empty() && wanted.len() < MAX_LOADED_BLOCKS && !wanted.contains(&selected) {
+            wanted.push(selected);
+        }
+        for block in wanted {
             let info = self.blocks.entry(block).or_default();
             if info.in_flight.is_some() {
                 continue;
@@ -1561,6 +1811,7 @@ impl SpreadsheetState {
             && since.elapsed() >= STATS_DEBOUNCE
             && self.stats_retry_at.is_none_or(|retry_at| now >= retry_at)
             && let Some(range) = self.selection_range()
+            && !self.edit.has_queued_saves_for(&path)
             && let Some(request) = self.current_stats_request(range)
         {
             let already = self
@@ -1660,6 +1911,13 @@ impl SpreadsheetState {
             &response.changed_ranges,
             response.structure.as_ref(),
         );
+        if let Some(active) = self.active_sheet_name().map(str::to_owned) {
+            for changed in &response.changed {
+                if changed.sheet == active && self.cells.contains_key(&changed.cell) {
+                    self.fresh_cells.insert(changed.cell, response.rev);
+                }
+            }
+        }
         if self.edit.mode == EditMode::Select {
             self.sync_edit_to_selection();
         }
@@ -1752,16 +2010,46 @@ impl SpreadsheetState {
         let mark_all = changed_ranges.is_empty() || active_moved;
         if active_moved {
             self.cells.clear();
+            self.fresh_cells.clear();
+        } else {
+            self.fresh_cells.retain(|cell, fresh_rev| {
+                if *fresh_rev >= rev {
+                    return true;
+                }
+                if mark_all {
+                    return false;
+                }
+                !ranges.iter().any(|range| {
+                    cell.row >= range.start.row
+                        && cell.row <= range.end.row
+                        && cell.column >= range.start.column
+                        && cell.column <= range.end.column
+                })
+            });
         }
         let block_keys: Vec<BlockKey> = self.blocks.keys().copied().collect();
         for key in block_keys {
-            let intersects = mark_all || ranges.iter().any(|range| key.intersects(*range));
-            if !intersects {
+            let affecting: Vec<CellRange> = if mark_all {
+                Vec::new()
+            } else {
+                ranges
+                    .iter()
+                    .copied()
+                    .filter(|range| key.intersects(*range))
+                    .collect()
+            };
+            if !mark_all && affecting.is_empty() {
                 continue;
             }
             if let Some(info) = self.blocks.get_mut(&key) {
                 info.needs_refresh = true;
                 info.required_gen = self.fetch_gen;
+                if mark_all {
+                    info.stale_all = true;
+                    info.stale_ranges.clear();
+                } else {
+                    info.stale_ranges.extend(affecting);
+                }
             }
         }
         self.reset_stats_schedule();
@@ -1777,6 +2065,8 @@ impl SpreadsheetState {
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         for info in self.blocks.values_mut() {
             info.needs_refresh = true;
+            info.stale_all = true;
+            info.stale_ranges.clear();
             info.required_gen = self.fetch_gen;
             info.in_flight = None;
             info.next_from = None;
@@ -1870,6 +2160,10 @@ impl SpreadsheetState {
                     info.retry_at = None;
                     let latest = request.fetch_gen >= info.required_gen;
                     info.needs_refresh = !done || !latest || info.required_gen > current_gen;
+                    if !info.needs_refresh {
+                        info.stale_all = false;
+                        info.stale_ranges.clear();
+                    }
                 }
                 if done {
                     self.lru.retain(|key| *key != request.block);
@@ -1890,6 +2184,7 @@ impl SpreadsheetState {
                             && (info.loaded || info.next_from.is_some())
                         {
                             self.cells.retain(|cell, _| !oldest.contains(*cell));
+                            self.fresh_cells.retain(|cell, _| !oldest.contains(*cell));
                         }
                     }
                 }
@@ -2076,6 +2371,8 @@ impl SpreadsheetState {
                     self.chrome.rename = None;
                     self.chrome.drag = Default::default();
                     self.cells.clear();
+                    self.fresh_cells.clear();
+                    self.reset_loading_indicator();
                     self.blocks.clear();
                     self.lru.clear();
                     if let Some(cell) = self.edit.edit_cell
@@ -2095,6 +2392,8 @@ impl SpreadsheetState {
                     self.reset_scroll = true;
                     self.focus_pending = true;
                     self.pending_edge = None;
+                    self.deferred_edge = None;
+                    self.pending_dialog = None;
                     self.reveal_pending = false;
                     self.reset_stats_schedule();
                 } else if new_active != self.active_sheet {
@@ -2306,7 +2605,41 @@ impl RainApp {
         epoch: u64,
         result: Result<SpreadsheetOverview, ClientError>,
     ) -> bool {
-        self.spreadsheet.apply_overview(path, epoch, result)
+        let refreshed = result.is_ok() && self.spreadsheet.path.as_ref() == Some(&path);
+        let changed = self.spreadsheet.apply_overview(path.clone(), epoch, result);
+        if refreshed {
+            // The overview may be from before edits that are still saving; show them again.
+            let edit = &self.spreadsheet.edit;
+            let in_flight = edit
+                .in_flight
+                .iter()
+                .filter(|flight| flight.entry.path == path)
+                .flat_map(|flight| &flight.batch.ops);
+            let queued = edit
+                .queue
+                .iter()
+                .filter_map(|item| match item {
+                    crate::spreadsheet_edit::QueueItem::Edit(entry) if entry.path == path => {
+                        Some(entry)
+                    }
+                    _ => None,
+                })
+                .flat_map(|entry| entry.batch.as_ref().map_or(&entry.ops, |batch| &batch.ops));
+            let ops: Vec<_> = in_flight
+                .chain(queued)
+                .filter(|op| {
+                    matches!(
+                        op,
+                        rain_core::EditOp::Format { .. }
+                            | rain_core::EditOp::SetColumnWidths { .. }
+                            | rain_core::EditOp::SetFrozen { .. }
+                    )
+                })
+                .cloned()
+                .collect();
+            self.spreadsheet.apply_optimistic_ops(&ops);
+        }
+        changed
     }
 
     pub(crate) fn apply_spreadsheet_block(
@@ -2378,23 +2711,122 @@ impl RainApp {
         });
     }
 
-    fn spreadsheet_edge_decision(
+    fn local_sheet_edge_target(
+        &self,
+        from: GridCellPos,
+        direction: GridDirection,
+    ) -> Option<GridCellPos> {
+        if self.spreadsheet.has_active_filter() {
+            self.spreadsheet
+                .loaded_edge_target_filtered(from, direction)
+        } else {
+            self.spreadsheet.loaded_edge_target(from, direction)
+        }
+    }
+
+    pub(crate) fn spreadsheet_edge_decision(
         &mut self,
         from: GridCellPos,
         direction: GridDirection,
         extend: bool,
     ) -> GridEdge {
-        let local = if self.spreadsheet.has_active_filter() {
-            self.spreadsheet
-                .loaded_edge_target_filtered(from, direction)
-        } else {
-            self.spreadsheet.loaded_edge_target(from, direction)
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return GridEdge::Deferred;
         };
-        if let Some(target) = local {
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return GridEdge::Deferred;
+        };
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            self.set_edit_notice(format!("Could not move because {reason}."));
+            return GridEdge::Deferred;
+        }
+        if self.sheet_has_pending_saves_for(&path) {
+            self.spreadsheet.deferred_edge = Some(DeferredEdge {
+                path,
+                sheet,
+                selection: self.spreadsheet.selection,
+                from,
+                direction,
+                extend,
+            });
+            return GridEdge::Deferred;
+        }
+        if let Some(target) = self.local_sheet_edge_target(from, direction) {
             return GridEdge::Move(target);
         }
         self.spawn_spreadsheet_edge(from, direction, extend);
         GridEdge::Deferred
+    }
+
+    fn flush_pending_sheet_dialog(&mut self, tx: &mut Tx) -> bool {
+        let Some(dialog) = self.spreadsheet.pending_dialog.clone() else {
+            return false;
+        };
+        let (path, sheet) = match &dialog {
+            PendingSheetDialog::Sort { path, sheet, .. }
+            | PendingSheetDialog::Filter { path, sheet, .. } => (path.clone(), sheet.clone()),
+        };
+        let is_sort = matches!(dialog, PendingSheetDialog::Sort { .. });
+        if self.spreadsheet.path.as_ref() != Some(&path)
+            || self.spreadsheet.active_sheet_name() != Some(sheet.as_str())
+        {
+            self.spreadsheet.pending_dialog = None;
+            return true;
+        }
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            self.spreadsheet.pending_dialog = None;
+            let verb = if is_sort { "sort" } else { "filter" };
+            self.set_edit_notice(format!("Could not {verb} because {reason}."));
+            return true;
+        }
+        if self.sheet_has_pending_saves_for(&path) || !self.spreadsheet.sheet_ready_for_table() {
+            return false;
+        }
+        self.spreadsheet.pending_dialog = None;
+        match dialog {
+            PendingSheetDialog::Sort {
+                column0,
+                direction,
+                multi,
+                ..
+            } => self.open_sort_dialog(column0, direction, multi, tx),
+            PendingSheetDialog::Filter { column0, .. } => self.open_filter_panel(column0, tx),
+        }
+        true
+    }
+
+    fn flush_deferred_sheet_edge(&mut self) -> bool {
+        let Some(intent) = self.spreadsheet.deferred_edge.clone() else {
+            return false;
+        };
+        if self.spreadsheet.path.as_ref() != Some(&intent.path)
+            || self.spreadsheet.active_sheet_name() != Some(intent.sheet.as_str())
+            || self.spreadsheet.selection != intent.selection
+        {
+            self.spreadsheet.deferred_edge = None;
+            return true;
+        }
+        if let Some(reason) = self.sheet_save_failure_for(&intent.path) {
+            self.spreadsheet.deferred_edge = None;
+            self.set_edit_notice(format!("Could not move because {reason}."));
+            return true;
+        }
+        if self.sheet_has_pending_saves_for(&intent.path) {
+            return false;
+        }
+        self.spreadsheet.deferred_edge = None;
+        if let Some(target) = self.local_sheet_edge_target(intent.from, intent.direction) {
+            let next = if intent.extend {
+                GridSelection::cells(self.spreadsheet.selection.anchor, target)
+            } else {
+                GridSelection::single(target.row, target.col)
+            };
+            self.spreadsheet.set_selection(next);
+            self.spreadsheet.reveal_pending = true;
+        } else {
+            self.spawn_spreadsheet_edge(intent.from, intent.direction, intent.extend);
+        }
+        true
     }
 
     pub(crate) fn handle_spreadsheet_updated(
@@ -2418,6 +2850,7 @@ impl RainApp {
         rev: SpreadsheetRevision,
     ) {
         let _ = self.note_vault_revision(rev);
+        self.spreadsheet.edit.expect_missed_events(&path);
         if self.spreadsheet.path.as_ref() != Some(&path) {
             return;
         }
@@ -2425,6 +2858,17 @@ impl RainApp {
             && self.spreadsheet.rev.is_some_and(|current| current >= rev)
         {
             return;
+        }
+        if let Some(pending) = self.spreadsheet.edit.pending_load.take() {
+            self.spreadsheet.edit.kept_input.clear();
+            self.spreadsheet.edit.kept_paste_wait = None;
+            self.spreadsheet.edit.kept_paste_ready = None;
+            if !pending.text.is_empty() {
+                self.spreadsheet.edit.notice = Some(format!(
+                    "{} was still loading; the text you typed was not applied.",
+                    pending.cell.to_a1()
+                ));
+            }
         }
         self.spreadsheet.epoch = self.spreadsheet.epoch.wrapping_add(1);
         self.spreadsheet.fetch_gen = self.spreadsheet.fetch_gen.wrapping_add(1);
@@ -2438,6 +2882,8 @@ impl RainApp {
         self.spreadsheet.sheet_notice = None;
         self.spreadsheet.open_error = None;
         self.spreadsheet.cells.clear();
+        self.spreadsheet.fresh_cells.clear();
+        self.spreadsheet.reset_loading_indicator();
         self.spreadsheet.blocks.clear();
         self.spreadsheet.lru.clear();
         self.spreadsheet.pending_edge = None;
@@ -2476,6 +2922,7 @@ impl RainApp {
         rev: SpreadsheetRevision,
     ) {
         self.spreadsheet.edit.rename_path(from, to);
+        self.rename_clipboard_path(from, to);
         if let Some(pending) = self.spreadsheet.filters.pending_hidden.as_mut()
             && &pending.path == from
         {
@@ -2533,8 +2980,29 @@ impl RainApp {
     /// Runs each frame on the UI thread to schedule visible block and stats reads.
     pub(crate) fn tick_spreadsheet(&mut self, tx: &mut Tx) -> bool {
         let mut changed = self.tick_sheet_clipboard(tx);
+        if self.tick_pending_spreadsheet_deletes() {
+            changed = true;
+        }
         if self.active_view != ActiveView::Spreadsheet {
             return changed;
+        }
+        if self.advance_pending_sheet_load() {
+            changed = true;
+        }
+        if self.resume_kept_sheet_input(tx) {
+            changed = true;
+        }
+        if self.flush_pending_sheet_dialog(tx) {
+            changed = true;
+        }
+        if self.flush_deferred_sheet_edge() {
+            changed = true;
+        }
+        if self.tick_pending_fill_to_data() {
+            changed = true;
+        }
+        if self.spreadsheet.tick_loading_indicator() {
+            changed = true;
         }
         if let Some(index) = self.spreadsheet.chrome.tab_scroll_target {
             let ready = self
@@ -2633,10 +3101,16 @@ impl RainApp {
             changed = true;
         }
         self.spreadsheet.refresh_filter_pins();
-        let filter_requests = if let (Some(path), Some(sheet)) = (
-            self.spreadsheet.path.clone(),
-            self.spreadsheet.active_sheet_name().map(str::to_owned),
-        ) {
+        let saves_pending = self
+            .spreadsheet
+            .path
+            .clone()
+            .is_some_and(|path| self.sheet_has_pending_saves_for(&path));
+        let filter_requests = if !saves_pending
+            && let (Some(path), Some(sheet)) = (
+                self.spreadsheet.path.clone(),
+                self.spreadsheet.active_sheet_name().map(str::to_owned),
+            ) {
             self.spreadsheet
                 .filters
                 .plan_value_fetches(&sheet, &path, self.spreadsheet.epoch)
@@ -2711,7 +3185,7 @@ impl RainApp {
             });
             changed = true;
         }
-        if let Some(request) = self.spreadsheet.plan_filtered_stats() {
+        if !saves_pending && let Some(request) = self.spreadsheet.plan_filtered_stats() {
             let client = self.client.clone();
             let tx = self.msg_tx.clone();
             let waker = self.waker.clone();

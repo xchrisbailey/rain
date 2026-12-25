@@ -2237,6 +2237,7 @@ impl RainApp {
                         }
                         VaultEvent::VaultRescanned => {
                             self.refresh_folders();
+                            self.spreadsheet.edit.set_events_connected(true);
                             self.handle_spreadsheet_rescan();
                             if let Some((cur, dirty, in_flight, _)) = active_path
                                 && !dirty
@@ -2298,6 +2299,7 @@ impl RainApp {
                 AppMsg::WsStatus(connected) => {
                     let was_connected = self.connection.ws_connected;
                     self.connection.ws_connected = connected;
+                    self.spreadsheet.edit.set_events_connected(connected);
                     if connected && !was_connected {
                         self.retry_all_failed_sheet_edits();
                         self.handle_spreadsheet_reconnect();
@@ -2427,6 +2429,9 @@ impl RainApp {
                     self.status_notice = Some(msg);
                 }
             }
+        }
+        if self.advance_pending_sheet_load() {
+            changed = true;
         }
         changed
     }

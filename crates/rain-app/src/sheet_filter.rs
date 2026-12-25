@@ -179,12 +179,25 @@ fn looks_like_iso_date(value: &str) -> bool {
 }
 
 pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -> ColumnKind {
+    column_kind_known(state, table, column0).unwrap_or(ColumnKind::Text)
+}
+
+/// Column kind when every scanned cell has loaded contents; None while any is unknown.
+pub fn column_kind_known(
+    state: &SpreadsheetState,
+    table: TableBounds,
+    column0: u32,
+) -> Option<ColumnKind> {
     let mut numbers = 0usize;
     let mut dates = 0usize;
     let mut others = 0usize;
     let data_start = table.data_start_row();
     for row in data_start..=table.data_end_row().min(data_start.saturating_add(120)) {
-        if let Some(cell) = state.cells.get(&CellRef::new(row + 1, column0 + 1)) {
+        let cell_ref = CellRef::new(row + 1, column0 + 1);
+        if !state.cell_contents_known(cell_ref) {
+            return None;
+        }
+        if let Some(cell) = state.cells.get(&cell_ref) {
             let displayed = cell.displayed.trim();
             if displayed.is_empty() && cell.value_type == CellValueType::Empty {
                 continue;
@@ -217,13 +230,13 @@ pub fn column_kind(state: &SpreadsheetState, table: TableBounds, column0: u32) -
             }
         }
     }
-    if numbers > 0 && others == 0 && dates == 0 {
+    Some(if numbers > 0 && others == 0 && dates == 0 {
         ColumnKind::Number
     } else if dates > 0 && others == 0 && numbers == 0 {
         ColumnKind::Date
     } else {
         ColumnKind::Text
-    }
+    })
 }
 
 /// Heading text shown in the first table row for this column, when there is one.
@@ -1613,6 +1626,19 @@ impl RainApp {
         let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
             return;
         };
+        if let Some(reason) = self.sheet_save_failure_for(&path) {
+            self.spreadsheet.edit.notice = Some(format!("Could not filter because {reason}."));
+            return;
+        }
+        if self.sheet_has_pending_saves_for(&path) || !self.spreadsheet.overview_is_current() {
+            self.spreadsheet.pending_dialog =
+                Some(crate::spreadsheet::PendingSheetDialog::Filter {
+                    path,
+                    sheet,
+                    column0: col0,
+                });
+            return;
+        }
         let Some(detected) = detect_table(&self.spreadsheet, col0) else {
             self.spreadsheet.edit.notice =
                 Some("Select a cell or column in a table to filter.".to_owned());

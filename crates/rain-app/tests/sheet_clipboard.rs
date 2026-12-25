@@ -45,16 +45,26 @@ fn open_sheet(rt: &mut Runtime<RainApp>, path: &SpreadsheetPath) {
 
 fn wait_idle(rt: &mut Runtime<RainApp>, label: &str) {
     pump_until(rt, label, |app| {
+        let clipboard = &app.spreadsheet.clipboard;
         app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
             && app.spreadsheet.edit.pending_conflict_check.is_none()
             && app.spreadsheet.edit.notice.is_none()
             && app.spreadsheet.edit.failed_edits.is_empty()
+            && clipboard.pending_copy.is_none()
+            && clipboard.copy_request.is_none()
+            && clipboard.pending_write.is_none()
+            && !clipboard.write_dispatched
+            && clipboard.pending_pastes.is_empty()
+            && clipboard.paste_reads_pending == 0
+            && clipboard.pending_fill_to_data.is_none()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
     });
     pump_until(rt, label, |app| {
         !app.spreadsheet.loading_overview
             && app.spreadsheet.edit.in_flight.is_none()
             && app.spreadsheet.edit.queue.is_empty()
+            && !app.spreadsheet.edit.awaiting_sheet_input()
             && app
                 .spreadsheet
                 .overview
@@ -353,6 +363,14 @@ fn fill_handle_double_click_fills_as_far_as_neighbouring_data() {
     rt.pointer_down(hx, hy);
     rt.pointer_up(hx, hy);
     rt.frame(1.0 / 60.0);
+    // The app first asks the server how far the neighbouring data goes.
+    pump_until(&mut rt, "double-click fill sent", |app| {
+        app.spreadsheet.edit.in_flight.is_some()
+            || app
+                .spreadsheet
+                .cells
+                .contains_key(&CellRef::parse_a1("A5").unwrap())
+    });
     wait_idle(&mut rt, "double-click fill");
     let disk = fs::read_to_string(tmp.path().join("S.sheet")).unwrap();
     let parsed = rain_core::Spreadsheet::parse(&disk).unwrap();

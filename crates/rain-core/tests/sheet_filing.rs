@@ -148,6 +148,22 @@ fn sheet_delete_trashes_with_collision_suffix_and_new_file_rejects_old_revisions
     vault.create_spreadsheet(&path, Some("Sheet1")).unwrap();
     let old_rev = set_from(&mut vault, &path, "A1", "old");
 
+    // Occupy every Trash name this delete could choose so the suffix is not
+    // decided by whether the wall clock crosses a second between the deletes.
+    let trash_dir = tmp.path().join(".rain/trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    let now = chrono::Utc::now();
+    let occupied: Vec<_> = (0..=30)
+        .map(|offset| {
+            let stamp = (now + chrono::Duration::seconds(offset))
+                .format("%Y%m%dT%H%M%SZ")
+                .to_string();
+            let occupied = trash_dir.join(format!("{stamp}-Work__Dup.sheet"));
+            fs::write(&occupied, "").unwrap();
+            occupied
+        })
+        .collect();
+
     // Delete to Trash, then recreate the same path and delete again.
     vault.delete_spreadsheet(&path, false).unwrap();
     assert!(!tmp.path().join("Work/Dup.sheet").exists());
@@ -162,6 +178,11 @@ fn sheet_delete_trashes_with_collision_suffix_and_new_file_rejects_old_revisions
     assert!(matches!(err, VaultError::SpreadsheetConflict { .. }));
 
     vault.delete_spreadsheet(&path, false).unwrap();
+    for occupied in &occupied {
+        if occupied.exists() {
+            fs::remove_file(occupied).unwrap();
+        }
+    }
     let trash_entries: Vec<_> = fs::read_dir(tmp.path().join(".rain/trash"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
