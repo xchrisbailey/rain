@@ -141,6 +141,7 @@ fn frontmatter_gen() -> Gen<Frontmatter> {
             created: None,
             updated: None,
             extra,
+            source: None,
         }
     })
 }

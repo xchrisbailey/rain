@@ -498,8 +498,16 @@ pub struct Frontmatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated: Option<String>,
     /// Unknown frontmatter keys preserved verbatim in deterministic order.
+    ///
+    /// Nested lines (lists, maps, block text) follow the first line of the value as written.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, String>,
+    /// The block as it was read, when the fields alone would not write it back unchanged.
+    ///
+    /// Saving changes only the lines of fields that differ from it, so comments, key order
+    /// and quoting survive. The fields win where the two disagree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 impl Frontmatter {
