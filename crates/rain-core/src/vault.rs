@@ -243,7 +243,7 @@ impl Vault {
                 title: Some(derived_title),
                 created: Some(now.clone()),
                 updated: Some(now),
-                extra: Default::default(),
+                ..Frontmatter::default()
             };
             let parsed = parse_markdown(path.clone(), PageRevision::new(1), &body_raw);
             serialize_markdown(&fm, &parsed.blocks)
@@ -926,6 +926,7 @@ impl Vault {
             created: Some(now.clone()),
             updated: Some(now),
             extra,
+            source: None,
         };
 
         let when_str = if event.all_day {

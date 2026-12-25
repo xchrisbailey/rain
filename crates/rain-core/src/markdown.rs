@@ -1,6 +1,5 @@
 //! Bidirectional Markdown <-> Block codec backed by `rune-markdown`.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use rune_markdown::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -11,7 +10,8 @@ use crate::domain::{Block, BlockKind, Frontmatter, Page, PagePath, PageRevision,
 ///
 /// If there is no opening `---` at byte 0 (after an optional UTF-8 BOM) or no closing
 /// `---` delimiter line, returns an empty [`Frontmatter`] and the original body slice.
-/// Unknown keys are preserved verbatim in [`Frontmatter::extra`].
+/// Unknown keys are preserved verbatim in [`Frontmatter::extra`], everything else that
+/// the fields cannot express in [`Frontmatter::source`].
 #[must_use]
 pub fn parse_frontmatter(input: &str) -> (Frontmatter, &str) {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
@@ -41,26 +41,14 @@ pub fn parse_frontmatter(input: &str) -> (Frontmatter, &str) {
     let body = &after_open[body_idx..];
     let mut fm = Frontmatter::default();
 
-    for line in yaml.lines() {
-        let line = line.trim_end_matches('\r');
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else {
-            continue;
-        };
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let raw_val = value.trim();
-        match key {
-            "id" => fm.id = Some(unquote_yaml(raw_val)),
-            "title" => fm.title = Some(unquote_yaml(raw_val)),
-            "created" => fm.created = Some(unquote_yaml(raw_val)),
-            "updated" => fm.updated = Some(unquote_yaml(raw_val)),
-            _ => {
-                fm.extra.insert(key.to_owned(), raw_val.to_owned());
+    for entry in frontmatter_entries(&yaml.lines().collect::<Vec<_>>()) {
+        match entry.key {
+            "id" => fm.id = Some(entry.scalar()),
+            "title" => fm.title = Some(entry.scalar()),
+            "created" => fm.created = Some(entry.scalar()),
+            "updated" => fm.updated = Some(entry.scalar()),
+            key => {
+                fm.extra.insert(key.to_owned(), entry.value);
             }
         }
     }
@@ -69,9 +57,75 @@ pub fn parse_frontmatter(input: &str) -> (Frontmatter, &str) {
         return (Frontmatter::default(), input);
     }
 
+    // Comments, key order, quoting and the like have no field of their own, so
+    // keep the text whenever the fields alone would not write it back unchanged.
+    let source: String = yaml.lines().flat_map(|line| [line, "\n"]).collect();
+    if canonical_frontmatter(&fm) != source {
+        fm.source = Some(source);
+    }
+
     (fm, body)
 }
 
+/// One top-level `key: value` of a frontmatter block.
+struct FrontmatterEntry<'a> {
+    key: &'a str,
+    /// Text after the colon, followed by any nested lines exactly as written.
+    value: String,
+    lines: std::ops::Range<usize>,
+}
+
+impl FrontmatterEntry<'_> {
+    /// Value of a single-text field; YAML's folded and multi-line forms become one line.
+    fn scalar(&self) -> String {
+        let Some((first, rest)) = self.value.split_once('\n') else {
+            return unquote_yaml(&self.value);
+        };
+        let first = if first.starts_with(['>', '|']) {
+            ""
+        } else {
+            first
+        };
+        let words: Vec<&str> = std::iter::once(first)
+            .chain(rest.lines())
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        unquote_yaml(&words.join(" "))
+    }
+}
+
+/// Finds the top-level keys. Lines that belong to none (comments, blank lines, text
+/// Rain cannot read) are left out; [`frontmatter_on_source`] keeps them in place.
+fn frontmatter_entries<'a>(lines: &[&'a str]) -> Vec<FrontmatterEntry<'a>> {
+    let mut entries: Vec<FrontmatterEntry<'a>> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let nested = line.starts_with([' ', '\t']) || line.starts_with("- ") || *line == "-";
+        if nested {
+            if let Some(entry) = entries.last_mut() {
+                for nested_line in &lines[entry.lines.end..=index] {
+                    entry.value.push('\n');
+                    entry.value.push_str(nested_line);
+                }
+                entry.lines.end = index + 1;
+            }
+            continue;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && !key.trim().is_empty()
+        {
+            entries.push(FrontmatterEntry {
+                key: key.trim(),
+                value: value.trim().to_owned(),
+                lines: index..index + 1,
+            });
+        }
+    }
+    entries
+}
 fn strip_opening_fence(input: &str) -> Option<&str> {
     if let Some(rest) = input.strip_prefix("---\r\n") {
         Some(rest)
@@ -633,19 +687,13 @@ pub fn serialize_markdown(frontmatter: &Frontmatter, blocks: &[Block]) -> String
 
     if !frontmatter.is_empty() {
         out.push_str("---\n");
-        if let Some(ref id) = frontmatter.id {
-            writeln!(out, "id: {}", format_yaml_scalar(id)).ok();
+        // A source sent by a client may not close the block early and spill into the Page.
+        match frontmatter.source.as_deref() {
+            Some(source) if !source.lines().any(|line| line == "---") => {
+                out.push_str(&frontmatter_on_source(frontmatter, source));
+            }
+            _ => out.push_str(&canonical_frontmatter(frontmatter)),
         }
-        if let Some(ref title) = frontmatter.title {
-            writeln!(out, "title: {}", format_yaml_scalar(title)).ok();
-        }
-        if let Some(ref created) = frontmatter.created {
-            writeln!(out, "created: {}", format_yaml_scalar(created)).ok();
-        }
-        if let Some(ref updated) = frontmatter.updated {
-            writeln!(out, "updated: {}", format_yaml_scalar(updated)).ok();
-        }
-        write_extra_frontmatter(&mut out, &frontmatter.extra);
         out.push_str("---\n");
         if !blocks.is_empty() {
             out.push('\n');
@@ -805,12 +853,86 @@ pub fn serialize_page(page: &Page) -> String {
     serialize_markdown(&page.frontmatter, &page.blocks)
 }
 
-fn write_extra_frontmatter(out: &mut String, extra: &BTreeMap<String, String>) {
-    for (k, v) in extra {
-        writeln!(out, "{k}: {v}").ok();
+const KNOWN_KEYS: [&str; 4] = ["id", "title", "created", "updated"];
+
+fn known_field<'a>(frontmatter: &'a Frontmatter, key: &str) -> Option<&'a str> {
+    match key {
+        "id" => frontmatter.id.as_deref(),
+        "title" => frontmatter.title.as_deref(),
+        "created" => frontmatter.created.as_deref(),
+        "updated" => frontmatter.updated.as_deref(),
+        _ => None,
     }
 }
 
+fn write_frontmatter_field(out: &mut String, frontmatter: &Frontmatter, key: &str) {
+    if KNOWN_KEYS.contains(&key) {
+        if let Some(value) = known_field(frontmatter, key) {
+            writeln!(out, "{key}: {}", format_yaml_scalar(value)).ok();
+        }
+    } else if let Some(value) = frontmatter.extra.get(key) {
+        let space = if value.is_empty() || value.starts_with('\n') {
+            ""
+        } else {
+            " "
+        };
+        writeln!(out, "{key}:{space}{value}").ok();
+    }
+}
+
+fn canonical_frontmatter(frontmatter: &Frontmatter) -> String {
+    let mut out = String::new();
+    for key in KNOWN_KEYS {
+        write_frontmatter_field(&mut out, frontmatter, key);
+    }
+    for key in frontmatter.extra.keys() {
+        write_frontmatter_field(&mut out, frontmatter, key);
+    }
+    out
+}
+
+/// Writes the fields back onto the text they were read from, touching only the lines
+/// of fields that were changed, removed or added since.
+fn frontmatter_on_source(frontmatter: &Frontmatter, source: &str) -> String {
+    let lines: Vec<&str> = source.lines().collect();
+    let entries = frontmatter_entries(&lines);
+    let mut out = String::new();
+    let mut next_line = 0usize;
+    for (index, entry) in entries.iter().enumerate() {
+        push_lines(&mut out, &lines[next_line..entry.lines.start]);
+        next_line = entry.lines.end;
+
+        // The last of a repeated key is the one that was read into the field.
+        let repeated = entries[index + 1..].iter().any(|e| e.key == entry.key);
+        let unchanged = if KNOWN_KEYS.contains(&entry.key) {
+            known_field(frontmatter, entry.key) == Some(entry.scalar().as_str())
+        } else {
+            frontmatter.extra.get(entry.key) == Some(&entry.value)
+        };
+        if repeated || unchanged {
+            push_lines(&mut out, &lines[entry.lines.clone()]);
+        } else {
+            write_frontmatter_field(&mut out, frontmatter, entry.key);
+        }
+    }
+    push_lines(&mut out, &lines[next_line..]);
+
+    let added = KNOWN_KEYS
+        .into_iter()
+        .chain(frontmatter.extra.keys().map(String::as_str))
+        .filter(|key| !entries.iter().any(|entry| entry.key == *key));
+    for key in added {
+        write_frontmatter_field(&mut out, frontmatter, key);
+    }
+    out
+}
+
+fn push_lines(out: &mut String, lines: &[&str]) {
+    for line in lines {
+        out.push_str(line);
+        out.push('\n');
+    }
+}
 fn push_spaces(out: &mut String, count: usize) {
     for _ in 0..count {
         out.push(' ');
