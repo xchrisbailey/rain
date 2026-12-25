@@ -879,6 +879,36 @@ fn type_ahead_down_and_right_replay_after_a_commit() {
 }
 
 #[test]
+fn keys_after_load_join_the_same_undo_group_as_if_never_unloaded() {
+    let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\nold\n";
+    let mut app = start_gated_app(&[("S.sheet", initial)], false);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    wait_reads(&app.gate, &mut app.rt, 1);
+    select(&mut app.rt, "A1");
+    type_text(&mut app.rt, "7");
+    type_text(&mut app.rt, "2");
+    app.gate.open();
+    pump_until(&mut app.rt, "replayed while editing", |app| {
+        app.spreadsheet.edit.pending_load.is_none()
+            && app.spreadsheet.edit.kept_input.is_empty()
+            && app.spreadsheet.edit.mode == EditMode::Replace
+            && app.spreadsheet.edit.buffer.text == "72"
+    });
+    type_text(&mut app.rt, "0");
+    send_cmd(&mut app.rt, 'z', false);
+    assert_eq!(
+        app.rt.state.spreadsheet.edit.buffer.text, "7",
+        "undo covers typing replayed before the load and typed afterwards"
+    );
+    send_key(&mut app.rt, Key::Enter);
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    assert!(disk.contains("7\n"), "{disk}");
+    stop(app);
+}
+
+#[test]
 fn type_ahead_copy_then_paste_replays_in_order() {
     let initial = "# rain-spreadsheet 1\n\n@sheet S\n@rows 1\none\ttwo\nthree\tfour\n";
     let mut app = start_gated_app(&[("S.sheet", initial)], false);

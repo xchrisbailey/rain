@@ -2323,6 +2323,15 @@ impl RainApp {
         }
     }
 
+    /// Marks the editor TextEdit focused before replay so a later focus sync does not
+    /// break the undo group between replayed typing and keys that arrive afterwards.
+    fn mark_kept_replay_editor_focused(&mut self) {
+        match self.active_edit_origin() {
+            EditOrigin::Cell => self.spreadsheet.edit.buffer.focused = true,
+            EditOrigin::FormulaBar => self.spreadsheet.edit.formula_buffer.focused = true,
+        }
+    }
+
     /// Starts an edit that was waiting for the selected cell's contents, once they exist.
     pub(crate) fn advance_pending_sheet_load(&mut self) -> bool {
         let Some(pending) = self.spreadsheet.edit.pending_load.clone() else {
@@ -2422,6 +2431,7 @@ impl RainApp {
                 self.spreadsheet.edit.formula_buffer.set_caret(len);
                 self.spreadsheet.edit.notice = None;
                 self.spreadsheet.focus_pending = true;
+                self.mark_kept_replay_editor_focused();
             }
             PendingStart::Replace => {
                 self.start_replace_with_text(pending.start_text.clone());
@@ -2458,6 +2468,7 @@ impl RainApp {
                     }
                     return true;
                 }
+                self.mark_kept_replay_editor_focused();
             }
         }
         true
