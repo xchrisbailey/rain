@@ -2858,3 +2858,92 @@ fn random_type_ahead_matches_fully_loaded_app() {
         stop(loaded);
     }
 }
+
+#[test]
+fn a_refresh_keeps_formats_widths_and_frozen_rows_that_are_still_saving() {
+    let mut app = start_gated_app(&[("S.sheet", HELLO)], true);
+    let path = SpreadsheetPath::new("S.sheet").unwrap();
+    open_overview(&mut app.rt, &path);
+    pump_until(&mut app.rt, "cells loaded", |app| {
+        app.spreadsheet.visible_cells_loaded()
+    });
+    app.gate.close_edits();
+    let ops = vec![
+        rain_core::EditOp::Format {
+            sheet: "S".into(),
+            range: rain_core::FormatRange::Cells(rain_core::CellRange::parse_a1("A1").unwrap()),
+            format: rain_core::CellFormat {
+                bold: Some(true),
+                ..Default::default()
+            },
+            restore: None,
+        },
+        rain_core::EditOp::SetColumnWidths {
+            sheet: "S".into(),
+            widths: vec![rain_core::ColumnWidth {
+                column: 2,
+                width: Some(200),
+            }],
+            restore: None,
+        },
+        rain_core::EditOp::SetFrozen {
+            sheet: "S".into(),
+            frozen: rain_core::FrozenPanes {
+                rows: 1,
+                columns: 0,
+            },
+            restore: None,
+        },
+    ];
+    let pending = path.clone();
+    app.rt.update(move |app, _tx| {
+        for op in ops {
+            app.enqueue_sheet_ops(pending.clone(), vec![op]);
+        }
+    });
+    let shown = |app: &RainApp| {
+        let sheet = app.spreadsheet.active_sheet_overview().unwrap();
+        (
+            sheet.format_rules.len(),
+            sheet.column_widths.get(&2).copied(),
+            sheet.frozen.rows,
+        )
+    };
+    assert_eq!(shown(&app.rt.state), (1, Some(200), 1));
+
+    // Somebody else's edit refreshes the overview, which knows nothing of the three yet.
+    let current = app
+        .tokio_rt
+        .block_on(app.direct.read_spreadsheet(&path))
+        .unwrap();
+    let other = app
+        .tokio_rt
+        .block_on(app.direct.edit_spreadsheet(
+            &path,
+            &rain_core::EditBatch {
+                base_rev: current.rev,
+                ops: vec![rain_core::EditOp::ClearCells {
+                    sheet: "S".into(),
+                    cells: serde_json::from_str("[\"B1\"]").unwrap(),
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        ))
+        .unwrap();
+    pump_until(&mut app.rt, "overview refreshed", |app| {
+        app.spreadsheet
+            .overview
+            .as_ref()
+            .is_some_and(|overview| overview.rev >= other.rev)
+    });
+    assert_eq!(shown(&app.rt.state), (1, Some(200), 1));
+
+    app.gate.open_edits();
+    wait_saved(&mut app.rt);
+    let disk = fs::read_to_string(app.tmp.path().join("S.sheet")).unwrap();
+    for part in ["@format A1 bold", "B=200", "@frozen rows=1"] {
+        assert!(disk.contains(part), "{part} saved: {disk}");
+    }
+    stop(app);
+}

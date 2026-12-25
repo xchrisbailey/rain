@@ -2605,7 +2605,41 @@ impl RainApp {
         epoch: u64,
         result: Result<SpreadsheetOverview, ClientError>,
     ) -> bool {
-        self.spreadsheet.apply_overview(path, epoch, result)
+        let refreshed = result.is_ok() && self.spreadsheet.path.as_ref() == Some(&path);
+        let changed = self.spreadsheet.apply_overview(path.clone(), epoch, result);
+        if refreshed {
+            // The overview may be from before edits that are still saving; show them again.
+            let edit = &self.spreadsheet.edit;
+            let in_flight = edit
+                .in_flight
+                .iter()
+                .filter(|flight| flight.entry.path == path)
+                .flat_map(|flight| &flight.batch.ops);
+            let queued = edit
+                .queue
+                .iter()
+                .filter_map(|item| match item {
+                    crate::spreadsheet_edit::QueueItem::Edit(entry) if entry.path == path => {
+                        Some(entry)
+                    }
+                    _ => None,
+                })
+                .flat_map(|entry| entry.batch.as_ref().map_or(&entry.ops, |batch| &batch.ops));
+            let ops: Vec<_> = in_flight
+                .chain(queued)
+                .filter(|op| {
+                    matches!(
+                        op,
+                        rain_core::EditOp::Format { .. }
+                            | rain_core::EditOp::SetColumnWidths { .. }
+                            | rain_core::EditOp::SetFrozen { .. }
+                    )
+                })
+                .cloned()
+                .collect();
+            self.spreadsheet.apply_optimistic_ops(&ops);
+        }
+        changed
     }
 
     pub(crate) fn apply_spreadsheet_block(
