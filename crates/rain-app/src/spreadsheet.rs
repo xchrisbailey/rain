@@ -3218,7 +3218,7 @@ impl RainApp {
                         sheet: req.sheet.clone(),
                         range: req.selection,
                         sum,
-                        average: (numeric_count > 0).then(|| sum / numeric_count as f64),
+                        average: (numeric_count > 0).then_some(sum / numeric_count as f64),
                         count,
                         numeric_count,
                         problem: None,

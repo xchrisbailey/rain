@@ -353,12 +353,12 @@ fn parse_format_target(raw: &str, line_no: usize) -> Result<FormatRange, Spreads
             }
             return Ok(FormatRange::Columns { from, to });
         }
-        let start = CellRef::parse_a1(a).map_err(&err)?;
-        let end = CellRef::parse_a1(b).map_err(&err)?;
-        let range = CellRange::new(start, end).map_err(&err)?;
+        let start = CellRef::parse_a1(a).map_err(err)?;
+        let end = CellRef::parse_a1(b).map_err(err)?;
+        let range = CellRange::new(start, end).map_err(err)?;
         Ok(FormatRange::Cells(range))
     } else {
-        let cell = CellRef::parse_a1(raw).map_err(&err)?;
+        let cell = CellRef::parse_a1(raw).map_err(err)?;
         Ok(FormatRange::Cells(CellRange::single(cell)))
     }
 }

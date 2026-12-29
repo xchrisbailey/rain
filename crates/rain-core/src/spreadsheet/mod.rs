@@ -1735,7 +1735,7 @@ fn read_stats_inner(
             numeric_count += 1;
         }
     }
-    let average = (numeric_count > 0).then(|| sum / numeric_count as f64);
+    let average = (numeric_count > 0).then_some(sum / numeric_count as f64);
     Ok((sum, average, count, numeric_count))
 }
 
