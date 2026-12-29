@@ -1343,11 +1343,11 @@ async fn timed_out_edit_saves_says_results_unknown_and_covers_formula_sheet() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("Busy.sheet"),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A600000,B100:B600000)\n",
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)\n",
     )
     .unwrap();
     let mut cfg = ephemeral_config(&tmp);
-    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(5);
     let handle = RainServer::start(cfg).await.unwrap();
     let client = RainClient::new(handle.base_url(), handle.local_token());
     let mut sub = client.subscribe_events().unwrap();
