@@ -520,7 +520,7 @@ fn combined_batch_clipboard_ops_share_the_100000_cell_limit() {
 fn copying_reports_when_spilled_results_were_not_calculated() {
     let tmp = tempfile::TempDir::new().unwrap();
     let path = rain_core::SpreadsheetPath::new("Slow.sheet").unwrap();
-    let initial = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SEQUENCE(3)\t=SUMPRODUCT(A100:A900000,B100:B900000)\n";
+    let initial = "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SEQUENCE(3)\t=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)\n";
     std::fs::write(tmp.path().join("Slow.sheet"), initial).unwrap();
     let vault = rain_core::Vault::open(tmp.path()).unwrap();
     vault.set_spreadsheet_calculation_timeout(std::time::Duration::from_millis(25));
