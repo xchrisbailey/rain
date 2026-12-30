@@ -44,6 +44,8 @@ pub struct FaultInjection {
     pub skip_spreadsheet_conflict: bool,
     /// When true, ignores external .sheet watcher resyncs.
     pub skip_spreadsheet_outside_resync: bool,
+    /// When true, clears conditional formatting rules on structural Spreadsheet edits.
+    pub drop_spreadsheet_condfmt_on_structure: bool,
 }
 
 /// Configuration for launching a [`RainServer`].
@@ -255,6 +257,9 @@ impl RainServer {
         };
         vault.set_spreadsheet_calculation_timeout(config.spreadsheet_calculation_timeout);
         vault.set_fault_skip_spreadsheet_conflict(config.fault_injection.skip_spreadsheet_conflict);
+        vault.set_fault_drop_spreadsheet_condfmt_on_structure(
+            config.fault_injection.drop_spreadsheet_condfmt_on_structure,
+        );
         if let Some(timezone) = &config.spreadsheet_timezone {
             vault.set_spreadsheet_timezone(timezone);
         }

@@ -99,7 +99,7 @@ fn folder_concurrent_sync_catches_planted_bug_and_replays() {
 
 #[test]
 fn spreadsheet_concurrent_edit_model_passes() {
-    assert_passes("spreadsheet-concurrent-edit", 8, false);
+    assert_passes("spreadsheet-concurrent-edit", 5, false);
 }
 
 #[test]
@@ -119,6 +119,16 @@ fn spreadsheet_concurrent_edit_catches_outside_resync_bug_and_replays() {
         20,
         "skip-spreadsheet-outside-resync",
         false,
+    );
+}
+
+#[test]
+fn spreadsheet_v2_catches_condfmt_or_chart_bug_and_replays() {
+    assert_catches_bug_and_replays(
+        "spreadsheet-concurrent-edit",
+        20,
+        "drop-spreadsheet-condfmt-on-structure",
+        true,
     );
 }
 

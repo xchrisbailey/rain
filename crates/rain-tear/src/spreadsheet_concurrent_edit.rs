@@ -10,9 +10,14 @@ use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
 use rain_client::{ClientError, EventSubscription, RainClient};
+use rain_core::spreadsheet::{CELL_TEXT_LIMIT, MAX_CONDITIONAL_FORMAT_RULES};
 use rain_core::{
-    CellAssignment, CellAssignments, CellInput, CellRef, CellValue, ClearCell, ClearTargets,
-    EditBatch, EditOp, SpreadsheetPath, SpreadsheetRevision, VaultEvent,
+    Alignment, CellAssignment, CellAssignments, CellFormat, CellInput, CellRange, CellRef,
+    CellValue, ChartKind, ClearCell, ClearTargets, ColorChoice, ColumnWidth, CondFormatOp,
+    CondFormatTone, ConditionalFormatRule, EditBatch, EditOp, FormatRange, FormatRule,
+    MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS, MAX_SHEET_CHARTS, MIN_COLUMN_WIDTH, NamedColor,
+    SheetChart, SortColumn, SortDirection, SpreadsheetPath, SpreadsheetRevision, VaultEvent,
+    apply_format_rule,
 };
 use rain_server::{FaultInjection, RainServer, ServerConfig, ServerHandle};
 use serde::{Deserialize, Serialize};
@@ -61,14 +66,35 @@ mod coord_map_serde {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct MSheet {
     name: String,
     #[serde(with = "coord_map_serde")]
     cells: BTreeMap<Coord, MCell>,
+    #[serde(default)]
+    column_widths: BTreeMap<u32, u32>,
+    #[serde(default)]
+    formats: Vec<FormatRule>,
+    #[serde(default)]
+    conditional_formats: Vec<ConditionalFormatRule>,
+    #[serde(default)]
+    charts: Vec<SheetChart>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl MSheet {
+    fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            cells: BTreeMap::new(),
+            column_widths: BTreeMap::new(),
+            formats: Vec::new(),
+            conditional_formats: Vec::new(),
+            charts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct BookModel {
     sheets: Vec<MSheet>,
 }
@@ -76,10 +102,7 @@ struct BookModel {
 impl BookModel {
     fn new(name: &str) -> Self {
         Self {
-            sheets: vec![MSheet {
-                name: name.to_owned(),
-                cells: BTreeMap::new(),
-            }],
+            sheets: vec![MSheet::new(name)],
         }
     }
 
@@ -103,6 +126,7 @@ impl BookModel {
 enum TouchedModel {
     All,
     Cells { cells: Vec<(String, u32, u32)> },
+    Formatting,
     Structure,
 }
 
@@ -234,11 +258,781 @@ fn rewrite_formula_axis(text: &str, rows: bool, insert: bool, at: u32, count: u3
     render_formula_range(new_start, new_end)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    Rows,
+    Columns,
+}
+
+impl Axis {
+    fn limit(self) -> u32 {
+        match self {
+            Self::Rows => MAX_ROWS,
+            Self::Columns => MAX_COLUMNS,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AxisMove {
+    axis: Axis,
+    insert: bool,
+    at: u32,
+    count: u32,
+}
+
+impl AxisMove {
+    fn end(self) -> u32 {
+        self.at + self.count - 1
+    }
+
+    fn move_value(self, value: u32) -> Option<u32> {
+        if self.insert {
+            if value >= self.at {
+                value.checked_add(self.count)
+            } else {
+                Some(value)
+            }
+        } else if value >= self.at && value <= self.end() {
+            None
+        } else if value > self.end() {
+            Some(value - self.count)
+        } else {
+            Some(value)
+        }
+    }
+
+    fn move_clamped(self, value: u32) -> u32 {
+        self.move_value(value)
+            .unwrap_or(self.at)
+            .min(self.axis.limit())
+    }
+
+    fn move_range_clamped(self, low: u32, high: u32) -> (u32, u32) {
+        if self.insert {
+            let new_low = self.move_clamped(low);
+            let new_high = self.move_clamped(high);
+            (new_low.min(new_high), new_low.max(new_high))
+        } else {
+            let end = self.end();
+            if low >= self.at && high <= end {
+                let clamped = self.at.min(self.axis.limit());
+                return (clamped, clamped);
+            }
+            let new_low = if low < self.at {
+                low
+            } else if low <= end {
+                self.at
+            } else {
+                low - self.count
+            };
+            let new_high = if high < self.at {
+                high
+            } else if high <= end {
+                self.at - 1
+            } else {
+                high - self.count
+            };
+            (new_low.min(new_high), new_low.max(new_high))
+        }
+    }
+}
+
+fn transform_format_target_model(target: &FormatRange, movement: AxisMove) -> Option<FormatRange> {
+    match (target, movement.axis) {
+        (FormatRange::Rows { from, to }, Axis::Rows)
+        | (FormatRange::Columns { from, to }, Axis::Columns) => {
+            if !movement.insert {
+                let end = movement.end();
+                if *from >= movement.at && *to <= end {
+                    return None;
+                }
+            }
+            let (new_from, new_to) = movement.move_range_clamped(*from, *to);
+            Some(match movement.axis {
+                Axis::Rows => FormatRange::Rows {
+                    from: new_from,
+                    to: new_to,
+                },
+                Axis::Columns => FormatRange::Columns {
+                    from: new_from,
+                    to: new_to,
+                },
+            })
+        }
+        (FormatRange::Rows { .. }, Axis::Columns) | (FormatRange::Columns { .. }, Axis::Rows) => {
+            Some(target.clone())
+        }
+        (FormatRange::Cells(range), Axis::Rows) => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.row >= movement.at && range.end.row <= end {
+                    return None;
+                }
+            }
+            let (new_from, new_to) = movement.move_range_clamped(range.start.row, range.end.row);
+            Some(FormatRange::Cells(CellRange {
+                start: CellRef::new(new_from, range.start.column),
+                end: CellRef::new(new_to, range.end.column),
+            }))
+        }
+        (FormatRange::Cells(range), Axis::Columns) => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.column >= movement.at && range.end.column <= end {
+                    return None;
+                }
+            }
+            let (new_from, new_to) =
+                movement.move_range_clamped(range.start.column, range.end.column);
+            Some(FormatRange::Cells(CellRange {
+                start: CellRef::new(range.start.row, new_from),
+                end: CellRef::new(range.end.row, new_to),
+            }))
+        }
+    }
+}
+
+fn transform_formats_only_model(rules: &[FormatRule], movement: AxisMove) -> Vec<FormatRule> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            transform_format_target_model(&rule.target, movement).map(|target| FormatRule {
+                target,
+                format: rule.format.clone(),
+            })
+        })
+        .collect()
+}
+
+fn transform_conditional_range_model(range: CellRange, movement: AxisMove) -> Option<CellRange> {
+    match movement.axis {
+        Axis::Rows => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.row >= movement.at && range.end.row <= end {
+                    return None;
+                }
+            }
+            let (new_start, new_end) = movement.move_range_clamped(range.start.row, range.end.row);
+            CellRange::new(
+                CellRef::new(new_start, range.start.column),
+                CellRef::new(new_end, range.end.column),
+            )
+            .ok()
+        }
+        Axis::Columns => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.column >= movement.at && range.end.column <= end {
+                    return None;
+                }
+            }
+            let (new_start, new_end) =
+                movement.move_range_clamped(range.start.column, range.end.column);
+            CellRange::new(
+                CellRef::new(range.start.row, new_start),
+                CellRef::new(range.end.row, new_end),
+            )
+            .ok()
+        }
+    }
+}
+
+fn transform_conditional_formats_only_model(
+    rules: &[ConditionalFormatRule],
+    movement: AxisMove,
+) -> Vec<ConditionalFormatRule> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            transform_conditional_range_model(rule.range, movement).map(|range| {
+                ConditionalFormatRule {
+                    range,
+                    op: rule.op.clone(),
+                    tone: rule.tone,
+                }
+            })
+        })
+        .collect()
+}
+
+fn transform_chart_range_model(range: CellRange, movement: AxisMove) -> Option<CellRange> {
+    match movement.axis {
+        Axis::Rows => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.row >= movement.at && range.end.row <= end {
+                    return None;
+                }
+            }
+            let (new_from, new_to) = movement.move_range_clamped(range.start.row, range.end.row);
+            Some(CellRange {
+                start: CellRef::new(new_from, range.start.column),
+                end: CellRef::new(new_to, range.end.column),
+            })
+        }
+        Axis::Columns => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.column >= movement.at && range.end.column <= end {
+                    return None;
+                }
+            }
+            let (new_from, new_to) =
+                movement.move_range_clamped(range.start.column, range.end.column);
+            Some(CellRange {
+                start: CellRef::new(range.start.row, new_from),
+                end: CellRef::new(range.end.row, new_to),
+            })
+        }
+    }
+}
+
+fn transform_charts_only_model(charts: &[SheetChart], movement: AxisMove) -> Vec<SheetChart> {
+    charts
+        .iter()
+        .filter_map(|chart| {
+            transform_chart_range_model(chart.range, movement).map(|range| SheetChart {
+                range,
+                ..chart.clone()
+            })
+        })
+        .collect()
+}
+
+fn transform_widths_only_model(
+    widths: &BTreeMap<u32, u32>,
+    movement: AxisMove,
+) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    if movement.axis != Axis::Columns {
+        return widths.clone();
+    }
+    for (column, width) in widths {
+        if let Some(new_column) = movement.move_value(*column)
+            && new_column <= MAX_COLUMNS
+        {
+            out.insert(new_column, *width);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AxisStyle {
+    formats: Vec<FormatRule>,
+    conditional_formats: Vec<ConditionalFormatRule>,
+    charts: Vec<SheetChart>,
+    column_widths: BTreeMap<u32, u32>,
+}
+
+impl AxisStyle {
+    fn capture(sheet: &MSheet) -> Self {
+        Self {
+            formats: sheet.formats.clone(),
+            conditional_formats: sheet.conditional_formats.clone(),
+            charts: sheet.charts.clone(),
+            column_widths: sheet.column_widths.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AxisStyleRestore {
+    formats: Vec<FormatRule>,
+    after_formats: Vec<FormatRule>,
+    conditional_formats: Vec<ConditionalFormatRule>,
+    after_conditional_formats: Vec<ConditionalFormatRule>,
+    charts: Vec<SheetChart>,
+    after_charts: Vec<SheetChart>,
+    column_widths: Option<BTreeMap<u32, u32>>,
+    after_column_widths: Option<BTreeMap<u32, u32>>,
+}
+
+impl AxisStyleRestore {
+    fn between(old: AxisStyle, new: AxisStyle, columns: bool) -> Self {
+        Self {
+            formats: old.formats,
+            after_formats: new.formats,
+            conditional_formats: old.conditional_formats,
+            after_conditional_formats: new.conditional_formats,
+            charts: old.charts,
+            after_charts: new.charts,
+            column_widths: columns.then_some(old.column_widths),
+            after_column_widths: columns.then_some(new.column_widths),
+        }
+    }
+}
+
+fn apply_axis_style_geometry(sheet: &mut MSheet, movement: AxisMove) {
+    sheet.formats = transform_formats_only_model(&sheet.formats, movement);
+    sheet.conditional_formats =
+        transform_conditional_formats_only_model(&sheet.conditional_formats, movement);
+    sheet.charts = transform_charts_only_model(&sheet.charts, movement);
+    if movement.axis == Axis::Columns {
+        sheet.column_widths = transform_widths_only_model(&sheet.column_widths, movement);
+    }
+}
+
+fn apply_axis_style_restore(sheet: &mut MSheet, movement: AxisMove, restore: &AxisStyleRestore) {
+    let after_formats = transform_formats_only_model(&restore.after_formats, movement);
+    sheet.formats =
+        rain_core::spreadsheet::restored_formats(&restore.formats, &after_formats, &sheet.formats);
+    let after_conditional =
+        transform_conditional_formats_only_model(&restore.after_conditional_formats, movement);
+    if sheet.conditional_formats == after_conditional {
+        sheet.conditional_formats = restore.conditional_formats.clone();
+    }
+    let after_charts = transform_charts_only_model(&restore.after_charts, movement);
+    if sheet.charts == after_charts {
+        sheet.charts = restore.charts.clone();
+    }
+    if let (Some(before_widths), Some(after_widths)) =
+        (&restore.column_widths, &restore.after_column_widths)
+    {
+        let after_in_geometry = transform_widths_only_model(after_widths, movement);
+        let current = sheet.column_widths.clone();
+        let mut columns: BTreeSet<u32> = BTreeSet::new();
+        columns.extend(before_widths.keys().copied());
+        columns.extend(after_in_geometry.keys().copied());
+        columns.extend(current.keys().copied());
+        let mut result = BTreeMap::new();
+        for column in columns {
+            let before_value = before_widths.get(&column).copied();
+            let after_value = after_in_geometry.get(&column).copied();
+            let current_value = current.get(&column).copied();
+            let desired = if current_value == after_value {
+                before_value
+            } else {
+                current_value
+            };
+            if let Some(width) = desired {
+                result.insert(column, width);
+            }
+        }
+        sheet.column_widths = result;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WidthChange {
+    column: u32,
+    width: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WidthMerge {
+    column: u32,
+    before: Option<u32>,
+    after: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SortSnapshot {
+    cells: BTreeMap<Coord, MCell>,
+    formats: Vec<FormatRule>,
+    charts: Vec<SheetChart>,
+    after_formats: Vec<FormatRule>,
+}
+
+fn cells_in_range(sheet: &MSheet, range: CellRange) -> BTreeMap<Coord, MCell> {
+    sheet
+        .cells
+        .iter()
+        .filter(|((row, col), _)| range.contains(CellRef::new(*row, *col)))
+        .map(|(&coord, value)| (coord, value.clone()))
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+enum MSortValue {
+    Empty,
+    Number(f64),
+    Text(String),
+    Error(String),
+}
+
+fn fold_accent_model(ch: char) -> char {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'æ' => 'a',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ď' | 'đ' | 'ð' => 'd',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+        'ĥ' | 'ħ' => 'h',
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ĵ' => 'j',
+        'ķ' => 'k',
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => 'l',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'œ' => 'o',
+        'ŕ' | 'ŗ' | 'ř' => 'r',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ţ' | 'ť' | 'ŧ' => 't',
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ŵ' => 'w',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ß' => 's',
+        other => other,
+    }
+}
+
+fn fold_text_model(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(fold_accent_model)
+        .collect()
+}
+
+fn digit_run_end_model(chars: &[char], mut index: usize) -> usize {
+    while index < chars.len() && chars[index].is_ascii_digit() {
+        index += 1;
+    }
+    index
+}
+
+fn compare_digit_runs_model(a: &[char], b: &[char]) -> std::cmp::Ordering {
+    let a_trim: Vec<&char> = a.iter().skip_while(|ch| **ch == '0').collect();
+    let b_trim: Vec<&char> = b.iter().skip_while(|ch| **ch == '0').collect();
+    let length = a_trim.len().cmp(&b_trim.len());
+    if length != std::cmp::Ordering::Equal {
+        return length;
+    }
+    for (left, right) in a_trim.iter().zip(b_trim.iter()) {
+        let ordering = left.cmp(right);
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn compare_text_model(a: &str, b: &str) -> std::cmp::Ordering {
+    let folded_a: Vec<char> = fold_text_model(a).chars().collect();
+    let folded_b: Vec<char> = fold_text_model(b).chars().collect();
+    let mut ia = 0;
+    let mut ib = 0;
+    while ia < folded_a.len() && ib < folded_b.len() {
+        let (ca, cb) = (folded_a[ia], folded_b[ib]);
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let end_a = digit_run_end_model(&folded_a, ia);
+            let end_b = digit_run_end_model(&folded_b, ib);
+            let ordering = compare_digit_runs_model(&folded_a[ia..end_a], &folded_b[ib..end_b]);
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+            ia = end_a;
+            ib = end_b;
+            continue;
+        }
+        let ordering = ca.cmp(&cb);
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+        ia += 1;
+        ib += 1;
+    }
+    folded_a.len().cmp(&folded_b.len())
+}
+
+fn sort_category(value: &MSortValue) -> u8 {
+    match value {
+        MSortValue::Number(_) => 0,
+        MSortValue::Text(_) => 1,
+        MSortValue::Error(_) => 3,
+        MSortValue::Empty => 4,
+    }
+}
+
+fn compare_sort_values_model(
+    left: &MSortValue,
+    right: &MSortValue,
+    direction: SortDirection,
+) -> std::cmp::Ordering {
+    let (left_cat, right_cat) = (sort_category(left), sort_category(right));
+    if left_cat == 4 || right_cat == 4 {
+        return left_cat.cmp(&right_cat);
+    }
+    let base = if left_cat != right_cat {
+        left_cat.cmp(&right_cat)
+    } else {
+        match (left, right) {
+            (MSortValue::Number(a), MSortValue::Number(b)) => a.total_cmp(b),
+            (MSortValue::Text(a), MSortValue::Text(b)) => compare_text_model(a, b),
+            (MSortValue::Error(a), MSortValue::Error(b)) => a.cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        }
+    };
+    match direction {
+        SortDirection::Asc => base,
+        SortDirection::Desc => base.reverse(),
+    }
+}
+
+fn sort_value_at(book: &BookModel, sheet_idx: usize, row: u32, col: u32) -> MSortValue {
+    match book.sheets[sheet_idx].cells.get(&(row, col)) {
+        None => MSortValue::Empty,
+        Some(MCell::Text(text)) => MSortValue::Text(text.clone()),
+        Some(MCell::Number(n)) => MSortValue::Number(*n as f64),
+        Some(MCell::Formula(_)) => {
+            let mut stack = BTreeSet::new();
+            match eval_cell(book, sheet_idx, (row, col), &mut stack) {
+                Ok(Some(n)) => MSortValue::Number(n as f64),
+                Ok(None) => MSortValue::Empty,
+                Err(err) => MSortValue::Error(err),
+            }
+        }
+    }
+}
+
+fn rewrite_formula_for_sort_model(
+    text: &str,
+    formula_row: u32,
+    range: CellRange,
+    heading_row: bool,
+    row_map: &BTreeMap<u32, u32>,
+) -> Result<String, String> {
+    let Some(&own_new_row) = row_map.get(&formula_row) else {
+        return Ok(text.to_owned());
+    };
+    let Some((start, end)) = parse_formula_range(text) else {
+        return Ok(text.to_owned());
+    };
+    let first_data = if heading_row {
+        range.start.row.saturating_add(1)
+    } else {
+        range.start.row
+    };
+    let last_data = range.end.row;
+    let low_row = start.0.min(end.0);
+    let high_row = start.0.max(end.0);
+    let low_col = start.1.min(end.1);
+    let high_col = start.1.max(end.1);
+    let moved_rows_low = low_row.max(first_data);
+    let moved_rows_high = high_row.min(last_data);
+    let moved_cols_low = low_col.max(range.start.column);
+    let moved_cols_high = high_col.min(range.end.column);
+    if moved_rows_low > moved_rows_high || moved_cols_low > moved_cols_high {
+        return Ok(text.to_owned());
+    }
+    let only_own_row = low_row == formula_row && high_row == formula_row;
+    if !only_own_row {
+        let hits_other_row = moved_rows_low <= formula_row.saturating_sub(1)
+            || moved_rows_high >= formula_row.saturating_add(1);
+        if hits_other_row {
+            return Err(format!(
+                "refers to {}:{} in another row of the sort range",
+                a1(start),
+                a1(end)
+            ));
+        }
+        return Err(format!(
+            "refers to {}:{} which only partly overlaps the sort range",
+            a1(start),
+            a1(end)
+        ));
+    }
+    if moved_cols_low != low_col || moved_cols_high != high_col {
+        return Err(format!(
+            "refers to {}:{} which only partly overlaps the sort range",
+            a1(start),
+            a1(end)
+        ));
+    }
+    let new_start = if own_new_row != start.0 {
+        (own_new_row, start.1)
+    } else {
+        start
+    };
+    let new_end = if own_new_row != end.0 {
+        (own_new_row, end.1)
+    } else {
+        end
+    };
+    Ok(render_formula_range(new_start, new_end))
+}
+
+fn split_rect_outside_model(
+    outer: (u32, u32, u32, u32),
+    inner: (u32, u32, u32, u32),
+) -> Vec<(u32, u32, u32, u32)> {
+    let (r1, r2, c1, c2) = outer;
+    let (ir1, ir2, ic1, ic2) = inner;
+    let mut out = Vec::new();
+    if r1 < ir1 {
+        out.push((r1, ir1 - 1, c1, c2));
+    }
+    if ir2 < r2 {
+        out.push((ir2 + 1, r2, c1, c2));
+    }
+    if c1 < ic1 {
+        out.push((ir1, ir2, c1, ic1 - 1));
+    }
+    if ic2 < c2 {
+        out.push((ir1, ir2, ic2 + 1, c2));
+    }
+    out
+}
+
+fn cells_target_model(r1: u32, r2: u32, c1: u32, c2: u32) -> FormatRange {
+    FormatRange::Cells(CellRange {
+        start: CellRef::new(r1, c1),
+        end: CellRef::new(r2, c2),
+    })
+}
+
+fn map_rows_to_runs_model(rows: &[u32], row_map: &BTreeMap<u32, u32>) -> Vec<(u32, u32)> {
+    let mut destinations: Vec<u32> = rows
+        .iter()
+        .filter_map(|row| row_map.get(row).copied())
+        .collect();
+    destinations.sort_unstable();
+    destinations.dedup();
+    let mut runs = Vec::new();
+    let mut iter = destinations.into_iter();
+    let Some(first) = iter.next() else {
+        return runs;
+    };
+    let mut start = first;
+    let mut last = first;
+    for row in iter {
+        if row == last.saturating_add(1) {
+            last = row;
+        } else {
+            runs.push((start, last));
+            start = row;
+            last = row;
+        }
+    }
+    runs.push((start, last));
+    runs
+}
+
+fn move_formats_through_sort_model(
+    formats: &[FormatRule],
+    range: CellRange,
+    heading_row: bool,
+    row_map: &BTreeMap<u32, u32>,
+) -> Vec<FormatRule> {
+    let first_data = if heading_row {
+        range.start.row.saturating_add(1)
+    } else {
+        range.start.row
+    };
+    let mut out = Vec::with_capacity(formats.len());
+    for rule in formats {
+        match &rule.target {
+            FormatRange::Columns { .. } => out.push(rule.clone()),
+            FormatRange::Rows { from, to } => {
+                let low = (*from).max(first_data);
+                let high = (*to).min(range.end.row);
+                if low > high {
+                    out.push(rule.clone());
+                    continue;
+                }
+                if *from < low {
+                    out.push(FormatRule {
+                        target: FormatRange::Rows {
+                            from: *from,
+                            to: low - 1,
+                        },
+                        format: rule.format.clone(),
+                    });
+                }
+                let rows: Vec<u32> = (low..=high).collect();
+                for (start, end) in map_rows_to_runs_model(&rows, row_map) {
+                    out.push(FormatRule {
+                        target: FormatRange::Rows {
+                            from: start,
+                            to: end,
+                        },
+                        format: rule.format.clone(),
+                    });
+                }
+                if high < *to {
+                    out.push(FormatRule {
+                        target: FormatRange::Rows {
+                            from: high + 1,
+                            to: *to,
+                        },
+                        format: rule.format.clone(),
+                    });
+                }
+            }
+            FormatRange::Cells(cells) => {
+                let (r1, r2) = (cells.start.row, cells.end.row);
+                let (c1, c2) = (cells.start.column, cells.end.column);
+                let ir1 = r1.max(first_data);
+                let ir2 = r2.min(range.end.row);
+                let ic1 = c1.max(range.start.column);
+                let ic2 = c2.min(range.end.column);
+                if ir1 > ir2 || ic1 > ic2 {
+                    out.push(rule.clone());
+                    continue;
+                }
+                for (pr1, pr2, pc1, pc2) in
+                    split_rect_outside_model((r1, r2, c1, c2), (ir1, ir2, ic1, ic2))
+                {
+                    out.push(FormatRule {
+                        target: cells_target_model(pr1, pr2, pc1, pc2),
+                        format: rule.format.clone(),
+                    });
+                }
+                let rows: Vec<u32> = (ir1..=ir2).collect();
+                for (start, end) in map_rows_to_runs_model(&rows, row_map) {
+                    out.push(FormatRule {
+                        target: cells_target_model(start, end, ic1, ic2),
+                        format: rule.format.clone(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Step {
     RestoreCells {
         sheet: String,
         cells: BTreeMap<Coord, Option<MCell>>,
+    },
+    ApplyFormat {
+        sheet: String,
+        range: FormatRange,
+        format: CellFormat,
+    },
+    RestoreFormats {
+        sheet: String,
+        before: Vec<FormatRule>,
+        after: Vec<FormatRule>,
+    },
+    SetColumnWidths {
+        sheet: String,
+        changes: Vec<WidthChange>,
+    },
+    MergeColumnWidths {
+        sheet: String,
+        changes: Vec<WidthMerge>,
+    },
+    SetConditionalFormats {
+        sheet: String,
+        rules: Vec<ConditionalFormatRule>,
+    },
+    SetCharts {
+        sheet: String,
+        charts: Vec<SheetChart>,
+    },
+    Sort {
+        sheet: String,
+        range: CellRange,
+        columns: Vec<SortColumn>,
+        heading_row: bool,
+        restore: Option<SortSnapshot>,
     },
     InsertRows {
         sheet: String,
@@ -246,11 +1040,13 @@ enum Step {
         count: u32,
         restore: Option<BTreeMap<Coord, MCell>>,
         restore_formulas: BTreeMap<Coord, String>,
+        styles: Option<AxisStyleRestore>,
     },
     DeleteRows {
         sheet: String,
         at: u32,
         count: u32,
+        styles: Option<AxisStyleRestore>,
     },
     InsertCols {
         sheet: String,
@@ -258,11 +1054,13 @@ enum Step {
         count: u32,
         restore: Option<BTreeMap<Coord, MCell>>,
         restore_formulas: BTreeMap<Coord, String>,
+        styles: Option<AxisStyleRestore>,
     },
     DeleteCols {
         sheet: String,
         at: u32,
         count: u32,
+        styles: Option<AxisStyleRestore>,
     },
     AddSheet {
         name: String,
@@ -282,6 +1080,170 @@ enum Step {
     },
 }
 
+fn apply_sort_forward(
+    book: &mut BookModel,
+    sheet: &str,
+    range: CellRange,
+    columns: &[SortColumn],
+    heading_row: bool,
+) -> Result<Step, String> {
+    if columns.is_empty() {
+        return Err("sort needs at least one column to sort by".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for column in columns {
+        if column.column < range.start.column || column.column > range.end.column {
+            return Err(format!(
+                "sort column {} is outside the range {range}",
+                column.column
+            ));
+        }
+        if !seen.insert(column.column) {
+            return Err(format!(
+                "sort column {} is listed more than once",
+                column.column
+            ));
+        }
+    }
+    let first_data = if heading_row {
+        range.start.row.saturating_add(1)
+    } else {
+        range.start.row
+    };
+    if first_data > range.end.row {
+        return Err("sort range has no data rows below its heading row".to_owned());
+    }
+    let Some(sheet_idx) = book.sheet_idx(sheet) else {
+        return Err(format!("sheet '{sheet}' not found"));
+    };
+    let mut keys: BTreeMap<(u32, u32), MSortValue> = BTreeMap::new();
+    for row in first_data..=range.end.row {
+        for column in columns {
+            keys.insert(
+                (row, column.column),
+                sort_value_at(book, sheet_idx, row, column.column),
+            );
+        }
+    }
+    let rows: Vec<u32> = (first_data..=range.end.row).collect();
+    let mut order = rows.clone();
+    order.sort_by(|a, b| {
+        for sort_column in columns {
+            let left = keys
+                .get(&(*a, sort_column.column))
+                .cloned()
+                .unwrap_or(MSortValue::Empty);
+            let right = keys
+                .get(&(*b, sort_column.column))
+                .cloned()
+                .unwrap_or(MSortValue::Empty);
+            let ordering = compare_sort_values_model(&left, &right, sort_column.direction);
+            if ordering != std::cmp::Ordering::Equal {
+                return ordering;
+            }
+        }
+        a.cmp(b)
+    });
+    let mut row_map = BTreeMap::new();
+    for (index, old_row) in order.into_iter().enumerate() {
+        row_map.insert(old_row, first_data + index as u32);
+    }
+    let old_sheet = book.sheets[sheet_idx].clone();
+    let snapshot_cells = cells_in_range(&old_sheet, range);
+    let snapshot_formats = old_sheet.formats.clone();
+    let snapshot_charts = old_sheet.charts.clone();
+    let mut working = old_sheet.clone();
+    let data_range = CellRange {
+        start: CellRef::new(first_data, range.start.column),
+        end: CellRef::new(range.end.row, range.end.column),
+    };
+    let mut moved = Vec::new();
+    let mut retained = BTreeMap::new();
+    for (coord, value) in &working.cells {
+        let cell = CellRef::new(coord.0, coord.1);
+        if data_range.contains(cell) {
+            let new_row = row_map.get(&coord.0).copied().unwrap_or(coord.0);
+            let new_value = match value {
+                MCell::Formula(text) => MCell::Formula(rewrite_formula_for_sort_model(
+                    text,
+                    coord.0,
+                    range,
+                    heading_row,
+                    &row_map,
+                )?),
+                other => other.clone(),
+            };
+            moved.push(((new_row, coord.1), new_value));
+        } else {
+            retained.insert(*coord, value.clone());
+        }
+    }
+    for (coord, value) in moved {
+        retained.insert(coord, value);
+    }
+    working.cells = retained;
+    working.formats =
+        move_formats_through_sort_model(&snapshot_formats, range, heading_row, &row_map);
+    book.sheets[sheet_idx] = working;
+    Ok(Step::Sort {
+        sheet: sheet.to_owned(),
+        range,
+        columns: columns.to_vec(),
+        heading_row,
+        restore: Some(SortSnapshot {
+            cells: snapshot_cells,
+            formats: snapshot_formats,
+            charts: snapshot_charts,
+            after_formats: book.sheets[sheet_idx].formats.clone(),
+        }),
+    })
+}
+
+fn apply_sort_restore(
+    book: &mut BookModel,
+    sheet: &str,
+    range: CellRange,
+    columns: &[SortColumn],
+    heading_row: bool,
+    snapshot: &SortSnapshot,
+) -> Result<Step, String> {
+    let Some(idx) = book.sheet_idx(sheet) else {
+        return Err(format!("sheet '{sheet}' not found"));
+    };
+    let current = book.sheets[idx].clone();
+    let current_cells = cells_in_range(&current, range);
+    let current_formats = current.formats.clone();
+    let current_charts = current.charts.clone();
+    let mut cells = current.cells.clone();
+    cells.retain(|coord, _| !range.contains(CellRef::new(coord.0, coord.1)));
+    for (coord, value) in &snapshot.cells {
+        if range.contains(CellRef::new(coord.0, coord.1)) {
+            cells.insert(*coord, value.clone());
+        }
+    }
+    let formats = rain_core::spreadsheet::restored_formats(
+        &snapshot.formats,
+        &snapshot.after_formats,
+        &current_formats,
+    );
+    let updated = &mut book.sheets[idx];
+    updated.cells = cells;
+    updated.formats = formats.clone();
+    updated.charts = snapshot.charts.clone();
+    Ok(Step::Sort {
+        sheet: sheet.to_owned(),
+        range,
+        columns: columns.to_vec(),
+        heading_row,
+        restore: Some(SortSnapshot {
+            cells: current_cells,
+            formats: current_formats,
+            charts: current_charts,
+            after_formats: formats,
+        }),
+    })
+}
+
 impl Step {
     fn touched_cells(&self) -> Vec<(String, u32, u32)> {
         match self {
@@ -293,7 +1255,29 @@ impl Step {
     }
 
     fn is_structural(&self) -> bool {
-        !matches!(self, Self::RestoreCells { .. })
+        matches!(
+            self,
+            Self::InsertRows { .. }
+                | Self::DeleteRows { .. }
+                | Self::InsertCols { .. }
+                | Self::DeleteCols { .. }
+                | Self::AddSheet { .. }
+                | Self::DeleteSheet { .. }
+                | Self::RenameSheet { .. }
+                | Self::MoveSheet { .. }
+        )
+    }
+
+    fn is_style_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ApplyFormat { .. }
+                | Self::RestoreFormats { .. }
+                | Self::SetColumnWidths { .. }
+                | Self::MergeColumnWidths { .. }
+                | Self::SetConditionalFormats { .. }
+                | Self::SetCharts { .. }
+        )
     }
 
     /// Applies this step to one Spreadsheet, returning the step that undoes it.
@@ -326,12 +1310,137 @@ impl Step {
                     cells: before,
                 })
             }
+            Self::ApplyFormat {
+                sheet,
+                range,
+                format,
+            } => {
+                let Some(sh) = book.sheet_mut(sheet) else {
+                    return Err(format!("sheet '{sheet}' not found"));
+                };
+                let before = sh.formats.clone();
+                let after = apply_format_rule(&before, range, format);
+                sh.formats = after.clone();
+                Ok(Self::RestoreFormats {
+                    sheet: sheet.clone(),
+                    before,
+                    after,
+                })
+            }
+            Self::RestoreFormats {
+                sheet,
+                before,
+                after,
+            } => {
+                let Some(sh) = book.sheet_mut(sheet) else {
+                    return Err(format!("sheet '{sheet}' not found"));
+                };
+                let current = sh.formats.clone();
+                let result = rain_core::spreadsheet::restored_formats(before, after, &current);
+                sh.formats = result.clone();
+                Ok(Self::RestoreFormats {
+                    sheet: sheet.clone(),
+                    before: current,
+                    after: result,
+                })
+            }
+            Self::SetColumnWidths { sheet, changes } => {
+                let Some(sh) = book.sheet_mut(sheet) else {
+                    return Err(format!("sheet '{sheet}' not found"));
+                };
+                let mut merges = Vec::new();
+                for change in changes {
+                    let old = sh.column_widths.get(&change.column).copied();
+                    match change.width {
+                        Some(width) => {
+                            sh.column_widths.insert(change.column, width);
+                        }
+                        None => {
+                            sh.column_widths.remove(&change.column);
+                        }
+                    }
+                    merges.push(WidthMerge {
+                        column: change.column,
+                        before: old,
+                        after: change.width,
+                    });
+                }
+                Ok(Self::MergeColumnWidths {
+                    sheet: sheet.clone(),
+                    changes: merges,
+                })
+            }
+            Self::MergeColumnWidths { sheet, changes } => {
+                let Some(sh) = book.sheet_mut(sheet) else {
+                    return Err(format!("sheet '{sheet}' not found"));
+                };
+                let mut next = Vec::new();
+                for change in changes {
+                    let current = sh.column_widths.get(&change.column).copied();
+                    let desired = if current == change.after {
+                        change.before
+                    } else {
+                        current
+                    };
+                    match desired {
+                        Some(width) => {
+                            sh.column_widths.insert(change.column, width);
+                        }
+                        None => {
+                            sh.column_widths.remove(&change.column);
+                        }
+                    }
+                    next.push(WidthMerge {
+                        column: change.column,
+                        before: current,
+                        after: desired,
+                    });
+                }
+                Ok(Self::MergeColumnWidths {
+                    sheet: sheet.clone(),
+                    changes: next,
+                })
+            }
+            Self::SetConditionalFormats { sheet, rules } => {
+                let Some(sh) = book.sheet_mut(sheet) else {
+                    return Err(format!("sheet '{sheet}' not found"));
+                };
+                let old = std::mem::replace(&mut sh.conditional_formats, rules.clone());
+                Ok(Self::SetConditionalFormats {
+                    sheet: sheet.clone(),
+                    rules: old,
+                })
+            }
+            Self::SetCharts { sheet, charts } => {
+                let Some(sh) = book.sheet_mut(sheet) else {
+                    return Err(format!("sheet '{sheet}' not found"));
+                };
+                let old = std::mem::replace(&mut sh.charts, charts.clone());
+                Ok(Self::SetCharts {
+                    sheet: sheet.clone(),
+                    charts: old,
+                })
+            }
+            Self::Sort {
+                sheet,
+                range,
+                columns,
+                heading_row,
+                restore,
+            } => {
+                if let Some(snapshot) = restore {
+                    apply_sort_restore(book, sheet, *range, columns, *heading_row, snapshot)
+                } else {
+                    apply_sort_forward(book, sheet, *range, columns, *heading_row)
+                }
+            }
             Self::InsertRows {
                 sheet,
                 at,
                 count,
                 restore,
                 restore_formulas,
+                styles,
             } => {
                 if *count == 0 || *at == 0 || *at + *count - 1 > 1_048_576 {
                     return Err("row range out of range".to_owned());
@@ -339,6 +1448,7 @@ impl Step {
                 let Some(idx) = book.sheet_idx(sheet) else {
                     return Err(format!("sheet '{sheet}' not found"));
                 };
+                let old_style = AxisStyle::capture(&book.sheets[idx]);
                 let old_cells = std::mem::take(&mut book.sheets[idx].cells);
                 let mut new_cells = BTreeMap::new();
                 for (coord, value) in old_cells {
@@ -367,19 +1477,37 @@ impl Step {
                         return Err("restore references missing formula cell".to_owned());
                     }
                 }
+                let movement = AxisMove {
+                    axis: Axis::Rows,
+                    insert: true,
+                    at: *at,
+                    count: *count,
+                };
+                apply_axis_style_geometry(&mut book.sheets[idx], movement);
+                if let Some(restore_styles) = styles {
+                    apply_axis_style_restore(&mut book.sheets[idx], movement, restore_styles);
+                }
+                let new_style = AxisStyle::capture(&book.sheets[idx]);
                 Ok(Self::DeleteRows {
                     sheet: sheet.clone(),
                     at: *at,
                     count: *count,
+                    styles: Some(AxisStyleRestore::between(old_style, new_style, false)),
                 })
             }
-            Self::DeleteRows { sheet, at, count } => {
+            Self::DeleteRows {
+                sheet,
+                at,
+                count,
+                styles,
+            } => {
                 if *count == 0 || *at == 0 || *at + *count - 1 > 1_048_576 {
                     return Err("row range out of range".to_owned());
                 }
                 let Some(idx) = book.sheet_idx(sheet) else {
                     return Err(format!("sheet '{sheet}' not found"));
                 };
+                let old_style = AxisStyle::capture(&book.sheets[idx]);
                 let end = *at + *count - 1;
                 let old_cells = std::mem::take(&mut book.sheets[idx].cells);
                 let mut new_cells = BTreeMap::new();
@@ -412,12 +1540,24 @@ impl Step {
                     new_cells.insert(new_coord, new_value);
                 }
                 book.sheets[idx].cells = new_cells;
+                let movement = AxisMove {
+                    axis: Axis::Rows,
+                    insert: false,
+                    at: *at,
+                    count: *count,
+                };
+                apply_axis_style_geometry(&mut book.sheets[idx], movement);
+                if let Some(restore_styles) = styles {
+                    apply_axis_style_restore(&mut book.sheets[idx], movement, restore_styles);
+                }
+                let new_style = AxisStyle::capture(&book.sheets[idx]);
                 Ok(Self::InsertRows {
                     sheet: sheet.clone(),
                     at: *at,
                     count: *count,
                     restore: Some(deleted),
                     restore_formulas,
+                    styles: Some(AxisStyleRestore::between(old_style, new_style, false)),
                 })
             }
             Self::InsertCols {
@@ -426,6 +1566,7 @@ impl Step {
                 count,
                 restore,
                 restore_formulas,
+                styles,
             } => {
                 if *count == 0 || *at == 0 || *at + *count - 1 > 16_384 {
                     return Err("column range out of range".to_owned());
@@ -433,6 +1574,7 @@ impl Step {
                 let Some(idx) = book.sheet_idx(sheet) else {
                     return Err(format!("sheet '{sheet}' not found"));
                 };
+                let old_style = AxisStyle::capture(&book.sheets[idx]);
                 let old_cells = std::mem::take(&mut book.sheets[idx].cells);
                 let mut new_cells = BTreeMap::new();
                 for (coord, value) in old_cells {
@@ -461,19 +1603,37 @@ impl Step {
                         return Err("restore references missing formula cell".to_owned());
                     }
                 }
+                let movement = AxisMove {
+                    axis: Axis::Columns,
+                    insert: true,
+                    at: *at,
+                    count: *count,
+                };
+                apply_axis_style_geometry(&mut book.sheets[idx], movement);
+                if let Some(restore_styles) = styles {
+                    apply_axis_style_restore(&mut book.sheets[idx], movement, restore_styles);
+                }
+                let new_style = AxisStyle::capture(&book.sheets[idx]);
                 Ok(Self::DeleteCols {
                     sheet: sheet.clone(),
                     at: *at,
                     count: *count,
+                    styles: Some(AxisStyleRestore::between(old_style, new_style, true)),
                 })
             }
-            Self::DeleteCols { sheet, at, count } => {
+            Self::DeleteCols {
+                sheet,
+                at,
+                count,
+                styles,
+            } => {
                 if *count == 0 || *at == 0 || *at + *count - 1 > 16_384 {
                     return Err("column range out of range".to_owned());
                 }
                 let Some(idx) = book.sheet_idx(sheet) else {
                     return Err(format!("sheet '{sheet}' not found"));
                 };
+                let old_style = AxisStyle::capture(&book.sheets[idx]);
                 let end = *at + *count - 1;
                 let old_cells = std::mem::take(&mut book.sheets[idx].cells);
                 let mut new_cells = BTreeMap::new();
@@ -506,12 +1666,24 @@ impl Step {
                     new_cells.insert(new_coord, new_value);
                 }
                 book.sheets[idx].cells = new_cells;
+                let movement = AxisMove {
+                    axis: Axis::Columns,
+                    insert: false,
+                    at: *at,
+                    count: *count,
+                };
+                apply_axis_style_geometry(&mut book.sheets[idx], movement);
+                if let Some(restore_styles) = styles {
+                    apply_axis_style_restore(&mut book.sheets[idx], movement, restore_styles);
+                }
+                let new_style = AxisStyle::capture(&book.sheets[idx]);
                 Ok(Self::InsertCols {
                     sheet: sheet.clone(),
                     at: *at,
                     count: *count,
                     restore: Some(deleted),
                     restore_formulas,
+                    styles: Some(AxisStyleRestore::between(old_style, new_style, true)),
                 })
             }
             Self::AddSheet {
@@ -531,10 +1703,7 @@ impl Step {
                 }
                 let sheet = match restore {
                     Some(sheet) => sheet.clone(),
-                    None => MSheet {
-                        name: trimmed.to_owned(),
-                        cells: BTreeMap::new(),
-                    },
+                    None => MSheet::new(trimmed),
                 };
                 book.sheets.insert(*index, sheet);
                 Ok(Self::DeleteSheet {
@@ -659,7 +1828,7 @@ pub struct SpecCell {
     value: SpecValue,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SpecOp {
     SetCells {
@@ -705,6 +1874,94 @@ pub enum SpecOp {
     DeleteSheet {
         sheet: String,
     },
+    Format {
+        sheet: String,
+        range: FormatRange,
+        format: CellFormat,
+    },
+    SetColumnWidths {
+        sheet: String,
+        widths: Vec<ColumnWidth>,
+    },
+    SetConditionalFormats {
+        sheet: String,
+        rules: Vec<ConditionalFormatRule>,
+    },
+    SetCharts {
+        sheet: String,
+        charts: Vec<SheetChart>,
+    },
+    Sort {
+        sheet: String,
+        range: CellRange,
+        columns: Vec<SortColumn>,
+        heading_row: bool,
+    },
+}
+
+fn validate_format_range_model(range: &FormatRange) -> Result<(), String> {
+    match range {
+        FormatRange::Cells(range) => {
+            if range.start.row == 0
+                || range.end.row > MAX_ROWS
+                || range.start.column == 0
+                || range.end.column > MAX_COLUMNS
+                || range.start.row > range.end.row
+                || range.start.column > range.end.column
+            {
+                return Err("format range is outside spreadsheet limits".to_owned());
+            }
+        }
+        FormatRange::Columns { from, to } => {
+            if *from == 0 || *to > MAX_COLUMNS || from > to {
+                return Err("format columns are outside spreadsheet limits".to_owned());
+            }
+        }
+        FormatRange::Rows { from, to } => {
+            if *from == 0 || *to > MAX_ROWS || from > to {
+                return Err("format rows are outside spreadsheet limits".to_owned());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_conditional_formats_model(rules: &[ConditionalFormatRule]) -> Result<(), String> {
+    if rules.len() > MAX_CONDITIONAL_FORMAT_RULES {
+        return Err("too many conditional formatting rules".to_owned());
+    }
+    for rule in rules {
+        validate_format_range_model(&FormatRange::Cells(rule.range))?;
+        let numbers_ok = match &rule.op {
+            CondFormatOp::Gt(value)
+            | CondFormatOp::Lt(value)
+            | CondFormatOp::Gte(value)
+            | CondFormatOp::Lte(value) => value.is_finite(),
+            CondFormatOp::Between { min, max } => min.is_finite() && max.is_finite() && min <= max,
+            CondFormatOp::Eq(text) | CondFormatOp::NotEq(text) | CondFormatOp::Contains(text) => {
+                !text.contains('\0') && text.chars().count() <= CELL_TEXT_LIMIT
+            }
+            CondFormatOp::NotEmpty => true,
+        };
+        if !numbers_ok {
+            return Err("conditional formatting rule has an invalid value".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn validate_charts_model(charts: &[SheetChart]) -> Result<(), String> {
+    if charts.len() > MAX_SHEET_CHARTS {
+        return Err("too many charts".to_owned());
+    }
+    let mut seen = BTreeSet::new();
+    for chart in charts {
+        chart.validate()?;
+        if !seen.insert(chart.id.as_str()) {
+            return Err(format!("duplicate chart id '{}'", chart.id));
+        }
+    }
+    Ok(())
 }
 
 /// Applies one operation spec in the independent model, returning inverse steps.
@@ -760,6 +2017,7 @@ fn apply_spec_op(
                 count: *count,
                 restore: None,
                 restore_formulas: BTreeMap::new(),
+                styles: None,
             };
             inverse.push(step.apply(book)?);
         }
@@ -768,6 +2026,7 @@ fn apply_spec_op(
                 sheet: sheet.clone(),
                 at: *at,
                 count: *count,
+                styles: None,
             };
             inverse.push(step.apply(book)?);
         }
@@ -778,6 +2037,7 @@ fn apply_spec_op(
                 count: *count,
                 restore: None,
                 restore_formulas: BTreeMap::new(),
+                styles: None,
             };
             inverse.push(step.apply(book)?);
         }
@@ -786,6 +2046,7 @@ fn apply_spec_op(
                 sheet: sheet.clone(),
                 at: *at,
                 count: *count,
+                styles: None,
             };
             inverse.push(step.apply(book)?);
         }
@@ -818,6 +2079,87 @@ fn apply_spec_op(
         SpecOp::DeleteSheet { sheet } => {
             let step = Step::DeleteSheet {
                 sheet: sheet.clone(),
+            };
+            inverse.push(step.apply(book)?);
+        }
+        SpecOp::Format {
+            sheet,
+            range,
+            format,
+        } => {
+            if book.sheet_idx(sheet).is_none() {
+                return Err(format!("sheet '{sheet}' not found"));
+            }
+            validate_format_range_model(range)?;
+            let step = Step::ApplyFormat {
+                sheet: sheet.clone(),
+                range: range.clone(),
+                format: format.clone(),
+            };
+            inverse.push(step.apply(book)?);
+        }
+        SpecOp::SetColumnWidths { sheet, widths } => {
+            if book.sheet_idx(sheet).is_none() {
+                return Err(format!("sheet '{sheet}' not found"));
+            }
+            let mut changes = Vec::new();
+            for change in widths {
+                if change.column == 0 || change.column > MAX_COLUMNS {
+                    return Err(format!("column {} out of range", change.column));
+                }
+                if let Some(width) = change.width
+                    && !(MIN_COLUMN_WIDTH..=MAX_COLUMN_WIDTH).contains(&width)
+                {
+                    return Err(format!("column width {width} out of range"));
+                }
+                changes.push(WidthChange {
+                    column: change.column,
+                    width: change.width,
+                });
+            }
+            let step = Step::SetColumnWidths {
+                sheet: sheet.clone(),
+                changes,
+            };
+            inverse.push(step.apply(book)?);
+        }
+        SpecOp::SetConditionalFormats { sheet, rules } => {
+            if book.sheet_idx(sheet).is_none() {
+                return Err(format!("sheet '{sheet}' not found"));
+            }
+            validate_conditional_formats_model(rules)?;
+            let step = Step::SetConditionalFormats {
+                sheet: sheet.clone(),
+                rules: rules.clone(),
+            };
+            inverse.push(step.apply(book)?);
+        }
+        SpecOp::SetCharts { sheet, charts } => {
+            if book.sheet_idx(sheet).is_none() {
+                return Err(format!("sheet '{sheet}' not found"));
+            }
+            validate_charts_model(charts)?;
+            let step = Step::SetCharts {
+                sheet: sheet.clone(),
+                charts: charts.clone(),
+            };
+            inverse.push(step.apply(book)?);
+        }
+        SpecOp::Sort {
+            sheet,
+            range,
+            columns,
+            heading_row,
+        } => {
+            if book.sheet_idx(sheet).is_none() {
+                return Err(format!("sheet '{sheet}' not found"));
+            }
+            let step = Step::Sort {
+                sheet: sheet.clone(),
+                range: *range,
+                columns: columns.clone(),
+                heading_row: *heading_row,
+                restore: None,
             };
             inverse.push(step.apply(book)?);
         }
@@ -906,6 +2248,41 @@ fn spec_op_to_editop(op: &SpecOp, token: &str) -> EditOp {
             sheet: sheet.clone(),
             restore: None,
         },
+        SpecOp::Format {
+            sheet,
+            range,
+            format,
+        } => EditOp::Format {
+            sheet: sheet.clone(),
+            range: range.clone(),
+            format: format.clone(),
+            restore: None,
+        },
+        SpecOp::SetColumnWidths { sheet, widths } => EditOp::SetColumnWidths {
+            sheet: sheet.clone(),
+            widths: widths.clone(),
+            restore: None,
+        },
+        SpecOp::SetConditionalFormats { sheet, rules } => EditOp::SetConditionalFormats {
+            sheet: sheet.clone(),
+            rules: rules.clone(),
+        },
+        SpecOp::SetCharts { sheet, charts } => EditOp::SetCharts {
+            sheet: sheet.clone(),
+            charts: charts.clone(),
+        },
+        SpecOp::Sort {
+            sheet,
+            range,
+            columns,
+            heading_row,
+        } => EditOp::Sort {
+            sheet: sheet.clone(),
+            range: *range,
+            columns: columns.clone(),
+            heading_row: *heading_row,
+            restore: None,
+        },
     }
 }
 
@@ -962,19 +2339,83 @@ fn eval_formula(
     Ok(sum)
 }
 
+fn format_target_contains_model(target: &FormatRange, coord: Coord) -> bool {
+    match target {
+        FormatRange::Cells(range) => range.contains(CellRef::new(coord.0, coord.1)),
+        FormatRange::Columns { from, to } => coord.1 >= *from && coord.1 <= *to,
+        FormatRange::Rows { from, to } => coord.0 >= *from && coord.0 <= *to,
+    }
+}
+
+fn cell_number_format_model(sheet: &MSheet, coord: Coord) -> Option<String> {
+    let mut out = None;
+    for rule in &sheet.formats {
+        if let Some(number_format) = &rule.format.number_format
+            && format_target_contains_model(&rule.target, coord)
+        {
+            out = if number_format.is_empty() {
+                None
+            } else {
+                Some(number_format.clone())
+            };
+        }
+    }
+    out
+}
+
+fn group_thousands(digits: &str) -> String {
+    let mut out = String::new();
+    let len = digits.len();
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn display_number_with_format(value: f64, format: Option<&str>) -> String {
+    match format {
+        None | Some("") => format!("{}", value as i64),
+        Some("0") => format!("{value:.0}"),
+        Some("0.00") => format!("{value:.2}"),
+        Some("$#,##0") => {
+            let rounded = value.round() as i64;
+            if rounded < 0 {
+                format!(
+                    "-{}{}",
+                    '$',
+                    group_thousands(&rounded.unsigned_abs().to_string())
+                )
+            } else {
+                format!("{}{}", '$', group_thousands(&rounded.to_string()))
+            }
+        }
+        Some(_) => format!("{}", value as i64),
+    }
+}
+
 fn expected_display(
     book: &BookModel,
     sheet_idx: usize,
     coord: Coord,
     cell: &MCell,
 ) -> (String, Option<String>) {
+    let number_format = cell_number_format_model(&book.sheets[sheet_idx], coord);
     match cell {
         MCell::Text(t) => (t.clone(), None),
-        MCell::Number(n) => (n.to_string(), None),
+        MCell::Number(n) => (
+            display_number_with_format(*n as f64, number_format.as_deref()),
+            None,
+        ),
         MCell::Formula(_) => {
             let mut stack = BTreeSet::new();
             match eval_cell(book, sheet_idx, coord, &mut stack) {
-                Ok(Some(n)) => (n.to_string(), None),
+                Ok(Some(n)) => (
+                    display_number_with_format(n as f64, number_format.as_deref()),
+                    None,
+                ),
                 Ok(None) => (String::new(), None),
                 Err(e) => (e.clone(), Some(e)),
             }
@@ -1001,6 +2442,382 @@ fn collect_text_tokens(
     out
 }
 
+fn directive_rest_model<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(name)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn parse_cell_ref_model(raw: &str) -> Result<CellRef, String> {
+    let (row, col) = parse_a1(raw.trim()).ok_or_else(|| format!("invalid cell '{raw}'"))?;
+    if row == 0 || row > MAX_ROWS || col == 0 || col > MAX_COLUMNS {
+        return Err(format!("cell out of range '{raw}'"));
+    }
+    Ok(CellRef::new(row, col))
+}
+
+fn parse_format_target_model(raw: &str) -> Result<FormatRange, String> {
+    if let Some((a, b)) = raw.split_once(':') {
+        if a.is_empty() || b.is_empty() {
+            return Err(format!("invalid format target '{raw}'"));
+        }
+        if a.chars().all(|c| c.is_ascii_digit()) && b.chars().all(|c| c.is_ascii_digit()) {
+            let from: u32 = a.parse().map_err(|_| format!("invalid row '{a}'"))?;
+            let to: u32 = b.parse().map_err(|_| format!("invalid row '{b}'"))?;
+            if from == 0 || to == 0 || from > to || to > MAX_ROWS {
+                return Err(format!("invalid row range '{raw}'"));
+            }
+            return Ok(FormatRange::Rows { from, to });
+        }
+        if a.chars().all(|c| c.is_ascii_alphabetic()) && b.chars().all(|c| c.is_ascii_alphabetic())
+        {
+            let from = parse_col_letters(a).ok_or_else(|| format!("invalid column '{a}'"))?;
+            let to = parse_col_letters(b).ok_or_else(|| format!("invalid column '{b}'"))?;
+            if from == 0 || to == 0 || from > to || to > MAX_COLUMNS {
+                return Err(format!("invalid column range '{raw}'"));
+            }
+            return Ok(FormatRange::Columns { from, to });
+        }
+        let start = parse_cell_ref_model(a)?;
+        let end = parse_cell_ref_model(b)?;
+        let range = CellRange::new(start, end)?;
+        Ok(FormatRange::Cells(range))
+    } else {
+        let cell = parse_cell_ref_model(raw)?;
+        Ok(FormatRange::Cells(CellRange::single(cell)))
+    }
+}
+
+fn parse_format_styles_model(raw: &str) -> Result<CellFormat, String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    let mut format = CellFormat::default();
+    let mut any = false;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '"' {
+            i += 1;
+            let mut value = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    '\\' => {
+                        i += 1;
+                        if i >= chars.len() {
+                            return Err("unterminated escape in number format".to_owned());
+                        }
+                        match chars[i] {
+                            '"' | '\\' => value.push(chars[i]),
+                            other => {
+                                return Err(format!("unknown escape '\\{other}' in number format"));
+                            }
+                        }
+                    }
+                    c => value.push(c),
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated quoted number format".to_owned());
+            }
+            if i < chars.len() && !chars[i].is_whitespace() {
+                return Err("expected whitespace after quoted number format".to_owned());
+            }
+            format.number_format = Some(value);
+            any = true;
+        } else {
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            match token.as_str() {
+                "bold" => format.bold = Some(true),
+                "bold=off" => format.bold = Some(false),
+                "italic" => format.italic = Some(true),
+                "italic=off" => format.italic = Some(false),
+                "underline" => format.underline = Some(true),
+                "underline=off" => format.underline = Some(false),
+                "strike" => format.strike = Some(true),
+                "strike=off" => format.strike = Some(false),
+                other => {
+                    if let Some(value) = other.strip_prefix("align=") {
+                        format.align = Some(
+                            Alignment::parse(value)
+                                .ok_or_else(|| format!("invalid alignment '{value}'"))?,
+                        );
+                    } else if let Some(value) = other.strip_prefix("text=") {
+                        let choice = if value == "auto" {
+                            ColorChoice::Auto
+                        } else {
+                            ColorChoice::Named(
+                                NamedColor::parse(value)
+                                    .ok_or_else(|| format!("invalid text color '{value}'"))?,
+                            )
+                        };
+                        format.text = Some(choice);
+                    } else if let Some(value) = other.strip_prefix("fill=") {
+                        let choice = if value == "none" {
+                            ColorChoice::Auto
+                        } else {
+                            ColorChoice::Named(
+                                NamedColor::parse(value)
+                                    .ok_or_else(|| format!("invalid fill color '{value}'"))?,
+                            )
+                        };
+                        format.fill = Some(choice);
+                    } else {
+                        return Err(format!("unknown format option '{other}'"));
+                    }
+                }
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return Err("@format needs at least one style".to_owned());
+    }
+    Ok(format)
+}
+
+fn parse_format_line_model(rest: &str) -> Result<FormatRule, String> {
+    let rest = rest.trim();
+    let split = rest
+        .find(char::is_whitespace)
+        .ok_or_else(|| "@format needs a target and at least one style".to_owned())?;
+    let target_raw = &rest[..split];
+    let styles_raw = rest[split..].trim();
+    if styles_raw.is_empty() {
+        return Err("@format needs at least one style".to_owned());
+    }
+    Ok(FormatRule {
+        target: parse_format_target_model(target_raw)?,
+        format: parse_format_styles_model(styles_raw)?,
+    })
+}
+
+fn condfmt_tokens_model(raw: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '"' {
+            i += 1;
+            let mut value = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    '\\' => {
+                        i += 1;
+                        if i >= chars.len() {
+                            return None;
+                        }
+                        match chars[i] {
+                            '"' | '\\' => value.push(chars[i]),
+                            'n' => value.push('\n'),
+                            't' => value.push('\t'),
+                            'r' => value.push('\r'),
+                            _ => return None,
+                        }
+                    }
+                    c => value.push(c),
+                }
+                i += 1;
+            }
+            if !closed || (i < chars.len() && !chars[i].is_whitespace()) {
+                return None;
+            }
+            tokens.push(value);
+        } else {
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+        }
+    }
+    Some(tokens)
+}
+
+fn parse_condfmt_number_model(raw: &str) -> Option<f64> {
+    let value: f64 = raw.trim().parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn parse_condfmt_line_model(rest: &str) -> Result<ConditionalFormatRule, String> {
+    let tokens = condfmt_tokens_model(rest).ok_or_else(|| "bad @condfmt tokens".to_owned())?;
+    if tokens.len() < 3 {
+        return Err("bad @condfmt".to_owned());
+    }
+    let range = CellRange::parse_a1(&tokens[0])?;
+    let op_name = tokens[1].to_ascii_lowercase();
+    let op = match op_name.as_str() {
+        "gt" => {
+            if tokens.len() != 4 {
+                return Err("bad @condfmt gt".to_owned());
+            }
+            CondFormatOp::Gt(
+                parse_condfmt_number_model(&tokens[2])
+                    .ok_or_else(|| "bad @condfmt number".to_owned())?,
+            )
+        }
+        "lt" => {
+            if tokens.len() != 4 {
+                return Err("bad @condfmt lt".to_owned());
+            }
+            CondFormatOp::Lt(
+                parse_condfmt_number_model(&tokens[2])
+                    .ok_or_else(|| "bad @condfmt number".to_owned())?,
+            )
+        }
+        "gte" => {
+            if tokens.len() != 4 {
+                return Err("bad @condfmt gte".to_owned());
+            }
+            CondFormatOp::Gte(
+                parse_condfmt_number_model(&tokens[2])
+                    .ok_or_else(|| "bad @condfmt number".to_owned())?,
+            )
+        }
+        "lte" => {
+            if tokens.len() != 4 {
+                return Err("bad @condfmt lte".to_owned());
+            }
+            CondFormatOp::Lte(
+                parse_condfmt_number_model(&tokens[2])
+                    .ok_or_else(|| "bad @condfmt number".to_owned())?,
+            )
+        }
+        "between" => {
+            if tokens.len() != 5 {
+                return Err("bad @condfmt between".to_owned());
+            }
+            let min = parse_condfmt_number_model(&tokens[2])
+                .ok_or_else(|| "bad @condfmt number".to_owned())?;
+            let max = parse_condfmt_number_model(&tokens[3])
+                .ok_or_else(|| "bad @condfmt number".to_owned())?;
+            if min > max {
+                return Err("bad @condfmt between range".to_owned());
+            }
+            CondFormatOp::Between { min, max }
+        }
+        "eq" => {
+            if tokens.len() != 4 {
+                return Err("bad @condfmt eq".to_owned());
+            }
+            CondFormatOp::Eq(tokens[2].clone())
+        }
+        "neq" | "not_eq" => {
+            if tokens.len() != 4 {
+                return Err("bad @condfmt not_eq".to_owned());
+            }
+            CondFormatOp::NotEq(tokens[2].clone())
+        }
+        "contains" => {
+            if tokens.len() != 4 {
+                return Err("bad @condfmt contains".to_owned());
+            }
+            CondFormatOp::Contains(tokens[2].clone())
+        }
+        "not_empty" => {
+            if tokens.len() != 3 {
+                return Err("bad @condfmt not_empty".to_owned());
+            }
+            CondFormatOp::NotEmpty
+        }
+        _ => return Err(format!("bad @condfmt op '{op_name}'")),
+    };
+    let tone_token = tokens
+        .last()
+        .ok_or_else(|| "missing @condfmt tone".to_owned())?;
+    let tone = CondFormatTone::parse(tone_token).ok_or_else(|| "bad @condfmt tone".to_owned())?;
+    Ok(ConditionalFormatRule { range, op, tone })
+}
+
+fn take_token_model(rest: &str) -> Option<(&str, &str)> {
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    Some((&rest[..end], rest[end..].trim_start()))
+}
+
+fn parse_chart_line_model(rest: &str) -> Result<SheetChart, String> {
+    let (id, rest) = take_token_model(rest).ok_or_else(|| "missing chart id".to_owned())?;
+    let (kind_raw, rest) = take_token_model(rest).ok_or_else(|| "missing chart kind".to_owned())?;
+    let (range_raw, rest) =
+        take_token_model(rest).ok_or_else(|| "missing chart range".to_owned())?;
+    let kind = ChartKind::parse(kind_raw).ok_or_else(|| "bad chart kind".to_owned())?;
+    let range = CellRange::parse_a1(range_raw)?;
+    let raw_title = rest.trim();
+    let title = if raw_title.is_empty() {
+        String::new()
+    } else if let Some(after) = raw_title.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = after.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    if chars.as_str().chars().any(|tail| !tail.is_whitespace()) {
+                        return Err("trailing chart title text".to_owned());
+                    }
+                    closed = true;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    _ => return Err("bad chart title escape".to_owned()),
+                },
+                other => out.push(other),
+            }
+        }
+        if !closed {
+            return Err("unterminated chart title".to_owned());
+        }
+        out
+    } else {
+        if raw_title.contains('"') {
+            return Err("bad chart title".to_owned());
+        }
+        raw_title.to_owned()
+    };
+    let chart = SheetChart {
+        id: id.to_owned(),
+        kind,
+        range,
+        title,
+    };
+    chart.validate()?;
+    Ok(chart)
+}
+
 /// Independent minimal parser for the subset of the .sheet format used by this model.
 fn parse_book_text(raw: &str) -> Result<BookModel, String> {
     let mut lines = raw.split('\n');
@@ -1017,22 +2834,44 @@ fn parse_book_text(raw: &str) -> Result<BookModel, String> {
             run = None;
             continue;
         }
-        if let Some(rest) = line.strip_prefix("@sheet")
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
+        if let Some(rest) = directive_rest_model(line, "@sheet") {
             run = None;
             if let Some(sheet) = current.take() {
                 sheets.push(sheet);
             }
-            current = Some(MSheet {
-                name: rest.trim().to_owned(),
-                cells: BTreeMap::new(),
-            });
+            current = Some(MSheet::new(rest.trim()));
             continue;
         }
         if line.starts_with('@') {
             run = None;
-            if let Some(rest) = line.strip_prefix("@rows") {
+            let sheet = current
+                .as_mut()
+                .ok_or_else(|| "directive outside sheet".to_owned())?;
+            if let Some(rest) = directive_rest_model(line, "@columns") {
+                if rest.is_empty() {
+                    return Err("@columns needs entries".to_owned());
+                }
+                for token in rest.split_whitespace() {
+                    let (col_raw, width_raw) = token
+                        .split_once('=')
+                        .ok_or_else(|| format!("bad @columns token '{token}'"))?;
+                    let col = parse_col_letters(col_raw)
+                        .filter(|col| *col > 0 && *col <= MAX_COLUMNS)
+                        .ok_or_else(|| format!("bad @columns column '{col_raw}'"))?;
+                    let width: u32 = width_raw
+                        .parse()
+                        .map_err(|_| format!("bad @columns width '{width_raw}'"))?;
+                    sheet.column_widths.insert(col, width);
+                }
+            } else if let Some(rest) = directive_rest_model(line, "@format") {
+                sheet.formats.push(parse_format_line_model(rest)?);
+            } else if let Some(rest) = directive_rest_model(line, "@condfmt") {
+                sheet
+                    .conditional_formats
+                    .push(parse_condfmt_line_model(rest)?);
+            } else if let Some(rest) = directive_rest_model(line, "@chart") {
+                sheet.charts.push(parse_chart_line_model(rest)?);
+            } else if let Some(rest) = directive_rest_model(line, "@rows") {
                 let tokens: Vec<&str> = rest.split_whitespace().collect();
                 let row: u32 = tokens
                     .first()
@@ -1077,7 +2916,6 @@ fn parse_book_text(raw: &str) -> Result<BookModel, String> {
     }
     Ok(BookModel { sheets })
 }
-
 fn unescape_field(raw: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = raw.chars();
@@ -1128,12 +2966,159 @@ fn escape_field(raw: &str) -> String {
     out
 }
 
+fn format_condfmt_text_model(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_number_model(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        format!("{}", value as i64)
+    } else {
+        value.to_string()
+    }
+}
+
+fn format_format_rule_model(rule: &FormatRule) -> String {
+    let mut parts = vec![rule.target.to_string()];
+    for (name, value) in [
+        ("bold", rule.format.bold),
+        ("italic", rule.format.italic),
+        ("underline", rule.format.underline),
+        ("strike", rule.format.strike),
+    ] {
+        match value {
+            Some(true) => parts.push(name.to_owned()),
+            Some(false) => parts.push(format!("{name}=off")),
+            None => {}
+        }
+    }
+    if let Some(align) = rule.format.align {
+        parts.push(format!("align={}", align.as_str()));
+    }
+    if let Some(choice) = rule.format.text {
+        match choice {
+            ColorChoice::Auto => parts.push("text=auto".to_owned()),
+            ColorChoice::Named(color) => parts.push(format!("text={}", color.as_str())),
+        }
+    }
+    if let Some(choice) = rule.format.fill {
+        match choice {
+            ColorChoice::Auto => parts.push("fill=none".to_owned()),
+            ColorChoice::Named(color) => parts.push(format!("fill={}", color.as_str())),
+        }
+    }
+    if let Some(number_format) = &rule.format.number_format {
+        let mut quoted = String::from("\"");
+        for c in number_format.chars() {
+            match c {
+                '\\' => quoted.push_str("\\\\"),
+                '"' => quoted.push_str("\\\""),
+                c => quoted.push(c),
+            }
+        }
+        quoted.push('"');
+        parts.push(quoted);
+    }
+    parts.join(" ")
+}
+
+fn format_condfmt_rule_model(rule: &ConditionalFormatRule) -> String {
+    let mut parts = vec![rule.range.to_string()];
+    match &rule.op {
+        CondFormatOp::Gt(value) => {
+            parts.push("gt".to_owned());
+            parts.push(format_number_model(*value));
+        }
+        CondFormatOp::Lt(value) => {
+            parts.push("lt".to_owned());
+            parts.push(format_number_model(*value));
+        }
+        CondFormatOp::Gte(value) => {
+            parts.push("gte".to_owned());
+            parts.push(format_number_model(*value));
+        }
+        CondFormatOp::Lte(value) => {
+            parts.push("lte".to_owned());
+            parts.push(format_number_model(*value));
+        }
+        CondFormatOp::Eq(value) => {
+            parts.push("eq".to_owned());
+            parts.push(format_condfmt_text_model(value));
+        }
+        CondFormatOp::NotEq(value) => {
+            parts.push("not_eq".to_owned());
+            parts.push(format_condfmt_text_model(value));
+        }
+        CondFormatOp::Between { min, max } => {
+            parts.push("between".to_owned());
+            parts.push(format_number_model(*min));
+            parts.push(format_number_model(*max));
+        }
+        CondFormatOp::Contains(value) => {
+            parts.push("contains".to_owned());
+            parts.push(format_condfmt_text_model(value));
+        }
+        CondFormatOp::NotEmpty => {
+            parts.push("not_empty".to_owned());
+        }
+    }
+    parts.push(rule.tone.as_str().to_owned());
+    parts.join(" ")
+}
+
+fn format_chart_model(chart: &SheetChart) -> String {
+    let mut title = String::from("\"");
+    for c in chart.title.chars() {
+        match c {
+            '\\' => title.push_str("\\\\"),
+            '"' => title.push_str("\\\""),
+            c => title.push(c),
+        }
+    }
+    title.push('"');
+    format!(
+        "@chart {} {} {} {title}",
+        chart.id,
+        chart.kind.as_str(),
+        chart.range
+    )
+}
+
 /// Writes a simple valid .sheet file for outside edits (not Rain's canonical layout).
 fn write_book_text(book: &BookModel) -> String {
     let mut out = String::from("# rain-spreadsheet 1\n");
     for sheet in &book.sheets {
         out.push('\n');
         out.push_str(&format!("@sheet {}\n", sheet.name));
+        if !sheet.column_widths.is_empty() {
+            let parts: Vec<String> = sheet
+                .column_widths
+                .iter()
+                .map(|(col, width)| format!("{}={width}", col_letters(*col)))
+                .collect();
+            out.push_str(&format!("@columns {}\n", parts.join(" ")));
+        }
+        for rule in &sheet.formats {
+            out.push_str(&format!("@format {}\n", format_format_rule_model(rule)));
+        }
+        for rule in &sheet.conditional_formats {
+            out.push_str(&format!("@condfmt {}\n", format_condfmt_rule_model(rule)));
+        }
+        for chart in &sheet.charts {
+            out.push_str(&format!("{}\n", format_chart_model(chart)));
+        }
         if sheet.cells.is_empty() {
             continue;
         }
@@ -1179,7 +3164,6 @@ fn write_book_text(book: &BookModel) -> String {
     }
     out
 }
-
 type CellKey = (String, u32, u32);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1197,7 +3181,7 @@ pub enum OptBaseChoice {
     Earlier { back: u8 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncAction {
     Edit {
@@ -1352,6 +3336,7 @@ struct TraceMutation {
     reply_touched_cells: BTreeSet<CellKey>,
     history_touched_cells: BTreeSet<CellKey>,
     structural: bool,
+    style_only: bool,
     outside_was_create: bool,
 }
 
@@ -1421,6 +3406,7 @@ impl SimState {
 enum SimRegion {
     Rows { sheet: String, at: u32, count: u32 },
     Columns { sheet: String, at: u32, count: u32 },
+    Rect { sheet: String, range: CellRange },
     Sheet { sheet: String },
 }
 
@@ -1437,6 +3423,10 @@ impl SimRegion {
                 at,
                 count,
             } => sheet == target && column >= *at && column < *at + *count,
+            Self::Rect {
+                sheet: target,
+                range,
+            } => sheet == target && range.contains(CellRef::new(row, column)),
             Self::Sheet { sheet: target } => sheet == target,
         }
     }
@@ -1459,6 +3449,10 @@ fn spec_conflict_regions(ops: &[SpecOp]) -> Vec<SimRegion> {
             SpecOp::DeleteSheet { sheet } => out.push(SimRegion::Sheet {
                 sheet: sheet.clone(),
             }),
+            SpecOp::Sort { sheet, range, .. } => out.push(SimRegion::Rect {
+                sheet: sheet.clone(),
+                range: *range,
+            }),
             _ => {}
         }
     }
@@ -1477,6 +3471,7 @@ fn history_conflicts(
     for (_, touched_entry) in history.iter().skip(index + 1) {
         match touched_entry {
             TouchedModel::All | TouchedModel::Structure => return true,
+            TouchedModel::Formatting => continue,
             TouchedModel::Cells { cells } => {
                 if cells.iter().any(|cell| {
                     touched.contains(cell)
@@ -1513,21 +3508,84 @@ fn later_touched_cells(
 fn reverse_semantic_conflict(plan: &[Step], later_cells: &BTreeSet<CellKey>) -> bool {
     for step in plan {
         match step {
-            Step::DeleteRows { sheet, at, count }
+            Step::DeleteRows {
+                sheet, at, count, ..
+            } => {
                 if later_cells
                     .iter()
-                    .any(|(s, r, _)| s == sheet && *r >= *at && *r < *at + *count) =>
-            {
-                return true;
+                    .any(|(s, r, _)| s == sheet && *r >= *at && *r < *at + *count)
+                {
+                    return true;
+                }
             }
-            Step::DeleteCols { sheet, at, count }
+            Step::InsertRows {
+                sheet,
+                at,
+                count,
+                restore,
+                restore_formulas,
+                ..
+            } => {
                 if later_cells
                     .iter()
-                    .any(|(s, _, c)| s == sheet && *c >= *at && *c < *at + *count) =>
-            {
-                return true;
+                    .any(|(s, r, _)| s == sheet && *r >= *at && *r < *at + *count)
+                {
+                    return true;
+                }
+                if restore.as_ref().is_some_and(|cells| {
+                    cells
+                        .keys()
+                        .any(|(r, c)| later_cells.contains(&(sheet.clone(), *r, *c)))
+                }) || restore_formulas
+                    .keys()
+                    .any(|(r, c)| later_cells.contains(&(sheet.clone(), *r, *c)))
+                {
+                    return true;
+                }
+            }
+            Step::DeleteCols {
+                sheet, at, count, ..
+            } => {
+                if later_cells
+                    .iter()
+                    .any(|(s, _, c)| s == sheet && *c >= *at && *c < *at + *count)
+                {
+                    return true;
+                }
+            }
+            Step::InsertCols {
+                sheet,
+                at,
+                count,
+                restore,
+                restore_formulas,
+                ..
+            } => {
+                if later_cells
+                    .iter()
+                    .any(|(s, _, c)| s == sheet && *c >= *at && *c < *at + *count)
+                {
+                    return true;
+                }
+                if restore.as_ref().is_some_and(|cells| {
+                    cells
+                        .keys()
+                        .any(|(r, c)| later_cells.contains(&(sheet.clone(), *r, *c)))
+                }) || restore_formulas
+                    .keys()
+                    .any(|(r, c)| later_cells.contains(&(sheet.clone(), *r, *c)))
+                {
+                    return true;
+                }
             }
             Step::DeleteSheet { sheet } if later_cells.iter().any(|(s, _, _)| s == sheet) => {
+                return true;
+            }
+            Step::Sort { sheet, range, .. }
+                if later_cells
+                    .iter()
+                    .any(|(s, r, c)| s == sheet && range.contains(CellRef::new(*r, *c))) =>
+            {
                 return true;
             }
             _ => {}
@@ -1577,7 +3635,39 @@ fn actual_matches(pred: &PredStatus, actual: &ActualOutcome) -> bool {
 }
 
 fn spec_op_structural(op: &SpecOp) -> bool {
-    !matches!(op, SpecOp::SetCells { .. } | SpecOp::ClearCells { .. })
+    matches!(
+        op,
+        SpecOp::InsertRows { .. }
+            | SpecOp::DeleteRows { .. }
+            | SpecOp::InsertCols { .. }
+            | SpecOp::DeleteCols { .. }
+            | SpecOp::AddSheet { .. }
+            | SpecOp::RenameSheet { .. }
+            | SpecOp::MoveSheet { .. }
+            | SpecOp::DeleteSheet { .. }
+    )
+}
+
+fn spec_op_style_only(op: &SpecOp) -> bool {
+    matches!(
+        op,
+        SpecOp::Format { .. }
+            | SpecOp::SetColumnWidths { .. }
+            | SpecOp::SetConditionalFormats { .. }
+            | SpecOp::SetCharts { .. }
+    )
+}
+
+fn sheet_range_cell_keys(book: &BookModel, sheet: &str, range: CellRange) -> Vec<CellKey> {
+    let Some(idx) = book.sheet_idx(sheet) else {
+        return Vec::new();
+    };
+    book.sheets[idx]
+        .cells
+        .keys()
+        .filter(|(row, col)| range.contains(CellRef::new(*row, *col)))
+        .map(|&(row, col)| (sheet.to_owned(), row, col))
+        .collect()
 }
 
 fn ops_touched(ops: &[SpecOp]) -> BTreeSet<CellKey> {
@@ -1627,6 +3717,7 @@ fn simulate_action(
                 reply_touched_cells: BTreeSet::new(),
                 history_touched_cells: BTreeSet::new(),
                 structural: false,
+                style_only: false,
                 outside_was_create: false,
             };
             sim.trace.push(trace.clone());
@@ -1654,10 +3745,23 @@ fn simulate_action(
             let mut working = before.clone();
             let mut inverse_steps = Vec::new();
             let mut structural = false;
+            let style_only = ops.iter().all(spec_op_style_only);
+            let mut history_cells: BTreeSet<CellKey> = touched.iter().cloned().collect();
             for op in ops {
+                let sort_span = match op {
+                    SpecOp::Sort { sheet, range, .. } => {
+                        let before_keys = sheet_range_cell_keys(&working, sheet, *range);
+                        Some((sheet.clone(), *range, before_keys))
+                    }
+                    _ => None,
+                };
                 match apply_spec_op(&mut working, op, token) {
                     Ok((inverse, _)) => {
                         structural |= spec_op_structural(op);
+                        if let Some((sheet, range, before_keys)) = sort_span {
+                            history_cells.extend(before_keys);
+                            history_cells.extend(sheet_range_cell_keys(&working, &sheet, range));
+                        }
                         inverse_steps.extend(inverse);
                     }
                     Err(_) => return (PredStatus::BadRequest, None),
@@ -1665,19 +3769,21 @@ fn simulate_action(
             }
             let reply_undo_plan: Vec<Step> = inverse_steps.into_iter().rev().collect();
             let rev = sim.synth_rev();
-            let history_touched = if structural {
+            let history_touched = if structural || style_only {
                 BTreeSet::new()
             } else {
-                touched.clone()
+                history_cells.clone()
             };
             sim.books.insert(path.clone(), working.clone());
             sim.histories.entry(path.clone()).or_default().push_back((
                 rev,
                 if structural {
                     TouchedModel::Structure
+                } else if style_only {
+                    TouchedModel::Formatting
                 } else {
                     TouchedModel::Cells {
-                        cells: touched.iter().cloned().collect(),
+                        cells: history_cells.into_iter().collect(),
                     }
                 },
             ));
@@ -1692,6 +3798,7 @@ fn simulate_action(
                 reply_touched_cells: touched,
                 history_touched_cells: history_touched,
                 structural,
+                style_only,
                 outside_was_create: false,
             };
             sim.trace.push(trace.clone());
@@ -1719,14 +3826,29 @@ fn simulate_action(
             let mut working = before.clone();
             let mut inverse_steps = Vec::new();
             let mut structural = false;
+            let mut style_only = true;
             let mut applied_touched = BTreeSet::new();
             for step in undo_plan {
+                style_only &= step.is_style_only();
                 structural |= step.is_structural();
+                let sort_span = match step {
+                    Step::Sort { sheet, range, .. } => {
+                        let before_keys = sheet_range_cell_keys(&working, sheet, *range);
+                        Some((sheet.clone(), *range, before_keys))
+                    }
+                    _ => None,
+                };
                 for cell in step.touched_cells() {
                     applied_touched.insert(cell);
                 }
                 match step.apply(&mut working) {
-                    Ok(inverse) => inverse_steps.push(inverse),
+                    Ok(inverse) => {
+                        if let Some((sheet, range, before_keys)) = sort_span {
+                            applied_touched.extend(before_keys);
+                            applied_touched.extend(sheet_range_cell_keys(&working, &sheet, range));
+                        }
+                        inverse_steps.push(inverse);
+                    }
                     Err(_) => return (PredStatus::BadRequest, None),
                 }
             }
@@ -1738,7 +3860,7 @@ fn simulate_action(
                 }
             }
             let rev = sim.synth_rev();
-            let history_touched = if structural {
+            let history_touched = if structural || style_only {
                 BTreeSet::new()
             } else {
                 applied_touched.clone()
@@ -1748,9 +3870,11 @@ fn simulate_action(
                 rev,
                 if structural {
                     TouchedModel::Structure
+                } else if style_only {
+                    TouchedModel::Formatting
                 } else {
                     TouchedModel::Cells {
-                        cells: applied_touched.iter().cloned().collect(),
+                        cells: applied_touched.into_iter().collect(),
                     }
                 },
             ));
@@ -1765,6 +3889,7 @@ fn simulate_action(
                 reply_touched_cells: reply_touched,
                 history_touched_cells: history_touched,
                 structural,
+                style_only,
                 outside_was_create: false,
             };
             let _ = batch_id;
@@ -1793,6 +3918,7 @@ fn simulate_action(
                 reply_touched_cells: BTreeSet::new(),
                 history_touched_cells: BTreeSet::new(),
                 structural: false,
+                style_only: false,
                 outside_was_create: true,
             };
             sim.trace.push(trace.clone());
@@ -1834,6 +3960,7 @@ fn simulate_action(
                 reply_touched_cells: BTreeSet::new(),
                 history_touched_cells: BTreeSet::new(),
                 structural: false,
+                style_only: false,
                 outside_was_create: false,
             };
             sim.trace.push(trace.clone());
@@ -1856,6 +3983,7 @@ fn simulate_action(
                 reply_touched_cells: BTreeSet::new(),
                 history_touched_cells: BTreeSet::new(),
                 structural: false,
+                style_only: false,
                 outside_was_create: false,
             };
             sim.trace.push(trace.clone());
@@ -1890,6 +4018,7 @@ fn simulate_action(
                 reply_touched_cells: BTreeSet::new(),
                 history_touched_cells: BTreeSet::new(),
                 structural: false,
+                style_only: false,
                 outside_was_create: !existed,
             };
             sim.trace.push(trace.clone());
@@ -1922,6 +4051,9 @@ fn fault_for_bug(bug: Option<&str>) -> FaultInjection {
     match bug {
         Some("skip-spreadsheet-conflict") => fault.skip_spreadsheet_conflict = true,
         Some("skip-spreadsheet-outside-resync") => fault.skip_spreadsheet_outside_resync = true,
+        Some("drop-spreadsheet-condfmt-on-structure") => {
+            fault.drop_spreadsheet_condfmt_on_structure = true;
+        }
         _ => {}
     }
     fault
@@ -2710,10 +4842,36 @@ async fn fetch_client_state(client: &RainClient) -> Result<FetchedClient, String
             return Err(format!("{} damaged: {problem}", summary.path));
         }
         let path = summary.path.to_string();
-        revs.insert(path.clone(), summary.rev.value());
-        let range = rain_core::CellRange::parse_a1("A1:Z60").map_err(|e| e.to_string())?;
+        let overview = client
+            .read_spreadsheet(&summary.path)
+            .await
+            .map_err(|e| format!("overview {path}: {e}"))?;
+        if let Some(problem) = &overview.problem {
+            return Err(format!("{path} overview damaged: {problem}"));
+        }
+        if overview.rev != summary.rev {
+            return Err(format!(
+                "{path} overview rev {} differs from list rev {}",
+                overview.rev.value(),
+                summary.rev.value()
+            ));
+        }
+        let summary_names: Vec<&str> = summary.sheets.iter().map(String::as_str).collect();
+        let overview_names: Vec<&str> = overview
+            .sheets
+            .iter()
+            .map(|sheet| sheet.name.as_str())
+            .collect();
+        if summary_names != overview_names {
+            return Err(format!(
+                "{path} overview sheets {overview_names:?} differ from list sheets {summary_names:?}"
+            ));
+        }
+        revs.insert(path.clone(), overview.rev.value());
+        let range = rain_core::CellRange::parse_a1("A1:AZ100").map_err(|e| e.to_string())?;
         let mut sheets = Vec::new();
-        for sheet_name in &summary.sheets {
+        for overview_sheet in &overview.sheets {
+            let sheet_name = &overview_sheet.name;
             let cells = client
                 .read_spreadsheet_cells(
                     &summary.path,
@@ -2764,6 +4922,10 @@ async fn fetch_client_state(client: &RainClient) -> Result<FetchedClient, String
             sheets.push(MSheet {
                 name: sheet_name.clone(),
                 cells: map,
+                column_widths: overview_sheet.column_widths.clone(),
+                formats: overview_sheet.format_rules.clone(),
+                conditional_formats: overview_sheet.conditional_formats.clone(),
+                charts: overview_sheet.charts.clone(),
             });
         }
         books.insert(path, BookModel { sheets });
@@ -2774,7 +4936,6 @@ async fn fetch_client_state(client: &RainClient) -> Result<FetchedClient, String
         displays,
     })
 }
-
 #[derive(Clone, Debug)]
 struct SearchObs {
     token: String,
@@ -2975,6 +5136,8 @@ fn apply_selected_state(
                 };
                 let entry = if m.structural {
                     TouchedModel::Structure
+                } else if m.style_only {
+                    TouchedModel::Formatting
                 } else {
                     TouchedModel::Cells {
                         cells: m.history_touched_cells.iter().cloned().collect(),
@@ -3219,6 +5382,10 @@ fn book_from_rain(spreadsheet: &rain_core::Spreadsheet) -> Result<BookModel, Str
         sheets.push(MSheet {
             name: sheet.name.clone(),
             cells,
+            column_widths: sheet.column_widths.clone(),
+            formats: sheet.formats.clone(),
+            conditional_formats: sheet.conditional_formats.clone(),
+            charts: sheet.charts.clone(),
         });
     }
     Ok(BookModel { sheets })
@@ -3678,6 +5845,7 @@ fn settle_app(app: &mut SyncApp) -> Result<(), String> {
                     reply_touched_cells: BTreeSet::new(),
                     history_touched_cells: BTreeSet::new(),
                     structural: false,
+                    style_only: false,
                     outside_was_create: false,
                 });
                 all_candidates.push(sim);
@@ -3867,6 +6035,32 @@ fn initial_model() -> (ModelState, BTreeSet<String>) {
     one.sheets[0]
         .cells
         .insert((1, 4), MCell::Formula("=SUM(A1:B2)".to_owned()));
+    {
+        let sheet = &mut one.sheets[0];
+        sheet.column_widths.insert(1, 90);
+        sheet.column_widths.insert(2, 110);
+        sheet.formats.push(FormatRule {
+            target: FormatRange::Cells(
+                CellRange::new(CellRef::new(1, 1), CellRef::new(1, 2)).expect("fixed range"),
+            ),
+            format: CellFormat {
+                bold: Some(true),
+                fill: Some(ColorChoice::Named(NamedColor::Blue)),
+                ..CellFormat::default()
+            },
+        });
+        sheet.conditional_formats.push(ConditionalFormatRule {
+            range: CellRange::new(CellRef::new(1, 1), CellRef::new(3, 3)).expect("fixed range"),
+            op: CondFormatOp::Gt(0.0),
+            tone: CondFormatTone::Green,
+        });
+        sheet.charts.push(SheetChart {
+            id: "c1".to_owned(),
+            kind: ChartKind::Bar,
+            range: CellRange::new(CellRef::new(1, 1), CellRef::new(3, 3)).expect("fixed range"),
+            title: "Init Chart".to_owned(),
+        });
+    }
     let mut two = BookModel::new("S1");
     two.sheets[0]
         .cells
@@ -3877,6 +6071,31 @@ fn initial_model() -> (ModelState, BTreeSet<String>) {
     two.sheets[0]
         .cells
         .insert((1, 4), MCell::Formula("=SUM(A1:B2)".to_owned()));
+    {
+        let sheet = &mut two.sheets[0];
+        sheet.column_widths.insert(2, 120);
+        sheet.formats.push(FormatRule {
+            target: FormatRange::Cells(
+                CellRange::new(CellRef::new(2, 1), CellRef::new(2, 2)).expect("fixed range"),
+            ),
+            format: CellFormat {
+                italic: Some(true),
+                text: Some(ColorChoice::Named(NamedColor::Rose)),
+                ..CellFormat::default()
+            },
+        });
+        sheet.conditional_formats.push(ConditionalFormatRule {
+            range: CellRange::new(CellRef::new(1, 1), CellRef::new(2, 2)).expect("fixed range"),
+            op: CondFormatOp::NotEmpty,
+            tone: CondFormatTone::Amber,
+        });
+        sheet.charts.push(SheetChart {
+            id: "c2".to_owned(),
+            kind: ChartKind::Line,
+            range: CellRange::new(CellRef::new(1, 1), CellRef::new(2, 2)).expect("fixed range"),
+            title: "Second".to_owned(),
+        });
+    }
     let mut books = BTreeMap::new();
     books.insert("One.sheet".to_owned(), one);
     books.insert("Two.sheet".to_owned(), two);
@@ -4095,7 +6314,9 @@ impl Test for SpreadsheetConcurrentEditTest {
             let client_text = ((step + slot as usize) % CLIENT_COUNT) as u8;
             let client_num = ((step + slot as usize + 1) % CLIENT_COUNT) as u8;
             let client_clear = ((step + slot as usize + 2) % CLIENT_COUNT) as u8;
-            let sheet = &book.sheets[(step + slot as usize) % book.sheets.len()].name;
+            let sheet_idx = (step + slot as usize) % book.sheets.len();
+            let sheet_state = &book.sheets[sheet_idx];
+            let sheet = &sheet_state.name;
             let row = ((step + slot as usize) % 4) as u32 + 1;
             let col = ((step * 2 + slot as usize) % 3) as u32 + 1;
             let col2 = ((step + slot as usize + 1) % 3) as u32 + 1;
@@ -4245,6 +6466,256 @@ impl Test for SpreadsheetConcurrentEditTest {
                 },
                 2,
             );
+            let color = [
+                NamedColor::Rose,
+                NamedColor::Amber,
+                NamedColor::Green,
+                NamedColor::Blue,
+                NamedColor::Violet,
+                NamedColor::Grey,
+            ][(step + slot as usize) % 6];
+            let format = match (step + slot as usize) % 5 {
+                0 => CellFormat {
+                    bold: Some((step % 2) == 0),
+                    ..CellFormat::default()
+                },
+                1 => CellFormat {
+                    italic: Some(true),
+                    fill: Some(ColorChoice::Named(color)),
+                    ..CellFormat::default()
+                },
+                2 => CellFormat {
+                    underline: Some(true),
+                    align: Some(Alignment::Center),
+                    text: Some(ColorChoice::Named(color)),
+                    ..CellFormat::default()
+                },
+                3 => CellFormat {
+                    strike: Some(true),
+                    fill: Some(ColorChoice::Auto),
+                    ..CellFormat::default()
+                },
+                _ => CellFormat {
+                    bold: Some(false),
+                    number_format: Some(if (step + slot as usize) % 2 == 0 {
+                        "0.00".to_owned()
+                    } else {
+                        "$#,##0".to_owned()
+                    }),
+                    ..CellFormat::default()
+                },
+            };
+            let format_range = match (step + slot as usize) % 4 {
+                0 => FormatRange::Cells(CellRange::single(CellRef::new(row, col))),
+                1 => FormatRange::Cells(
+                    CellRange::new(
+                        CellRef::new(1, 1),
+                        CellRef::new(((step % 3) as u32) + 1, ((slot as usize % 3) as u32) + 2),
+                    )
+                    .expect("fixed format range"),
+                ),
+                2 => FormatRange::Rows {
+                    from: ((step + slot as usize) % 3) as u32 + 1,
+                    to: ((step + slot as usize) % 3) as u32 + 2,
+                },
+                _ => FormatRange::Columns {
+                    from: ((step + slot as usize) % 3) as u32 + 1,
+                    to: ((step + slot as usize) % 3) as u32 + 2,
+                },
+            };
+            weight(
+                SyncAction::Edit {
+                    client: client_text,
+                    slot,
+                    base: BaseChoice::Current,
+                    ops: vec![SpecOp::Format {
+                        sheet: sheet.clone(),
+                        range: format_range,
+                        format,
+                    }],
+                },
+                3,
+            );
+            let width_col = ((step + slot as usize) % 4) as u32 + 1;
+            let width_entry = ColumnWidth {
+                column: width_col,
+                width: if (step + slot as usize) % 3 == 0 {
+                    None
+                } else {
+                    Some(60 + ((step * 7 + slot as usize * 13) % 180) as u32)
+                },
+            };
+            weight(
+                SyncAction::Edit {
+                    client: client_num,
+                    slot,
+                    base: BaseChoice::Current,
+                    ops: vec![SpecOp::SetColumnWidths {
+                        sheet: sheet.clone(),
+                        widths: vec![width_entry],
+                    }],
+                },
+                2,
+            );
+            let cond_range = CellRange::new(
+                CellRef::new(1, 1),
+                CellRef::new(((slot as usize % 2) as u32) + 2, ((step % 2) as u32) + 2),
+            )
+            .expect("fixed condfmt range");
+            let cond_op = match (step + slot as usize) % 6 {
+                0 => CondFormatOp::Gt(2.0),
+                1 => CondFormatOp::Lt(4.0),
+                2 => CondFormatOp::Between { min: 1.0, max: 5.0 },
+                3 => CondFormatOp::Eq("2".to_owned()),
+                4 => CondFormatOp::Contains("mk".to_owned()),
+                _ => CondFormatOp::NotEmpty,
+            };
+            let cond_tone = [
+                CondFormatTone::Green,
+                CondFormatTone::Amber,
+                CondFormatTone::Red,
+                CondFormatTone::Blue,
+                CondFormatTone::Violet,
+                CondFormatTone::Accent,
+            ][(step * 3 + slot as usize) % 6];
+            let new_cond_rule = ConditionalFormatRule {
+                range: cond_range,
+                op: cond_op,
+                tone: cond_tone,
+            };
+            let mut cond_rules = sheet_state.conditional_formats.clone();
+            match (step + slot as usize) % 4 {
+                0 => {
+                    if cond_rules.len() < 3 {
+                        cond_rules.push(new_cond_rule);
+                    } else {
+                        let idx = (step + slot as usize) % cond_rules.len();
+                        cond_rules[idx] = new_cond_rule;
+                    }
+                }
+                1 => {
+                    if cond_rules.is_empty() {
+                        cond_rules.push(new_cond_rule);
+                    } else {
+                        let idx = (step + slot as usize) % cond_rules.len();
+                        cond_rules[idx] = new_cond_rule;
+                    }
+                }
+                2 => cond_rules = vec![new_cond_rule],
+                _ => cond_rules.clear(),
+            }
+            weight(
+                SyncAction::Edit {
+                    client: client_clear,
+                    slot,
+                    base: BaseChoice::Current,
+                    ops: vec![SpecOp::SetConditionalFormats {
+                        sheet: sheet.clone(),
+                        rules: cond_rules,
+                    }],
+                },
+                2,
+            );
+            let chart_kind = ChartKind::ALL[(step + slot as usize) % ChartKind::ALL.len()];
+            let chart_range = CellRange::new(
+                CellRef::new(1, 1),
+                CellRef::new(((step % 3) as u32) + 2, ((slot as usize % 3) as u32) + 2),
+            )
+            .expect("fixed chart range");
+            let mut next_chart_id = 1usize;
+            while sheet_state
+                .charts
+                .iter()
+                .any(|chart| chart.id == format!("c{next_chart_id}"))
+            {
+                next_chart_id += 1;
+            }
+            let fresh_chart = SheetChart {
+                id: format!("c{next_chart_id}"),
+                kind: chart_kind,
+                range: chart_range,
+                title: format!("Chart {}", step + slot as usize),
+            };
+            let mut charts = sheet_state.charts.clone();
+            match (step + slot as usize) % 5 {
+                0 => {
+                    if charts.len() < 3 {
+                        charts.push(fresh_chart);
+                    }
+                }
+                1 => {
+                    if let Some(first) = charts.first_mut() {
+                        first.kind = chart_kind;
+                        first.range = chart_range;
+                        first.title = format!("Chart {}", step + slot as usize);
+                    } else {
+                        charts.push(fresh_chart);
+                    }
+                }
+                2 => {
+                    if !charts.is_empty() {
+                        charts.remove(0);
+                    }
+                }
+                3 => charts.clear(),
+                _ => {
+                    if let Some(last) = charts.last_mut() {
+                        last.kind = chart_kind;
+                        last.range = chart_range;
+                    } else {
+                        charts.push(fresh_chart);
+                    }
+                }
+            }
+            weight(
+                SyncAction::Edit {
+                    client: client_num,
+                    slot,
+                    base: BaseChoice::Current,
+                    ops: vec![SpecOp::SetCharts {
+                        sheet: sheet.clone(),
+                        charts,
+                    }],
+                },
+                2,
+            );
+            let sort_start_row = ((step + slot as usize) % 2) as u32 + 1;
+            let sort_range = CellRange::new(
+                CellRef::new(sort_start_row, 1),
+                CellRef::new(
+                    sort_start_row + 2,
+                    if (step + slot as usize) % 3 == 0 {
+                        4
+                    } else {
+                        3
+                    },
+                ),
+            )
+            .expect("fixed sort range");
+            let sort_column =
+                1 + ((step + slot as usize) % (sort_range.end.column as usize)) as u32;
+            let sort_direction = if (step + slot as usize) % 2 == 0 {
+                SortDirection::Asc
+            } else {
+                SortDirection::Desc
+            };
+            weight(
+                SyncAction::Edit {
+                    client: client_text,
+                    slot,
+                    base: BaseChoice::Current,
+                    ops: vec![SpecOp::Sort {
+                        sheet: sheet.clone(),
+                        range: sort_range,
+                        columns: vec![SortColumn {
+                            column: sort_column,
+                            direction: sort_direction,
+                        }],
+                        heading_row: (step + slot as usize) % 4 == 0,
+                    }],
+                },
+                2,
+            );
             let free_sheet = SHEET_POOL
                 .iter()
                 .find(|candidate| !book.has_sheet_ci(candidate))
@@ -4380,7 +6851,7 @@ impl Test for SpreadsheetConcurrentEditTest {
             .iter()
             .rev()
             .filter(|b| open_paths.contains(&&b.path))
-            .take(3)
+            .take(4)
         {
             weight(
                 SyncAction::Reverse {

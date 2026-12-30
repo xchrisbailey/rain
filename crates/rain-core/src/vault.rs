@@ -992,6 +992,7 @@ pub struct PreparedEditSnapshot {
     old_spreadsheet: Arc<Spreadsheet>,
     calculations: Arc<SpreadsheetCalculations>,
     origin: Option<String>,
+    fault_drop_condfmt_on_structure: bool,
 }
 
 /// An edit whose reference and result checks have run and that is ready to commit.
@@ -1150,6 +1151,11 @@ impl PreparedEditSnapshot {
                 )
             })
             .unwrap_or_default();
+        if self.fault_drop_condfmt_on_structure && applied.structure.is_some() {
+            for sheet in &mut updated.sheets {
+                sheet.conditional_formats.clear();
+            }
+        }
         let new_bytes = updated.to_text().into_bytes();
         let new_digest: CalcDigest = Sha256::digest(&new_bytes).into();
         Ok(CheckedSpreadsheetEdit {
@@ -1191,6 +1197,7 @@ pub struct Vault {
     calculations: Arc<SpreadsheetCalculations>,
     take_generation_on_read: AtomicBool,
     fault_skip_spreadsheet_conflict: bool,
+    fault_drop_spreadsheet_condfmt_on_structure: bool,
 }
 
 impl Vault {
@@ -1232,6 +1239,7 @@ impl Vault {
             calculations: Arc::new(SpreadsheetCalculations::default()),
             take_generation_on_read: AtomicBool::new(true),
             fault_skip_spreadsheet_conflict: false,
+            fault_drop_spreadsheet_condfmt_on_structure: false,
         })
     }
 
@@ -1379,6 +1387,11 @@ impl Vault {
     /// Test-only fault switch used by rain-tear planted-bug verification.
     pub fn set_fault_skip_spreadsheet_conflict(&mut self, skip: bool) {
         self.fault_skip_spreadsheet_conflict = skip;
+    }
+
+    /// Fault injection for rain-tear planted-bug verification.
+    pub fn set_fault_drop_spreadsheet_condfmt_on_structure(&mut self, drop: bool) {
+        self.fault_drop_spreadsheet_condfmt_on_structure = drop;
     }
 
     /// Makes revision reads use the stored generation without taking a new one.
@@ -1885,6 +1898,7 @@ impl Vault {
             old_spreadsheet,
             calculations: Arc::clone(&self.calculations),
             origin: batch.origin.clone(),
+            fault_drop_condfmt_on_structure: self.fault_drop_spreadsheet_condfmt_on_structure,
         })
     }
 
