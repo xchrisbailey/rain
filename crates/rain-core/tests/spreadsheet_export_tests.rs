@@ -8,8 +8,9 @@ use rain_core::spreadsheet::import::{
     ImportOptions, plan_import_bytes, plan_import_bytes_with_options,
 };
 use rain_core::spreadsheet::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
-    FrozenPanes, MAX_ROWS, NamedColor, Sheet, Spreadsheet, SpreadsheetDate, apply_format_rule,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ChartKind, ColorChoice, CondFormatOp,
+    CondFormatTone, ConditionalFormatRule, FormatRange, FormatRule, FrozenPanes, MAX_ROWS,
+    NamedColor, Sheet, SheetChart, Spreadsheet, SpreadsheetDate, apply_format_rule,
     simplify_format_rules, whole_sheet_target,
 };
 
@@ -743,4 +744,422 @@ fn xlsx_writes_an_explicit_style_on_every_written_cell() {
         let tag = cell.split('>').next().unwrap();
         assert!(tag.contains(" s=\""), "missing explicit style: {tag}");
     }
+}
+
+fn assert_well_formed_xml(name: &str, text: &str) {
+    let mut reader = quick_xml::Reader::from_reader(text.as_bytes());
+    let mut buffer = Vec::new();
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event_into(&mut buffer) {
+            Ok(quick_xml::events::Event::Start(_)) => depth += 1,
+            Ok(quick_xml::events::Event::End(_)) => {
+                depth = depth.checked_sub(1).expect("balanced closing tag");
+            }
+            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => panic!("{name} is not well-formed XML: {error}\n{text}"),
+        }
+        buffer.clear();
+    }
+    assert_eq!(depth, 0, "{name} has unclosed XML elements");
+}
+
+#[test]
+fn xlsx_exports_conditional_formatting_and_charts_natively() {
+    let mut data = Sheet::new("Data");
+    data.cells
+        .insert(cell("A1"), CellValue::Text("Month".into()));
+    data.cells
+        .insert(cell("B1"), CellValue::Text("Sales".into()));
+    data.cells
+        .insert(cell("C1"), CellValue::Text("Cost".into()));
+    for (index, (month, sales, _cost)) in [
+        ("Jan", 10.0, 4.0),
+        ("Feb", 20.0, 8.0),
+        ("Mar", 30.0, 12.0),
+        ("Apr", 40.0, 16.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = (index + 2) as u32;
+        data.cells
+            .insert(CellRef::new(row, 1), CellValue::Text(month.into()));
+        data.cells
+            .insert(CellRef::new(row, 2), CellValue::Number(sales));
+        data.cells
+            .insert(CellRef::new(row, 3), CellValue::Formula("=B2*0.4".into()));
+        if index == 0 {
+            data.cells
+                .insert(cell("D2"), CellValue::Formula("=SUM(B2:C2)".into()));
+        }
+    }
+    let rules = vec![
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("B2:B20").unwrap(),
+            op: CondFormatOp::Gt(10.0),
+            tone: CondFormatTone::Green,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("C2:C20").unwrap(),
+            op: CondFormatOp::Lt(-5.5),
+            tone: CondFormatTone::Amber,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("D2:D20").unwrap(),
+            op: CondFormatOp::Gte(0.0),
+            tone: CondFormatTone::Red,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("E2:E20").unwrap(),
+            op: CondFormatOp::Lte(100.0),
+            tone: CondFormatTone::Blue,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("F2:F20").unwrap(),
+            op: CondFormatOp::Between { min: 1.0, max: 5.0 },
+            tone: CondFormatTone::Violet,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("G2:G20").unwrap(),
+            op: CondFormatOp::Eq("42".into()),
+            tone: CondFormatTone::Accent,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("H2:H20").unwrap(),
+            op: CondFormatOp::NotEq("hello \"world\"".into()),
+            tone: CondFormatTone::Amber,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("I2:I20").unwrap(),
+            op: CondFormatOp::Contains("a&b \"c\" <d>".into()),
+            tone: CondFormatTone::Red,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("J2:J20").unwrap(),
+            op: CondFormatOp::NotEmpty,
+            tone: CondFormatTone::Green,
+        },
+    ];
+    data.conditional_formats = rules;
+    data.charts = vec![
+        SheetChart {
+            id: "bar".into(),
+            kind: ChartKind::Bar,
+            range: CellRange::parse_a1("A1:B5").unwrap(),
+            title: "Sales & <Growth> \"Q1\"".into(),
+        },
+        SheetChart {
+            id: "line".into(),
+            kind: ChartKind::Line,
+            range: CellRange::parse_a1("A1:C5").unwrap(),
+            title: "Revenue vs Cost".into(),
+        },
+        SheetChart {
+            id: "pie".into(),
+            kind: ChartKind::Pie,
+            range: CellRange::parse_a1("A1:B5").unwrap(),
+            title: "Budget Split".into(),
+        },
+    ];
+    let mut summary = Sheet::new("Summary");
+    summary
+        .cells
+        .insert(cell("A1"), CellValue::Text("Total".into()));
+    summary
+        .cells
+        .insert(cell("B1"), CellValue::Formula("=SUM(Data!B2:B5)".into()));
+    let spreadsheet = Spreadsheet::new(vec![data.clone(), summary]);
+    let results = ExportResults::calculate(&spreadsheet).unwrap();
+    let exported = export_xlsx(&spreadsheet, &results).unwrap();
+
+    let names = zip_names(&exported.bytes);
+    for expected in [
+        "xl/worksheets/sheet1.xml",
+        "xl/worksheets/sheet2.xml",
+        "xl/worksheets/_rels/sheet1.xml.rels",
+        "xl/drawings/drawing1.xml",
+        "xl/drawings/_rels/drawing1.xml.rels",
+        "xl/charts/chart1.xml",
+        "xl/charts/chart2.xml",
+        "xl/charts/chart3.xml",
+    ] {
+        assert!(names.contains(&expected.to_owned()), "missing {expected}");
+    }
+    assert!(!names.contains(&"xl/worksheets/_rels/sheet2.xml.rels".to_owned()));
+    assert!(!names.contains(&"xl/drawings/drawing2.xml".to_owned()));
+    assert!(!names.contains(&"xl/charts/chart4.xml".to_owned()));
+
+    let content_types = zip_text(&exported.bytes, "[Content_Types].xml");
+    assert!(
+        content_types.contains(
+            "<Override PartName=\"/xl/drawings/drawing1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>"
+        ),
+        "{content_types}"
+    );
+    for chart in 1..=3 {
+        assert!(
+            content_types.contains(&format!(
+                "<Override PartName=\"/xl/charts/chart{chart}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>"
+            )),
+            "{content_types}"
+        );
+    }
+    assert!(!content_types.contains("drawing2.xml"));
+    assert_well_formed_xml("[Content_Types].xml", &content_types);
+
+    let styles = zip_text(&exported.bytes, "xl/styles.xml");
+    assert!(styles.contains("<dxfs count=\"6\">"), "{styles}");
+    for fill in [
+        "FFDEF3E4", "FFFCF0D0", "FFFAE3E7", "FFDDE8FA", "FFE9E2FA", "FFFFE8D2",
+    ] {
+        assert!(
+            styles.contains(&format!("<bgColor rgb=\"{fill}\"/>")),
+            "missing fill {fill}: {styles}"
+        );
+    }
+    assert!(
+        styles.contains("<patternFill patternType=\"solid\">"),
+        "{styles}"
+    );
+    assert!(
+        styles.contains("<font><color rgb=\"FF256B3F\"/></font>"),
+        "{styles}"
+    );
+    assert_well_formed_xml("xl/styles.xml", &styles);
+
+    let sheet1 = zip_text(&exported.bytes, "xl/worksheets/sheet1.xml");
+    assert!(
+        sheet1.contains("<conditionalFormatting sqref=\"B2:B20\">"),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains(
+            "<cfRule type=\"cellIs\" dxfId=\"0\" priority=\"1\" operator=\"greaterThan\"><formula>10</formula></cfRule>"
+        ),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains(
+            "<cfRule type=\"cellIs\" dxfId=\"1\" priority=\"2\" operator=\"lessThan\"><formula>-5.5</formula></cfRule>"
+        ),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains("operator=\"greaterThanOrEqual\"><formula>0</formula>"),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains("operator=\"lessThanOrEqual\"><formula>100</formula>"),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains("operator=\"between\"><formula>1</formula><formula>5</formula></cfRule>"),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains("operator=\"equal\"><formula>42</formula></cfRule>"),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains("operator=\"notEqual\"><formula>\"hello \"\"world\"\"\"</formula>"),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains(
+            "<cfRule type=\"containsText\" dxfId=\"2\" priority=\"8\" operator=\"containsText\" text=\"a&amp;b &quot;c&quot; &lt;d&gt;\"><formula>NOT(ISERROR(SEARCH(\"a&amp;b \"\"c\"\" &lt;d&gt;\",I2)))</formula></cfRule>"
+        ),
+        "{sheet1}"
+    );
+    assert!(
+        sheet1.contains(
+            "<cfRule type=\"notContainsBlanks\" dxfId=\"0\" priority=\"9\"><formula>LEN(TRIM(J2))&gt;0</formula></cfRule>"
+        ),
+        "{sheet1}"
+    );
+    assert!(sheet1.contains("<drawing r:id=\"rId1\"/>"), "{sheet1}");
+    let cf_index = sheet1.find("<conditionalFormatting").unwrap();
+    let drawing_index = sheet1.find("<drawing ").unwrap();
+    let sheet_data_end = sheet1.find("</sheetData>").unwrap();
+    assert!(
+        sheet_data_end < cf_index && cf_index < drawing_index,
+        "{sheet1}"
+    );
+    assert_well_formed_xml("xl/worksheets/sheet1.xml", &sheet1);
+    let sheet2 = zip_text(&exported.bytes, "xl/worksheets/sheet2.xml");
+    assert!(!sheet2.contains("<drawing"), "{sheet2}");
+    assert!(!sheet2.contains("<conditionalFormatting"), "{sheet2}");
+    assert_well_formed_xml("xl/worksheets/sheet2.xml", &sheet2);
+
+    let sheet_rels = zip_text(&exported.bytes, "xl/worksheets/_rels/sheet1.xml.rels");
+    assert!(
+        sheet_rels.contains(
+            "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/>"
+        ),
+        "{sheet_rels}"
+    );
+    assert_well_formed_xml("sheet1 rels", &sheet_rels);
+
+    let drawing = zip_text(&exported.bytes, "xl/drawings/drawing1.xml");
+    assert_eq!(
+        drawing.matches("<xdr:twoCellAnchor").count(),
+        3,
+        "{drawing}"
+    );
+    for rel in 1..=3 {
+        assert!(drawing.contains(&format!("r:id=\"rId{rel}\"")), "{drawing}");
+    }
+    assert!(drawing.contains("<xdr:row>0</xdr:row>"), "{drawing}");
+    assert!(drawing.contains("<xdr:row>16</xdr:row>"), "{drawing}");
+    assert!(drawing.contains("<xdr:row>32</xdr:row>"), "{drawing}");
+    assert_well_formed_xml("xl/drawings/drawing1.xml", &drawing);
+
+    let drawing_rels = zip_text(&exported.bytes, "xl/drawings/_rels/drawing1.xml.rels");
+    for (rel, chart) in [(1, 1), (2, 2), (3, 3)] {
+        assert!(
+            drawing_rels.contains(&format!(
+                "<Relationship Id=\"rId{rel}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{chart}.xml\"/>"
+            )),
+            "{drawing_rels}"
+        );
+    }
+    assert_well_formed_xml("drawing1 rels", &drawing_rels);
+
+    let chart1 = zip_text(&exported.bytes, "xl/charts/chart1.xml");
+    assert!(chart1.contains("<c:barChart>"), "{chart1}");
+    assert!(
+        chart1.contains("<a:t>Sales &amp; &lt;Growth&gt; &quot;Q1&quot;</a:t>"),
+        "{chart1}"
+    );
+    assert!(chart1.contains("<c:f>'Data'!$A$2:$A$5</c:f>"), "{chart1}");
+    assert!(chart1.contains("<c:f>'Data'!$B$2:$B$5</c:f>"), "{chart1}");
+    assert!(chart1.contains("<c:f>'Data'!$B$1</c:f>"), "{chart1}");
+    assert!(
+        chart1.contains("<c:legend><c:legendPos val=\"b\"/>"),
+        "{chart1}"
+    );
+    assert_well_formed_xml("xl/charts/chart1.xml", &chart1);
+
+    let chart2 = zip_text(&exported.bytes, "xl/charts/chart2.xml");
+    assert!(chart2.contains("<c:lineChart>"), "{chart2}");
+    assert!(chart2.contains("<c:f>'Data'!$B$2:$B$5</c:f>"), "{chart2}");
+    assert!(chart2.contains("<c:f>'Data'!$C$2:$C$5</c:f>"), "{chart2}");
+    assert!(chart2.contains("<c:f>'Data'!$C$1</c:f>"), "{chart2}");
+    assert_well_formed_xml("xl/charts/chart2.xml", &chart2);
+
+    let chart3 = zip_text(&exported.bytes, "xl/charts/chart3.xml");
+    assert!(chart3.contains("<c:pieChart>"), "{chart3}");
+    assert_eq!(chart3.matches("<c:ser>").count(), 1, "{chart3}");
+    assert!(chart3.contains("<c:f>'Data'!$B$2:$B$5</c:f>"), "{chart3}");
+    assert_well_formed_xml("xl/charts/chart3.xml", &chart3);
+
+    let plan = plan_import_bytes("charts.xlsx", &exported.bytes).unwrap();
+    let imported = &plan.spreadsheet.sheets[0];
+    assert_eq!(imported.name, "Data");
+    for (address, expected) in &data.cells {
+        assert_eq!(
+            imported.cells.get(address),
+            Some(expected),
+            "cell {}",
+            address.to_a1()
+        );
+    }
+    let imported_summary = &plan.spreadsheet.sheets[1];
+    assert_eq!(imported_summary.name, "Summary");
+    assert_eq!(
+        imported_summary.cells.get(&cell("B1")),
+        Some(&CellValue::Formula("=SUM(Data!B2:B5)".into()))
+    );
+    assert_eq!(
+        imported_summary.cells.get(&cell("A1")),
+        Some(&CellValue::Text("Total".into()))
+    );
+}
+
+#[test]
+fn xlsx_charts_on_later_sheets_number_parts_by_sheet() {
+    let mut first = Sheet::new("Plain");
+    first.cells.insert(cell("A1"), CellValue::Number(1.0));
+    let mut second = Sheet::new("O'Brien Data");
+    second
+        .cells
+        .insert(cell("A1"), CellValue::Text("Name".into()));
+    second
+        .cells
+        .insert(cell("B1"), CellValue::Text("Value".into()));
+    second
+        .cells
+        .insert(cell("A2"), CellValue::Text("One".into()));
+    second.cells.insert(cell("B2"), CellValue::Number(2.0));
+    second.charts.push(SheetChart {
+        id: "single".into(),
+        kind: ChartKind::Bar,
+        range: CellRange::parse_a1("A1:B2").unwrap(),
+        title: "Only Chart".into(),
+    });
+    let spreadsheet = Spreadsheet::new(vec![first, second]);
+    let results = ExportResults::calculate(&spreadsheet).unwrap();
+    let exported = export_xlsx(&spreadsheet, &results).unwrap();
+    let names = zip_names(&exported.bytes);
+    assert!(names.contains(&"xl/drawings/drawing2.xml".to_owned()));
+    assert!(names.contains(&"xl/charts/chart1.xml".to_owned()));
+    assert!(!names.contains(&"xl/drawings/drawing1.xml".to_owned()));
+    assert!(!names.contains(&"xl/worksheets/_rels/sheet1.xml.rels".to_owned()));
+    assert!(names.contains(&"xl/worksheets/_rels/sheet2.xml.rels".to_owned()));
+    let sheet1 = zip_text(&exported.bytes, "xl/worksheets/sheet1.xml");
+    assert!(!sheet1.contains("<drawing"), "{sheet1}");
+    let sheet2 = zip_text(&exported.bytes, "xl/worksheets/sheet2.xml");
+    assert!(sheet2.contains("<drawing r:id=\"rId1\"/>"), "{sheet2}");
+    let chart = zip_text(&exported.bytes, "xl/charts/chart1.xml");
+    assert!(
+        chart.contains("<c:f>'O''Brien Data'!$B$2:$B$2</c:f>")
+            || chart.contains("<c:f>'O''Brien Data'!$B$2</c:f>"),
+        "{chart}"
+    );
+    let content_types = zip_text(&exported.bytes, "[Content_Types].xml");
+    assert!(
+        content_types.contains("/xl/drawings/drawing2.xml"),
+        "{content_types}"
+    );
+    assert!(
+        content_types.contains("/xl/charts/chart1.xml"),
+        "{content_types}"
+    );
+    let plan = plan_import_bytes("later.xlsx", &exported.bytes).unwrap();
+    assert_eq!(
+        plan.spreadsheet.sheets[1].cells.get(&cell("B2")),
+        Some(&CellValue::Number(2.0))
+    );
+}
+
+#[test]
+fn xlsx_without_conditional_formatting_or_charts_stays_minimal() {
+    let mut sheet = Sheet::new("Plain");
+    sheet
+        .cells
+        .insert(cell("A1"), CellValue::Text("Hello".into()));
+    sheet
+        .cells
+        .insert(cell("B1"), CellValue::Formula("=1+1".into()));
+    let spreadsheet = Spreadsheet::new(vec![sheet]);
+    let results = ExportResults::calculate(&spreadsheet).unwrap();
+    let exported = export_xlsx(&spreadsheet, &results).unwrap();
+    let names = zip_names(&exported.bytes);
+    for name in &names {
+        assert!(!name.contains("drawing"), "{name}");
+        assert!(!name.contains("chart"), "{name}");
+        assert!(!name.contains("_rels/sheet"), "{name}");
+    }
+    let styles = zip_text(&exported.bytes, "xl/styles.xml");
+    assert!(styles.contains("<dxfs count=\"0\"/>"), "{styles}");
+    let sheet_xml = zip_text(&exported.bytes, "xl/worksheets/sheet1.xml");
+    assert!(!sheet_xml.contains("<conditionalFormatting"), "{sheet_xml}");
+    assert!(!sheet_xml.contains("<drawing"), "{sheet_xml}");
+    let content_types = zip_text(&exported.bytes, "[Content_Types].xml");
+    assert!(!content_types.contains("drawing"), "{content_types}");
+    assert!(!content_types.contains("chart"), "{content_types}");
+    assert_well_formed_xml("[Content_Types].xml", &content_types);
+    assert_well_formed_xml("xl/styles.xml", &styles);
+    assert_well_formed_xml("xl/worksheets/sheet1.xml", &sheet_xml);
 }

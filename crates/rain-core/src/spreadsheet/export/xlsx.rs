@@ -9,9 +9,10 @@ use super::super::import::date_from_serial;
 use super::super::import::formula::has_external_reference;
 use super::super::import::xlsx::{DateSystem, is_date_number_format};
 use super::super::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, FormatRange, FormatRule,
-    FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, ResolvedCellFormat, Sheet, Spreadsheet,
-    SpreadsheetDate, column_letters, format_number, resolve_format,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ChartKind, ColorChoice, CondFormatOp,
+    CondFormatTone, FormatRange, FormatRule, FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor,
+    ResolvedCellFormat, Sheet, SheetChart, Spreadsheet, SpreadsheetDate, column_letters,
+    format_number, resolve_format,
 };
 use super::formula::{PreparedFormula, prepare_formula};
 use super::{
@@ -49,6 +50,9 @@ pub(crate) fn write(
     let mut shared = SharedStrings::default();
     let mut has_dynamic_arrays = false;
     let mut sheets_xml = Vec::with_capacity(spreadsheet.sheets.len());
+    let mut chart_parts: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut drawing_sheets: Vec<usize> = Vec::new();
+    let mut chart_count = 0usize;
     for (index, sheet) in spreadsheet.sheets.iter().enumerate() {
         let sheet_results = results.sheet(index, &sheet.name);
         let xml = build_sheet(
@@ -62,12 +66,43 @@ pub(crate) fn write(
             &mut has_dynamic_arrays,
         )?;
         sheets_xml.push(xml);
+        if !sheet.charts.is_empty() {
+            let sheet_number = index + 1;
+            let mut chart_numbers = Vec::with_capacity(sheet.charts.len());
+            for chart in &sheet.charts {
+                chart_count += 1;
+                chart_numbers.push(chart_count);
+                chart_parts.push((
+                    format!("xl/charts/chart{chart_count}.xml"),
+                    chart_xml(chart, &names.exported[index]).into_bytes(),
+                ));
+            }
+            chart_parts.push((
+                format!("xl/drawings/drawing{sheet_number}.xml"),
+                drawing_xml(chart_numbers.len()).into_bytes(),
+            ));
+            chart_parts.push((
+                format!("xl/drawings/_rels/drawing{sheet_number}.xml.rels"),
+                drawing_rels_xml(&chart_numbers).into_bytes(),
+            ));
+            chart_parts.push((
+                format!("xl/worksheets/_rels/sheet{sheet_number}.xml.rels"),
+                sheet_rels_xml(sheet_number).into_bytes(),
+            ));
+            drawing_sheets.push(sheet_number);
+        }
     }
 
     let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
     parts.push((
         "[Content_Types].xml".to_owned(),
-        content_types_xml(spreadsheet.sheets.len(), has_dynamic_arrays).into_bytes(),
+        content_types_xml(
+            spreadsheet.sheets.len(),
+            has_dynamic_arrays,
+            &drawing_sheets,
+            chart_count,
+        )
+        .into_bytes(),
     ));
     parts.push((
         "_rels/.rels".to_owned(),
@@ -99,6 +134,7 @@ pub(crate) fn write(
             METADATA_XML.as_bytes().to_vec(),
         ));
     }
+    parts.extend(chart_parts);
     for (index, xml) in sheets_xml.into_iter().enumerate() {
         parts.push((
             format!("xl/worksheets/sheet{}.xml", index + 1),
@@ -132,7 +168,12 @@ fn zip_parts(parts: &[(String, Vec<u8>)]) -> Result<Vec<u8>, ExportError> {
     Ok(cursor.into_inner())
 }
 
-fn content_types_xml(sheet_count: usize, dynamic: bool) -> String {
+fn content_types_xml(
+    sheet_count: usize,
+    dynamic: bool,
+    drawing_sheets: &[usize],
+    chart_count: usize,
+) -> String {
     let mut out = String::from(XML_DECL);
     out.push_str("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
     out.push_str("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
@@ -148,6 +189,16 @@ fn content_types_xml(sheet_count: usize, dynamic: bool) -> String {
     out.push_str("<Override PartName=\"/xl/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>");
     if dynamic {
         out.push_str("<Override PartName=\"/xl/metadata.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheetMetadata+xml\"/>");
+    }
+    for sheet_number in drawing_sheets {
+        out.push_str(&format!(
+            "<Override PartName=\"/xl/drawings/drawing{sheet_number}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>"
+        ));
+    }
+    for chart_number in 1..=chart_count {
+        out.push_str(&format!(
+            "<Override PartName=\"/xl/charts/chart{chart_number}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>"
+        ));
     }
     out.push_str("</Types>");
     out
@@ -331,6 +382,23 @@ fn rgb_hex(rgb: (u8, u8, u8)) -> String {
     format!("FF{:02X}{:02X}{:02X}", rgb.0, rgb.1, rgb.2)
 }
 
+fn condfmt_tone_rgb(tone: CondFormatTone, text: bool) -> (u8, u8, u8) {
+    match (tone, text) {
+        (CondFormatTone::Green, false) => (0xDE, 0xF3, 0xE4),
+        (CondFormatTone::Green, true) => (0x25, 0x6B, 0x3F),
+        (CondFormatTone::Amber, false) => (0xFC, 0xF0, 0xD0),
+        (CondFormatTone::Amber, true) => (0x8A, 0x61, 0x00),
+        (CondFormatTone::Red, false) => (0xFA, 0xE3, 0xE7),
+        (CondFormatTone::Red, true) => (0xB0, 0x3A, 0x48),
+        (CondFormatTone::Blue, false) => (0xDD, 0xE8, 0xFA),
+        (CondFormatTone::Blue, true) => (0x2B, 0x5D, 0xA8),
+        (CondFormatTone::Violet, false) => (0xE9, 0xE2, 0xFA),
+        (CondFormatTone::Violet, true) => (0x70, 0x44, 0xAA),
+        (CondFormatTone::Accent, false) => (0xFF, 0xE8, 0xD2),
+        (CondFormatTone::Accent, true) => (0x9A, 0x4B, 0x12),
+    }
+}
+
 fn align_byte(align: Alignment) -> u8 {
     match align {
         Alignment::Auto => 0,
@@ -487,6 +555,7 @@ struct StyleBook {
     num_fmt_ids: HashMap<String, u32>,
     xfs: Vec<XfEntry>,
     xf_ids: HashMap<StyleKey, u32>,
+    dxfs: Vec<CondFormatTone>,
 }
 
 impl Default for StyleBook {
@@ -514,6 +583,7 @@ impl Default for StyleBook {
                 spec: default_spec,
             }],
             xf_ids: HashMap::new(),
+            dxfs: Vec::new(),
         }
     }
 }
@@ -599,6 +669,15 @@ impl StyleBook {
 
     fn xf_spec(&self, id: u32) -> Option<&StyleSpec> {
         self.xfs.get(id as usize).map(|entry| &entry.spec)
+    }
+
+    fn intern_dxf(&mut self, tone: CondFormatTone) -> u32 {
+        if let Some(index) = self.dxfs.iter().position(|existing| *existing == tone) {
+            return index as u32;
+        }
+        let index = self.dxfs.len() as u32;
+        self.dxfs.push(tone);
+        index
     }
 
     fn to_xml(&self) -> String {
@@ -695,7 +774,19 @@ impl StyleBook {
         }
         out.push_str("</cellXfs>");
         out.push_str("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
-        out.push_str("<dxfs count=\"0\"/>");
+        if self.dxfs.is_empty() {
+            out.push_str("<dxfs count=\"0\"/>");
+        } else {
+            out.push_str(&format!("<dxfs count=\"{}\">", self.dxfs.len()));
+            for tone in &self.dxfs {
+                let fill = rgb_hex(condfmt_tone_rgb(*tone, false));
+                let text = rgb_hex(condfmt_tone_rgb(*tone, true));
+                out.push_str(&format!(
+                    "<dxf><font><color rgb=\"{text}\"/></font><fill><patternFill patternType=\"solid\"><bgColor rgb=\"{fill}\"/></patternFill></fill></dxf>"
+                ));
+            }
+            out.push_str("</dxfs>");
+        }
         out.push_str("</styleSheet>");
         out
     }
@@ -1394,10 +1485,296 @@ fn build_sheet(
             out.push_str("</row>");
         }
     }
-    out.push_str("</sheetData></worksheet>");
+    out.push_str("</sheetData>");
+    out.push_str(&conditional_formatting_xml(sheet, styles));
+    if !sheet.charts.is_empty() {
+        out.push_str("<drawing r:id=\"rId1\"/>");
+    }
+    out.push_str("</worksheet>");
     Ok(out)
 }
 
+fn conditional_formatting_xml(sheet: &Sheet, styles: &mut StyleBook) -> String {
+    let mut out = String::new();
+    for (index, rule) in sheet.conditional_formats.iter().enumerate() {
+        let dxf_id = styles.intern_dxf(rule.tone);
+        let priority = index + 1;
+        let sqref = escape_attr(&rule.range.to_string());
+        let top_left = rule.range.start.to_a1();
+        out.push_str(&format!("<conditionalFormatting sqref=\"{sqref}\">"));
+        match &rule.op {
+            CondFormatOp::Gt(value) => out.push_str(&format!(
+                "<cfRule type=\"cellIs\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"greaterThan\"><formula>{}</formula></cfRule>",
+                escape_formula_text(&format_number(*value))
+            )),
+            CondFormatOp::Lt(value) => out.push_str(&format!(
+                "<cfRule type=\"cellIs\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"lessThan\"><formula>{}</formula></cfRule>",
+                escape_formula_text(&format_number(*value))
+            )),
+            CondFormatOp::Gte(value) => out.push_str(&format!(
+                "<cfRule type=\"cellIs\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"greaterThanOrEqual\"><formula>{}</formula></cfRule>",
+                escape_formula_text(&format_number(*value))
+            )),
+            CondFormatOp::Lte(value) => out.push_str(&format!(
+                "<cfRule type=\"cellIs\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"lessThanOrEqual\"><formula>{}</formula></cfRule>",
+                escape_formula_text(&format_number(*value))
+            )),
+            CondFormatOp::Between { min, max } => out.push_str(&format!(
+                "<cfRule type=\"cellIs\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"between\"><formula>{}</formula><formula>{}</formula></cfRule>",
+                escape_formula_text(&format_number(*min)),
+                escape_formula_text(&format_number(*max))
+            )),
+            CondFormatOp::Eq(expected) => out.push_str(&format!(
+                "<cfRule type=\"cellIs\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"equal\"><formula>{}</formula></cfRule>",
+                escape_formula_text(&excel_operand(expected))
+            )),
+            CondFormatOp::NotEq(expected) => out.push_str(&format!(
+                "<cfRule type=\"cellIs\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"notEqual\"><formula>{}</formula></cfRule>",
+                escape_formula_text(&excel_operand(expected))
+            )),
+            CondFormatOp::Contains(needle) => {
+                let text = escape_attr(needle);
+                let literal = escape_formula_text(&excel_string_literal(needle));
+                out.push_str(&format!(
+                    "<cfRule type=\"containsText\" dxfId=\"{dxf_id}\" priority=\"{priority}\" operator=\"containsText\" text=\"{text}\"><formula>NOT(ISERROR(SEARCH({literal},{top_left})))</formula></cfRule>"
+                ));
+            }
+            CondFormatOp::NotEmpty => out.push_str(&format!(
+                "<cfRule type=\"notContainsBlanks\" dxfId=\"{dxf_id}\" priority=\"{priority}\"><formula>{}</formula></cfRule>",
+                escape_formula_text(&format!("LEN(TRIM({top_left}))>0"))
+            )),
+        }
+        out.push_str("</conditionalFormatting>");
+    }
+    out
+}
+
+fn excel_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn excel_operand(raw: &str) -> String {
+    if let Ok(value) = raw.trim().parse::<f64>()
+        && value.is_finite()
+    {
+        return format_number(value);
+    }
+    excel_string_literal(raw)
+}
+
+const CAT_AXIS_ID: &str = "111111111";
+const VAL_AXIS_ID: &str = "222222222";
+
+struct ChartSeries {
+    name: Option<CellRange>,
+    categories: Option<CellRange>,
+    values: CellRange,
+}
+
+fn chart_series(range: CellRange) -> Vec<ChartSeries> {
+    let rows = range.end.row - range.start.row + 1;
+    let cols = range.end.column - range.start.column + 1;
+    if cols == 1 {
+        return vec![ChartSeries {
+            name: None,
+            categories: None,
+            values: range,
+        }];
+    }
+    let has_header = rows >= 2;
+    let data_start_row = range.start.row + u32::from(has_header);
+    let categories = CellRange::new(
+        CellRef::new(data_start_row, range.start.column),
+        CellRef::new(range.end.row, range.start.column),
+    )
+    .ok();
+    let mut series = Vec::new();
+    for column in (range.start.column + 1)..=range.end.column {
+        let Ok(values) = CellRange::new(
+            CellRef::new(data_start_row, column),
+            CellRef::new(range.end.row, column),
+        ) else {
+            continue;
+        };
+        let name = has_header.then(|| CellRange::single(CellRef::new(range.start.row, column)));
+        series.push(ChartSeries {
+            name,
+            categories,
+            values,
+        });
+    }
+    series
+}
+
+fn absolute_cell_ref(cell: CellRef) -> String {
+    format!("${}${}", column_letters(cell.column), cell.row)
+}
+
+fn absolute_range_ref(range: CellRange) -> String {
+    if range.start == range.end {
+        absolute_cell_ref(range.start)
+    } else {
+        format!(
+            "{}:{}",
+            absolute_cell_ref(range.start),
+            absolute_cell_ref(range.end)
+        )
+    }
+}
+
+fn chart_formula(sheet_name: &str, range: CellRange) -> String {
+    let quoted = sheet_name.replace('\'', "''");
+    format!("'{quoted}'!{}", absolute_range_ref(range))
+}
+
+fn chart_series_xml(series: &ChartSeries, index: usize, sheet_name: &str) -> String {
+    let mut out = String::from("<c:ser>");
+    out.push_str(&format!(
+        "<c:idx val=\"{index}\"/><c:order val=\"{index}\"/>"
+    ));
+    if let Some(name) = series.name {
+        out.push_str(&format!(
+            "<c:tx><c:strRef><c:f>{}</c:f></c:strRef></c:tx>",
+            escape_formula_text(&chart_formula(sheet_name, name))
+        ));
+    }
+    if let Some(categories) = series.categories {
+        out.push_str(&format!(
+            "<c:cat><c:strRef><c:f>{}</c:f></c:strRef></c:cat>",
+            escape_formula_text(&chart_formula(sheet_name, categories))
+        ));
+    }
+    out.push_str(&format!(
+        "<c:val><c:numRef><c:f>{}</c:f></c:numRef></c:val>",
+        escape_formula_text(&chart_formula(sheet_name, series.values))
+    ));
+    out.push_str("</c:ser>");
+    out
+}
+
+fn cat_axis_xml() -> String {
+    format!(
+        "<c:catAx><c:axId val=\"{CAT_AXIS_ID}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"{VAL_AXIS_ID}\"/><c:crosses val=\"autoZero\"/><c:auto val=\"1\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"0\"/></c:catAx>"
+    )
+}
+
+fn val_axis_xml() -> String {
+    format!(
+        "<c:valAx><c:axId val=\"{VAL_AXIS_ID}\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/><c:majorGridlines/><c:numFmt formatCode=\"General\" sourceLinked=\"1\"/><c:majorTickMark val=\"out\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"{CAT_AXIS_ID}\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/></c:valAx>"
+    )
+}
+
+fn chart_xml(chart: &SheetChart, sheet_name: &str) -> String {
+    let title = if chart.title.trim().is_empty() {
+        chart.display_title()
+    } else {
+        chart.title.clone()
+    };
+    let all_series = chart_series(chart.range);
+    let series: Vec<&ChartSeries> = match chart.kind {
+        ChartKind::Pie => all_series.iter().take(1).collect(),
+        ChartKind::Bar | ChartKind::Line => all_series.iter().collect(),
+    };
+    let mut out = String::from(XML_DECL);
+    out.push_str("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+    out.push_str("<c:chart>");
+    out.push_str(&format!(
+        "<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"en-US\"/><a:t>{}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>",
+        escape_text(&title)
+    ));
+    out.push_str("<c:autoTitleDeleted val=\"0\"/>");
+    out.push_str("<c:plotArea><c:layout/>");
+    let mut rendered_series = String::new();
+    for (index, ser) in series.iter().enumerate() {
+        rendered_series.push_str(&chart_series_xml(ser, index, sheet_name));
+    }
+    match chart.kind {
+        ChartKind::Bar => {
+            out.push_str("<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>");
+            out.push_str(&rendered_series);
+            out.push_str(&format!(
+                "<c:gapWidth val=\"150\"/><c:axId val=\"{CAT_AXIS_ID}\"/><c:axId val=\"{VAL_AXIS_ID}\"/></c:barChart>"
+            ));
+            out.push_str(&cat_axis_xml());
+            out.push_str(&val_axis_xml());
+        }
+        ChartKind::Line => {
+            out.push_str("<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/>");
+            out.push_str(&rendered_series);
+            out.push_str(&format!(
+                "<c:marker val=\"1\"/><c:axId val=\"{CAT_AXIS_ID}\"/><c:axId val=\"{VAL_AXIS_ID}\"/></c:lineChart>"
+            ));
+            out.push_str(&cat_axis_xml());
+            out.push_str(&val_axis_xml());
+        }
+        ChartKind::Pie => {
+            out.push_str("<c:pieChart><c:varyColors val=\"1\"/>");
+            out.push_str(&rendered_series);
+            out.push_str("<c:firstSliceAng val=\"0\"/></c:pieChart>");
+        }
+    }
+    out.push_str("</c:plotArea>");
+    out.push_str("<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>");
+    out.push_str("<c:plotVisOnly val=\"1\"/>");
+    out.push_str("</c:chart>");
+    out.push_str("</c:chartSpace>");
+    out
+}
+
+fn drawing_xml(chart_count: usize) -> String {
+    let mut out = String::from(XML_DECL);
+    out.push_str("<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+    for index in 0..chart_count {
+        let top_row = index * 16;
+        let bottom_row = top_row + 15;
+        let rel_id = index + 1;
+        out.push_str("<xdr:twoCellAnchor editAs=\"oneCell\">");
+        out.push_str(&format!(
+            "<xdr:from><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{top_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>"
+        ));
+        out.push_str(&format!(
+            "<xdr:to><xdr:col>12</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{bottom_row}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>"
+        ));
+        out.push_str(&format!(
+            "<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{}\" name=\"Chart {}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\"><c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId{rel_id}\"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/>",
+            index + 2,
+            index + 1
+        ));
+        out.push_str("</xdr:twoCellAnchor>");
+    }
+    out.push_str("</xdr:wsDr>");
+    out
+}
+
+fn drawing_rels_xml(chart_numbers: &[usize]) -> String {
+    let mut out = String::from(XML_DECL);
+    out.push_str(
+        "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">",
+    );
+    for (index, chart_number) in chart_numbers.iter().enumerate() {
+        let rel_id = index + 1;
+        out.push_str(&format!(
+            "<Relationship Id=\"rId{rel_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{chart_number}.xml\"/>"
+        ));
+    }
+    out.push_str("</Relationships>");
+    out
+}
+
+fn sheet_rels_xml(sheet_number: usize) -> String {
+    format!(
+        "{XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{sheet_number}.xml\"/></Relationships>"
+    )
+}
 fn sheet_views_xml(frozen: FrozenPanes, report: &mut ExportReport) -> String {
     let mut rows = frozen.rows;
     let mut columns = frozen.columns;
