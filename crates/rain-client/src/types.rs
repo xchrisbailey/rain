@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 
 use rain_core::{
-    AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
-    CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageQueryRow, PageRevision, PageSummary, ResultChange, SavedView, SearchHit, SheetCellRef,
-    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences,
-    TemplateSummary, TodoItem, TrashItem,
+    ActivityEntry, AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences,
+    CalendarSource, CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page,
+    PagePath, PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, ResultChange,
+    SavedView, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary,
+    TagSummary, TemplatePreferences, TemplateSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -110,6 +110,16 @@ pub(crate) struct PageListEnvelope {
 #[derive(Deserialize)]
 pub(crate) struct AttachmentListEnvelope {
     pub(crate) attachments: Vec<AttachmentInfo>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ActivityListEnvelope {
+    pub(crate) entries: Vec<ActivityEntry>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PageHistoryEnvelope {
+    pub(crate) snapshots: Vec<PageSnapshotSummary>,
 }
 
 #[derive(Deserialize)]

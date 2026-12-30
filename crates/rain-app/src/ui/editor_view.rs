@@ -291,6 +291,23 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(
             palette
                 .style_control(
+                    el().key("editor-history-btn")
+                        .role("button")
+                        .label("Page History")
+                        .px(7.0)
+                        .py(3.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_history_modal(crate::app::HistoryModalTab::PageHistory);
+                })
+                .child(icon(&icons::CLOCK, 13.0).color(palette.fg_muted)),
+        )
+        .child(
+            palette
+                .style_control(
                     el().key("editor-backlinks-btn")
                         .role("button")
                         .label("Toggle Backlinks")

@@ -6,6 +6,7 @@ pub mod config;
 pub mod domain;
 pub mod export;
 pub mod graph;
+pub mod history;
 pub mod index;
 pub mod markdown;
 pub mod paths;
@@ -28,6 +29,10 @@ pub use domain::{
 };
 pub use export::{PageExportFormat, PageExportOptions, export_page_html, export_page_pdf};
 pub use graph::{GraphEdge, GraphNode, VaultGraph};
+pub use history::{
+    ActivityEntry, ActivitySource, DiffLine, DiffLineKind, MAX_ACTIVITY_ENTRIES,
+    MAX_SNAPSHOTS_PER_PAGE, PageHistoryDiff, PageSnapshotSummary, compute_line_diff,
+};
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{
     extract_frontmatter_tags, extract_page_tags, extract_tags, extract_wikilinks,

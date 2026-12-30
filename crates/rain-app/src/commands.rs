@@ -3,9 +3,9 @@
 #[cfg(target_os = "macos")]
 use rune::{AboutPanel, App, MenuItem, Shortcut, Tx};
 
-#[cfg(target_os = "macos")]
-use crate::app::ActiveView;
 use crate::app::RainApp;
+#[cfg(target_os = "macos")]
+use crate::app::{ActiveView, HistoryModalTab};
 #[cfg(target_os = "macos")]
 use rain_core::ThemePreset;
 
@@ -257,6 +257,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
     items.push(menu_item("view.todos", "View", "All Todos", None, |s| {
         s.open_todos_view()
     }));
+    items.push(menu_item(
+        "view.history",
+        "View",
+        "Activity & Version History...",
+        Some("mod+shift+h"),
+        |s| s.open_history_modal(HistoryModalTab::Activity),
+    ));
     items.push(menu_item("view.calendar", "View", "Calendar", None, |s| {
         s.open_calendar_view()
     }));

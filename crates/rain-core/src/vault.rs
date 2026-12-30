@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ use crate::domain::{
     render_template,
 };
 use crate::graph::VaultGraph;
+use crate::history::{
+    ActivityEntry, ActivitySource, DiffLineKind, MAX_ACTIVITY_ENTRIES, MAX_SNAPSHOTS_PER_PAGE,
+    PageHistoryDiff, PageSnapshotSummary, compute_line_diff,
+};
 use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
     resolve_link_against,
@@ -811,6 +815,31 @@ struct ViewsFile {
     views: Vec<SavedView>,
 }
 
+/// On-disk history snapshot payload for one Page version.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct StoredPageSnapshot {
+    id: String,
+    path: PagePath,
+    timestamp: String,
+    source: ActivitySource,
+    summary: String,
+    bytes: usize,
+    content: String,
+}
+
+impl StoredPageSnapshot {
+    fn summary(&self) -> PageSnapshotSummary {
+        PageSnapshotSummary {
+            id: self.id.clone(),
+            path: self.path.clone(),
+            timestamp: self.timestamp.clone(),
+            source: self.source,
+            summary: self.summary.clone(),
+            bytes: self.bytes,
+        }
+    }
+}
+
 /// Metadata recorded for one item in `.rain/trash.json`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct TrashManifestEntry {
@@ -1196,6 +1225,7 @@ pub struct Vault {
     spreadsheets: Mutex<Box<SpreadsheetStore>>,
     calculations: Arc<SpreadsheetCalculations>,
     take_generation_on_read: AtomicBool,
+    activity_source: AtomicU8,
     fault_skip_spreadsheet_conflict: bool,
     fault_drop_spreadsheet_condfmt_on_structure: bool,
 }
@@ -1238,6 +1268,7 @@ impl Vault {
             spreadsheets: Mutex::new(Box::new(SpreadsheetStore::new(known_paths))),
             calculations: Arc::new(SpreadsheetCalculations::default()),
             take_generation_on_read: AtomicBool::new(true),
+            activity_source: AtomicU8::new(ActivitySource::Unknown.to_u8()),
             fault_skip_spreadsheet_conflict: false,
             fault_drop_spreadsheet_condfmt_on_structure: false,
         })
@@ -1472,6 +1503,249 @@ impl Vault {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Sets the activity source attributed to subsequent Vault mutations.
+    pub fn set_activity_source(&self, source: ActivitySource) {
+        self.activity_source
+            .store(source.to_u8(), Ordering::Relaxed);
+    }
+
+    /// Returns the activity source attributed to Vault mutations.
+    #[must_use]
+    pub fn activity_source(&self) -> ActivitySource {
+        ActivitySource::from_u8(self.activity_source.load(Ordering::Relaxed))
+    }
+
+    fn activity_log_path(&self) -> PathBuf {
+        self.root.join(".rain").join("activity.jsonl")
+    }
+
+    fn page_history_dir(&self, path: &PagePath) -> PathBuf {
+        self.root
+            .join(".rain")
+            .join("history")
+            .join(page_history_key(path))
+    }
+
+    /// Appends one entry to `.rain/activity.jsonl`, trimming the log to
+    /// [`MAX_ACTIVITY_ENTRIES`] newest entries (`0600` on Unix).
+    pub fn record_activity(
+        &self,
+        source: ActivitySource,
+        action: &str,
+        path: &str,
+        summary: &str,
+        snapshot_id: Option<String>,
+    ) {
+        let entry = ActivityEntry {
+            id: new_activity_id(),
+            timestamp: Utc::now().to_rfc3339(),
+            source,
+            action: action.to_owned(),
+            path: path.to_owned(),
+            summary: summary.to_owned(),
+            snapshot_id,
+        };
+        let Ok(line) = serde_json::to_string(&entry) else {
+            return;
+        };
+        let log_path = self.activity_log_path();
+        let mut lines: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        lines.push(line);
+        if lines.len() > MAX_ACTIVITY_ENTRIES {
+            let drop_count = lines.len() - MAX_ACTIVITY_ENTRIES;
+            lines.drain(0..drop_count);
+        }
+        let mut body = lines.join("\n");
+        body.push('\n');
+        let _ = fs::create_dir_all(self.root.join(".rain"));
+        let _ = crate::atomic::write_atomic(&log_path, body.as_bytes(), "activity", Some(0o600));
+    }
+
+    /// Returns the newest activity entries first, at most `limit`.
+    #[must_use]
+    pub fn list_activity(&self, limit: usize) -> Vec<ActivityEntry> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let raw = fs::read_to_string(self.activity_log_path()).unwrap_or_default();
+        let mut entries: Vec<ActivityEntry> = raw
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        entries.reverse();
+        entries.truncate(limit);
+        entries
+    }
+
+    /// Captures the current raw Markdown of `path` as a history snapshot.
+    ///
+    /// Returns the new snapshot id, or `None` when the page is missing, unreadable,
+    /// or identical to the most recent stored snapshot.
+    pub fn capture_page_snapshot(
+        &self,
+        path: &PagePath,
+        source: ActivitySource,
+        summary: &str,
+    ) -> Option<String> {
+        let content = fs::read_to_string(self.abs_path(path)).ok()?;
+        if let Some(latest) = self.list_page_history(path).into_iter().next()
+            && let Ok(stored) = self.read_page_snapshot(path, &latest.id)
+            && stored.content == content
+        {
+            return None;
+        }
+        let id = new_snapshot_id();
+        let stored = StoredPageSnapshot {
+            id: id.clone(),
+            path: path.clone(),
+            timestamp: Utc::now().to_rfc3339(),
+            source,
+            summary: summary.to_owned(),
+            bytes: content.len(),
+            content,
+        };
+        let dir = self.page_history_dir(path);
+        fs::create_dir_all(&dir).ok()?;
+        let json = serde_json::to_vec(&stored).ok()?;
+        let file = dir.join(format!("{id}.json"));
+        crate::atomic::write_atomic(&file, &json, "snapshot", Some(0o600)).ok()?;
+        for old in self
+            .list_page_history(path)
+            .into_iter()
+            .skip(MAX_SNAPSHOTS_PER_PAGE)
+        {
+            let _ = fs::remove_file(dir.join(format!("{}.json", old.id)));
+        }
+        Some(id)
+    }
+
+    fn read_page_snapshot(
+        &self,
+        path: &PagePath,
+        snapshot_id: &str,
+    ) -> Result<StoredPageSnapshot, VaultError> {
+        if snapshot_id.is_empty()
+            || !snapshot_id
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            return Err(VaultError::NotFound(format!(
+                "invalid snapshot id: {snapshot_id}"
+            )));
+        }
+        let file = self
+            .page_history_dir(path)
+            .join(format!("{snapshot_id}.json"));
+        if !file.is_file() {
+            return Err(VaultError::NotFound(format!(
+                "snapshot {snapshot_id} for {path}"
+            )));
+        }
+        let raw = fs::read_to_string(&file)?;
+        let stored: StoredPageSnapshot = serde_json::from_str(&raw)?;
+        if stored.path != *path {
+            return Err(VaultError::NotFound(format!(
+                "snapshot {snapshot_id} for {path}"
+            )));
+        }
+        Ok(stored)
+    }
+
+    /// Lists stored Page snapshots newest first.
+    #[must_use]
+    pub fn list_page_history(&self, path: &PagePath) -> Vec<PageSnapshotSummary> {
+        let dir = self.page_history_dir(path);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let file = entry.path();
+            if file.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_str::<StoredPageSnapshot>(&raw) else {
+                continue;
+            };
+            if stored.path == *path {
+                out.push(stored.summary());
+            }
+        }
+        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
+        out
+    }
+
+    /// Computes the unified line diff from a stored snapshot to the current page on disk.
+    pub fn diff_page_snapshot(
+        &self,
+        path: &PagePath,
+        snapshot_id: &str,
+    ) -> Result<PageHistoryDiff, VaultError> {
+        let stored = self.read_page_snapshot(path, snapshot_id)?;
+        let abs = self.abs_path(path);
+        if !abs.exists() {
+            return Err(VaultError::NotFound(path.to_string()));
+        }
+        let current = fs::read_to_string(&abs)?;
+        let lines = compute_line_diff(&stored.content, &current);
+        let added_lines = lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Added)
+            .count();
+        let removed_lines = lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Removed)
+            .count();
+        Ok(PageHistoryDiff {
+            snapshot: stored.summary(),
+            added_lines,
+            removed_lines,
+            lines,
+        })
+    }
+
+    /// Restores `path` to the raw Markdown stored in `snapshot_id`.
+    ///
+    /// Captures the current page first so the restore itself is undoable, re-indexes
+    /// the page, records a `page.restored` activity entry, and returns the restored Page.
+    pub fn restore_page_snapshot(
+        &mut self,
+        path: &PagePath,
+        snapshot_id: &str,
+        source: ActivitySource,
+    ) -> Result<Page, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let stored = self.read_page_snapshot(path, snapshot_id)?;
+        let abs = self.abs_path(path);
+        if abs.exists() {
+            let _ = self.capture_page_snapshot(path, source, "Before restore");
+        }
+        let next_rev = if abs.exists() {
+            self.check_base_rev_existing(path, None)?
+        } else {
+            PageRevision::new(1)
+        };
+        self.write_atomic(path, stored.content.as_bytes())?;
+        let page = self.index.reindex_file(&self.root, path, Some(next_rev))?;
+        self.record_activity(
+            source,
+            "page.restored",
+            path.as_str(),
+            &format!("Restored version from {}", stored.timestamp),
+            Some(snapshot_id.to_owned()),
+        );
+        Ok(page)
     }
 
     fn read_spreadsheet_bytes(&self, path: &SpreadsheetPath) -> Result<Vec<u8>, VaultError> {
@@ -3029,7 +3303,9 @@ impl Vault {
         let had_frontmatter = !frontmatter.is_empty();
         match value {
             Some(raw_value) if !raw_value.trim().is_empty() => {
-                frontmatter.extra.insert(key, raw_value.trim().to_owned());
+                frontmatter
+                    .extra
+                    .insert(key.clone(), raw_value.trim().to_owned());
             }
             _ => {
                 frontmatter.extra.remove(&key);
@@ -3048,8 +3324,18 @@ impl Vault {
         } else {
             out.push_str(body.strip_prefix('\n').unwrap_or(body));
         }
+        let source = self.activity_source();
+        let snapshot = self.capture_page_snapshot(path, source, "Before property change");
         self.write_atomic(path, out.as_bytes())?;
-        self.index.reindex_file(&self.root, path, Some(next_rev))
+        let page = self.index.reindex_file(&self.root, path, Some(next_rev))?;
+        self.record_activity(
+            source,
+            "page.updated",
+            path.as_str(),
+            &format!("Updated property '{key}'"),
+            snapshot,
+        );
+        Ok(page)
     }
 
     /// Lists saved database views from `.rain/views.json` (empty when absent).
@@ -3214,8 +3500,12 @@ impl Vault {
         };
 
         self.write_atomic(&path, markdown.as_bytes())?;
-        self.index
-            .reindex_file(&self.root, &path, Some(PageRevision::new(1)))
+        let page = self
+            .index
+            .reindex_file(&self.root, &path, Some(PageRevision::new(1)))?;
+        let source = self.activity_source();
+        self.record_activity(source, "page.created", path.as_str(), "Created page", None);
+        Ok(page)
     }
 
     /// Writes structured frontmatter and blocks to an existing or new page.
@@ -3235,8 +3525,22 @@ impl Vault {
             frontmatter.updated = Some(Utc::now().to_rfc3339());
         }
         let markdown = serialize_markdown(&frontmatter, &blocks);
+        let source = self.activity_source();
+        let snapshot = if self.abs_path(path).exists() {
+            self.capture_page_snapshot(path, source, "Before edit")
+        } else {
+            None
+        };
         self.write_atomic(path, markdown.as_bytes())?;
-        self.index.reindex_file(&self.root, path, Some(next_rev))
+        let page = self.index.reindex_file(&self.root, path, Some(next_rev))?;
+        self.record_activity(
+            source,
+            "page.updated",
+            path.as_str(),
+            "Edited page",
+            snapshot,
+        );
+        Ok(page)
     }
 
     /// Writes raw Markdown verbatim to `path` with optional optimistic concurrency check.
@@ -3248,8 +3552,22 @@ impl Vault {
     ) -> Result<Page, VaultError> {
         let _lock = self.acquire_lock()?;
         let next_rev = self.check_base_rev(path, base_rev)?;
+        let source = self.activity_source();
+        let snapshot = if self.abs_path(path).exists() {
+            self.capture_page_snapshot(path, source, "Before edit")
+        } else {
+            None
+        };
         self.write_atomic(path, markdown.as_bytes())?;
-        self.index.reindex_file(&self.root, path, Some(next_rev))
+        let page = self.index.reindex_file(&self.root, path, Some(next_rev))?;
+        self.record_activity(
+            source,
+            "page.updated",
+            path.as_str(),
+            "Edited page",
+            snapshot,
+        );
+        Ok(page)
     }
 
     /// Appends blocks to an existing page with optional optimistic concurrency check.
@@ -3267,8 +3585,18 @@ impl Vault {
             page.frontmatter.updated = Some(Utc::now().to_rfc3339());
         }
         let markdown = serialize_markdown(&page.frontmatter, &page.blocks);
+        let source = self.activity_source();
+        let snapshot = self.capture_page_snapshot(path, source, "Before edit");
         self.write_atomic(path, markdown.as_bytes())?;
-        self.index.reindex_file(&self.root, path, Some(next_rev))
+        let updated = self.index.reindex_file(&self.root, path, Some(next_rev))?;
+        self.record_activity(
+            source,
+            "page.updated",
+            path.as_str(),
+            "Appended blocks",
+            snapshot,
+        );
+        Ok(updated)
     }
 
     /// Toggles (or explicitly sets) a todo block in `path`.
@@ -3305,8 +3633,18 @@ impl Vault {
             page.frontmatter.updated = Some(Utc::now().to_rfc3339());
         }
         let markdown = serialize_markdown(&page.frontmatter, &page.blocks);
+        let source = self.activity_source();
+        let snapshot = self.capture_page_snapshot(path, source, "Before edit");
         self.write_atomic(path, markdown.as_bytes())?;
-        self.index.reindex_file(&self.root, path, Some(next_rev))
+        let updated = self.index.reindex_file(&self.root, path, Some(next_rev))?;
+        self.record_activity(
+            source,
+            "page.updated",
+            path.as_str(),
+            "Toggled todo",
+            snapshot,
+        );
+        Ok(updated)
     }
 
     /// Adds a new unchecked todo to `page`, defaulting to `Inbox.md` (if present) or `inbox.md`.
@@ -3371,6 +3709,8 @@ impl Vault {
             return Err(VaultError::NotFound(path.to_string()));
         }
 
+        let source = self.activity_source();
+        let snapshot = self.capture_page_snapshot(path, source, "Before delete");
         self.record_self_delete(path);
         if permanent {
             fs::remove_file(&abs)?;
@@ -3396,6 +3736,17 @@ impl Vault {
         }
 
         self.index.remove_page(path)?;
+        self.record_activity(
+            source,
+            "page.deleted",
+            path.as_str(),
+            if permanent {
+                "Deleted permanently"
+            } else {
+                "Moved to Trash"
+            },
+            snapshot,
+        );
         Ok(())
     }
 
@@ -3418,6 +3769,7 @@ impl Vault {
             return Err(VaultError::AlreadyExists(to.clone()));
         }
         let next_rev = self.check_base_rev_existing(from, base_rev)?;
+        let source = self.activity_source();
         let before_candidates = self.index.load_link_candidates()?;
 
         let incoming_sources: HashSet<PagePath> = if update_links {
@@ -3477,6 +3829,13 @@ impl Vault {
             }
         }
 
+        self.record_activity(
+            source,
+            "page.renamed",
+            to.as_str(),
+            &format!("Renamed from {from}"),
+            None,
+        );
         Ok(renamed_page)
     }
 
@@ -4083,6 +4442,16 @@ impl Vault {
             }
         };
         self.remove_trash_manifest_entry(id)?;
+        if outcome.page.is_some() {
+            let source = self.activity_source();
+            self.record_activity(
+                source,
+                "page.restored_from_trash",
+                &outcome.restored_path,
+                "Restored from Trash",
+                None,
+            );
+        }
         Ok(outcome)
     }
 
@@ -4853,11 +5222,25 @@ impl Vault {
             if abs.exists() {
                 let page = self.index.reindex_file(&self.root, path, None)?;
                 if existed_in_index {
+                    self.record_activity(
+                        ActivitySource::Watcher,
+                        "page.external_updated",
+                        path.as_str(),
+                        "Changed on disk",
+                        None,
+                    );
                     events.push(VaultEvent::PageUpdated {
                         path: path.clone(),
                         rev: page.rev,
                     });
                 } else {
+                    self.record_activity(
+                        ActivitySource::Watcher,
+                        "page.external_created",
+                        path.as_str(),
+                        "Created on disk",
+                        None,
+                    );
                     events.push(VaultEvent::PageCreated {
                         path: path.clone(),
                         rev: page.rev,
@@ -4865,6 +5248,13 @@ impl Vault {
                 }
             } else if existed_in_index {
                 self.index.remove_page(path)?;
+                self.record_activity(
+                    ActivitySource::Watcher,
+                    "page.external_deleted",
+                    path.as_str(),
+                    "Deleted on disk",
+                    None,
+                );
                 events.push(VaultEvent::PageDeleted { path: path.clone() });
             }
         }
@@ -5422,6 +5812,43 @@ fn generate_id() -> Result<String, VaultError> {
     let mut buf = [0u8; 8];
     getrandom::fill(&mut buf).map_err(|e| std::io::Error::other(e.to_string()))?;
     Ok(hex::encode(buf))
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    if getrandom::fill(&mut buf).is_err() {
+        return format!("{:x}", std::process::id());
+    }
+    hex::encode(buf)
+}
+
+fn new_activity_id() -> String {
+    format!("{}-{}", Utc::now().timestamp_millis(), random_hex(6))
+}
+
+fn new_snapshot_id() -> String {
+    let nanos = Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| Utc::now().timestamp_micros() * 1000);
+    format!("{nanos:020}-{}", random_hex(4))
+}
+
+fn page_history_key(path: &PagePath) -> String {
+    let mut safe = String::with_capacity(64);
+    for ch in path.as_str().chars() {
+        if safe.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    let trimmed = safe.trim_matches('_');
+    let stem = if trimmed.is_empty() { "page" } else { trimmed };
+    let digest = Sha256::digest(path.as_str().as_bytes());
+    format!("{stem}-{}", hex::encode(&digest[..6]))
 }
 
 fn rewrite_wikilinks_for_renames(

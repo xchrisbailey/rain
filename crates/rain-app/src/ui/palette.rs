@@ -59,6 +59,7 @@ pub enum PaletteAction {
     ViewTodos,
     ViewCalendar,
     ViewTrash,
+    OpenHistory,
     OpenGraph,
     OpenLocalGraph,
     OpenViews,
@@ -97,6 +98,7 @@ impl PaletteAction {
         Self::ViewTodos,
         Self::ViewCalendar,
         Self::ViewTrash,
+        Self::OpenHistory,
         Self::OpenGraph,
         Self::OpenLocalGraph,
         Self::OpenViews,
@@ -136,6 +138,7 @@ impl PaletteAction {
             Self::ViewTodos => "View All Todos",
             Self::ViewCalendar => "View Calendar",
             Self::ViewTrash => "View Trash",
+            Self::OpenHistory => "Activity & Version History...",
             Self::OpenGraph => "Open Knowledge Graph",
             Self::OpenLocalGraph => "Open Local Graph for Current Page",
             Self::OpenViews => "Open Database Views",
@@ -176,6 +179,7 @@ impl PaletteAction {
             Self::ViewTodos => "⌘2",
             Self::ViewCalendar => "⌘3",
             Self::ViewTrash => "⌘4",
+            Self::OpenHistory => "⌘⇧H",
             Self::OpenGraph => "⌘⇧G",
             Self::OpenLocalGraph => "",
             Self::OpenViews => "⌘⇧V",
@@ -396,6 +400,9 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
             PaletteAction::ViewTodos => app.open_todos_view(),
             PaletteAction::ViewCalendar => app.open_calendar_view(),
             PaletteAction::ViewTrash => app.open_trash_view(),
+            PaletteAction::OpenHistory => {
+                app.open_history_modal(crate::app::HistoryModalTab::Activity);
+            }
             PaletteAction::OpenGraph => app.open_graph_view(false),
             PaletteAction::OpenLocalGraph => app.open_graph_view(true),
             PaletteAction::OpenViews => app.open_database_views(),

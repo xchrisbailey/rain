@@ -7,12 +7,12 @@ use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    AttachmentPath, CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch,
-    ExportFormat, ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES,
+    ActivitySource, AttachmentPath, CellRange, CellRef, DailyNotesPreferences, EdgeDirection,
+    EditBatch, ExportFormat, ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES,
     MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageQuery,
     PageRevision, PreparedSpreadsheetExportOutcome, SavedView, SpreadsheetPath,
     TemplatePreferences, TodoFilter, TrashItemKind, VaultError, VaultEvent, VaultItemPath,
@@ -25,19 +25,20 @@ use crate::AppState;
 use crate::mcp::JsonRpcRequest;
 use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
-    AddTodoRequest, AddTodoResponse, AppendPageRequest, ApplyTemplateRequest,
+    ActivityListResponse, AddTodoRequest, AddTodoResponse, AppendPageRequest, ApplyTemplateRequest,
     AttachmentListResponse, BacklinksResponse, CalendarEventsResponse, CalendarSourcesResponse,
     CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest, CreateFolderRequest,
     CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse, DeleteFolderResponse,
     DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse, DeleteViewResponse,
     DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
-    ImportSpreadsheetRequest, OpenDailyNoteRequest, PageListResponse, PairClaimRequest,
-    PairClaimResponse, PairStartRequest, QueryResponse, RenameFolderRequest, RenamePageRequest,
-    RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
-    SearchResponse, SetPagePropertyRequest, SpreadsheetConflictResponse, SpreadsheetListResponse,
-    TagListResponse, TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
-    UpdateCalendarPreferencesRequest, UpdateDailyPreferencesRequest, UpdateFolderMetaRequest,
-    UpdatePageRequest, VaultInfoResponse, ViewListResponse,
+    ImportSpreadsheetRequest, OpenDailyNoteRequest, PageHistoryResponse, PageListResponse,
+    PairClaimRequest, PairClaimResponse, PairStartRequest, QueryResponse, RenameFolderRequest,
+    RenamePageRequest, RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse,
+    RevokeDeviceResponse, SearchResponse, SetPagePropertyRequest, SpreadsheetConflictResponse,
+    SpreadsheetListResponse, TagListResponse, TemplateListResponse, TodoListResponse,
+    ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
+    UpdateDailyPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
+    ViewListResponse,
 };
 
 fn percent_encode(bytes: &[u8]) -> String {
@@ -50,6 +51,14 @@ fn percent_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+fn request_source(headers: &HeaderMap) -> ActivitySource {
+    headers
+        .get("x-rain-source")
+        .and_then(|value| value.to_str().ok())
+        .and_then(ActivitySource::from_header)
+        .unwrap_or(ActivitySource::Unknown)
 }
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -808,10 +817,51 @@ pub(crate) async fn get_attachment(
     );
     response
 }
+#[derive(Deserialize)]
+pub(crate) struct ActivityQuery {
+    limit: Option<usize>,
+}
+
+pub(crate) async fn get_activity(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ActivityQuery>,
+) -> Response {
+    let limit = query.limit.unwrap_or(100);
+    let vault = state.vault.lock().await;
+    Json(ActivityListResponse {
+        entries: vault.list_activity(limit),
+    })
+    .into_response()
+}
+
 pub(crate) async fn get_page(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
 ) -> Response {
+    if let Some(page_raw) = raw_path.strip_suffix("/history") {
+        let path = match PagePath::new(page_raw) {
+            Ok(path) => path,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let vault = state.vault.lock().await;
+        return Json(PageHistoryResponse {
+            snapshots: vault.list_page_history(&path),
+        })
+        .into_response();
+    }
+    if let Some(prefix) = raw_path.strip_suffix("/diff")
+        && let Some((page_raw, snapshot_id)) = prefix.rsplit_once("/history/")
+    {
+        let path = match PagePath::new(page_raw) {
+            Ok(path) => path,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let vault = state.vault.lock().await;
+        return match vault.diff_page_snapshot(&path, snapshot_id) {
+            Ok(diff) => Json(diff).into_response(),
+            Err(e) => map_vault_error(e),
+        };
+    }
     let vault = state.vault.lock().await;
     match vault.read_page(&raw_path) {
         Ok(page) => Json(page).into_response(),
@@ -821,9 +871,11 @@ pub(crate) async fn get_page(
 
 pub(crate) async fn create_page(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<CreatePageRequest>,
 ) -> Response {
     let mut vault = state.vault.lock().await;
+    vault.set_activity_source(request_source(&headers));
     match vault.create_page(req.path.clone(), req.title, req.body) {
         Ok(page) => {
             let _ = state.events_tx.send(VaultEvent::PageCreated {
@@ -839,6 +891,7 @@ pub(crate) async fn create_page(
 pub(crate) async fn update_page(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<UpdatePageRequest>,
 ) -> Response {
     let page_path = match PagePath::new(&raw_path) {
@@ -853,6 +906,7 @@ pub(crate) async fn update_page(
     };
 
     let mut vault = state.vault.lock().await;
+    vault.set_activity_source(request_source(&headers));
     let res = if let Some(blocks) = req.blocks {
         let fm = match req.frontmatter {
             Some(fm) => fm,
@@ -886,6 +940,7 @@ pub(crate) async fn update_page(
 pub(crate) async fn patch_page_property(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<SetPagePropertyRequest>,
 ) -> Response {
     let Some(page_raw) = raw_path.strip_suffix("/property") else {
@@ -899,6 +954,7 @@ pub(crate) async fn patch_page_property(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let mut vault = state.vault.lock().await;
+    vault.set_activity_source(request_source(&headers));
     match vault.set_page_property(&page_path, &req.key, req.value) {
         Ok(page) => {
             let _ = state.events_tx.send(VaultEvent::PageUpdated {
@@ -915,6 +971,7 @@ pub(crate) async fn delete_page(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
     Query(query): Query<DeleteQuery>,
+    headers: HeaderMap,
 ) -> Response {
     let page_path = match PagePath::new(&raw_path) {
         Ok(p) => p,
@@ -922,6 +979,7 @@ pub(crate) async fn delete_page(
     };
     let permanent = query.permanent.unwrap_or(false);
     let mut vault = state.vault.lock().await;
+    vault.set_activity_source(request_source(&headers));
     match vault.delete_page(&page_path, permanent) {
         Ok(()) => {
             let _ = state.events_tx.send(VaultEvent::PageDeleted {
@@ -946,8 +1004,30 @@ pub(crate) struct DeleteQuery {
 pub(crate) async fn post_page_action(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
+    if let Some(prefix) = raw_path.strip_suffix("/restore")
+        && let Some((page_raw, snapshot_id)) = prefix.rsplit_once("/history/")
+    {
+        let page_path = match PagePath::new(page_raw) {
+            Ok(path) => path,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        };
+        let source = request_source(&headers);
+        let mut vault = state.vault.lock().await;
+        vault.set_activity_source(source);
+        return match vault.restore_page_snapshot(&page_path, snapshot_id, source) {
+            Ok(page) => {
+                let _ = state.events_tx.send(VaultEvent::PageUpdated {
+                    path: page_path,
+                    rev: page.rev,
+                });
+                Json(page).into_response()
+            }
+            Err(e) => map_vault_error(e),
+        };
+    }
     if let Some(page_raw) = raw_path.strip_suffix("/append") {
         let req: AppendPageRequest = match serde_json::from_slice(&body) {
             Ok(r) => r,
@@ -973,6 +1053,7 @@ pub(crate) async fn post_page_action(
             req.base_rev
         };
         let mut vault = state.vault.lock().await;
+        vault.set_activity_source(request_source(&headers));
         return match vault.append_blocks(&page_path, blocks, base_rev) {
             Ok(page) => {
                 let _ = state.events_tx.send(VaultEvent::PageUpdated {
@@ -1000,6 +1081,7 @@ pub(crate) async fn post_page_action(
             req.base_rev
         };
         let mut vault = state.vault.lock().await;
+        vault.set_activity_source(request_source(&headers));
         return match vault.rename_page(&from, &req.to, req.update_links.unwrap_or(true), base_rev) {
             Ok(page) => {
                 let _ = state.events_tx.send(VaultEvent::PageRenamed {
@@ -1131,6 +1213,7 @@ pub(crate) async fn list_trash(State(state): State<Arc<AppState>>) -> Response {
 pub(crate) async fn restore_trash_item(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let req: RestoreTrashRequest = if body.is_empty() {
@@ -1147,6 +1230,7 @@ pub(crate) async fn restore_trash_item(
         }
     };
     let mut vault = state.vault.lock().await;
+    vault.set_activity_source(request_source(&headers));
     let folders_before: BTreeSet<String> = match vault.list_folders() {
         Ok(folders) => folders
             .into_iter()
@@ -1268,9 +1352,11 @@ pub(crate) async fn graph(State(state): State<Arc<AppState>>) -> Response {
 
 pub(crate) async fn add_todo(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<AddTodoRequest>,
 ) -> Response {
     let mut vault = state.vault.lock().await;
+    vault.set_activity_source(request_source(&headers));
     match vault.add_todo(req.text, req.page) {
         Ok((page, block_index)) => {
             let _ = state.events_tx.send(VaultEvent::PageUpdated {
@@ -1289,6 +1375,7 @@ pub(crate) async fn add_todo(
 
 pub(crate) async fn toggle_todo(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Json(req): Json<ToggleTodoRequest>,
 ) -> Response {
     let base_rev = if state.fault_injection.skip_rev_check {
@@ -1297,6 +1384,7 @@ pub(crate) async fn toggle_todo(
         req.base_rev
     };
     let mut vault = state.vault.lock().await;
+    vault.set_activity_source(request_source(&headers));
     match vault.toggle_todo(&req.page, req.block_index, req.checked, base_rev) {
         Ok(page) => {
             let _ = state.events_tx.send(VaultEvent::PageUpdated {

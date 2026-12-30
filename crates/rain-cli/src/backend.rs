@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rain_client::RainClient;
-use rain_core::{AppSettings, Vault, default_settings_path, resolve_vault_path_from_env};
+use rain_core::{
+    ActivitySource, AppSettings, Vault, default_settings_path, resolve_vault_path_from_env,
+};
 use rain_server::protocol::ServerDiscoveryInfo;
 
 /// Active vault backend selected for a CLI invocation.
@@ -33,7 +35,9 @@ pub async fn resolve_backend(
 
     if let Some(url) = explicit_server {
         let token = resolve_token(&vault_path, cli_token)?;
-        return Ok(Backend::Remote(RainClient::new(url, token)));
+        return Ok(Backend::Remote(
+            RainClient::new(url, token).with_source(ActivitySource::Cli),
+        ));
     }
 
     if let Some(client) = try_discover_local_server(&vault_path, cli_token).await {
@@ -41,6 +45,7 @@ pub async fn resolve_backend(
     }
 
     let vault = Vault::open(&vault_path).map_err(|e| e.to_string())?;
+    vault.set_activity_source(ActivitySource::Cli);
     Ok(Backend::Local(vault))
 }
 
@@ -58,7 +63,7 @@ pub async fn require_remote_client(
 
     if let Some(url) = explicit_server {
         let token = resolve_token(&vault_path, cli_token)?;
-        return Ok(RainClient::new(url, token));
+        return Ok(RainClient::new(url, token).with_source(ActivitySource::Cli));
     }
 
     if let Some(client) = try_discover_local_server(&vault_path, cli_token).await {
@@ -82,7 +87,9 @@ pub async fn try_remote_client(
 
     if let Some(url) = explicit_server {
         let token = resolve_token(&vault_path, cli_token)?;
-        return Ok(Some(RainClient::new(url, token)));
+        return Ok(Some(
+            RainClient::new(url, token).with_source(ActivitySource::Cli),
+        ));
     }
 
     Ok(try_discover_local_server(&vault_path, cli_token).await)
@@ -96,7 +103,7 @@ async fn try_discover_local_server(
     let raw = fs::read_to_string(discovery_path).ok()?;
     let info: ServerDiscoveryInfo = serde_json::from_str(&raw).ok()?;
     let token = resolve_token(vault_path, cli_token).ok()?;
-    let client = RainClient::new(info.url, token);
+    let client = RainClient::new(info.url, token).with_source(ActivitySource::Cli);
     tokio::time::timeout(Duration::from_millis(500), client.health())
         .await
         .ok()?

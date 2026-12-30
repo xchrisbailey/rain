@@ -11,16 +11,17 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
-    AppSettings, AttachmentInfo, AttachmentPath, Block, CalendarEvent, CalendarPermission,
-    CalendarPreferences, CalendarSource, CalendarSyncStatus, CellRange, ConnectionMode,
-    CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet, FolderPath,
-    FolderSummary, Frontmatter, ImportPlan, Page, PageExportFormat, PagePath, PageQueryRow,
-    PageRevision, PageSummary, RestoreOutcome, SavedView, SavedViewLayout, SearchHit,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
-    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset,
-    TodoFilter, TodoItem, TrashItem, VaultEvent, VaultGraph, VaultItemPath, column_letters,
-    default_settings_path, normalize_tag, parse_rain_query_spec, parse_rain_sheet_spec,
-    resolve_attachment_path, resolve_vault_path_from_env,
+    ActivityEntry, AppSettings, AttachmentInfo, AttachmentPath, Block, CalendarEvent,
+    CalendarPermission, CalendarPreferences, CalendarSource, CalendarSyncStatus, CellRange,
+    ConnectionMode, CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet,
+    FolderPath, FolderSummary, Frontmatter, ImportPlan, Page, PageExportFormat, PageHistoryDiff,
+    PagePath, PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, RestoreOutcome,
+    SavedView, SavedViewLayout, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences,
+    TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent,
+    VaultGraph, VaultItemPath, column_letters, default_settings_path, normalize_tag,
+    parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
+    resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -148,12 +149,14 @@ pub struct PendingLeave {
     pub started_flush: bool,
 }
 use crate::ui::database_view::DatabaseViewState;
+pub use crate::ui::history_modal::{HistoryModalState, HistoryModalTab};
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, database_view, delete_modal, editor_view,
-    file_transfer, folder_modal, graph_view, pair_modal, palette, quit_modal, settings_modal,
-    sidebar, split_view, spreadsheet_view, tabs_bar, template_modal, todos_view, trash_view,
+    file_transfer, folder_modal, graph_view, history_modal, pair_modal, palette, quit_modal,
+    settings_modal, sidebar, split_view, spreadsheet_view, tabs_bar, template_modal, todos_view,
+    trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -535,6 +538,21 @@ pub enum AppMsg {
     TemplatesLoadFailed(String),
     StarterTemplateCreated(Page),
     TemplateApplied(Page),
+    ActivityLoaded(Result<Vec<ActivityEntry>, String>),
+    PageHistoryLoaded {
+        path: PagePath,
+        result: Result<Vec<PageSnapshotSummary>, String>,
+    },
+    PageHistoryDiffLoaded {
+        path: PagePath,
+        snapshot_id: String,
+        result: Result<PageHistoryDiff, String>,
+    },
+    PageSnapshotRestored {
+        path: PagePath,
+        snapshot_id: String,
+        result: Result<Page, String>,
+    },
     TrashLoaded(Vec<TrashItem>),
     TrashRestored(RestoreOutcome),
     TrashRestoreConflict {
@@ -705,6 +723,7 @@ pub struct RainApp {
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
     pub settings_modal: Option<SettingsModalState>,
+    pub history_modal: Option<HistoryModalState>,
     pub pending_focus_block: Option<usize>,
     /// Number of the newest request to open a Page; replies to older ones are ignored.
     pub page_request: u64,
@@ -986,6 +1005,7 @@ impl RainApp {
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
             settings_modal: None,
+            history_modal: None,
             pending_focus_block: None,
             page_request: 0,
             collapsed_folders,
@@ -3699,6 +3719,183 @@ impl RainApp {
         });
     }
 
+    /// Opens the Activity & Version History modal on `tab`.
+    pub fn open_history_modal(&mut self, tab: HistoryModalTab) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.template_modal = None;
+        self.settings_modal = None;
+        self.calendar.modal_open = false;
+        self.history_modal = Some(HistoryModalState::new(tab));
+        self.refresh_history_data(true);
+    }
+
+    /// Closes the Activity & Version History modal.
+    pub fn close_history_modal(&mut self) {
+        self.history_modal = None;
+    }
+
+    /// Switches the History modal tab, fetching Page history on demand.
+    pub fn switch_history_tab(&mut self, tab: HistoryModalTab) {
+        let mut fetch_path = None;
+        if let Some(modal) = self.history_modal.as_mut() {
+            if modal.active_tab == tab {
+                return;
+            }
+            modal.active_tab = tab;
+            modal.error = None;
+            if tab == HistoryModalTab::PageHistory && modal.snapshots.is_empty() {
+                modal.loading = true;
+                fetch_path = self.doc.as_ref().map(|doc| doc.path.clone());
+            }
+        }
+        if let Some(path) = fetch_path {
+            self.spawn_page_history_fetch(path);
+        }
+    }
+
+    /// Selects a snapshot and fetches its diff from the server.
+    pub fn select_history_snapshot(&mut self, snapshot_id: &str) {
+        let Some(path) = self.doc.as_ref().map(|doc| doc.path.clone()) else {
+            return;
+        };
+        let Some(modal) = self.history_modal.as_mut() else {
+            return;
+        };
+        if modal.selected_snapshot.as_deref() == Some(snapshot_id) && modal.diff.is_some() {
+            return;
+        }
+        modal.selected_snapshot = Some(snapshot_id.to_owned());
+        modal.diff = None;
+        modal.error = None;
+        modal.status = None;
+        modal.loading = true;
+        self.spawn_page_diff_fetch(path, snapshot_id.to_owned());
+    }
+
+    /// Restores the snapshot currently selected in the Page History tab.
+    pub fn restore_history_snapshot(&mut self) {
+        let Some(snapshot_id) = self
+            .history_modal
+            .as_ref()
+            .and_then(|modal| modal.selected_snapshot.clone())
+        else {
+            return;
+        };
+        if self
+            .history_modal
+            .as_ref()
+            .is_some_and(|modal| modal.restoring)
+        {
+            return;
+        }
+        let Some(path) = self.doc.as_ref().map(|doc| doc.path.clone()) else {
+            return;
+        };
+        if let Some(modal) = self.history_modal.as_mut() {
+            modal.restoring = true;
+            modal.error = None;
+            modal.status = None;
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .restore_page_snapshot(&path, &snapshot_id)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(AppMsg::PageSnapshotRestored {
+                path,
+                snapshot_id,
+                result,
+            });
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    }
+
+    /// Closes the History modal and opens the Page (or Spreadsheet) named by an activity row.
+    pub fn open_history_target(&mut self, target: &str) {
+        self.history_modal = None;
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.ends_with(".sheet")
+            && let Ok(path) = SpreadsheetPath::new(trimmed)
+        {
+            self.open_spreadsheet(path);
+            return;
+        }
+        self.open_page(trimmed);
+    }
+
+    fn refresh_history_data(&mut self, reset_selection: bool) {
+        if let Some(modal) = self.history_modal.as_mut() {
+            modal.loading = true;
+            if reset_selection {
+                modal.selected_snapshot = None;
+                modal.diff = None;
+            }
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .list_activity(Some(100))
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(AppMsg::ActivityLoaded(result));
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+        if let Some(path) = self.doc.as_ref().map(|doc| doc.path.clone()) {
+            self.spawn_page_history_fetch(path);
+        }
+    }
+
+    fn spawn_page_history_fetch(&self, path: PagePath) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .list_page_history(&path)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(AppMsg::PageHistoryLoaded { path, result });
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    }
+
+    fn spawn_page_diff_fetch(&self, path: PagePath, snapshot_id: String) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .diff_page_snapshot(&path, &snapshot_id)
+                .await
+                .map_err(|error| error.to_string());
+            let _ = tx.send(AppMsg::PageHistoryDiffLoaded {
+                path,
+                snapshot_id,
+                result,
+            });
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    }
+
     /// Opens the Calendar Settings modal.
     pub fn open_calendar_modal(&mut self) {
         self.palette_open = false;
@@ -5241,6 +5438,7 @@ impl RainApp {
             || self.delete_modal.is_some()
             || self.calendar.modal_open
             || self.settings_modal.is_some()
+            || self.history_modal.is_some()
             || self.renaming_item.is_some()
     }
 
@@ -5256,6 +5454,7 @@ impl RainApp {
         self.delete_modal = None;
         self.calendar.modal_open = false;
         self.settings_modal = None;
+        self.history_modal = None;
         if !self.trash.confirm_busy {
             self.trash.pending_confirm = None;
             self.trash.confirm_error = None;
@@ -6519,6 +6718,131 @@ impl RainApp {
                         self.split_pane.content = Some(content);
                     }
                 }
+                AppMsg::ActivityLoaded(result) => {
+                    if let Some(modal) = self.history_modal.as_mut() {
+                        modal.loading = false;
+                        match result {
+                            Ok(entries) => {
+                                modal.entries = entries;
+                                modal.error = None;
+                            }
+                            Err(message) => {
+                                modal.error = Some(message);
+                            }
+                        }
+                    }
+                }
+                AppMsg::PageHistoryLoaded { path, result } => {
+                    let active = self.doc.as_ref().is_some_and(|doc| doc.path == path);
+                    let mut fetch_diff = None;
+                    if active && let Some(modal) = self.history_modal.as_mut() {
+                        modal.loading = false;
+                        match result {
+                            Ok(snapshots) => {
+                                modal.snapshots = snapshots;
+                                modal.error = None;
+                                let keep = modal
+                                    .selected_snapshot
+                                    .as_ref()
+                                    .is_some_and(|id| modal.snapshots.iter().any(|s| &s.id == id));
+                                if !keep {
+                                    modal.selected_snapshot =
+                                        modal.snapshots.first().map(|s| s.id.clone());
+                                    modal.diff = None;
+                                }
+                                if let Some(id) = modal.selected_snapshot.clone() {
+                                    fetch_diff = Some((path.clone(), id));
+                                }
+                            }
+                            Err(message) => {
+                                modal.snapshots.clear();
+                                modal.selected_snapshot = None;
+                                modal.diff = None;
+                                modal.error = Some(message);
+                            }
+                        }
+                    }
+                    if let Some((path, id)) = fetch_diff {
+                        self.spawn_page_diff_fetch(path, id);
+                    }
+                }
+                AppMsg::PageHistoryDiffLoaded {
+                    path,
+                    snapshot_id,
+                    result,
+                } => {
+                    let active = self.doc.as_ref().is_some_and(|doc| doc.path == path);
+                    if active
+                        && let Some(modal) = self.history_modal.as_mut()
+                        && modal.selected_snapshot.as_deref() == Some(snapshot_id.as_str())
+                    {
+                        modal.loading = false;
+                        match result {
+                            Ok(diff) => {
+                                modal.diff = Some(diff);
+                                modal.error = None;
+                            }
+                            Err(message) => {
+                                modal.diff = None;
+                                modal.error = Some(message);
+                            }
+                        }
+                    }
+                }
+                AppMsg::PageSnapshotRestored { result, .. } => match result {
+                    Ok(page) => {
+                        if let Some(modal) = self.history_modal.as_mut() {
+                            modal.restoring = false;
+                            modal.error = None;
+                            modal.status = Some("Restored snapshot".to_owned());
+                            modal.selected_snapshot = None;
+                            modal.diff = None;
+                        }
+                        self.bump_pages_mutation();
+                        self.page_request += 1;
+                        self.pending_sheet_target = None;
+                        self.set_last_open(page.path.as_str());
+                        self.record_recent(page.path.as_str());
+                        let nav_path = page.path.clone();
+                        self.install_page_doc(page);
+                        self.active_view = ActiveView::Editor;
+                        self.record_nav(NavLocation::Page(nav_path));
+                        self.refresh_pages();
+                        self.refresh_tags();
+                        self.refresh_home_todos();
+                        if self.backlinks_open {
+                            self.refresh_backlinks();
+                        }
+                        if self.history_modal.is_some() {
+                            if let Some(modal) = self.history_modal.as_mut() {
+                                modal.loading = true;
+                            }
+                            if let Some(modal_path) = self.doc.as_ref().map(|doc| doc.path.clone())
+                            {
+                                self.spawn_page_history_fetch(modal_path);
+                            }
+                            let client = self.client.clone();
+                            let tx = self.msg_tx.clone();
+                            let waker = self.waker.clone();
+                            self.rt.spawn(async move {
+                                let result = client
+                                    .list_activity(Some(100))
+                                    .await
+                                    .map_err(|error| error.to_string());
+                                let _ = tx.send(AppMsg::ActivityLoaded(result));
+                                if let Some(waker) = waker {
+                                    waker();
+                                }
+                            });
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(modal) = self.history_modal.as_mut() {
+                            modal.restoring = false;
+                            modal.error = Some(message);
+                        }
+                    }
+                },
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
@@ -6546,6 +6870,10 @@ impl RainApp {
             return true;
         }
         if ev.key == Key::Escape {
+            if self.history_modal.is_some() {
+                self.close_history_modal();
+                return true;
+            }
             if self.settings_modal.is_some() {
                 self.close_settings_modal();
                 return true;
@@ -6767,6 +7095,10 @@ impl RainApp {
             }
             ('v', true) => {
                 self.open_database_views();
+                true
+            }
+            ('h', true) => {
+                self.open_history_modal(HistoryModalTab::Activity);
                 true
             }
             ('p', true) => {
@@ -7143,6 +7475,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(trash_view::confirm_view(state, &palette));
     } else if state.calendar.modal_open {
         root = root.child(calendar_modal::view(state, &palette));
+    } else if state.history_modal.is_some() {
+        root = root.child(history_modal::view(state, &palette));
     } else if state.settings_modal.is_some() {
         root = root.child(settings_modal::view(state, &palette));
     } else if state.file_transfer.modal.is_some() {

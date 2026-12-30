@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use rain_core::spreadsheet::{CELL_TEXT_LIMIT, SpreadsheetErrors};
 use rain_core::{
-    CellRange, CellRef, CellValue, CellValueType, ChangedResult, ConditionalFormatRule, EditBatch,
-    EditOp, EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PageExportFormat,
-    PageExportOptions, PagePath, PageQuery, PageRevision, SavedView, SheetCell, SheetChart,
-    SpreadsheetCells, SpreadsheetPath, SpreadsheetRevision, TodoFilter, Vault, VaultError,
-    VaultEvent, export_page_html, export_page_pdf, parse_daily_date, parse_markdown,
+    ActivitySource, CellRange, CellRef, CellValue, CellValueType, ChangedResult,
+    ConditionalFormatRule, EditBatch, EditOp, EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS,
+    PageExportFormat, PageExportOptions, PagePath, PageQuery, PageRevision, SavedView, SheetCell,
+    SheetChart, SpreadsheetCells, SpreadsheetPath, SpreadsheetRevision, TodoFilter, Vault,
+    VaultError, VaultEvent, export_page_html, export_page_pdf, parse_daily_date, parse_markdown,
     serialize_page, typed_cell_text,
 };
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,7 @@ pub fn handle_mcp_request(
     vault: &mut Vault,
     req: JsonRpcRequest,
 ) -> (Option<JsonRpcResponse>, Vec<VaultEvent>) {
+    vault.set_activity_source(ActivitySource::Mcp);
     let Some(id) = req.id else {
         return (None, Vec::new());
     };
@@ -987,6 +988,10 @@ pub(crate) async fn handle_mcp_request_with_state(
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if name == "edit_spreadsheet" {
+            let vault = state.vault.lock().await;
+            vault.set_activity_source(ActivitySource::Mcp);
+        }
         let result = match name.as_str() {
             "read_spreadsheet" => read_spreadsheet_tool_http(Arc::clone(&state), &args).await,
             "read_cells" => read_cells_tool_http(Arc::clone(&state), &args).await,
@@ -1001,6 +1006,7 @@ pub(crate) async fn handle_mcp_request_with_state(
             },
             _ => {
                 let mut vault = state.vault.lock().await;
+                vault.set_activity_source(ActivitySource::Mcp);
                 let (result, events) = call_tool(&mut vault, &name, &args);
                 drop(vault);
                 return (Some(JsonRpcResponse::ok(id, result)), events);

@@ -427,6 +427,7 @@ impl RainServer {
             .route("/v1/trash/{id}", delete(routes::delete_trash_item))
             .route("/v1/trash/{id}/restore", post(routes::restore_trash_item))
             .route("/v1/tags", get(routes::list_tags))
+            .route("/v1/activity", get(routes::get_activity))
             .route("/v1/graph", get(routes::graph))
             .route("/v1/todos", get(routes::list_todos).post(routes::add_todo))
             .route("/v1/todos/toggle", post(routes::toggle_todo))

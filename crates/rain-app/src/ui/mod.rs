@@ -11,6 +11,7 @@ pub mod folder_modal;
 pub mod formula_outline;
 pub mod graph_view;
 pub mod grid;
+pub mod history_modal;
 pub mod home_view;
 pub mod icons;
 pub mod pair_modal;

@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use rain_client::{ClientError, RainClient};
 use rain_core::{
-    AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue, CondFormatTone,
-    ConnectionMode, EditBatch, EditOp, FolderPath, PagePath, SavedViewLayout, SearchHit,
-    SpreadsheetPath, ThemePreset, TodoFilter,
+    ActivitySource, AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue,
+    CondFormatTone, ConnectionMode, EditBatch, EditOp, FolderPath, PagePath, SavedViewLayout,
+    SearchHit, SpreadsheetPath, ThemePreset, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{
@@ -223,6 +223,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 38: Plain-text @chart definitions and pure-Rust vector charts.
     let live_client = rt.state.client.clone();
     scenario_37_sheet_charts(&mut rt, tmp.path(), &tokio_rt, &live_client)?;
+
+    // Scenario 39: Vault Activity Log and Page History diff + one-click restore.
+    scenario_38_activity_history(&mut rt, tmp.path())?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -6541,6 +6544,192 @@ pub fn traffic_light_overlaps(rt: &Runtime<RainApp>) -> Vec<(String, [f32; 4])> 
                 .then_some((e.path, e.visible))
         })
         .collect()
+}
+
+fn scenario_38_activity_history(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    rt.enable_key_warnings();
+    let page = PagePath::new("History Smoke.md").map_err(|e| e.to_string())?;
+    let client = rt.state.client.clone();
+    let cli_client = client.clone().with_source(ActivitySource::Cli);
+    let initial = "# History Smoke\n\nfirst line\n\nsecond line\n";
+    rt.state
+        .rt
+        .block_on(cli_client.update_page_markdown(&page, initial, None))
+        .map_err(|e| format!("scenario 38: cli create failed: {e}"))?;
+    let mcp_markdown = "# History Smoke\n\nfirst line\n\nsecond line\n\nthird line\n";
+    rt.state
+        .rt
+        .block_on(client.mcp_call(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "write_page",
+                "arguments": {
+                    "path": "History Smoke.md",
+                    "markdown": mcp_markdown
+                }
+            }
+        })))
+        .map_err(|e| format!("scenario 38: mcp write failed: {e}"))?;
+
+    rt.update(|app, _tx| app.open_page("History Smoke.md"));
+    pump_until(rt, "scenario 38: page open", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path == page && !doc.save_in_flight)
+    })?;
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        if let Some(doc) = app.doc.as_mut()
+            && let Some(block) = doc
+                .blocks
+                .iter_mut()
+                .find(|block| block.edit.text.contains("third line"))
+        {
+            block.edit.replace_text("third line edited in app");
+            doc.mark_dirty();
+            app.flush_save(false);
+        }
+    });
+    pump_until(rt, "scenario 38: app edit saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    std::thread::sleep(Duration::from_millis(160));
+    pump_until(rt, "scenario 38: app edit settled", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+
+    send_cmd(rt, 'h', true);
+    pump_until(rt, "scenario 38: history activity loaded", |app| {
+        app.history_modal
+            .as_ref()
+            .is_some_and(|modal| modal.entries.len() >= 3 && !modal.loading)
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("history-modal").is_none() || rt.find("activity-row-0").is_none() {
+        return Err("scenario 38: history modal activity rows missing".into());
+    }
+    let activity_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for badge in ["App", "MCP", "CLI"] {
+        if !activity_texts.iter().any(|text| text == badge) {
+            return Err(format!("scenario 38: missing activity badge {badge}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 38 (Vault Activity)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 38: key warnings in activity: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    rt.click("history-tab-page");
+    pump_until(rt, "scenario 38: page history loaded", |app| {
+        app.history_modal.as_ref().is_some_and(|modal| {
+            !modal.snapshots.is_empty() && modal.diff.is_some() && !modal.loading
+        })
+    })?;
+    rt.frame(1.0 / 60.0);
+    for key in ["history-snap-0", "history-diff-view", "history-restore-btn"] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 38: missing {key}"));
+        }
+    }
+    let diff_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    if !diff_texts
+        .iter()
+        .any(|text| text == "third line edited in app")
+    {
+        return Err("scenario 38: diff missing added line".into());
+    }
+    assert_no_overflows(rt, "scenario 38 (Page History)")?;
+
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(
+                rt,
+                &format!("scenario 38 (Page History {preset:?} {mode:?})"),
+            )?;
+            rt.click("history-tab-activity");
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(
+                rt,
+                &format!("scenario 38 (Vault Activity {preset:?} {mode:?})"),
+            )?;
+            rt.click("history-tab-page");
+            rt.frame(1.0 / 60.0);
+            if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                return Err(format!(
+                    "scenario 38: key warnings in {preset:?} {mode:?}: {:?}",
+                    rt.key_warnings()
+                ));
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.click("history-restore-btn");
+    pump_until(rt, "scenario 38: snapshot restored", |app| {
+        app.history_modal.as_ref().is_some_and(|modal| {
+            !modal.restoring && modal.status.as_deref() == Some("Restored snapshot")
+        }) && app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks
+                .iter()
+                .any(|block| block.edit.text.contains("third line"))
+                && !doc
+                    .blocks
+                    .iter()
+                    .any(|block| block.edit.text.contains("edited in app"))
+        })
+    })?;
+    rt.frame(1.0 / 60.0);
+    let disk = fs::read_to_string(vault.join("History Smoke.md")).unwrap_or_default();
+    if !disk.contains("third line") || disk.contains("edited in app") {
+        return Err(format!(
+            "scenario 38: restore did not revert disk content: {disk}"
+        ));
+    }
+    assert_no_overflows(rt, "scenario 38 (restored)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 38: key warnings after restore: {:?}",
+            rt.key_warnings()
+        ));
+    }
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    Ok(())
 }
 
 fn assert_no_overflows(rt: &Runtime<RainApp>, label: &str) -> Result<(), String> {

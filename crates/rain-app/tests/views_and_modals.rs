@@ -11,16 +11,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rain_app::app::{
-    ActiveView, AppMsg, ConnectionInfo, QueryEmbedState, RainApp, SheetEmbedState, app_spec,
-    app_titlebar,
+    ActiveView, AppMsg, ConnectionInfo, HistoryModalTab, QueryEmbedState, RainApp, SheetEmbedState,
+    app_spec, app_titlebar,
 };
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
 use rain_app::updater::AvailableUpdate;
 use rain_client::{ClientError, RainClient};
 use rain_core::{
-    AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp,
-    PageExportFormat, PagePath, SavedViewLayout, SpreadsheetPath, ThemeMode, ThemePreset,
-    TodoFilter, parse_frontmatter,
+    ActivitySource, AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode,
+    EditBatch, EditOp, PageExportFormat, PagePath, SavedViewLayout, SpreadsheetPath, ThemeMode,
+    ThemePreset, TodoFilter, parse_frontmatter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Env, Runtime};
@@ -6551,4 +6551,248 @@ fn spreadsheet_charts_insert_render_live_update_undo_and_themes() {
             }
         }
     }
+}
+
+#[test]
+fn activity_history_modal_shortcuts_restore_and_theme_layout() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    let page = PagePath::new("History Demo.md").unwrap();
+    let cli_client = client.clone().with_source(ActivitySource::Cli);
+    let initial = "# History Demo\n\nfirst line\n\nsecond line\n";
+    rt.state
+        .rt
+        .block_on(cli_client.update_page_markdown(&page, initial, None))
+        .unwrap();
+    let mcp_markdown = "# History Demo\n\nfirst line\n\nsecond line\n\nthird line\n";
+    rt.state
+        .rt
+        .block_on(client.mcp_call(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "write_page",
+                "arguments": {
+                    "path": "History Demo.md",
+                    "markdown": mcp_markdown
+                }
+            }
+        })))
+        .unwrap();
+
+    // Open the page in the app and edit it so an App-sourced save captures a snapshot.
+    rt.update(|app, _tx| app.open_page("History Demo.md"));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path == page && !doc.save_in_flight)
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().expect("doc open");
+        let block = doc
+            .blocks
+            .iter_mut()
+            .find(|block| block.edit.text.contains("third line"))
+            .expect("third line block");
+        block.edit.replace_text("third line edited in app");
+        doc.mark_dirty();
+        app.flush_save(false);
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    std::thread::sleep(Duration::from_millis(160));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+
+    // Cmd+Shift+H opens the Activity & Version History modal on Vault Activity.
+    send_cmd(&mut rt, 'h', true);
+    pump_until(&mut rt, |app| {
+        app.history_modal
+            .as_ref()
+            .is_some_and(|modal| modal.entries.len() >= 3 && !modal.loading)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("history-modal").is_some());
+    assert!(rt.find("history-tab-activity").is_some());
+    assert!(rt.find("history-tab-page").is_some());
+    assert!(rt.find("activity-row-0").is_some());
+    let activity_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for badge in ["App", "MCP", "CLI"] {
+        assert!(
+            activity_texts.iter().any(|text| text == badge),
+            "missing activity source badge {badge}: {activity_texts:?}"
+        );
+    }
+    assert!(
+        activity_texts.iter().any(|text| text == "History Demo.md"),
+        "missing activity target path: {activity_texts:?}"
+    );
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+    assert!(rt.overflow_warnings().is_empty());
+
+    // Page History tab shows snapshots and a unified diff with added/removed lines.
+    rt.click("history-tab-page");
+    pump_until(&mut rt, |app| {
+        app.history_modal.as_ref().is_some_and(|modal| {
+            modal.active_tab == HistoryModalTab::PageHistory
+                && !modal.snapshots.is_empty()
+                && modal.diff.is_some()
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("history-snap-0").is_some());
+    assert!(rt.find("history-restore-btn").is_some());
+    assert!(rt.find("history-diff-view").is_some());
+    let modal = rt.state.history_modal.as_ref().unwrap();
+    let diff = modal.diff.as_ref().unwrap();
+    assert!(diff.lines.iter().any(|line| {
+        line.kind == rain_core::DiffLineKind::Added && line.text == "third line edited in app"
+    }));
+    assert!(diff.lines.iter().any(|line| {
+        line.kind == rain_core::DiffLineKind::Removed && line.text == "third line"
+    }));
+    let diff_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    assert!(diff_texts.iter().any(|text| text == "+"));
+    assert!(diff_texts.iter().any(|text| text == "-"));
+    assert!(
+        diff_texts
+            .iter()
+            .any(|text| text == "third line edited in app")
+    );
+
+    // Zero overflow and key warnings across all presets in Light and Dark on both tabs.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Page History ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in Page History ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            rt.click("history-tab-activity");
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("activity-row-0").is_some());
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Vault Activity ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in Vault Activity ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            rt.click("history-tab-page");
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Editor topbar history button opens directly on the Page History tab.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.history_modal.is_none(), "Escape closes history");
+    assert!(rt.find("editor-history-btn").is_some());
+    rt.click("editor-history-btn");
+    pump_until(&mut rt, |app| {
+        app.history_modal.as_ref().is_some_and(|modal| {
+            modal.active_tab == HistoryModalTab::PageHistory
+                && !modal.snapshots.is_empty()
+                && modal.diff.is_some()
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .history_modal
+            .as_ref()
+            .is_some_and(|modal| modal.active_tab == HistoryModalTab::PageHistory)
+    );
+
+    // Clicking Restore Version reverts the Page on disk and in the editor.
+    rt.click("history-restore-btn");
+    pump_until(&mut rt, |app| {
+        app.history_modal.as_ref().is_some_and(|modal| {
+            !modal.restoring && modal.status.as_deref() == Some("Restored snapshot")
+        }) && app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks
+                .iter()
+                .any(|block| block.edit.text.contains("third line"))
+                && !doc
+                    .blocks
+                    .iter()
+                    .any(|block| block.edit.text.contains("edited in app"))
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    let disk = fs::read_to_string(tmp.path().join("History Demo.md")).unwrap();
+    assert!(disk.contains("third line"), "disk: {disk}");
+    assert!(!disk.contains("edited in app"), "disk: {disk}");
+    assert!(rt.find("history-modal-status").is_some());
+    let status_texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    assert!(
+        status_texts.iter().any(|text| text == "Restored snapshot"),
+        "missing restore feedback: {status_texts:?}"
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after restore: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    // Activity rows open the target Page and dismiss the modal.
+    rt.click("history-tab-activity");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    rt.click("activity-row-0");
+    pump_until(&mut rt, |app| {
+        app.history_modal.is_none()
+            && app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == page)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
 }

@@ -1,13 +1,14 @@
 //! Typed async HTTP client for `rain-server`.
 
 use rain_core::{
-    AttachmentInfo, AttachmentPath, Block, CalendarSource, CellRange, CellRef,
-    CreateSpreadsheetResponse, DailyNotesPreferences, EditBatch, EditSpreadsheetResponse,
-    ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet, FolderPath, FolderSummary,
-    Frontmatter, Page, PagePath, PageQuery, PageQueryRow, PageRevision, PageSummary,
-    RestoreOutcome, SavedView, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TodoFilter, TodoItem,
-    TrashItem, VaultGraph,
+    ActivityEntry, ActivitySource, AttachmentInfo, AttachmentPath, Block, CalendarSource,
+    CellRange, CellRef, CreateSpreadsheetResponse, DailyNotesPreferences, EditBatch,
+    EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet,
+    FolderPath, FolderSummary, Frontmatter, Page, PageHistoryDiff, PagePath, PageQuery,
+    PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, RestoreOutcome, SavedView,
+    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats,
+    SpreadsheetSummary, TagSummary, TemplatePreferences, TodoFilter, TodoItem, TrashItem,
+    VaultGraph,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -17,14 +18,15 @@ use url::Url;
 use crate::error::ClientError;
 use crate::pairing::parse_pairing_uri;
 use crate::types::{
-    AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, ApplyTemplateBody,
-    AttachmentListEnvelope, BacklinksBundle, CalendarEventsBundle, CalendarSourcesEnvelope,
-    CalendarStatusBundle, ConflictEnvelope, CreateEventNoteBody, CreateFolderBody, CreatePageBody,
-    CreateSpreadsheetBody, DailyNoteResponse, DeleteViewEnvelope, DeviceInfo, DeviceListEnvelope,
-    EmptyTrashEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody,
-    OpenDailyNoteBody, PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody,
-    PairStartInfo, QueryResponseEnvelope, RenameFolderBody, RenamePageBody, RenameSpreadsheetBody,
-    RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults, SetPagePropertyBody,
+    ActivityListEnvelope, AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody,
+    ApplyTemplateBody, AttachmentListEnvelope, BacklinksBundle, CalendarEventsBundle,
+    CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope, CreateEventNoteBody,
+    CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DailyNoteResponse, DeleteViewEnvelope,
+    DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope, ErrorEnvelope, FolderListEnvelope,
+    HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageHistoryEnvelope, PageListEnvelope,
+    PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, QueryResponseEnvelope,
+    RenameFolderBody, RenamePageBody, RenameSpreadsheetBody, RestoreTrashBody,
+    ResultChangeEnvelope, SearchEnvelope, SearchResults, SetPagePropertyBody,
     SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope, TemplatesBundle,
     TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
     UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody, UpdateFolderMetaBody,
@@ -38,6 +40,21 @@ pub struct RainClient {
     http: Client,
     base_url: String,
     token: String,
+    source: ActivitySource,
+}
+
+fn http_client_for_source(source: ActivitySource) -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(source.as_str()) {
+        headers.insert(
+            reqwest::header::HeaderName::from_static("x-rain-source"),
+            value,
+        );
+    }
+    Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap_or_else(|_| Client::new())
 }
 
 impl RainClient {
@@ -45,11 +62,27 @@ impl RainClient {
     #[must_use]
     pub fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let source = ActivitySource::App;
         Self {
-            http: Client::new(),
+            http: http_client_for_source(source),
             base_url,
             token: token.into(),
+            source,
         }
+    }
+
+    /// Returns a client that tags requests with `X-Rain-Source: <source>`.
+    #[must_use]
+    pub fn with_source(mut self, source: ActivitySource) -> Self {
+        self.source = source;
+        self.http = http_client_for_source(source);
+        self
+    }
+
+    /// Returns the activity source sent with each request.
+    #[must_use]
+    pub fn source(&self) -> ActivitySource {
+        self.source
     }
 
     /// Returns the server base HTTP URL.
@@ -216,6 +249,54 @@ impl RainClient {
     pub async fn read_page(&self, target: &str) -> Result<Page, ClientError> {
         let url = self.path_endpoint(&["v1", "pages"], target, None)?;
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/activity` returns newest Vault activity entries.
+    pub async fn list_activity(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Vec<ActivityEntry>, ClientError> {
+        let mut url = self.endpoint(&["v1", "activity"])?;
+        if let Some(limit) = limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: ActivityListEnvelope = decode_response(resp).await?;
+        Ok(env.entries)
+    }
+
+    /// `GET /v1/pages/{*path}/history` lists stored snapshots newest first.
+    pub async fn list_page_history(
+        &self,
+        path: &PagePath,
+    ) -> Result<Vec<PageSnapshotSummary>, ClientError> {
+        let url = self.page_history_endpoint(path, None, None)?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: PageHistoryEnvelope = decode_response(resp).await?;
+        Ok(env.snapshots)
+    }
+
+    /// `GET /v1/pages/{*path}/history/{id}/diff` diffs a snapshot against the current page.
+    pub async fn diff_page_snapshot(
+        &self,
+        path: &PagePath,
+        snapshot_id: &str,
+    ) -> Result<PageHistoryDiff, ClientError> {
+        let url = self.page_history_endpoint(path, Some(snapshot_id), Some("diff"))?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/pages/{*path}/history/{id}/restore` restores a snapshot.
+    pub async fn restore_page_snapshot(
+        &self,
+        path: &PagePath,
+        snapshot_id: &str,
+    ) -> Result<Page, ClientError> {
+        let url = self.page_history_endpoint(path, Some(snapshot_id), Some("restore"))?;
+        let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
         decode_response(resp).await
     }
 
@@ -1221,6 +1302,36 @@ impl RainClient {
             segs.pop_if_empty();
             for s in segments {
                 segs.push(s);
+            }
+        }
+        Ok(url)
+    }
+
+    fn page_history_endpoint(
+        &self,
+        path: &PagePath,
+        snapshot_id: Option<&str>,
+        suffix: Option<&str>,
+    ) -> Result<Url, ClientError> {
+        let mut url =
+            Url::parse(&self.base_url).map_err(|e| ClientError::InvalidUrl(e.to_string()))?;
+        {
+            let mut segs = url
+                .path_segments_mut()
+                .map_err(|()| ClientError::InvalidUrl("base URL cannot be a base".to_owned()))?;
+            segs.pop_if_empty();
+            segs.push("v1").push("pages");
+            for segment in path.as_str().trim_matches('/').split('/') {
+                if !segment.is_empty() {
+                    segs.push(segment);
+                }
+            }
+            segs.push("history");
+            if let Some(id) = snapshot_id {
+                segs.push(id);
+            }
+            if let Some(suffix) = suffix {
+                segs.push(suffix);
             }
         }
         Ok(url)

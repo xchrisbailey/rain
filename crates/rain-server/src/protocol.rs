@@ -3,11 +3,11 @@
 use std::collections::BTreeSet;
 
 use rain_core::{
-    AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
-    CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageQueryRow, PageRevision, PageSummary, RestoreOutcome, ResultChange, SavedView, SearchHit,
-    SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary,
-    TemplatePreferences, TemplateSummary, TodoItem, TrashItem,
+    ActivityEntry, AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences,
+    CalendarSource, CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page,
+    PagePath, PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, RestoreOutcome,
+    ResultChange, SavedView, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision,
+    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +77,20 @@ pub struct ViewListResponse {
 pub struct DeleteViewResponse {
     /// Whether a saved view with the requested id was removed.
     pub deleted: bool,
+}
+
+/// Response for `GET /v1/activity`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityListResponse {
+    /// Newest activity entries first.
+    pub entries: Vec<ActivityEntry>,
+}
+
+/// Response for `GET /v1/pages/{*path}/history`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageHistoryResponse {
+    /// Newest Page snapshots first.
+    pub snapshots: Vec<PageSnapshotSummary>,
 }
 
 /// Request body for `PATCH /v1/pages/{*path}/property`.
