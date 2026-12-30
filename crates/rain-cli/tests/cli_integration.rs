@@ -2296,3 +2296,322 @@ async fn cli_daily_remote_uses_server_preferences_and_events() {
     assert_eq!(val["data"]["page"]["path"], "Journal/2026-12-30.md");
     handle.shutdown().await;
 }
+
+#[test]
+fn cli_trash_offline_json_list_restore_conflict_delete_and_empty() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+
+    let create_page = |path: &str, title: &str| {
+        let args = [
+            "--vault", v, "--json", "page", "create", path, "--title", title,
+        ];
+        let (ok, val) = run_json(&args, None);
+        assert!(ok && val["ok"] == true, "{val}");
+    };
+    create_page("Work/Alpha.md", "Alpha");
+    create_page("Work/Beta.md", "Beta");
+    let (ok, _) = run_json(
+        &["--vault", v, "--json", "sheet", "create", "Work/Budget"],
+        None,
+    );
+    assert!(ok);
+
+    for target in ["Work/Alpha.md", "Work/Beta.md"] {
+        let (ok, val) = run_json(&["--vault", v, "--json", "page", "delete", target], None);
+        assert!(ok && val["ok"] == true, "{val}");
+    }
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "sheet", "delete", "Work/Budget"],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+
+    // List shows metadata for deleted Pages and Spreadsheet.
+    let (ok, listed) = run_json(&["--vault", v, "--json", "trash", "list"], None);
+    assert!(ok && listed["ok"] == true, "{listed}");
+    let items = listed["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    let find = |path: &str| {
+        items
+            .iter()
+            .find(|item| item["original_path"] == path)
+            .unwrap_or_else(|| panic!("missing {path}: {items:?}"))
+            .clone()
+    };
+    let alpha = find("Work/Alpha.md");
+    assert_eq!(alpha["kind"], "page");
+    assert_eq!(alpha["title"], "Alpha");
+    let beta = find("Work/Beta.md");
+    let budget = find("Work/Budget.sheet");
+    assert_eq!(budget["kind"], "spreadsheet");
+    assert_eq!(budget["title"], "Budget");
+
+    // Recreate the destination: restore without --rename-on-conflict fails.
+    create_page("Work/Alpha.md", "Alpha Replacement");
+    let alpha_id = alpha["id"].as_str().unwrap();
+    let (ok, conflict) = run_json(
+        &["--vault", v, "--json", "trash", "restore", alpha_id],
+        None,
+    );
+    assert!(!ok);
+    assert_eq!(conflict["ok"], false);
+    assert!(
+        conflict["error"]
+            .as_str()
+            .unwrap()
+            .contains("already exists"),
+        "{conflict}"
+    );
+
+    let (ok, restored_copy) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "trash",
+            "restore",
+            alpha_id,
+            "--rename-on-conflict",
+        ],
+        None,
+    );
+    assert!(ok && restored_copy["ok"] == true, "{restored_copy}");
+    assert_eq!(
+        restored_copy["data"]["restored_path"],
+        "Work/Alpha (restored).md"
+    );
+    assert_eq!(restored_copy["data"]["kind"], "page");
+    assert_eq!(restored_copy["data"]["page"]["title"], "Alpha");
+    assert!(tmp.path().join("Work/Alpha (restored).md").is_file());
+
+    // Restore with --to moves into a new folder.
+    let beta_id = beta["id"].as_str().unwrap();
+    let (ok, restored_beta) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "trash",
+            "restore",
+            beta_id,
+            "--to",
+            "Archive/Beta.md",
+        ],
+        None,
+    );
+    assert!(ok && restored_beta["ok"] == true, "{restored_beta}");
+    assert_eq!(restored_beta["data"]["restored_path"], "Archive/Beta.md");
+    assert!(tmp.path().join("Archive/Beta.md").is_file());
+
+    // Permanently delete the remaining Spreadsheet item.
+    let budget_id = budget["id"].as_str().unwrap();
+    let (ok, deleted) = run_json(
+        &["--vault", v, "--json", "trash", "delete", budget_id],
+        None,
+    );
+    assert!(ok && deleted["ok"] == true, "{deleted}");
+    assert_eq!(deleted["data"]["deleted"], budget_id);
+    let (_, listed) = run_json(&["--vault", v, "--json", "trash", "list"], None);
+    assert!(listed["data"]["items"].as_array().unwrap().is_empty());
+
+    // Empty requires --confirm.
+    create_page("One.md", "One");
+    create_page("Two.md", "Two");
+    for target in ["One.md", "Two.md"] {
+        let (ok, _) = run_json(&["--vault", v, "--json", "page", "delete", target], None);
+        assert!(ok);
+    }
+    let (ok, refused) = run_json(&["--vault", v, "--json", "trash", "empty"], None);
+    assert!(!ok);
+    assert_eq!(refused["ok"], false);
+    assert!(
+        refused["error"].as_str().unwrap().contains("--confirm"),
+        "{refused}"
+    );
+    let (_, listed) = run_json(&["--vault", v, "--json", "trash", "list"], None);
+    assert_eq!(listed["data"]["items"].as_array().unwrap().len(), 2);
+
+    let (ok, emptied) = run_json(
+        &["--vault", v, "--json", "trash", "empty", "--confirm"],
+        None,
+    );
+    assert!(ok && emptied["ok"] == true, "{emptied}");
+    assert_eq!(emptied["data"]["deleted"], 2);
+    let (_, listed) = run_json(&["--vault", v, "--json", "trash", "list"], None);
+    assert!(listed["data"]["items"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cli_trash_live_server_json_list_restore_delete_and_empty() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+
+    let (u, t) = (url.clone(), tok.clone());
+    tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "page",
+                "create",
+                "Live/One.md",
+                "--title",
+                "Live One",
+            ],
+            None,
+        );
+        assert!(ok && val["ok"] == true, "{val}");
+        let (ok, val) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "sheet",
+                "create",
+                "Live/Data",
+            ],
+            None,
+        );
+        assert!(ok && val["ok"] == true, "{val}");
+
+        let (ok, _) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "page",
+                "delete",
+                "Live/One.md",
+            ],
+            None,
+        );
+        assert!(ok);
+        let (ok, _) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "sheet",
+                "delete",
+                "Live/Data",
+            ],
+            None,
+        );
+        assert!(ok);
+
+        let (ok, listed) = run_json(
+            &["--server", &u, "--token", &t, "--json", "trash", "list"],
+            None,
+        );
+        assert!(ok && listed["ok"] == true, "{listed}");
+        let items = listed["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{items:?}");
+        let page_item = items
+            .iter()
+            .find(|item| item["original_path"] == "Live/One.md")
+            .unwrap()
+            .clone();
+        let sheet_item = items
+            .iter()
+            .find(|item| item["original_path"] == "Live/Data.sheet")
+            .unwrap()
+            .clone();
+
+        let page_id = page_item["id"].as_str().unwrap();
+        let (ok, restored) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "trash",
+                "restore",
+                page_id,
+                "--to",
+                "Archive/Live.md",
+            ],
+            None,
+        );
+        assert!(ok && restored["ok"] == true, "{restored}");
+        assert_eq!(restored["data"]["restored_path"], "Archive/Live.md");
+        assert_eq!(restored["data"]["page"]["title"], "Live One");
+
+        let sheet_id = sheet_item["id"].as_str().unwrap();
+        let (ok, deleted) = run_json(
+            &[
+                "--server", &u, "--token", &t, "--json", "trash", "delete", sheet_id,
+            ],
+            None,
+        );
+        assert!(ok && deleted["ok"] == true, "{deleted}");
+        assert_eq!(deleted["data"]["deleted"], sheet_id);
+
+        for target in ["A.md", "B.md"] {
+            let (ok, _) = run_json(
+                &[
+                    "--server", &u, "--token", &t, "--json", "page", "create", target,
+                ],
+                None,
+            );
+            assert!(ok);
+            let (ok, _) = run_json(
+                &[
+                    "--server", &u, "--token", &t, "--json", "page", "delete", target,
+                ],
+                None,
+            );
+            assert!(ok);
+        }
+        let (ok, emptied) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "trash",
+                "empty",
+                "--confirm",
+            ],
+            None,
+        );
+        assert!(ok && emptied["ok"] == true, "{emptied}");
+        assert_eq!(emptied["data"]["deleted"], 2);
+        let (_, listed) = run_json(
+            &["--server", &u, "--token", &t, "--json", "trash", "list"],
+            None,
+        );
+        assert!(listed["data"]["items"].as_array().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+
+    assert!(tmp.path().join("Archive/Live.md").is_file());
+    let client = RainClient::new(url, tok);
+    assert!(client.list_trash().await.unwrap().is_empty());
+    assert!(
+        client
+            .list_folders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.path.as_str() == "Archive")
+    );
+    handle.shutdown().await;
+}

@@ -33,7 +33,7 @@ use crate::backend::{
 };
 use crate::cli::{
     CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd, SheetCmd,
-    SheetReadView, TodoCmd, VaultCmd,
+    SheetReadView, TodoCmd, TrashCmd, VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -298,6 +298,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Todo { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_todo_cmd(&mut backend, cmd, json_out).await
+        }
+        Command::Trash { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_trash_cmd(&mut backend, cmd, json_out).await
         }
         Command::Search { query, limit } => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
@@ -1618,6 +1622,95 @@ async fn handle_page_cmd(
                 emit_json_ok(&page);
             } else {
                 println!("Renamed {from_pp} -> {to_pp} (r{})", page.rev.value());
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_trash_cmd(
+    backend: &mut Backend,
+    cmd: TrashCmd,
+    json_out: bool,
+) -> Result<(), String> {
+    match cmd {
+        TrashCmd::List => {
+            let items = match backend {
+                Backend::Remote(client) => client.list_trash().await.map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault.list_trash().map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "items": items }));
+            } else if items.is_empty() {
+                println!("Trash is empty.");
+            } else {
+                for item in items {
+                    println!(
+                        "{}  [{}] {}  ({})  deleted {}",
+                        item.id,
+                        item.kind.as_str(),
+                        item.title,
+                        item.original_path,
+                        item.deleted_at
+                    );
+                }
+            }
+            Ok(())
+        }
+        TrashCmd::Restore {
+            id,
+            to,
+            rename_on_conflict,
+        } => {
+            let outcome = match backend {
+                Backend::Remote(client) => client
+                    .restore_trash_item(&id, to.as_deref(), rename_on_conflict)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .restore_from_trash(&id, to.as_deref(), rename_on_conflict)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&outcome);
+            } else {
+                println!(
+                    "Restored {} to {}",
+                    outcome.kind.as_str(),
+                    outcome.restored_path
+                );
+            }
+            Ok(())
+        }
+        TrashCmd::Delete { id } => {
+            match backend {
+                Backend::Remote(client) => client
+                    .delete_trash_item(&id)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault.delete_trash_item(&id).map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "deleted": id }));
+            } else {
+                println!("Permanently deleted {id} from trash");
+            }
+            Ok(())
+        }
+        TrashCmd::Empty { confirm } => {
+            if !confirm {
+                return Err("refusing to permanently empty trash without --confirm".to_owned());
+            }
+            let deleted = match backend {
+                Backend::Remote(client) => client.empty_trash().await.map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault.empty_trash().map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "deleted": deleted }));
+            } else if deleted == 0 {
+                println!("Trash is already empty.");
+            } else {
+                println!("Permanently deleted {deleted} trash item(s).");
             }
             Ok(())
         }

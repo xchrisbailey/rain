@@ -12,10 +12,10 @@ use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainC
 use rain_core::{
     AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, ConnectionMode, CreateSpreadsheetResponse, ExportedSpreadsheet, FolderPath,
-    FolderSummary, ImportPlan, Page, PagePath, PageRevision, PageSummary, SearchHit,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
-    SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, VaultEvent, VaultItemPath,
-    default_settings_path, resolve_vault_path_from_env,
+    FolderSummary, ImportPlan, Page, PagePath, PageRevision, PageSummary, RestoreOutcome,
+    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision,
+    SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem,
+    VaultEvent, VaultItemPath, default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -118,9 +118,11 @@ pub struct PendingLeave {
     pub started_flush: bool,
 }
 use crate::ui::todos_view::TodosViewState;
+use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
     folder_modal, pair_modal, palette, quit_modal, sidebar, spreadsheet_view, todos_view,
+    trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -138,6 +140,7 @@ pub enum ActiveView {
     Editor,
     Todos,
     Calendar,
+    Trash,
     Spreadsheet,
 }
 
@@ -313,6 +316,15 @@ pub enum AppMsg {
         page: Page,
         created: bool,
     },
+    TrashLoaded(Vec<TrashItem>),
+    TrashRestored(RestoreOutcome),
+    TrashRestoreConflict {
+        id: String,
+        message: String,
+    },
+    TrashDeleted(String),
+    TrashEmptied(usize),
+    TrashError(String),
     BacklinksLoaded {
         item: VaultItemPath,
         bundle: BacklinksBundle,
@@ -382,6 +394,7 @@ pub struct RainApp {
     pub spreadsheet: SpreadsheetState,
     pub sheet_region: SheetRegion,
     pub calendar: CalendarAppState,
+    pub trash: TrashViewState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
     pub pending_focus_block: Option<usize>,
@@ -499,6 +512,7 @@ impl RainApp {
         let pages = rt.block_on(client.list_pages(None)).unwrap_or_default();
         let spreadsheets = rt.block_on(client.list_spreadsheets()).unwrap_or_default();
         let folders = rt.block_on(client.list_folders()).unwrap_or_default();
+        let trash_items = rt.block_on(client.list_trash()).unwrap_or_default();
         let open_todos = rt
             .block_on(client.list_todos(TodoFilter::Open, None))
             .unwrap_or_default();
@@ -607,6 +621,11 @@ impl RainApp {
             spreadsheet: SpreadsheetState::default(),
             sheet_region: SheetRegion::from_system(),
             calendar,
+            trash: TrashViewState {
+                items: trash_items,
+                loaded: true,
+                ..TrashViewState::default()
+            },
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
             pending_focus_block: None,
@@ -1358,6 +1377,166 @@ impl RainApp {
         self.refresh_calendar();
     }
 
+    /// Switches to the Trash view (`Cmd+4`) and refreshes trash items.
+    pub fn open_trash_view(&mut self) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Trash;
+        self.trash.error = None;
+        self.refresh_trash();
+    }
+
+    /// Fetches the current Trash list from the server.
+    pub fn refresh_trash(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.list_trash().await {
+                Ok(items) => {
+                    let _ = tx.send(AppMsg::TrashLoaded(items));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::TrashError(format!("trash refresh failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Restores one Trash item, optionally choosing a ` (restored)` name on collision.
+    pub fn restore_trash_item(&mut self, id: &str, rename_on_conflict: bool) {
+        self.trash.error = None;
+        if !rename_on_conflict {
+            self.trash.conflict = None;
+        }
+        self.trash.busy_id = Some(id.to_owned());
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let id_owned = id.to_owned();
+        self.rt.spawn(async move {
+            match client
+                .restore_trash_item(&id_owned, None, rename_on_conflict)
+                .await
+            {
+                Ok(outcome) => {
+                    let _ = tx.send(AppMsg::TrashRestored(outcome));
+                }
+                Err(e) if trash_restore_conflict(&e) => {
+                    let _ = tx.send(AppMsg::TrashRestoreConflict {
+                        id: id_owned,
+                        message: e.to_string(),
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::TrashError(format!("restore failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens the explicit confirmation modal for permanently deleting one Trash item.
+    pub fn request_delete_trash_confirm(&mut self, id: &str, title: &str) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.delete_modal = None;
+        self.calendar.modal_open = false;
+        self.trash.confirm_error = None;
+        self.trash.confirm_busy = false;
+        self.trash.pending_confirm = Some(TrashConfirm::DeleteItem {
+            id: id.to_owned(),
+            title: title.to_owned(),
+        });
+    }
+
+    /// Opens the explicit confirmation modal for permanently emptying Trash.
+    pub fn request_empty_trash_confirm(&mut self) {
+        if self.trash.items.is_empty() {
+            return;
+        }
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.delete_modal = None;
+        self.calendar.modal_open = false;
+        self.trash.confirm_error = None;
+        self.trash.confirm_busy = false;
+        self.trash.pending_confirm = Some(TrashConfirm::Empty {
+            count: self.trash.items.len(),
+        });
+    }
+
+    /// Dismisses the Trash confirmation modal.
+    pub fn cancel_trash_confirm(&mut self) {
+        if self.trash.confirm_busy {
+            return;
+        }
+        self.trash.pending_confirm = None;
+        self.trash.confirm_error = None;
+    }
+
+    /// Confirms the pending permanent-delete action in the Trash modal.
+    pub fn confirm_trash_action(&mut self) {
+        let Some(confirm) = self.trash.pending_confirm.clone() else {
+            return;
+        };
+        if self.trash.confirm_busy {
+            return;
+        }
+        self.trash.confirm_busy = true;
+        self.trash.confirm_error = None;
+        match confirm {
+            TrashConfirm::DeleteItem { id, .. } => self.spawn_delete_trash_item(id),
+            TrashConfirm::Empty { .. } => self.spawn_empty_trash(),
+        }
+    }
+
+    fn spawn_delete_trash_item(&mut self, id: String) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.delete_trash_item(&id).await {
+                Ok(()) => {
+                    let _ = tx.send(AppMsg::TrashDeleted(id));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::TrashError(format!("permanent delete failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn spawn_empty_trash(&mut self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.empty_trash().await {
+                Ok(deleted) => {
+                    let _ = tx.send(AppMsg::TrashEmptied(deleted));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::TrashError(format!("empty trash failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     /// Opens the Calendar Settings modal.
     pub fn open_calendar_modal(&mut self) {
         self.palette_open = false;
@@ -1894,6 +2073,10 @@ impl RainApp {
         self.move_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
+        if !self.trash.confirm_busy {
+            self.trash.pending_confirm = None;
+            self.trash.confirm_error = None;
+        }
         self.drag_over_target = None;
         self.dismiss_file_overlays();
         self.renaming_item = None;
@@ -2340,6 +2523,9 @@ impl RainApp {
                                 self.refresh_palette_search();
                             }
                         }
+                        VaultEvent::TrashChanged => {
+                            self.refresh_trash();
+                        }
                     }
                 }
                 AppMsg::WsStatus(connected) => {
@@ -2437,6 +2623,82 @@ impl RainApp {
                     self.refresh_home_todos();
                     if self.backlinks_open {
                         self.refresh_backlinks();
+                    }
+                }
+                AppMsg::TrashLoaded(items) => {
+                    self.trash.items = items;
+                    self.trash.loaded = true;
+                    if let Some(conflict) = &self.trash.conflict
+                        && !self.trash.items.iter().any(|item| item.id == conflict.id)
+                    {
+                        self.trash.conflict = None;
+                    }
+                }
+                AppMsg::TrashRestored(outcome) => {
+                    self.trash.busy_id = None;
+                    self.trash.conflict = None;
+                    self.trash.error = None;
+                    self.trash.pending_confirm = None;
+                    self.trash.confirm_busy = false;
+                    self.trash.confirm_error = None;
+                    if outcome.page.is_some() {
+                        self.bump_pages_mutation();
+                    } else if outcome.spreadsheet.is_some() {
+                        self.bump_spreadsheets_mutation();
+                    }
+                    self.refresh_trash();
+                    self.refresh_pages();
+                    self.refresh_spreadsheets();
+                    self.refresh_folders();
+                    self.refresh_home_todos();
+                    if let Some(page) = outcome.page {
+                        self.page_request += 1;
+                        self.pending_sheet_target = None;
+                        self.set_last_open(page.path.as_str());
+                        self.record_recent(page.path.as_str());
+                        self.doc = Some(EditorDoc::from_page(page));
+                        self.active_view = ActiveView::Editor;
+                        if self.backlinks_open {
+                            self.refresh_backlinks();
+                        }
+                    } else if let Some(summary) = outcome.spreadsheet {
+                        self.open_spreadsheet(summary.path);
+                    }
+                }
+                AppMsg::TrashRestoreConflict { id, message } => {
+                    self.trash.busy_id = None;
+                    self.trash.conflict = Some(TrashConflict { id, message });
+                }
+                AppMsg::TrashDeleted(id) => {
+                    self.trash.items.retain(|item| item.id != id);
+                    if self
+                        .trash
+                        .conflict
+                        .as_ref()
+                        .is_some_and(|conflict| conflict.id == id)
+                    {
+                        self.trash.conflict = None;
+                    }
+                    self.trash.pending_confirm = None;
+                    self.trash.confirm_busy = false;
+                    self.trash.confirm_error = None;
+                    self.refresh_trash();
+                }
+                AppMsg::TrashEmptied(_deleted) => {
+                    self.trash.items.clear();
+                    self.trash.conflict = None;
+                    self.trash.pending_confirm = None;
+                    self.trash.confirm_busy = false;
+                    self.trash.confirm_error = None;
+                    self.refresh_trash();
+                }
+                AppMsg::TrashError(message) => {
+                    self.trash.busy_id = None;
+                    if self.trash.pending_confirm.is_some() {
+                        self.trash.confirm_busy = false;
+                        self.trash.confirm_error = Some(message);
+                    } else {
+                        self.trash.error = Some(message);
                     }
                 }
                 AppMsg::BacklinksLoaded { item, bundle } => {
@@ -2595,6 +2857,10 @@ impl RainApp {
                 self.open_calendar_view();
                 true
             }
+            ('4', false) => {
+                self.open_trash_view();
+                true
+            }
             ('p', true) => {
                 if self.pair_modal_open {
                     self.pair_modal_open = false;
@@ -2626,6 +2892,15 @@ impl RainApp {
     pub fn wikilink_target_of_pill(pill_id: &str) -> Option<&str> {
         pill_id.strip_prefix(WIKILINK_PILL_PREFIX)
     }
+}
+
+fn trash_restore_conflict(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Server { status: 409, .. }
+            | ClientError::Conflict { .. }
+            | ClientError::SpreadsheetConflict { .. }
+    ) || error.to_string().contains("already exists")
 }
 
 fn resolve_remote_token(
@@ -2787,6 +3062,7 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         ActiveView::Editor => editor_view::view(state, &palette, chrome),
         ActiveView::Todos => todos_view::view(state, &palette, chrome),
         ActiveView::Calendar => calendar_view::view(state, &palette, chrome),
+        ActiveView::Trash => trash_view::view(state, &palette, chrome),
         ActiveView::Spreadsheet => spreadsheet_view::view(state, &palette, chrome),
     };
     layout = layout.child(main_pane);
@@ -2836,6 +3112,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(folder_modal::view_move_modal(state, &palette));
     } else if state.delete_modal.is_some() {
         root = root.child(delete_modal::view(state, &palette));
+    } else if state.trash.pending_confirm.is_some() {
+        root = root.child(trash_view::confirm_view(state, &palette));
     } else if state.calendar.modal_open {
         root = root.child(calendar_modal::view(state, &palette));
     } else if state.file_transfer.modal.is_some() {

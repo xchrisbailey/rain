@@ -53,6 +53,10 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain cal status|sources|today|week|sync|note <event-uid> --json`
 - `rain daily [YYYY-MM-DD] [--folder <dir>] --json` (opens or creates the Daily Note for a date, defaulting to today)
 - `rain daily config [--folder <dir>] --json` (shows or updates the Daily Notes folder; `""` puts daily notes at the vault root)
+- `rain trash list --json` (deleted Pages and Spreadsheets, newest first)
+- `rain trash restore <id> [--to <path>] [--rename-on-conflict] --json` (never overwrites; refuses with an existing-destination error unless `--rename-on-conflict` picks a ` (restored)` name)
+- `rain trash delete <id> --json` (permanently deletes one Trash item)
+- `rain trash empty --confirm --json` (permanently deletes every Trash item; requires `--confirm`)
 
 ### Spreadsheets
 
@@ -167,5 +171,5 @@ With a running server the reply is `{"ok":false,"error":"revision conflict: curr
 - Minimal YAML frontmatter (`id`, `title`, `created`, `updated`); unknown keys are preserved verbatim.
 - External frontmatter-free `.md` files are valid and never rewritten on read.
 - Connect notes with `[[Target]]` or `[[Target|Alias]]` outside code spans and fenced code blocks. `[[Name]]` tries Pages first, then Spreadsheets; `[[Name.sheet]]` always means the Spreadsheet.
-- Deleting a page or Spreadsheet moves it to `.rain/trash/<timestamp>-<name>` by default; pass `--permanent` only when explicitly requested.
+- Deleting a page or Spreadsheet moves it to `.rain/trash/<timestamp>-<name>` by default (metadata in `.rain/trash.json`), so `rain trash list` can show its title and original path and `rain trash restore` can put it back; pass `--permanent` only when explicitly requested.
 - A damaged or newer-version `.sheet` file is never rewritten or edited; Rain opens it as read-only text naming the first problem line.

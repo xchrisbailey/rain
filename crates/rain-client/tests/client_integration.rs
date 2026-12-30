@@ -3758,3 +3758,186 @@ async fn client_daily_notes_preferences_open_idempotent_and_events() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_trash_list_restore_conflict_delete_empty_and_events() {
+    use rain_core::{PagePath, SpreadsheetPath, TrashItemKind, VaultEvent};
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+
+    let note = PagePath::new("Work/Note.md").unwrap();
+    let _note_page = client
+        .create_page(&note, Some("Precious Note"), Some("original body"))
+        .await
+        .unwrap();
+    let budget = SpreadsheetPath::new("Work/Budget.sheet").unwrap();
+    let sheet = client
+        .create_spreadsheet(&budget, Some("Sheet1"))
+        .await
+        .unwrap();
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::PageCreated { path, .. } if *path == note),
+    )
+    .await;
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::SpreadsheetCreated { path, .. } if *path == budget),
+    )
+    .await;
+
+    // Deleting to Trash broadcasts both the delete and TrashChanged.
+    client.delete_page(&note, false).await.unwrap();
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::PageDeleted { path } if *path == note),
+    )
+    .await;
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+    client.delete_spreadsheet(&budget, false).await.unwrap();
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::SpreadsheetDeleted { path } if *path == budget),
+    )
+    .await;
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+
+    let items = client.list_trash().await.unwrap();
+    assert_eq!(items.len(), 2);
+    let page_item = items
+        .iter()
+        .find(|item| item.original_path == "Work/Note.md")
+        .unwrap()
+        .clone();
+    assert_eq!(page_item.kind, TrashItemKind::Page);
+    assert_eq!(page_item.title, "Precious Note");
+    let sheet_item = items
+        .iter()
+        .find(|item| item.original_path == "Work/Budget.sheet")
+        .unwrap()
+        .clone();
+    assert_eq!(sheet_item.kind, TrashItemKind::Spreadsheet);
+    assert_eq!(sheet_item.title, "Budget");
+
+    // Recreate the page path: restore conflicts with 409 until rename_on_conflict is set.
+    let replacement = client
+        .create_page(&note, Some("Replacement"), Some("new body"))
+        .await
+        .unwrap();
+    assert_eq!(replacement.rev.value(), 1);
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::PageCreated { path, .. } if *path == note),
+    )
+    .await;
+    let err = client
+        .restore_trash_item(&page_item.id, None, false)
+        .await
+        .unwrap_err();
+    match err {
+        ClientError::Server { status, message } => {
+            assert_eq!(status, 409);
+            assert!(message.contains("already exists"), "{message}");
+        }
+        other => panic!("expected 409 Server error, got {other:?}"),
+    }
+    assert_eq!(client.list_trash().await.unwrap().len(), 2);
+
+    let restored = client
+        .restore_trash_item(&page_item.id, None, true)
+        .await
+        .unwrap();
+    assert_eq!(restored.kind, TrashItemKind::Page);
+    assert_eq!(restored.restored_path, "Work/Note (restored).md");
+    let restored_page = restored.page.unwrap();
+    assert_eq!(restored_page.title, "Precious Note");
+    assert_eq!(restored_page.rev, PageRevision::new(1));
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::PageCreated { path, .. } if path.as_str() == "Work/Note (restored).md")).await;
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+    assert_eq!(client.list_trash().await.unwrap().len(), 1);
+    assert!(
+        client
+            .list_pages(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.path.as_str() == "Work/Note (restored).md")
+    );
+
+    // Restoring a Spreadsheet into a new folder broadcasts SpreadsheetCreated + FoldersChanged + TrashChanged.
+    let restored_sheet = client
+        .restore_trash_item(&sheet_item.id, Some("Archive/Budget.sheet"), false)
+        .await
+        .unwrap();
+    assert_eq!(restored_sheet.kind, TrashItemKind::Spreadsheet);
+    assert_eq!(restored_sheet.restored_path, "Archive/Budget.sheet");
+    let summary = restored_sheet.spreadsheet.unwrap();
+    assert_eq!(summary.path.as_str(), "Archive/Budget.sheet");
+    assert_eq!(summary.sheets, vec!["Sheet1".to_owned()]);
+    assert_ne!(summary.rev, sheet.rev);
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::SpreadsheetCreated { path, .. } if path.as_str() == "Archive/Budget.sheet")).await;
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::FoldersChanged)).await;
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+    assert!(client.list_trash().await.unwrap().is_empty());
+    assert!(
+        client
+            .list_folders()
+            .await
+            .unwrap()
+            .iter()
+            .any(|folder| folder.path.as_str() == "Archive")
+    );
+    let archived = client.list_spreadsheets_in(Some("Archive")).await.unwrap();
+    assert_eq!(archived.len(), 1);
+    assert_eq!(archived[0].path.as_str(), "Archive/Budget.sheet");
+
+    // Permanent single delete and empty trash both broadcast TrashChanged.
+    let doomed = PagePath::new("Doomed.md").unwrap();
+    client
+        .create_page(&doomed, Some("Doomed"), None)
+        .await
+        .unwrap();
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::PageCreated { path, .. } if *path == doomed),
+    )
+    .await;
+    client.delete_page(&doomed, false).await.unwrap();
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::PageDeleted { path } if *path == doomed),
+    )
+    .await;
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+    let mut trashed = client.list_trash().await.unwrap();
+    let doomed_item = trashed.remove(0);
+    client.delete_trash_item(&doomed_item.id).await.unwrap();
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+    assert!(client.list_trash().await.unwrap().is_empty());
+
+    for name in ["One.md", "Two.md"] {
+        let p = PagePath::new(name).unwrap();
+        client.create_page(&p, None, Some("bye")).await.unwrap();
+        wait_for_event(
+            &mut sub,
+            |ev| matches!(ev, VaultEvent::PageCreated { path, .. } if *path == p),
+        )
+        .await;
+        client.delete_page(&p, false).await.unwrap();
+        wait_for_event(
+            &mut sub,
+            |ev| matches!(ev, VaultEvent::PageDeleted { path } if *path == p),
+        )
+        .await;
+        wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+    }
+    assert_eq!(client.list_trash().await.unwrap().len(), 2);
+    assert_eq!(client.empty_trash().await.unwrap(), 2);
+    wait_for_event(&mut sub, |ev| matches!(ev, VaultEvent::TrashChanged)).await;
+    assert!(client.list_trash().await.unwrap().is_empty());
+
+    handle.shutdown().await;
+}

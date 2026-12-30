@@ -4,8 +4,8 @@ use rain_core::{
     Block, CalendarSource, CellRange, CellRef, CreateSpreadsheetResponse, DailyNotesPreferences,
     EditBatch, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport,
     ExportedSpreadsheet, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
-    PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetStats, SpreadsheetSummary, TodoFilter, TodoItem,
+    PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetStats, SpreadsheetSummary, TodoFilter, TodoItem, TrashItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -18,12 +18,12 @@ use crate::types::{
     AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
     CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope,
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
-    DailyNoteResponse, DeviceInfo, DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope,
-    HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageListEnvelope, PairClaimBody,
-    PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
-    RenameSpreadsheetBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
+    DailyNoteResponse, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope, ErrorEnvelope,
+    FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageListEnvelope,
+    PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
+    RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
     SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody,
-    UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody,
+    TrashListEnvelope, UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody,
     UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
@@ -701,6 +701,65 @@ impl RainClient {
             .send()
             .await?;
         decode_response(resp).await
+    }
+
+    /// `GET /v1/trash`
+    pub async fn list_trash(&self) -> Result<Vec<TrashItem>, ClientError> {
+        let url = self.endpoint(&["v1", "trash"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: TrashListEnvelope = decode_response(resp).await?;
+        Ok(env.items)
+    }
+
+    /// `POST /v1/trash/{id}/restore`
+    pub async fn restore_trash_item(
+        &self,
+        id: &str,
+        dest: Option<&str>,
+        rename_on_conflict: bool,
+    ) -> Result<RestoreOutcome, ClientError> {
+        let url = self.endpoint(&["v1", "trash", id, "restore"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&RestoreTrashBody {
+                dest,
+                rename_on_conflict,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `DELETE /v1/trash/{id}`
+    pub async fn delete_trash_item(&self, id: &str) -> Result<(), ClientError> {
+        let url = self.endpoint(&["v1", "trash", id])?;
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(decode_error(status, resp).await)
+        }
+    }
+
+    /// `DELETE /v1/trash`
+    pub async fn empty_trash(&self) -> Result<usize, ClientError> {
+        let url = self.endpoint(&["v1", "trash"])?;
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let env: EmptyTrashEnvelope = decode_response(resp).await?;
+        Ok(env.deleted)
     }
 
     /// `GET /v1/search` returning hits and the indexing-in-progress flag.

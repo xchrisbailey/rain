@@ -1,5 +1,6 @@
 //! Axum HTTP REST, WebSocket, and Streamable HTTP MCP route handlers.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::Json;
@@ -13,8 +14,8 @@ use rain_core::{
     CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch, ExportFormat,
     ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES,
     MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
-    PreparedSpreadsheetExportOutcome, SpreadsheetPath, TodoFilter, VaultError, VaultEvent,
-    VaultItemPath, parse_daily_date, parse_markdown,
+    PreparedSpreadsheetExportOutcome, SpreadsheetPath, TodoFilter, TrashItemKind, VaultError,
+    VaultEvent, VaultItemPath, parse_daily_date, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -26,12 +27,13 @@ use crate::protocol::{
     AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, CalendarEventsResponse,
     CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest,
     CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse,
-    DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse, DeviceListResponse,
-    ErrorResponse, FolderListResponse, HealthResponse, ImportSpreadsheetRequest,
-    OpenDailyNoteRequest, PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest,
-    RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest, ResultChangeResponse,
-    RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse,
-    TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest,
+    DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse,
+    DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
+    ImportSpreadsheetRequest, OpenDailyNoteRequest, PageListResponse, PairClaimRequest,
+    PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
+    RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
+    SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse, TodoListResponse,
+    ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
     UpdateDailyPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
 };
 
@@ -112,6 +114,9 @@ fn map_vault_error(err: VaultError) -> Response {
             format!("folder already exists: {path}"),
         ),
         VaultError::InvalidFolderOp(msg) => json_error(StatusCode::BAD_REQUEST, msg),
+        VaultError::InvalidTrashId(id) => {
+            json_error(StatusCode::BAD_REQUEST, format!("invalid trash id: {id}"))
+        }
         VaultError::Domain(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
         VaultError::InvalidBlockIndex { path, block_index } => json_error(
             StatusCode::BAD_REQUEST,
@@ -571,6 +576,9 @@ pub(crate) async fn delete_spreadsheet(
             let _ = state
                 .events_tx
                 .send(VaultEvent::SpreadsheetDeleted { path: path.clone() });
+            if !permanent {
+                let _ = state.events_tx.send(VaultEvent::TrashChanged);
+            }
             Json(DeleteSpreadsheetResponse { deleted: path }).into_response()
         }
         Err(e) => map_vault_error(e),
@@ -782,6 +790,9 @@ pub(crate) async fn delete_page(
             let _ = state.events_tx.send(VaultEvent::PageDeleted {
                 path: page_path.clone(),
             });
+            if !permanent {
+                let _ = state.events_tx.send(VaultEvent::TrashChanged);
+            }
             Json(DeletePageResponse { deleted: page_path }).into_response()
         }
         Err(e) => map_vault_error(e),
@@ -921,11 +932,15 @@ pub(crate) async fn delete_folder(
         Ok(p) => p,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
     };
+    let permanent = query.permanent.unwrap_or(false);
     let mut vault = state.vault.lock().await;
-    match vault.delete_folder(&path, query.permanent.unwrap_or(false)) {
+    match vault.delete_folder(&path, permanent) {
         Ok(()) => {
             let _ = state.events_tx.send(VaultEvent::VaultRescanned);
             let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            if !permanent {
+                let _ = state.events_tx.send(VaultEvent::TrashChanged);
+            }
             Json(DeleteFolderResponse { deleted: path }).into_response()
         }
         Err(e) => map_vault_error(e),
@@ -966,6 +981,106 @@ pub(crate) async fn post_folder_action(
         StatusCode::NOT_FOUND,
         format!("unknown folder action: {raw_path}"),
     )
+}
+
+pub(crate) async fn list_trash(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.list_trash() {
+        Ok(items) => Json(TrashListResponse { items }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn restore_trash_item(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    let req: RestoreTrashRequest = if body.is_empty() {
+        RestoreTrashRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid restore request: {e}"),
+                );
+            }
+        }
+    };
+    let mut vault = state.vault.lock().await;
+    let folders_before: BTreeSet<String> = match vault.list_folders() {
+        Ok(folders) => folders
+            .into_iter()
+            .map(|folder| folder.path.as_str().to_owned())
+            .collect(),
+        Err(e) => return map_vault_error(e),
+    };
+    match vault.restore_from_trash(&id, req.dest.as_deref(), req.rename_on_conflict) {
+        Ok(outcome) => {
+            match outcome.kind {
+                TrashItemKind::Page => {
+                    if let (Ok(path), Some(page)) =
+                        (PagePath::new(&outcome.restored_path), outcome.page.as_ref())
+                    {
+                        let _ = state.events_tx.send(VaultEvent::PageCreated {
+                            path,
+                            rev: page.rev,
+                        });
+                    }
+                }
+                TrashItemKind::Spreadsheet => {
+                    if let Ok(path) = SpreadsheetPath::new(&outcome.restored_path)
+                        && let Some(summary) = outcome.spreadsheet.as_ref()
+                    {
+                        state.spreadsheet_indexer.schedule_full(path.clone());
+                        let _ = state.events_tx.send(VaultEvent::SpreadsheetCreated {
+                            path,
+                            rev: summary.rev,
+                        });
+                    }
+                }
+            }
+            let folder_added = match vault.list_folders() {
+                Ok(folders) => folders
+                    .iter()
+                    .any(|folder| !folders_before.contains(folder.path.as_str())),
+                Err(_) => false,
+            };
+            if folder_added {
+                let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            }
+            let _ = state.events_tx.send(VaultEvent::TrashChanged);
+            Json(outcome).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn delete_trash_item(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let mut vault = state.vault.lock().await;
+    match vault.delete_trash_item(&id) {
+        Ok(()) => {
+            let _ = state.events_tx.send(VaultEvent::TrashChanged);
+            Json(DeleteTrashItemResponse { deleted: id }).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn empty_trash(State(state): State<Arc<AppState>>) -> Response {
+    let mut vault = state.vault.lock().await;
+    match vault.empty_trash() {
+        Ok(deleted) => {
+            let _ = state.events_tx.send(VaultEvent::TrashChanged);
+            Json(EmptyTrashResponse { deleted }).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
 }
 
 #[derive(Deserialize)]

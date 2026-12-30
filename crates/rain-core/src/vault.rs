@@ -15,8 +15,8 @@ use thiserror::Error;
 use crate::domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource,
     DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
-    OutgoingLink, Page, PagePath, PageRevision, SearchHit, SpreadsheetPath, SpreadsheetRevision,
-    TodoItem, VaultEvent, VaultItemPath,
+    OutgoingLink, Page, PagePath, PageRevision, RestoreOutcome, SearchHit, SpreadsheetPath,
+    SpreadsheetRevision, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath,
 };
 use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
@@ -783,6 +783,18 @@ pub enum VaultError {
     /// A date string was not strictly formatted as `YYYY-MM-DD`.
     #[error("invalid date '{0}': expected YYYY-MM-DD")]
     InvalidDate(String),
+    /// A Trash item id was empty, hidden, or contained path separators.
+    #[error("invalid trash id: {0}")]
+    InvalidTrashId(String),
+}
+
+/// Metadata recorded for one item in `.rain/trash.json`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct TrashManifestEntry {
+    kind: TrashItemKind,
+    original_path: String,
+    title: String,
+    deleted_at: String,
 }
 
 /// A Spreadsheet snapshot and revision prepared for export.
@@ -1650,12 +1662,24 @@ impl Vault {
         } else {
             let trash_dir = self.root.join(".rain").join("trash");
             fs::create_dir_all(&trash_dir)?;
-            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let now = Utc::now();
+            let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+            let deleted_at = now.to_rfc3339();
             let dest = trash_destination(&trash_dir, &stamp, path.as_str(), ".sheet");
             if let Ok(mut cache) = self.self_writes.lock() {
                 cache.record_spreadsheet_delete(path);
             }
             fs::rename(&abs, &dest)?;
+            let id = trash_filename(&dest);
+            self.add_trash_manifest_entries(vec![(
+                id,
+                TrashManifestEntry {
+                    kind: TrashItemKind::Spreadsheet,
+                    original_path: path.as_str().to_owned(),
+                    title: path.file_stem().to_owned(),
+                    deleted_at,
+                },
+            )])?;
         }
         let mut store = self
             .spreadsheets
@@ -2904,9 +2928,22 @@ impl Vault {
         } else {
             let trash_dir = self.root.join(".rain").join("trash");
             fs::create_dir_all(&trash_dir)?;
-            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let now = Utc::now();
+            let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+            let deleted_at = now.to_rfc3339();
+            let title = page_title_on_disk(&self.root, path);
             let dest = trash_destination(&trash_dir, &stamp, path.as_str(), ".md");
             fs::rename(&abs, &dest)?;
+            let id = trash_filename(&dest);
+            self.add_trash_manifest_entries(vec![(
+                id,
+                TrashManifestEntry {
+                    kind: TrashItemKind::Page,
+                    original_path: path.as_str().to_owned(),
+                    title,
+                    deleted_at,
+                },
+            )])?;
         }
 
         self.index.remove_page(path)?;
@@ -3343,14 +3380,27 @@ impl Vault {
         } else {
             let trash_dir = self.root.join(".rain").join("trash");
             fs::create_dir_all(&trash_dir)?;
-            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+            let now = Utc::now();
+            let stamp = now.format("%Y%m%dT%H%M%SZ").to_string();
+            let deleted_at = now.to_rfc3339();
+            let mut manifest_entries = Vec::new();
             for p in &contents.pages {
                 let source = self.abs_path(p);
+                let title = page_title_on_disk(&self.root, p);
                 let dest = trash_destination(&trash_dir, &stamp, p.as_str(), ".md");
                 if let Ok(mut cache) = self.self_writes.lock() {
                     cache.record_delete(p);
                 }
                 fs::rename(&source, &dest)?;
+                manifest_entries.push((
+                    trash_filename(&dest),
+                    TrashManifestEntry {
+                        kind: TrashItemKind::Page,
+                        original_path: p.as_str().to_owned(),
+                        title,
+                        deleted_at: deleted_at.clone(),
+                    },
+                ));
             }
             for s in &contents.sheets {
                 let source = self.root.join(s.to_relative_path());
@@ -3359,7 +3409,17 @@ impl Vault {
                     cache.record_spreadsheet_delete(s);
                 }
                 fs::rename(&source, &dest)?;
+                manifest_entries.push((
+                    trash_filename(&dest),
+                    TrashManifestEntry {
+                        kind: TrashItemKind::Spreadsheet,
+                        original_path: s.as_str().to_owned(),
+                        title: s.file_stem().to_owned(),
+                        deleted_at: deleted_at.clone(),
+                    },
+                ));
             }
+            self.add_trash_manifest_entries(manifest_entries)?;
             for p in &indexed_pages {
                 let _ = self.index.remove_page(p);
             }
@@ -3387,6 +3447,361 @@ impl Vault {
         meta.retain(|k, _| k != path && !k.as_str().starts_with(&prefix));
         self.save_folder_meta(&meta)?;
 
+        Ok(())
+    }
+
+    /// Lists deleted Pages and Spreadsheets held in `.rain/trash/`, newest first.
+    pub fn list_trash(&self) -> Result<Vec<TrashItem>, VaultError> {
+        let trash_dir = self.root.join(".rain").join("trash");
+        if !trash_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let manifest = self.load_trash_manifest();
+        let mut items = Vec::new();
+        for entry in fs::read_dir(&trash_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if id.starts_with('.') {
+                continue;
+            }
+            let kind = if id.ends_with(".md") {
+                TrashItemKind::Page
+            } else if id.ends_with(".sheet") {
+                TrashItemKind::Spreadsheet
+            } else {
+                continue;
+            };
+            let meta = entry.metadata().ok();
+            let size_bytes = meta.as_ref().map_or(0, std::fs::Metadata::len);
+            if let Some(saved) = manifest.get(&id) {
+                items.push(TrashItem {
+                    id,
+                    kind,
+                    original_path: saved.original_path.clone(),
+                    title: saved.title.clone(),
+                    deleted_at: saved.deleted_at.clone(),
+                    size_bytes,
+                });
+            } else {
+                let mtime = meta.and_then(|m| m.modified().ok());
+                let (original_path, title, deleted_at) = legacy_trash_metadata(&id, kind, mtime);
+                items.push(TrashItem {
+                    id,
+                    kind,
+                    original_path,
+                    title,
+                    deleted_at,
+                    size_bytes,
+                });
+            }
+        }
+        items.sort_by(|a, b| {
+            b.deleted_at
+                .cmp(&a.deleted_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(items)
+    }
+
+    /// Restores one Trash item to its original path (or `dest_override`).
+    ///
+    /// Never overwrites an existing file: returns `AlreadyExists` /
+    /// `SpreadsheetAlreadyExists` unless `rename_on_conflict` chooses a
+    /// ` (restored)` suffixed name.
+    pub fn restore_from_trash(
+        &mut self,
+        id: &str,
+        dest_override: Option<&str>,
+        rename_on_conflict: bool,
+    ) -> Result<RestoreOutcome, VaultError> {
+        validate_trash_id(id)?;
+        let _lock = self.acquire_lock()?;
+        let trash_dir = self.root.join(".rain").join("trash");
+        let source = trash_dir.join(id);
+        if !source.is_file() {
+            return Err(VaultError::NotFound(id.to_owned()));
+        }
+        let kind = if id.ends_with(".md") {
+            TrashItemKind::Page
+        } else if id.ends_with(".sheet") {
+            TrashItemKind::Spreadsheet
+        } else {
+            return Err(VaultError::NotFound(format!(
+                "trash item '{id}' is not a Page or Spreadsheet"
+            )));
+        };
+        let manifest = self.load_trash_manifest();
+        let original_path = if let Some(saved) = manifest.get(id) {
+            saved.original_path.clone()
+        } else {
+            let mtime = fs::metadata(&source).ok().and_then(|m| m.modified().ok());
+            legacy_trash_metadata(id, kind, mtime).0
+        };
+        let raw_target = dest_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| original_path.clone());
+        let outcome = match kind {
+            TrashItemKind::Page => {
+                let target = PagePath::new(&raw_target)?;
+                let target = if fs::symlink_metadata(self.abs_path(&target)).is_ok() {
+                    if !rename_on_conflict {
+                        return Err(VaultError::AlreadyExists(target));
+                    }
+                    self.next_restored_page_path(&target)
+                } else {
+                    target
+                };
+                let target_abs = self.abs_path(&target);
+                let bytes = fs::read(&source)?;
+                if let Some(parent) = target_abs.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&source, &target_abs)?;
+                if let Ok(mut cache) = self.self_writes.lock() {
+                    cache.record_write(&target, &bytes);
+                }
+                let page =
+                    self.index
+                        .reindex_file(&self.root, &target, Some(PageRevision::new(1)))?;
+                RestoreOutcome {
+                    kind,
+                    restored_path: target.as_str().to_owned(),
+                    page: Some(page),
+                    spreadsheet: None,
+                }
+            }
+            TrashItemKind::Spreadsheet => {
+                let target = SpreadsheetPath::new(&raw_target)?;
+                let target =
+                    if fs::symlink_metadata(self.root.join(target.to_relative_path())).is_ok() {
+                        if !rename_on_conflict {
+                            return Err(VaultError::SpreadsheetAlreadyExists(target));
+                        }
+                        self.next_restored_spreadsheet_path(&target)
+                    } else {
+                        target
+                    };
+                let target_abs = self.root.join(target.to_relative_path());
+                let bytes = fs::read(&source)?;
+                if let Some(parent) = target_abs.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::rename(&source, &target_abs)?;
+                if let Ok(mut cache) = self.self_writes.lock() {
+                    cache.record_spreadsheet_write(&target, &bytes);
+                }
+                self.resync_spreadsheets_with_lock(std::slice::from_ref(&target), false)?;
+                let parsed = {
+                    let store = self
+                        .spreadsheets
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match store.contents.get(&target).map(|content| &content.state) {
+                        Some(CachedSpreadsheetState::Valid { spreadsheet }) => {
+                            Some(Arc::clone(spreadsheet))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(spreadsheet) = parsed {
+                    let meta = fs::metadata(&target_abs)?;
+                    let (mtime_ns, size_bytes) = stat_tuple(&meta);
+                    let digest = hex::encode(Sha256::digest(&bytes));
+                    let title = target.file_stem().to_owned();
+                    let (sheet_names, rows) = index_sheets_from_spreadsheet(&spreadsheet);
+                    self.index.write_spreadsheet_stored_full(
+                        &target,
+                        &title,
+                        &SpreadsheetFileStamp {
+                            digest,
+                            mtime_ns,
+                            size_bytes,
+                        },
+                        &sheet_names,
+                        &rows,
+                    )?;
+                }
+                let summary = self.spreadsheet_summary_for(&target)?;
+                RestoreOutcome {
+                    kind,
+                    restored_path: target.as_str().to_owned(),
+                    page: None,
+                    spreadsheet: Some(summary),
+                }
+            }
+        };
+        self.remove_trash_manifest_entry(id)?;
+        Ok(outcome)
+    }
+
+    /// Permanently deletes one item from `.rain/trash/`.
+    pub fn delete_trash_item(&mut self, id: &str) -> Result<(), VaultError> {
+        validate_trash_id(id)?;
+        let _lock = self.acquire_lock()?;
+        let source = self.root.join(".rain").join("trash").join(id);
+        if !source.is_file() {
+            return Err(VaultError::NotFound(id.to_owned()));
+        }
+        fs::remove_file(&source)?;
+        self.remove_trash_manifest_entry(id)?;
+        Ok(())
+    }
+
+    /// Permanently deletes every Page and Spreadsheet in `.rain/trash/`.
+    pub fn empty_trash(&mut self) -> Result<usize, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let trash_dir = self.root.join(".rain").join("trash");
+        let mut deleted = 0usize;
+        if trash_dir.is_dir() {
+            for entry in fs::read_dir(&trash_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                if !(name.ends_with(".md") || name.ends_with(".sheet")) {
+                    continue;
+                }
+                fs::remove_file(entry.path())?;
+                deleted += 1;
+            }
+        }
+        self.save_trash_manifest(&BTreeMap::new())?;
+        Ok(deleted)
+    }
+
+    fn spreadsheet_summary_for(
+        &self,
+        path: &SpreadsheetPath,
+    ) -> Result<SpreadsheetSummary, VaultError> {
+        let store = self
+            .spreadsheets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(content) = store.contents.get(path) else {
+            return Err(VaultError::NotFound(path.to_string()));
+        };
+        let rev = store
+            .revisions
+            .get(path)
+            .map_or(SpreadsheetRevision::default(), |record| record.rev);
+        Ok(match &content.state {
+            CachedSpreadsheetState::Valid { spreadsheet } => SpreadsheetSummary {
+                path: path.clone(),
+                rev,
+                sheets: spreadsheet.sheet_names(),
+                problem: None,
+            },
+            CachedSpreadsheetState::Invalid { error, .. } => SpreadsheetSummary {
+                path: path.clone(),
+                rev,
+                sheets: Vec::new(),
+                problem: Some(error.clone()),
+            },
+        })
+    }
+
+    fn next_restored_page_path(&self, target: &PagePath) -> PagePath {
+        let folder = target.folder();
+        let stem = target.file_stem();
+        let mut n = 1usize;
+        loop {
+            let suffix = if n == 1 {
+                " (restored)".to_owned()
+            } else {
+                format!(" (restored {n})")
+            };
+            let name = format!("{stem}{suffix}.md");
+            let raw = match folder {
+                Some(folder) => format!("{folder}/{name}"),
+                None => name,
+            };
+            if let Ok(candidate) = PagePath::new(&raw)
+                && fs::symlink_metadata(self.abs_path(&candidate)).is_err()
+            {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    fn next_restored_spreadsheet_path(&self, target: &SpreadsheetPath) -> SpreadsheetPath {
+        let folder = target.folder();
+        let stem = target.file_stem();
+        let mut n = 1usize;
+        loop {
+            let suffix = if n == 1 {
+                " (restored)".to_owned()
+            } else {
+                format!(" (restored {n})")
+            };
+            let name = format!("{stem}{suffix}.sheet");
+            let raw = match folder {
+                Some(folder) => format!("{folder}/{name}"),
+                None => name,
+            };
+            if let Ok(candidate) = SpreadsheetPath::new(&raw)
+                && fs::symlink_metadata(self.root.join(candidate.to_relative_path())).is_err()
+            {
+                return candidate;
+            }
+            n = n.saturating_add(1);
+        }
+    }
+
+    fn trash_manifest_path(&self) -> PathBuf {
+        self.root.join(".rain").join("trash.json")
+    }
+
+    fn load_trash_manifest(&self) -> BTreeMap<String, TrashManifestEntry> {
+        let path = self.trash_manifest_path();
+        if !path.exists() {
+            return BTreeMap::new();
+        }
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_trash_manifest(
+        &self,
+        manifest: &BTreeMap<String, TrashManifestEntry>,
+    ) -> Result<(), VaultError> {
+        let path = self.trash_manifest_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_vec_pretty(manifest)?;
+        crate::atomic::write_atomic(&path, &json, ".rain-trash-tmp", None)?;
+        Ok(())
+    }
+
+    fn add_trash_manifest_entries(
+        &self,
+        entries: Vec<(String, TrashManifestEntry)>,
+    ) -> Result<(), VaultError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut manifest = self.load_trash_manifest();
+        for (id, entry) in entries {
+            manifest.insert(id, entry);
+        }
+        self.save_trash_manifest(&manifest)
+    }
+
+    fn remove_trash_manifest_entry(&self, id: &str) -> Result<(), VaultError> {
+        let mut manifest = self.load_trash_manifest();
+        if manifest.remove(id).is_some() {
+            self.save_trash_manifest(&manifest)?;
+        }
         Ok(())
     }
 
@@ -4002,6 +4417,75 @@ fn same_file_on_disk(a: &Path, b: &Path) -> bool {
             _ => false,
         }
     }
+}
+
+fn validate_trash_id(id: &str) -> Result<(), VaultError> {
+    if id.is_empty()
+        || id.starts_with('.')
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
+        return Err(VaultError::InvalidTrashId(id.to_owned()));
+    }
+    Ok(())
+}
+
+fn trash_filename(dest: &Path) -> String {
+    dest.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+fn page_title_on_disk(root: &Path, path: &PagePath) -> String {
+    let abs = root.join(path.to_relative_path());
+    fs::read_to_string(&abs)
+        .ok()
+        .map(|content| parse_markdown(path.clone(), PageRevision::new(1), &content).title)
+        .unwrap_or_else(|| path.file_stem().to_owned())
+}
+
+/// Derives metadata for a pre-existing Trash file missing from `.rain/trash.json`.
+fn legacy_trash_metadata(
+    id: &str,
+    kind: TrashItemKind,
+    mtime: Option<std::time::SystemTime>,
+) -> (String, String, String) {
+    let extension = match kind {
+        TrashItemKind::Page => ".md",
+        TrashItemKind::Spreadsheet => ".sheet",
+    };
+    let stem = id.strip_suffix(extension).unwrap_or(id);
+    let (stamp, flat) = match (stem.get(..16), stem.as_bytes().get(16), stem.get(17..)) {
+        (Some(stamp), Some(b'-'), Some(rest))
+            if chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ").is_ok() =>
+        {
+            (Some(stamp), rest)
+        }
+        _ => (None, stem),
+    };
+    let flat_path = if flat.is_empty() {
+        stem.to_owned()
+    } else {
+        flat.replace("__", "/")
+    };
+    let original_path = format!("{flat_path}{extension}");
+    let title = flat_path
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(stem)
+        .to_owned();
+    let deleted_at = stamp
+        .and_then(|stamp| {
+            chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ")
+                .ok()
+                .map(|parsed| parsed.and_utc().to_rfc3339())
+        })
+        .or_else(|| mtime.map(|time| chrono::DateTime::<Utc>::from(time).to_rfc3339()))
+        .unwrap_or_default();
+    (original_path, title, deleted_at)
 }
 
 fn trash_destination(trash_dir: &Path, stamp: &str, vault_rel: &str, extension: &str) -> PathBuf {

@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use rain_core::{
     CellAssignment, CellAssignments, CellRef, EditBatch, EditOp, FolderPath, PagePath,
-    SpreadsheetPath, SpreadsheetRevision, Vault, VaultError, VaultEvent, VaultWatchEvent,
-    VaultWatcher,
+    SpreadsheetPath, SpreadsheetRevision, TrashItemKind, Vault, VaultError, VaultEvent,
+    VaultWatchEvent, VaultWatcher,
 };
 use tempfile::TempDir;
 
@@ -544,4 +544,77 @@ fn folder_move_and_case_only_rename_carry_sheets_revisions_and_unmanaged_files()
     fs::remove_file(tmp.path().join("archive/Work/raw.txt")).unwrap();
     vault.delete_folder(&lower_archive, false).unwrap();
     assert!(!tmp.path().join("archive").exists());
+}
+
+#[test]
+fn sheet_trash_metadata_restore_conflict_copy_reindexes_and_stays_editable() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let path = SpreadsheetPath::new("Work/Budget.sheet").unwrap();
+    vault.create_spreadsheet(&path, Some("Sheet1")).unwrap();
+    let rev = set_from(&mut vault, &path, "A1", "Rent");
+    assert!(rev.value() > 0);
+    assert_eq!(vault.search("Rent", 10).unwrap().len(), 1);
+
+    vault.delete_spreadsheet(&path, false).unwrap();
+    assert!(vault.search("Rent", 10).unwrap().is_empty());
+    let items = vault.list_trash().unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.kind, TrashItemKind::Spreadsheet);
+    assert_eq!(item.original_path, "Work/Budget.sheet");
+    assert_eq!(item.title, "Budget");
+    assert!(item.size_bytes > 0);
+
+    // Recreate the same path: restore without rename refuses without overwriting.
+    vault.create_spreadsheet(&path, Some("Fresh")).unwrap();
+    let err = vault.restore_from_trash(&item.id, None, false).unwrap_err();
+    assert!(matches!(err, VaultError::SpreadsheetAlreadyExists(p) if p == path));
+    assert_eq!(
+        vault
+            .read_spreadsheet_overview(&path)
+            .unwrap()
+            .sheets
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Fresh"]
+    );
+    assert_eq!(vault.list_trash().unwrap().len(), 1);
+
+    let restored = vault.restore_from_trash(&item.id, None, true).unwrap();
+    assert_eq!(restored.kind, TrashItemKind::Spreadsheet);
+    assert_eq!(restored.restored_path, "Work/Budget (restored).sheet");
+    let summary = restored.spreadsheet.expect("restored spreadsheet summary");
+    assert_eq!(summary.path.as_str(), "Work/Budget (restored).sheet");
+    assert_eq!(summary.sheets, vec!["Sheet1".to_owned()]);
+    assert!(restored.page.is_none());
+    assert!(vault.list_trash().unwrap().is_empty());
+    assert!(tmp.path().join("Work/Budget (restored).sheet").is_file());
+    assert!(!vault.search("Rent", 10).unwrap().is_empty());
+
+    // Restored Spreadsheet is indexed and editable with its current revision.
+    let restored_path = SpreadsheetPath::new("Work/Budget (restored).sheet").unwrap();
+    let overview = vault.read_spreadsheet_overview(&restored_path).unwrap();
+    assert_eq!(overview.rev, summary.rev);
+    let mut edit = set_cell("Sheet1", "A2", "Utilities");
+    edit.base_rev = summary.rev;
+    assert!(
+        vault
+            .edit_spreadsheet(&restored_path, &edit)
+            .unwrap()
+            .calculated
+    );
+
+    // Original recreated Spreadsheet is untouched.
+    assert_eq!(
+        vault
+            .read_spreadsheet_overview(&path)
+            .unwrap()
+            .sheets
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Fresh"]
+    );
 }

@@ -414,6 +414,12 @@ impl RainServer {
                     .delete(routes::delete_folder)
                     .post(routes::post_folder_action),
             )
+            .route(
+                "/v1/trash",
+                get(routes::list_trash).delete(routes::empty_trash),
+            )
+            .route("/v1/trash/{id}", delete(routes::delete_trash_item))
+            .route("/v1/trash/{id}/restore", post(routes::restore_trash_item))
             .route("/v1/todos", get(routes::list_todos).post(routes::add_todo))
             .route("/v1/todos/toggle", post(routes::toggle_todo))
             .route("/v1/search", get(routes::search))

@@ -151,6 +151,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         |s| s.open_calendar_view(),
     ));
     items.push(menu_item(
+        "view.trash",
+        "View",
+        "Trash",
+        Some("mod+4"),
+        |s| s.open_trash_view(),
+    ));
+    items.push(menu_item(
         "view.theme",
         "View",
         "Cycle Light / Dark",

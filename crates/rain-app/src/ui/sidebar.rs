@@ -1694,6 +1694,51 @@ fn vault_footer(
         )
         .child(swatches);
 
+    let trash_count = state.trash.items.len();
+    let trash_active = state.active_view == ActiveView::Trash;
+    let mut trash_btn = row()
+        .key("sidebar-trash-btn")
+        .role("button")
+        .label("Trash")
+        .px(6.0)
+        .py(4.0)
+        .gap(5.0)
+        .radius(6.0)
+        .fill(if trash_active {
+            palette.surface_active
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(palette.surface_hover)
+        .center_y()
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_trash_view();
+        })
+        .child(icon(&icons::TRASH, 12.5).color(if trash_active {
+            palette.fg
+        } else {
+            palette.fg_subtle
+        }))
+        .child(text("Trash").font(small_style).color(if trash_active {
+            palette.fg
+        } else {
+            palette.fg_muted
+        }));
+    if trash_count > 0 {
+        trash_btn = trash_btn.child(
+            el().key("sidebar-trash-badge")
+                .px(5.0)
+                .py(0.5)
+                .radius(palette.badge_radius)
+                .fill(palette.danger_soft)
+                .child(
+                    text(trash_count.to_string())
+                        .font(TextStyle::new(10.0, 600.0).family(Family::Sans))
+                        .color(palette.danger),
+                ),
+        );
+    }
+
     let utility = row()
         .w_full()
         .px(2.0)
@@ -1717,21 +1762,23 @@ fn vault_footer(
                 .child(text(theme_label).font(small_style).color(palette.fg_muted)),
         )
         .child(
-            row()
-                .key("sidebar-reveal-btn")
-                .role("button")
-                .label("Reveal Vault in Finder")
-                .px(6.0)
-                .py(4.0)
-                .gap(5.0)
-                .radius(6.0)
-                .hover(palette.surface_hover)
-                .center_y()
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.reveal_vault_in_finder();
-                })
-                .child(icon(&icons::FOLDER_OPEN, 12.5).color(palette.fg_subtle))
-                .child(text("Vault").font(small_style).color(palette.fg_muted)),
+            row().gap(2.0).center_y().child(trash_btn).child(
+                row()
+                    .key("sidebar-reveal-btn")
+                    .role("button")
+                    .label("Reveal Vault in Finder")
+                    .px(6.0)
+                    .py(4.0)
+                    .gap(5.0)
+                    .radius(6.0)
+                    .hover(palette.surface_hover)
+                    .center_y()
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.reveal_vault_in_finder();
+                    })
+                    .child(icon(&icons::FOLDER_OPEN, 12.5).color(palette.fg_subtle))
+                    .child(text("Vault").font(small_style).color(palette.fg_muted)),
+            ),
         );
 
     col()

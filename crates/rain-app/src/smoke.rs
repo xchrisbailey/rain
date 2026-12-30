@@ -151,6 +151,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 17: Daily Notes via Cmd+D / Today button and all theme presets.
     scenario_15_daily_notes(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
+    // Scenario 18: Delete to Trash, restore back to editor & sidebar, confirm permanent delete.
+    scenario_16_trash(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -3743,6 +3746,175 @@ fn scenario_15_daily_notes(
     });
     rt.frame(1.0 / 60.0);
     Ok(())
+}
+
+fn scenario_16_trash(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    use crate::ui::delete_modal::DeleteTarget;
+
+    let page = PagePath::new("Trash Smoke.md").unwrap();
+    let create_path = page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Trash Smoke".into()),
+            Some("restore me".into()),
+        );
+    });
+    pump_until(rt, "scenario 15: Trash Smoke created", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Trash Smoke.md")
+    })?;
+
+    let delete_page = page.clone();
+    rt.update(move |app, _tx| {
+        app.open_delete_modal(DeleteTarget::Page(delete_page));
+        app.confirm_delete_modal();
+    });
+    pump_until(rt, "scenario 15: page appears in Trash", |app| {
+        app.trash
+            .items
+            .iter()
+            .any(|item| item.original_path == "Trash Smoke.md")
+    })?;
+    if vault.join("Trash Smoke.md").exists() {
+        return Err("scenario 15: page should be moved out of vault root".into());
+    }
+    if rt.find("sidebar-trash-badge").is_none() {
+        return Err("scenario 15: expected sidebar Trash count badge".into());
+    }
+
+    // Open Trash via Cmd+4 and verify zero overflows with the row controls.
+    send_cmd(rt, '4', false);
+    pump_until(rt, "scenario 15: Trash view open", |app| {
+        app.active_view == ActiveView::Trash
+            && app
+                .trash
+                .items
+                .iter()
+                .any(|item| item.original_path == "Trash Smoke.md")
+    })?;
+    assert_no_overflows(rt, "scenario 15 (Trash view)")?;
+
+    let item_id = rt
+        .state
+        .trash
+        .items
+        .iter()
+        .find(|item| item.original_path == "Trash Smoke.md")
+        .map(|item| item.id.clone())
+        .ok_or_else(|| "scenario 15: missing Trash Smoke item".to_owned())?;
+
+    // Restore: returns to the editor and the sidebar page list.
+    let restore_id = item_id.clone();
+    rt.update(move |app, _tx| {
+        app.restore_trash_item(&restore_id, false);
+    });
+    if let Err(e) = pump_until(rt, "scenario 15: restored back to editor", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Trash Smoke.md")
+            && app
+                .pages
+                .iter()
+                .any(|page| page.path.as_str() == "Trash Smoke.md")
+    }) {
+        return Err(format!(
+            "{e} (active={:?}, doc={:?}, trash_error={:?}, conflict={:?}, busy={:?}, pages={:?}, trash_items={:?})",
+            rt.state.active_view,
+            rt.state.doc.as_ref().map(|d| d.path.as_str().to_owned()),
+            rt.state.trash.error,
+            rt.state.trash.conflict,
+            rt.state.trash.busy_id,
+            rt.state
+                .pages
+                .iter()
+                .map(|p| p.path.as_str())
+                .collect::<Vec<_>>(),
+            rt.state
+                .trash
+                .items
+                .iter()
+                .map(|i| i.original_path.clone())
+                .collect::<Vec<_>>(),
+        ));
+    }
+    if !vault.join("Trash Smoke.md").is_file() {
+        return Err("scenario 15: restored page missing on disk".into());
+    }
+    if rt.find("sidebar-trash-badge").is_some() {
+        return Err("scenario 15: sidebar Trash badge should clear after restore".into());
+    }
+    assert_no_overflows(rt, "scenario 15 (restored page)")?;
+
+    // Permanent delete requires the explicit confirmation modal.
+    let doomed = PagePath::new("Trash Forever.md").unwrap();
+    let doomed_create = doomed.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(doomed_create, Some("Trash Forever".into()), None);
+    });
+    pump_until(rt, "scenario 15: doomed page created", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Trash Forever.md")
+    })?;
+    let doomed_delete = doomed.clone();
+    rt.update(move |app, _tx| {
+        app.open_delete_modal(DeleteTarget::Page(doomed_delete));
+        app.confirm_delete_modal();
+    });
+    pump_until(rt, "scenario 15: doomed page in Trash", |app| {
+        app.trash
+            .items
+            .iter()
+            .any(|item| item.original_path == "Trash Forever.md")
+    })?;
+    let doomed_id = rt
+        .state
+        .trash
+        .items
+        .iter()
+        .find(|item| item.original_path == "Trash Forever.md")
+        .map(|item| item.id.clone())
+        .ok_or_else(|| "scenario 15: missing doomed Trash item".to_owned())?;
+
+    let open_doomed = doomed_id.clone();
+    rt.update(move |app, _tx| {
+        app.open_trash_view();
+        app.request_delete_trash_confirm(&open_doomed, "Trash Forever");
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.find("trash-confirm-modal").is_none() {
+        return Err("scenario 15: expected permanent delete confirmation modal".into());
+    }
+    assert_no_overflows(rt, "scenario 15 (permanent delete confirmation)")?;
+    let still_trashed = tokio_rt
+        .block_on(client.list_trash())
+        .map_err(|e| format!("scenario 15: list_trash failed: {e}"))?;
+    if still_trashed.len() != 1 {
+        return Err("scenario 15: item deleted before confirmation".into());
+    }
+
+    rt.update(|app, _tx| {
+        app.confirm_trash_action();
+    });
+    pump_until(rt, "scenario 15: Trash emptied after confirm", |app| {
+        app.trash.items.is_empty()
+    })?;
+    if rt.find("trash-confirm-modal").is_some() {
+        return Err("scenario 15: confirmation modal should close after delete".into());
+    }
+    if vault.join(".rain/trash").join(&doomed_id).exists() {
+        return Err("scenario 15: permanently deleted item still on disk".into());
+    }
+    assert_no_overflows(rt, "scenario 15 (after permanent delete)")
 }
 
 fn move_caret_to_end(edit: &mut TextEdit) {

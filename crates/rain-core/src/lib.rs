@@ -18,8 +18,9 @@ pub use domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarPermission,
     CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus,
     DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
-    OutgoingLink, Page, PagePath, PageRevision, PageSearchHit, SearchHit, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetSearchHit, TodoItem, VaultEvent, VaultItemPath, Wikilink,
+    OutgoingLink, Page, PagePath, PageRevision, PageSearchHit, RestoreOutcome, SearchHit,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit, TodoItem, TrashItem, TrashItemKind,
+    VaultEvent, VaultItemPath, Wikilink,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{

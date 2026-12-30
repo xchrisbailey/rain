@@ -996,3 +996,219 @@ fn daily_note_cmd_d_sidebar_home_palette_and_custom_dates() {
         rt.overflow_warnings()
     );
 }
+
+#[test]
+fn trash_view_restores_conflict_copy_and_confirms_permanent_deletes() {
+    use rain_app::ui::palette::PaletteAction;
+    use rain_core::SpreadsheetPath;
+
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+
+    // Palette exposes "View Trash" as an action.
+    rt.update(|app, _tx| {
+        app.open_palette();
+        app.palette.query.replace_text("trash");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        palette::build_entries(&rt.state)
+            .iter()
+            .any(|entry| { matches!(entry, PaletteEntry::Action(PaletteAction::ViewTrash)) })
+    );
+    rt.update(|app, _tx| {
+        app.palette_open = false;
+        app.request_empty_trash_confirm();
+    });
+    assert!(rt.state.trash.pending_confirm.is_none());
+
+    // Delete a Page and a Spreadsheet to Trash through the server.
+    let page = PagePath::new("Trash/Restore Me.md").unwrap();
+    let sheet = SpreadsheetPath::new("Trash/Budget.sheet").unwrap();
+    rt.state
+        .rt
+        .block_on(client.create_page(&page, Some("Restore Me"), Some("original body")))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.create_spreadsheet(&sheet, Some("Sheet1")))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.delete_page(&page, false))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.delete_spreadsheet(&sheet, false))
+        .unwrap();
+    pump_until(&mut rt, |app| {
+        app.trash.items.len() == 2
+            && app
+                .trash
+                .items
+                .iter()
+                .any(|item| item.kind == rain_core::TrashItemKind::Page)
+            && app
+                .trash
+                .items
+                .iter()
+                .any(|item| item.kind == rain_core::TrashItemKind::Spreadsheet)
+    });
+    assert!(rt.find("sidebar-trash-btn").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("sidebar-trash-badge"))
+    );
+
+    // Open Trash view via shortcut and verify no overflows + row controls render.
+    rt.update(|app, _tx| {
+        app.open_trash_view();
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Trash && app.trash.items.len() == 2
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("trash-view").is_some());
+    assert!(rt.find("trash-empty-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in Trash view: {:?}",
+        rt.overflow_warnings()
+    );
+    let page_id = rt
+        .state
+        .trash
+        .items
+        .iter()
+        .find(|item| item.kind == rain_core::TrashItemKind::Page)
+        .unwrap()
+        .id
+        .clone();
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some(format!("trash-restore-{page_id}").as_str()))
+    );
+
+    // Recreate the destination so Restore hits 409 Conflict and shows inline "Restore as Copy".
+    rt.state
+        .rt
+        .block_on(client.create_page(&page, Some("Replacement"), Some("new body")))
+        .unwrap();
+    rt.update(|app, _tx| {
+        app.restore_trash_item(&page_id, false);
+    });
+    pump_until(&mut rt, |app| {
+        app.trash
+            .conflict
+            .as_ref()
+            .is_some_and(|conflict| conflict.id == page_id)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some(format!("trash-conflict-{page_id}").as_str()))
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows with trash conflict banner: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Restore as Copy succeeds, returns to Editor, and updates sidebar pages.
+    rt.update(|app, _tx| {
+        app.restore_trash_item(&page_id, true);
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Trash/Restore Me (restored).md")
+            && app
+                .pages
+                .iter()
+                .any(|p| p.path.as_str() == "Trash/Restore Me (restored).md")
+            && app.trash.conflict.is_none()
+    });
+    assert!(
+        rt.state
+            .pages
+            .iter()
+            .any(|p| p.path.as_str() == "Trash/Restore Me (restored).md")
+    );
+    assert!(tmp.path().join("Trash/Restore Me (restored).md").is_file());
+
+    // Spreadsheet remains in Trash; permanent delete requires explicit confirmation.
+    let sheet_id = rt
+        .state
+        .trash
+        .items
+        .iter()
+        .find(|item| item.kind == rain_core::TrashItemKind::Spreadsheet)
+        .unwrap()
+        .id
+        .clone();
+    rt.update(|app, _tx| {
+        app.open_trash_view();
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Trash && app.trash.items.len() == 1
+    });
+    let confirm_id = sheet_id.clone();
+    rt.update(move |app, _tx| {
+        app.request_delete_trash_confirm(&confirm_id, "Budget");
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("trash-confirm-modal").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in Trash confirm modal: {:?}",
+        rt.overflow_warnings()
+    );
+    assert_eq!(rt.state.rt.block_on(client.list_trash()).unwrap().len(), 1);
+    rt.update(|app, _tx| {
+        app.cancel_trash_confirm();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("trash-confirm-modal").is_none());
+    assert_eq!(rt.state.trash.items.len(), 1);
+
+    let confirm_id = sheet_id.clone();
+    rt.update(move |app, _tx| {
+        app.request_delete_trash_confirm(&confirm_id, "Budget");
+        app.confirm_trash_action();
+    });
+    pump_until(&mut rt, |app| app.trash.items.is_empty());
+    assert!(rt.find("trash-confirm-modal").is_none());
+    assert!(!tmp.path().join(".rain/trash").join(&sheet_id).exists());
+
+    // Empty Trash confirmation flow and WebSocket TrashChanged refresh.
+    for name in ["Empty One.md", "Empty Two.md"] {
+        let p = PagePath::new(name).unwrap();
+        rt.state
+            .rt
+            .block_on(client.create_page(&p, Some(name), None))
+            .unwrap();
+        rt.state.rt.block_on(client.delete_page(&p, false)).unwrap();
+    }
+    pump_until(&mut rt, |app| app.trash.items.len() == 2);
+    rt.update(|app, _tx| {
+        app.open_trash_view();
+        app.request_empty_trash_confirm();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("trash-confirm-modal").is_some());
+    rt.update(|app, _tx| {
+        app.confirm_trash_action();
+    });
+    pump_until(&mut rt, |app| app.trash.items.is_empty());
+    assert!(rt.find("trash-confirm-modal").is_none());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after emptying Trash: {:?}",
+        rt.overflow_warnings()
+    );
+}

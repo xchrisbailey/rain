@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    PageSummary, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetSummary, TodoItem,
+    PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath,
+    SpreadsheetRevision, SpreadsheetSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -178,6 +178,41 @@ pub struct RenameSpreadsheetRequest {
 pub struct DeleteSpreadsheetResponse {
     /// Path of the deleted Spreadsheet.
     pub deleted: SpreadsheetPath,
+}
+
+/// Response for `GET /v1/trash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashListResponse {
+    /// Deleted Pages and Spreadsheets held in Trash, newest first.
+    pub items: Vec<TrashItem>,
+}
+
+/// Request body for `POST /v1/trash/{id}/restore`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreTrashRequest {
+    /// Optional destination vault-relative path override.
+    #[serde(default)]
+    pub dest: Option<String>,
+    /// Choose a ` (restored)` suffix instead of failing when the destination exists.
+    #[serde(default)]
+    pub rename_on_conflict: bool,
+}
+
+/// Response body returned by `POST /v1/trash/{id}/restore`.
+pub type RestoreTrashResponse = RestoreOutcome;
+
+/// Response for `DELETE /v1/trash/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteTrashItemResponse {
+    /// Permanently deleted Trash item id.
+    pub deleted: String,
+}
+
+/// Response for `DELETE /v1/trash`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmptyTrashResponse {
+    /// Number of Trash items permanently removed.
+    pub deleted: usize,
 }
 
 /// Response for `GET /v1/folders`.

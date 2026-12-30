@@ -6,7 +6,7 @@ use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
     PageSummary, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetSummary, TodoItem,
+    SpreadsheetSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -176,6 +176,23 @@ pub(crate) struct RenameFolderBody<'a> {
 #[derive(Deserialize)]
 pub(crate) struct TodoListEnvelope {
     pub(crate) todos: Vec<TodoItem>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TrashListEnvelope {
+    pub(crate) items: Vec<TrashItem>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RestoreTrashBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dest: Option<&'a str>,
+    pub(crate) rename_on_conflict: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EmptyTrashEnvelope {
+    pub(crate) deleted: usize,
 }
 
 /// Search hits plus whether more Spreadsheet indexing is still in progress.

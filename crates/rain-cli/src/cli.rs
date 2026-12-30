@@ -74,6 +74,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: TodoCmd,
     },
+    /// List, restore, delete, or empty items in Trash (.rain/trash/).
+    Trash {
+        #[command(subcommand)]
+        cmd: TrashCmd,
+    },
     /// Full-text search across the vault via SQLite FTS5.
     Search {
         /// Search query string.
@@ -451,6 +456,34 @@ pub enum DailyCmd {
         /// Vault-relative folder (`""` for vault root); omit to show the current folder.
         #[arg(long)]
         folder: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TrashCmd {
+    /// List deleted Pages and Spreadsheets in Trash, newest first.
+    List,
+    /// Restore a Trash item to its original path (or --to).
+    Restore {
+        /// Trash item id (plain filename from `rain trash list`).
+        id: String,
+        /// Optional destination vault-relative path.
+        #[arg(long)]
+        to: Option<String>,
+        /// Use a ` (restored)` name when the destination already exists.
+        #[arg(long)]
+        rename_on_conflict: bool,
+    },
+    /// Permanently delete one Trash item.
+    Delete {
+        /// Trash item id (plain filename from `rain trash list`).
+        id: String,
+    },
+    /// Permanently delete every item in Trash.
+    Empty {
+        /// Confirm permanent deletion of all Trash items.
+        #[arg(long)]
+        confirm: bool,
     },
 }
 

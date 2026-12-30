@@ -740,6 +740,59 @@ pub struct TodoItem {
     pub text: String,
 }
 
+/// What kind of Vault Item a Trash entry holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrashItemKind {
+    /// A Markdown Page.
+    Page,
+    /// A Spreadsheet file.
+    Spreadsheet,
+}
+
+impl TrashItemKind {
+    /// Stable wire/storage string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Page => "page",
+            Self::Spreadsheet => "spreadsheet",
+        }
+    }
+}
+
+/// One deleted Page or Spreadsheet currently held in `.rain/trash/`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashItem {
+    /// Plain filename inside `.rain/trash/`.
+    pub id: String,
+    /// Whether the trashed file is a Page or a Spreadsheet.
+    pub kind: TrashItemKind,
+    /// Original vault-relative path before deletion.
+    pub original_path: String,
+    /// Display title captured at deletion time.
+    pub title: String,
+    /// RFC 3339 deletion timestamp.
+    pub deleted_at: String,
+    /// Size of the trashed file in bytes.
+    pub size_bytes: u64,
+}
+
+/// Result of restoring one item from Trash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreOutcome {
+    /// Restored kind.
+    pub kind: TrashItemKind,
+    /// Final vault-relative path after restore (may include a conflict suffix).
+    pub restored_path: String,
+    /// Restored Page payload when restoring a Page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<Page>,
+    /// Restored Spreadsheet summary when restoring a Spreadsheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spreadsheet: Option<crate::spreadsheet::SpreadsheetSummary>,
+}
+
 /// Full-text search match returned from the derived FTS5 index.
 ///
 /// Serializes untagged so Page hits keep their original JSON shape exactly and
@@ -917,6 +970,8 @@ pub enum VaultEvent {
     FoldersChanged,
     /// Cached calendar sources, events, or preferences changed.
     CalendarChanged,
+    /// Trash contents changed (items deleted to Trash, restored, or permanently removed).
+    TrashChanged,
 }
 
 /// Supported calendar sync provider backends.

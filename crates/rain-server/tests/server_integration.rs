@@ -1325,3 +1325,215 @@ async fn daily_notes_rest_preferences_events_and_mcp() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn trash_rest_routes_validate_conflicts_restore_and_permanent_delete() {
+    use rain_core::{RestoreOutcome, TrashItemKind};
+    use rain_server::protocol::{DeleteTrashItemResponse, EmptyTrashResponse, TrashListResponse};
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    // Create and delete a Page to Trash.
+    let created: Page = client
+        .post(format!("{base}/v1/pages"))
+        .bearer_auth(tok)
+        .json(&json!({"path": "Projects/Roadmap.md", "title": "Roadmap", "body": "Milestones"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.title, "Roadmap");
+    let del = client
+        .delete(format!("{base}/v1/pages/Projects/Roadmap.md"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    let listed: TrashListResponse = client
+        .get(format!("{base}/v1/trash"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    let item = listed.items[0].clone();
+    assert_eq!(item.kind, TrashItemKind::Page);
+    assert_eq!(item.original_path, "Projects/Roadmap.md");
+    assert_eq!(item.title, "Roadmap");
+
+    // Restoring onto an existing file returns 409 Conflict with a clear error.
+    client
+        .post(format!("{base}/v1/pages"))
+        .bearer_auth(tok)
+        .json(&json!({"path": "Projects/Roadmap.md", "title": "New Roadmap"}))
+        .send()
+        .await
+        .unwrap();
+    let conflict = client
+        .post(format!("{base}/v1/trash/{}/restore", item.id))
+        .bearer_auth(tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body: serde_json::Value = conflict.json().await.unwrap();
+    assert!(
+        conflict_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already exists"),
+        "{conflict_body}"
+    );
+
+    // rename_on_conflict creates the (restored) copy.
+    let restored_resp = client
+        .post(format!("{base}/v1/trash/{}/restore", item.id))
+        .bearer_auth(tok)
+        .json(&json!({"rename_on_conflict": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restored_resp.status(), StatusCode::OK);
+    let restored: RestoreOutcome = restored_resp.json().await.unwrap();
+    assert_eq!(restored.kind, TrashItemKind::Page);
+    assert_eq!(restored.restored_path, "Projects/Roadmap (restored).md");
+    assert_eq!(restored.page.unwrap().title, "Roadmap");
+    assert!(tmp.path().join("Projects/Roadmap (restored).md").is_file());
+
+    // Optional request body: restore with an empty POST body works.
+    client
+        .post(format!("{base}/v1/pages"))
+        .bearer_auth(tok)
+        .json(&json!({"path": "Second.md", "title": "Second"}))
+        .send()
+        .await
+        .unwrap();
+    client
+        .delete(format!("{base}/v1/pages/Second.md"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    let second = client
+        .get(format!("{base}/v1/trash"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json::<TrashListResponse>()
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    let empty_body_restore = client
+        .post(format!("{base}/v1/trash/{}/restore", second.id))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_body_restore.status(), StatusCode::OK);
+    let restored_second: RestoreOutcome = empty_body_restore.json().await.unwrap();
+    assert_eq!(restored_second.restored_path, "Second.md");
+
+    // Invalid Trash ids are rejected with 400.
+    let bad = client
+        .delete(format!("{base}/v1/trash/.hidden.md"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Permanently delete one Trash item.
+    client
+        .post(format!("{base}/v1/pages"))
+        .bearer_auth(tok)
+        .json(&json!({"path": "Doomed.md", "title": "Doomed"}))
+        .send()
+        .await
+        .unwrap();
+    client
+        .delete(format!("{base}/v1/pages/Doomed.md"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    let doomed = client
+        .get(format!("{base}/v1/trash"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json::<TrashListResponse>()
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    let deleted: DeleteTrashItemResponse = client
+        .delete(format!("{base}/v1/trash/{}", doomed.id))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted.deleted, doomed.id);
+    let empty_list: TrashListResponse = client
+        .get(format!("{base}/v1/trash"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(empty_list.items.is_empty());
+
+    // Empty Trash reports the permanent delete count.
+    for name in ["A.md", "B.md"] {
+        client
+            .post(format!("{base}/v1/pages"))
+            .bearer_auth(tok)
+            .json(&json!({"path": name, "title": name}))
+            .send()
+            .await
+            .unwrap();
+        client
+            .delete(format!("{base}/v1/pages/{name}"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+    }
+    let emptied: EmptyTrashResponse = client
+        .delete(format!("{base}/v1/trash"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(emptied.deleted, 2);
+    assert!(
+        fs::read_dir(tmp.path().join(".rain/trash"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with('.') || !(name.ends_with(".md") || name.ends_with(".sheet"))
+            })
+    );
+}

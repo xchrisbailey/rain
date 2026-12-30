@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use rain_core::{
     AppSettings, Block, BlockKind, ConnectionMode, DailyNotesPreferences, FolderPath, PagePath,
-    PageRevision, ThemeMode, ThemePreset, TodoFilter, Vault, VaultError, VaultWatchEvent,
-    VaultWatcher, parse_daily_date, resolve_vault_path, seed_starter_vault,
+    PageRevision, SpreadsheetPath, ThemeMode, ThemePreset, TodoFilter, TrashItemKind, Vault,
+    VaultError, VaultWatchEvent, VaultWatcher, parse_daily_date, resolve_vault_path,
+    seed_starter_vault,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -750,4 +751,256 @@ fn daily_notes_preferences_idempotent_open_and_custom_folders() {
     drop(vault);
     let vault = Vault::open(tmp.path()).unwrap();
     assert_eq!(vault.load_daily_preferences().folder, "");
+}
+
+#[test]
+fn trash_manifest_list_restore_conflict_copy_delete_and_empty() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let path = PagePath::new("Work/Note.md").unwrap();
+    vault
+        .create_page(
+            path.clone(),
+            Some("Trashed Note".into()),
+            Some("original body".into()),
+        )
+        .unwrap();
+    vault.delete_page(&path, false).unwrap();
+
+    let items = vault.list_trash().unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item.kind, TrashItemKind::Page);
+    assert_eq!(item.original_path, "Work/Note.md");
+    assert_eq!(item.title, "Trashed Note");
+    assert!(item.size_bytes > 0);
+    assert!(chrono::DateTime::parse_from_rfc3339(&item.deleted_at).is_ok());
+    assert!(tmp.path().join(".rain/trash.json").is_file());
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tmp.path().join(".rain/trash.json")).unwrap())
+            .unwrap();
+    assert!(manifest.get(&item.id).is_some());
+
+    // Recreate the destination; restoring without rename must refuse and preserve Trash.
+    vault
+        .create_page(
+            path.clone(),
+            Some("New Note".into()),
+            Some("new body".into()),
+        )
+        .unwrap();
+    let err = vault.restore_from_trash(&item.id, None, false).unwrap_err();
+    assert!(matches!(err, VaultError::AlreadyExists(p) if p == path));
+    assert_eq!(vault.list_trash().unwrap().len(), 1);
+    assert!(tmp.path().join(".rain/trash").join(&item.id).is_file());
+
+    let restored = vault.restore_from_trash(&item.id, None, true).unwrap();
+    assert_eq!(restored.kind, TrashItemKind::Page);
+    assert_eq!(restored.restored_path, "Work/Note (restored).md");
+    let page = restored.page.expect("restored page payload");
+    assert_eq!(page.title, "Trashed Note");
+    assert_eq!(page.path.as_str(), "Work/Note (restored).md");
+    assert!(restored.spreadsheet.is_none());
+    assert!(tmp.path().join("Work/Note (restored).md").is_file());
+    assert!(vault.list_trash().unwrap().is_empty());
+    assert!(
+        vault
+            .read_page_by_path(&PagePath::new("Work/Note (restored).md").unwrap())
+            .is_ok()
+    );
+
+    // Second conflict picks the " (restored 2)" suffix.
+    vault.delete_page(&path, false).unwrap();
+    let second_id = vault.list_trash().unwrap()[0].id.clone();
+    vault
+        .create_page(path.clone(), Some("New Note".into()), None)
+        .unwrap();
+    let restored2 = vault.restore_from_trash(&second_id, None, true).unwrap();
+    assert_eq!(restored2.restored_path, "Work/Note (restored 2).md");
+    assert!(tmp.path().join("Work/Note (restored 2).md").is_file());
+
+    // Destination override creates parent folders and restores there.
+    let third = PagePath::new("Scratch/Third.md").unwrap();
+    vault
+        .create_page(third.clone(), Some("Third".into()), Some("move me".into()))
+        .unwrap();
+    vault.delete_page(&third, false).unwrap();
+    let third_id = vault
+        .list_trash()
+        .unwrap()
+        .into_iter()
+        .find(|i| i.original_path == "Scratch/Third.md")
+        .unwrap()
+        .id;
+    let overridden = vault
+        .restore_from_trash(&third_id, Some("Archive/Deep/Third.md"), false)
+        .unwrap();
+    assert_eq!(overridden.restored_path, "Archive/Deep/Third.md");
+    assert!(tmp.path().join("Archive/Deep/Third.md").is_file());
+    assert!(
+        vault
+            .list_folders()
+            .unwrap()
+            .iter()
+            .any(|f| f.path.as_str() == "Archive/Deep")
+    );
+
+    // Permanently delete one Trash item.
+    let doomed = PagePath::new("Doomed.md").unwrap();
+    vault
+        .create_page(doomed.clone(), Some("Doomed".into()), None)
+        .unwrap();
+    vault.delete_page(&doomed, false).unwrap();
+    let doomed_id = vault.list_trash().unwrap()[0].id.clone();
+    vault.delete_trash_item(&doomed_id).unwrap();
+    assert!(vault.list_trash().unwrap().is_empty());
+    assert!(matches!(
+        vault.delete_trash_item(&doomed_id).unwrap_err(),
+        VaultError::NotFound(_)
+    ));
+
+    // Empty Trash permanently removes every remaining Page and clears trash.json.
+    for name in ["One.md", "Two.md"] {
+        let p = PagePath::new(name).unwrap();
+        vault
+            .create_page(p.clone(), None, Some("bye".into()))
+            .unwrap();
+        vault.delete_page(&p, false).unwrap();
+    }
+    assert_eq!(vault.empty_trash().unwrap(), 2);
+    assert!(vault.list_trash().unwrap().is_empty());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(".rain/trash.json")).unwrap(),
+        "{}"
+    );
+    assert_eq!(vault.empty_trash().unwrap(), 0);
+
+    // Permanent delete bypasses Trash.
+    let gone = PagePath::new("Gone.md").unwrap();
+    vault.create_page(gone.clone(), None, None).unwrap();
+    vault.delete_page(&gone, true).unwrap();
+    assert!(vault.list_trash().unwrap().is_empty());
+}
+
+#[test]
+fn trash_rejects_traversal_ids_and_restores_legacy_files_without_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let trash_dir = tmp.path().join(".rain/trash");
+    fs::create_dir_all(&trash_dir).unwrap();
+    fs::write(
+        trash_dir.join("20240102T030405Z-Legacy__Old__Note.md"),
+        "# Ignored Heading\n\nlegacy body\n",
+    )
+    .unwrap();
+    fs::write(
+        trash_dir.join("20240101T000000Z-Old__Book.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 0\n",
+    )
+    .unwrap();
+    fs::write(trash_dir.join(".DS_Store"), "junk").unwrap();
+    fs::write(trash_dir.join(".rain-tmp-1.md"), "junk").unwrap();
+    fs::write(trash_dir.join("notes.txt"), "junk").unwrap();
+
+    let items = vault.list_trash().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "20240102T030405Z-Legacy__Old__Note.md");
+    assert_eq!(items[0].kind, TrashItemKind::Page);
+    assert_eq!(items[0].original_path, "Legacy/Old/Note.md");
+    assert_eq!(items[0].title, "Note");
+    assert_eq!(items[0].deleted_at, "2024-01-02T03:04:05+00:00");
+    assert_eq!(items[1].id, "20240101T000000Z-Old__Book.sheet");
+    assert_eq!(items[1].kind, TrashItemKind::Spreadsheet);
+    assert_eq!(items[1].original_path, "Old/Book.sheet");
+    assert_eq!(items[1].title, "Book");
+    assert_eq!(items[1].deleted_at, "2024-01-01T00:00:00+00:00");
+
+    // Restoring a legacy Page creates its original folder and reindexes it.
+    let restored = vault.restore_from_trash(&items[0].id, None, false).unwrap();
+    assert_eq!(restored.restored_path, "Legacy/Old/Note.md");
+    assert!(tmp.path().join("Legacy/Old/Note.md").is_file());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Legacy/Old/Note.md")).unwrap(),
+        "# Ignored Heading\n\nlegacy body\n"
+    );
+    assert_eq!(
+        vault
+            .read_page_by_path(&PagePath::new("Legacy/Old/Note.md").unwrap())
+            .unwrap()
+            .title,
+        "Ignored Heading"
+    );
+    // Hidden/temp/unmanaged files are untouched by empty_trash.
+    vault.empty_trash().unwrap();
+    assert!(trash_dir.join(".DS_Store").is_file());
+    assert!(trash_dir.join(".rain-tmp-1.md").is_file());
+    assert!(trash_dir.join("notes.txt").is_file());
+    assert!(!trash_dir.join("20240101T000000Z-Old__Book.sheet").exists());
+
+    // Traversal/hidden ids are rejected for restore and permanent delete.
+    for bad in [
+        "",
+        ".hidden.md",
+        "../escape.md",
+        "a/b.md",
+        "a\\b.md",
+        "..md",
+        "foo..md",
+    ] {
+        assert!(
+            matches!(
+                vault.restore_from_trash(bad, None, false).unwrap_err(),
+                VaultError::InvalidTrashId(_)
+            ),
+            "restore should reject {bad:?}"
+        );
+        assert!(
+            matches!(
+                vault.delete_trash_item(bad).unwrap_err(),
+                VaultError::InvalidTrashId(_)
+            ),
+            "delete should reject {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn folder_delete_records_manifest_entries_for_pages_and_spreadsheets() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let team = FolderPath::new("Team").unwrap();
+    vault.create_folder(team.clone(), None, None).unwrap();
+    let one = PagePath::new("Team/One.md").unwrap();
+    let two = PagePath::new("Team/Deep/Two.md").unwrap();
+    let sheet = SpreadsheetPath::new("Team/Budget.sheet").unwrap();
+    vault
+        .create_page(one.clone(), Some("Page One".into()), Some("one".into()))
+        .unwrap();
+    vault
+        .create_page(two.clone(), Some("Page Two".into()), Some("two".into()))
+        .unwrap();
+    vault.create_spreadsheet(&sheet, Some("Sheet1")).unwrap();
+
+    vault.delete_folder(&team, false).unwrap();
+    let items = vault.list_trash().unwrap();
+    assert_eq!(items.len(), 3);
+    let find = |original: &str| {
+        items
+            .iter()
+            .find(|item| item.original_path == original)
+            .unwrap_or_else(|| panic!("missing trash item for {original}"))
+    };
+    assert_eq!(find("Team/One.md").kind, TrashItemKind::Page);
+    assert_eq!(find("Team/One.md").title, "Page One");
+    assert_eq!(find("Team/Deep/Two.md").title, "Page Two");
+    assert_eq!(find("Team/Budget.sheet").kind, TrashItemKind::Spreadsheet);
+    assert_eq!(find("Team/Budget.sheet").title, "Budget");
+
+    // Restoring one item recreates the folder tree and leaves the others in Trash.
+    let id = find("Team/Deep/Two.md").id.clone();
+    let restored = vault.restore_from_trash(&id, None, false).unwrap();
+    assert_eq!(restored.restored_path, "Team/Deep/Two.md");
+    assert!(tmp.path().join("Team/Deep/Two.md").is_file());
+    assert_eq!(vault.list_trash().unwrap().len(), 2);
 }
