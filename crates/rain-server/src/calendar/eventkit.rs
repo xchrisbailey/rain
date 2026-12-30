@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -14,6 +14,7 @@ use tokio::process::Command;
 
 use super::{BoxFuture, CalendarFetchResult, CalendarProvider};
 
+const HELPER_BINARY_NAME: &str = "rain-eventkit-helper";
 const HELPER_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rain-eventkit-helper"));
 const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -41,11 +42,12 @@ impl Default for EventKitProvider {
 }
 
 impl EventKitProvider {
-    /// Materializes (if not already present) the content-hashed helper binary safely.
+    /// Resolves the bundled helper binary when running from `Rain.app`, or materializes
+    /// the embedded helper for unbundled dev and CLI server runs.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            helper_path: materialize_helper(),
+            helper_path: resolve_helper_path(),
         }
     }
 
@@ -118,6 +120,22 @@ impl CalendarProvider for EventKitProvider {
     }
 }
 
+fn resolve_helper_path() -> Result<PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bundled) = bundled_helper_for_exe(&exe)
+    {
+        return Ok(bundled);
+    }
+    materialize_helper()
+}
+
+// Packaged Rain.app ships a Developer ID-signed helper beside rain-app so notarized runs
+// never execute an unsigned binary extracted to /tmp.
+fn bundled_helper_for_exe(exe: &Path) -> Option<PathBuf> {
+    let candidate = exe.parent()?.join(HELPER_BINARY_NAME);
+    candidate.is_file().then_some(candidate)
+}
+
 fn materialize_helper() -> Result<PathBuf, String> {
     let mut hasher = Sha256::new();
     hasher.update(HELPER_BYTES);
@@ -151,4 +169,20 @@ fn materialize_helper() -> Result<PathBuf, String> {
     }
     res.map_err(|e| format!("failed to materialize eventkit helper: {e}"))?;
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_helper_prefers_sibling_executable_when_present() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_exe = dir.path().join("rain-app");
+        assert_eq!(bundled_helper_for_exe(&fake_exe), None);
+
+        let helper = dir.path().join(HELPER_BINARY_NAME);
+        fs::write(&helper, b"helper").expect("write helper");
+        assert_eq!(bundled_helper_for_exe(&fake_exe), Some(helper));
+    }
 }

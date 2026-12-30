@@ -154,25 +154,29 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     .child(
                         text("Rain reads iCloud and Gmail calendars signed into macOS Calendar so you can view your schedule and create linked Markdown event notes.")
                             .font(body_style)
-                            .color(palette.fg_muted),
+                            .color(palette.fg_muted)
+                            .w_full()
+                            .wrap(),
                     )
                     .child(
-                        palette
-                            .style_cta(
-                                el().key("calendar-view-connect-btn")
-                                    .role("button")
-                                    .label("Connect Apple Calendar")
-                                    .px(12.0)
-                                    .py(7.0),
-                            )
-                            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                                app.request_calendar_access();
-                            })
-                            .child(
-                                text("Connect Apple Calendar")
-                                    .font(small_style)
-                                    .color(palette.cta_fg),
-                            ),
+                        row().child(
+                            palette
+                                .style_cta(
+                                    el().key("calendar-view-connect-btn")
+                                        .role("button")
+                                        .label("Connect Apple Calendar")
+                                        .px(12.0)
+                                        .py(7.0),
+                                )
+                                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                                    app.request_calendar_access();
+                                })
+                                .child(
+                                    text("Connect Apple Calendar")
+                                        .font(small_style)
+                                        .color(palette.cta_fg),
+                                ),
+                        ),
                     ),
             );
         }
@@ -194,7 +198,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     .child(
                         text("Enable Rain in macOS System Settings → Privacy & Security → Calendars.")
                             .font(body_style)
-                            .color(palette.fg_muted),
+                            .color(palette.fg_muted)
+                            .w_full()
+                            .wrap(),
                     )
                     .child(
                         row()
@@ -244,7 +250,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                     .child(
                         text("Apple EventKit calendar sync is unavailable on this server.")
                             .font(body_style)
-                            .color(palette.fg_subtle),
+                            .color(palette.fg_subtle)
+                            .w_full()
+                            .wrap(),
                     ),
             );
         }

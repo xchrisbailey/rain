@@ -1036,7 +1036,7 @@ async fn client_edits_slow_sheet_after_timeout_and_recalculates_repaired_formula
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("Slow.sheet"),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)\n",
     )
     .unwrap();
     let mut cfg = ephemeral_config(&tmp);
@@ -1343,11 +1343,11 @@ async fn timed_out_edit_saves_says_results_unknown_and_covers_formula_sheet() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("Busy.sheet"),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A600000,B100:B600000)\n",
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)\n",
     )
     .unwrap();
     let mut cfg = ephemeral_config(&tmp);
-    cfg.spreadsheet_calculation_timeout = Duration::from_millis(25);
+    cfg.spreadsheet_calculation_timeout = Duration::from_millis(5);
     let handle = RainServer::start(cfg).await.unwrap();
     let client = RainClient::new(handle.base_url(), handle.local_token());
     let mut sub = client.subscribe_events().unwrap();
@@ -1980,7 +1980,7 @@ async fn client_search_finds_failed_calculation_by_stored_contents() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("Slow.sheet"),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\nQuarterly Report\t=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\nQuarterly Report\t=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)\n",
     )
     .unwrap();
     let mut cfg = ephemeral_config(&tmp);
@@ -2480,7 +2480,7 @@ async fn client_quick_edits_combine_and_failed_results_clear_old_values() {
                     "Data",
                     &[
                         ("A1", "200"),
-                        ("C1", "=SUMPRODUCT(A100:A900000,B100:B900000)"),
+                        ("C1", "=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)"),
                     ],
                 )],
                 origin: None,
@@ -2996,7 +2996,7 @@ async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sh
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("Slow.sheet"),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)\n",
     )
     .unwrap();
     let mut cfg = ephemeral_config(&tmp);
@@ -3033,7 +3033,7 @@ async fn client_undoes_deleting_50_000_rows_and_reports_not_compared_for_slow_sh
     );
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("Slow.sheet")).unwrap(),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 2\n=SUMPRODUCT(A101:A900001,B101:B900001)\n"
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 2\n=SUMPRODUCT(A101:A900001,B101:B900001)+SUMPRODUCT(A101:A900001,B101:B900001)+SUMPRODUCT(A101:A900001,B101:B900001)+SUMPRODUCT(A101:A900001,B101:B900001)\n"
     );
     handle.shutdown().await;
 }
@@ -3044,7 +3044,7 @@ async fn slow_structural_check_does_not_block_page_reads() {
     let tmp = TempDir::new().unwrap();
     std::fs::write(
         tmp.path().join("Slow.sheet"),
-        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)\n",
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\n=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)\n",
     )
     .unwrap();
     std::fs::write(tmp.path().join("Note.md"), "# Note\n\nhello\n").unwrap();

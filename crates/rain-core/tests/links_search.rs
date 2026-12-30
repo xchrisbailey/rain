@@ -431,7 +431,10 @@ fn search_caps_hits_per_sheet_and_finds_damaged_and_failed_files() {
             "Sheet1",
             &[
                 ("A1", "Quarterly Report"),
-                ("A2", "=SUMPRODUCT(A100:A900000,B100:B900000)"),
+                (
+                    "A2",
+                    "=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)",
+                ),
             ],
         ),
     );

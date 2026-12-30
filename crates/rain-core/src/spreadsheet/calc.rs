@@ -2304,7 +2304,9 @@ mod tests {
         let calculations = SpreadsheetCalculations::new(Duration::from_millis(5), "UTC".into());
         let digest: Digest = [9; 32];
         let validator: Validator = Arc::new(move || Some(digest));
-        let spreadsheet = sheet_with_formula("=SUMPRODUCT(A1:A900000,B1:B900000)");
+        let spreadsheet = sheet_with_formula(
+            "=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)",
+        );
         for _ in 0..2 {
             match test_calculation(
                 Arc::clone(&spreadsheet),
@@ -2331,7 +2333,9 @@ mod tests {
     #[test]
     fn limits_concurrent_workers_and_rejects_when_full() {
         let calculations = SpreadsheetCalculations::new(Duration::from_millis(1), "UTC".into());
-        let spreadsheet = sheet_with_formula("=SUMPRODUCT(A1:A900000,B1:B900000)");
+        let spreadsheet = sheet_with_formula(
+            "=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)",
+        );
         for index in 0..3u8 {
             let digest: Digest = [20 + index; 32];
             let validator: Validator = Arc::new(move || Some(digest));
@@ -2386,7 +2390,9 @@ mod tests {
                 digest
             })
         });
-        let spreadsheet = sheet_with_formula("=SUMPRODUCT(A1:A500000,B1:B500000)");
+        let spreadsheet = sheet_with_formula(
+            "=SUMPRODUCT(A100:A900000,B100:B900000)+SUMPRODUCT(A100:A900000,B100:B900000)",
+        );
         match test_calculation(
             Arc::clone(&spreadsheet),
             Arc::clone(&validator),

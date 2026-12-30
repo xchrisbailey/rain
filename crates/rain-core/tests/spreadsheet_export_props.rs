@@ -624,9 +624,39 @@ fn xlsx_export_import_round_trips_random_spreadsheets() {
             prop_assert_eq!(&actual.kept_values, &expected.kept_values);
             prop_assert_eq!(&actual.column_widths, &expected.column_widths);
             prop_assert_eq!(&actual.frozen, &expected.frozen);
+            let mut expected_formats = expected.formats.clone();
+            if let Some(sheet_results) = results
+                .sheets
+                .iter()
+                .find(|result| result.name == expected.name)
+            {
+                // Export intentionally writes the spill anchor's number format onto spilled cells
+                // that have no explicit number format of their own (see check_strict_formats).
+                for (&anchor, extent) in &sheet_results.spill_extents {
+                    let Some(number_format) = expected.cell_format(anchor).number_format else {
+                        continue;
+                    };
+                    for row in extent.start.row..=extent.end.row {
+                        for column in extent.start.column..=extent.end.column {
+                            let cell = CellRef::new(row, column);
+                            if cell != anchor && expected.cell_format(cell).number_format.is_none()
+                            {
+                                expected_formats = apply_format_rule(
+                                    &expected_formats,
+                                    &FormatRange::Cells(CellRange::single(cell)),
+                                    &CellFormat {
+                                        number_format: Some(number_format.clone()),
+                                        ..CellFormat::default()
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             prop_assert_eq!(
                 &simplify_format_rules(&actual.formats),
-                &simplify_format_rules(&expected.formats),
+                &simplify_format_rules(&expected_formats),
                 "formats for {}",
                 expected.name
             );
