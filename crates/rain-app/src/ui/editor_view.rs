@@ -11,8 +11,8 @@ use crate::app::{AttachmentImageState, COPY_FEEDBACK_DURATION, RainApp, WindowCh
 use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::apply_inline_shortcut;
 use crate::editor::model::{
-    EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, compute_numbered_ordinals,
-    filter_code_languages,
+    EditorBlock, EditorBlockKind, EditorDoc, LinkPopoverState, SlashCommand,
+    compute_numbered_ordinals, filter_code_languages,
 };
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
@@ -330,6 +330,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     for (idx, block) in doc.blocks.iter().enumerate() {
         let ordinal = ordinals.get(idx).copied().unwrap_or(1);
         column = column.child(render_block_row(state, block, idx, ordinal, palette));
+
+        // Compact external Link Popover directly under the active block.
+        if let Some(ref popover) = state.link_popover
+            && popover.block_id == block.id
+        {
+            column = column.child(render_link_popover(popover, palette));
+        }
 
         // Floating Slash Command Menu directly under its trigger block.
         if let Some(ref menu) = doc.slash_menu
@@ -938,7 +945,7 @@ fn render_block_row(
                     },
                 )
                 .on_link(move |app: &mut RainApp, url: &str, _tx: &mut Tx| {
-                    app.open_attachment_link(url);
+                    app.open_editor_link(url);
                 })
                 .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
                     handle_block_key(app, &id_key, ev, tx)
@@ -1981,6 +1988,149 @@ fn handle_code_lang_key(app: &mut RainApp, block_id: &str, ev: &KeyEvent, tx: &m
                     };
                 }
             }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn render_link_popover(popover: &LinkPopoverState, palette: &ThemePalette) -> El {
+    let input_style = palette.ui_font(12.5, 450.0);
+    let button_style = palette.ui_font(12.0, 500.0);
+    let error_style = palette.ui_font(11.5, 450.0);
+
+    let mut panel = palette.style_modal(
+        col()
+            .key("editor-link-popover")
+            .w(320.0)
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(6.0),
+    );
+
+    panel = panel.child(
+        text_input(&popover.label, input_style)
+            .key("editor-link-label-input")
+            .label("Link label")
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(4.0)
+            .color(palette.fg)
+            .placeholder("Display text (optional)", palette.fg_subtle)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
+                app.link_popover.as_mut().map(|p| &mut p.label)
+            }))
+            .on_input_change(|app: &mut RainApp, _tx| {
+                if let Some(popover) = app.link_popover.as_mut() {
+                    popover.error = None;
+                }
+            })
+            .on_input_key(|app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                handle_link_popover_key(app, ev, tx)
+            }),
+    );
+    panel = panel.child(
+        text_input(&popover.url, input_style)
+            .key("editor-link-url-input")
+            .label("Link URL")
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(4.0)
+            .color(palette.fg)
+            .placeholder("https://example.com", palette.fg_subtle)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
+                app.link_popover.as_mut().map(|p| &mut p.url)
+            }))
+            .on_input_change(|app: &mut RainApp, _tx| {
+                if let Some(popover) = app.link_popover.as_mut() {
+                    popover.error = None;
+                }
+            })
+            .on_input_key(|app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                handle_link_popover_key(app, ev, tx)
+            }),
+    );
+    if let Some(error) = popover.error.as_deref() {
+        panel = panel.child(
+            text(error)
+                .key("editor-link-error")
+                .font(error_style)
+                .color(palette.danger)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+
+    let mut actions = row().w_full().min_w(0.0).gap(6.0).justify_end().center_y();
+    if popover.editing_existing {
+        actions = actions.child(
+            el().key("editor-link-remove-btn")
+                .role("button")
+                .label("Remove link")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                    let _ = app.remove_link_popover(tx);
+                })
+                .child(text("Remove").font(button_style).color(palette.fg_muted)),
+        );
+    }
+    actions = actions
+        .child(
+            el().key("editor-link-cancel-btn")
+                .role("button")
+                .label("Cancel")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                    app.cancel_link_popover(tx);
+                })
+                .child(text("Cancel").font(button_style).color(palette.fg_muted)),
+        )
+        .child(
+            el().key("editor-link-apply-btn")
+                .role("button")
+                .label("Apply link")
+                .px(8.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(palette.accent_soft)
+                .border(1.0, palette.accent)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                    let _ = app.apply_link_popover(tx);
+                })
+                .child(text("Apply").font(button_style).color(palette.accent)),
+        );
+    panel.child(actions)
+}
+
+fn handle_link_popover_key(app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if app.link_popover.is_none() {
+        return false;
+    }
+    match ev.key {
+        Key::Escape => {
+            app.cancel_link_popover(tx);
+            true
+        }
+        Key::Enter => {
+            let _ = app.apply_link_popover(tx);
             true
         }
         _ => false,

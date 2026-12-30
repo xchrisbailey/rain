@@ -323,3 +323,124 @@ pub fn apply_inline_shortcut(edit: &mut TextEdit, ev: &KeyEvent) -> bool {
         _ => false,
     }
 }
+
+/// Validates an external URL, allowing only safe `http://` and `https://` links.
+///
+/// Trims surrounding whitespace, rejects control characters and internal whitespace,
+/// requires a non-empty host (with optional valid port), and canonicalizes the scheme
+/// to lowercase. Unsafe schemes such as `javascript:`, `file:`, and `data:` return `None`.
+#[must_use]
+pub fn sanitize_external_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if !valid_external_host(host_port) {
+        return None;
+    }
+    let lower_scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        "http"
+    };
+    Some(format!("{lower_scheme}://{rest}"))
+}
+
+/// Returns `true` when `raw` is a safe external `http(s)://` URL.
+#[must_use]
+pub fn is_external_http_url(raw: &str) -> bool {
+    sanitize_external_url(raw).is_some()
+}
+
+fn valid_external_host(host_port: &str) -> bool {
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some(close) = rest.find(']') else {
+            return false;
+        };
+        let ipv6 = &rest[..close];
+        if ipv6.is_empty()
+            || !ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return false;
+        }
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return true;
+        }
+        return after.strip_prefix(':').is_some_and(valid_external_port);
+    }
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) => {
+            if host.contains(':') {
+                return false;
+            }
+            (host, Some(port))
+        }
+        None => (host_port, None),
+    };
+    if let Some(port) = port
+        && !valid_external_port(port)
+    {
+        return false;
+    }
+    if host.is_empty() || host.starts_with('.') || host.contains("..") {
+        return false;
+    }
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') || !c.is_ascii())
+        && host.chars().any(|c| c.is_alphanumeric())
+}
+
+fn valid_external_port(port: &str) -> bool {
+    !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Finds the existing `Mark::Link(url)` mark at the caret or containing the selection.
+///
+/// Returns `(start, end, label, url)` where `label` is the linked text in the edit.
+#[must_use]
+pub fn link_at_caret_or_selection(edit: &TextEdit) -> Option<(usize, usize, String, String)> {
+    let (sel_start, sel_end) = edit.range();
+    let text = &edit.text;
+    for m in edit.marks() {
+        let Mark::Link(url) = &m.mark else {
+            continue;
+        };
+        let start = m.start.min(text.len());
+        let end = m.end.min(text.len());
+        if start >= end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        let hit = if sel_start == sel_end {
+            start <= sel_start && sel_start <= end
+        } else {
+            start <= sel_start && sel_end <= end
+        };
+        if hit {
+            return Some((start, end, text[start..end].to_owned(), url.clone()));
+        }
+    }
+    None
+}

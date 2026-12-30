@@ -124,6 +124,15 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         Some("mod+alt+f"),
         |s, tx| s.open_find_bar(true, tx),
     ));
+    items.push(menu_item_with_tx(
+        "edit.insert_link",
+        "Edit",
+        "Insert / Edit Link...",
+        Some("mod+l"),
+        |s, tx| {
+            let _ = s.open_link_popover(tx);
+        },
+    ));
     items.push(menu_item(
         "nav.quick_switcher",
         "Navigate",

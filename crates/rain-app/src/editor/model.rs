@@ -52,6 +52,17 @@ pub struct CodeLangPickerState {
     pub selected: usize,
 }
 
+/// Active external-link popover state anchored to one editor block.
+#[derive(Clone, Debug)]
+pub struct LinkPopoverState {
+    pub block_id: String,
+    pub range: (usize, usize),
+    pub label: TextEdit,
+    pub url: TextEdit,
+    pub editing_existing: bool,
+    pub error: Option<String>,
+}
+
 /// UI block variant stored inside [`EditorDoc`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorBlockKind {

@@ -81,11 +81,16 @@ use crate::editor::find::{
     FindReplaceState, recompute_matches, replace_all, replace_current, step_match,
 };
 use crate::editor::highlight::apply_code_highlights;
-use crate::editor::inline::{WIKILINK_PILL_PREFIX, markdown_to_text_edit};
+use crate::editor::inline::{
+    WIKILINK_PILL_PREFIX, link_at_caret_or_selection, markdown_to_text_edit, sanitize_external_url,
+};
 use crate::editor::model::{
     CODE_LANGUAGES, CodeLangPickerState, ConflictBanner, EditorBlock, EditorBlockKind, EditorDoc,
+    LinkPopoverState,
 };
-use crate::editor::ops::{redo_doc, set_code_block_language, undo_doc};
+use crate::editor::ops::{
+    apply_inline_link, redo_doc, remove_inline_link, set_code_block_language, undo_doc,
+};
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
 use crate::recent;
@@ -422,6 +427,10 @@ pub struct RainApp {
     pub doc: Option<EditorDoc>,
     pub find: FindReplaceState,
     pub code_lang_picker: Option<CodeLangPickerState>,
+    pub link_popover: Option<LinkPopoverState>,
+    pub last_opened_external_url: Option<String>,
+    /// Suppresses spawning the OS browser when tests or smoke runs exercise link opening.
+    pub suppress_external_open: bool,
     pub copied_code_block: Option<(String, Instant)>,
     /// Last host system dark-mode value observed while rendering.
     pub observed_env_dark: Cell<bool>,
@@ -661,6 +670,9 @@ impl RainApp {
             doc,
             find: FindReplaceState::default(),
             code_lang_picker: None,
+            link_popover: None,
+            last_opened_external_url: None,
+            suppress_external_open: false,
             copied_code_block: None,
             observed_env_dark: Cell::new(false),
             image_cache: None,
@@ -933,6 +945,19 @@ impl RainApp {
             self.spawn_file_uploads(page_path, Some(block_id.to_owned()), files);
             return true;
         }
+        if content.image().is_none()
+            && content.files().is_empty()
+            && let Some(url) = sanitize_external_url(content.text())
+            && let Some(doc) = self.doc.as_mut()
+            && let Some(idx) = doc.blocks.iter().position(|b| b.id == block_id)
+            && !matches!(doc.blocks[idx].kind, EditorBlockKind::Code { .. })
+        {
+            let (start, end) = doc.blocks[idx].edit.range();
+            if end > start {
+                let label = doc.blocks[idx].edit.text[start..end].to_owned();
+                return apply_inline_link(doc, idx, start, end, &label, &url);
+            }
+        }
         false
     }
 
@@ -1007,6 +1032,169 @@ impl RainApp {
             self.flush_save(false);
         }
         changed
+    }
+
+    /// Opens the link popover for the focused prose block, prefilled from an existing link or selection.
+    pub fn open_link_popover(&mut self, tx: &mut Tx) -> bool {
+        let Some(doc) = self.doc.as_ref() else {
+            self.link_popover = None;
+            return false;
+        };
+        let Some(block) = doc.blocks.get(doc.focused_block) else {
+            self.link_popover = None;
+            return false;
+        };
+        if !matches!(
+            block.kind,
+            EditorBlockKind::Paragraph
+                | EditorBlockKind::Heading { .. }
+                | EditorBlockKind::Todo { .. }
+                | EditorBlockKind::Bullet
+                | EditorBlockKind::Numbered
+                | EditorBlockKind::Quote
+        ) {
+            self.link_popover = None;
+            return false;
+        }
+        let (sel_start, sel_end) = block.edit.range();
+        let (start, end, label, url, editing_existing) =
+            if let Some((start, end, label, url)) = link_at_caret_or_selection(&block.edit) {
+                (start, end, label, url, true)
+            } else if sel_end > sel_start {
+                let selected = block.edit.text[sel_start..sel_end].to_owned();
+                let prefilled_url = sanitize_external_url(&selected).unwrap_or_default();
+                (sel_start, sel_end, selected, prefilled_url, false)
+            } else {
+                (sel_start, sel_end, String::new(), String::new(), false)
+            };
+        let focus_key = if label.trim().is_empty() {
+            "editor-link-label-input"
+        } else {
+            "editor-link-url-input"
+        };
+        self.link_popover = Some(LinkPopoverState {
+            block_id: block.id.clone(),
+            range: (start, end),
+            label: TextEdit::new(label),
+            url: TextEdit::new(url),
+            editing_existing,
+            error: None,
+        });
+        tx.focus(focus_key, false);
+        true
+    }
+
+    /// Validates and applies the link popover edit, closing it and refocusing the block on success.
+    pub fn apply_link_popover(&mut self, tx: &mut Tx) -> bool {
+        let Some(popover) = self.link_popover.as_ref() else {
+            return false;
+        };
+        let raw_url = popover.url.text.clone();
+        let Some(safe_url) = sanitize_external_url(&raw_url) else {
+            let message = if raw_url.trim().is_empty() {
+                "Enter an http:// or https:// URL"
+            } else if raw_url.contains("://") {
+                "Enter a valid http:// or https:// URL"
+            } else {
+                "Links must start with http:// or https://"
+            };
+            if let Some(popover) = self.link_popover.as_mut() {
+                popover.error = Some(message.to_owned());
+            }
+            return false;
+        };
+        let block_id = popover.block_id.clone();
+        let range = popover.range;
+        let label = popover.label.text.clone();
+        let applied = if let Some(doc) = self.doc.as_mut() {
+            doc.blocks
+                .iter()
+                .position(|b| b.id == block_id)
+                .is_some_and(|idx| apply_inline_link(doc, idx, range.0, range.1, &label, &safe_url))
+        } else {
+            false
+        };
+        if applied {
+            self.link_popover = None;
+            tx.focus(EditorDoc::block_key(&block_id), false);
+            true
+        } else {
+            if let Some(popover) = self.link_popover.as_mut() {
+                popover.error = Some("Could not apply this link here".to_owned());
+            }
+            false
+        }
+    }
+
+    /// Removes the link over the popover range while keeping text, then closes and refocuses.
+    pub fn remove_link_popover(&mut self, tx: &mut Tx) -> bool {
+        let Some(popover) = self.link_popover.clone() else {
+            return false;
+        };
+        let removed = if let Some(doc) = self.doc.as_mut() {
+            doc.blocks
+                .iter()
+                .position(|b| b.id == popover.block_id)
+                .is_some_and(|idx| remove_inline_link(doc, idx, popover.range.0, popover.range.1))
+        } else {
+            false
+        };
+        if removed {
+            self.link_popover = None;
+            tx.focus(EditorDoc::block_key(&popover.block_id), false);
+            true
+        } else {
+            if let Some(popover) = self.link_popover.as_mut() {
+                popover.error = Some("No link found to remove".to_owned());
+            }
+            false
+        }
+    }
+
+    /// Closes the link popover without modifying the document and refocuses its block.
+    pub fn cancel_link_popover(&mut self, tx: &mut Tx) {
+        if let Some(popover) = self.link_popover.take() {
+            tx.focus(EditorDoc::block_key(&popover.block_id), false);
+        }
+    }
+
+    /// Opens a clicked inline link: safe http(s) URLs dispatch to the OS browser, vault-relative
+    /// attachment paths open as attachments, and unsafe schemes are rejected with a notice.
+    pub fn open_editor_link(&mut self, raw_url: &str) {
+        if let Some(safe_url) = sanitize_external_url(raw_url) {
+            self.last_opened_external_url = Some(safe_url.clone());
+            if !self.suppress_external_open && !cfg!(test) {
+                let spawned = if cfg!(target_os = "macos") {
+                    std::process::Command::new("open").arg(&safe_url).spawn()
+                } else if cfg!(target_os = "windows") {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "start", ""])
+                        .arg(&safe_url)
+                        .spawn()
+                } else {
+                    std::process::Command::new("xdg-open")
+                        .arg(&safe_url)
+                        .spawn()
+                };
+                if let Err(error) = spawned {
+                    self.status_notice = Some(format!("cannot open link: {error}"));
+                }
+            }
+            return;
+        }
+        if has_uri_scheme(raw_url) {
+            self.status_notice = Some(format!("blocked unsafe link: {}", raw_url.trim()));
+            return;
+        }
+        let Some(path) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| resolve_attachment_path(&doc.path, raw_url))
+        else {
+            self.status_notice = Some(format!("cannot open link: {}", raw_url.trim()));
+            return;
+        };
+        self.open_attachment(path);
     }
 
     /// Copies a Code block's raw body (without fences) and arms the "Copied" feedback.
@@ -2543,6 +2731,7 @@ impl RainApp {
     }
 
     fn install_page_doc(&mut self, page: Page) {
+        self.link_popover = None;
         self.doc = Some(EditorDoc::from_page(page));
         if self.find.open {
             self.find.current = 0;
@@ -2760,6 +2949,7 @@ impl RainApp {
     pub fn close_overlays(&mut self) {
         self.palette_open = false;
         self.code_lang_picker = None;
+        self.link_popover = None;
         self.pair_modal_open = false;
         self.folder_modal = None;
         self.move_modal = None;
@@ -3545,7 +3735,11 @@ impl RainApp {
             return true;
         }
         if ev.key == Key::Escape {
-            if self.find.open && self.active_view == ActiveView::Editor && !self.has_modal_overlay()
+            if self.link_popover.is_some() && self.active_view == ActiveView::Editor {
+                self.cancel_link_popover(tx);
+            } else if self.find.open
+                && self.active_view == ActiveView::Editor
+                && !self.has_modal_overlay()
             {
                 self.close_find_bar(tx);
             } else {
@@ -3575,6 +3769,9 @@ impl RainApp {
             let delta = if ev.mods.shift { -1 } else { 1 };
             self.step_find(delta, tx);
             return true;
+        }
+        if c == 'l' && !ev.mods.shift && self.active_view == ActiveView::Editor {
+            return self.open_link_popover(tx);
         }
         match (c, ev.mods.shift) {
             ('n', false) => {
@@ -3673,6 +3870,16 @@ impl RainApp {
     pub fn wikilink_target_of_pill(pill_id: &str) -> Option<&str> {
         pill_id.strip_prefix(WIKILINK_PILL_PREFIX)
     }
+}
+
+fn has_uri_scheme(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((scheme, _)) = trimmed.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 fn trash_restore_conflict(error: &ClientError) -> bool {
@@ -3781,6 +3988,25 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
         })
     }) {
         app.code_lang_picker = None;
+        changed = true;
+    }
+    if app.link_popover.as_ref().is_some_and(|popover| {
+        !app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| {
+                b.id == popover.block_id
+                    && matches!(
+                        b.kind,
+                        EditorBlockKind::Paragraph
+                            | EditorBlockKind::Heading { .. }
+                            | EditorBlockKind::Todo { .. }
+                            | EditorBlockKind::Bullet
+                            | EditorBlockKind::Numbered
+                            | EditorBlockKind::Quote
+                    )
+            })
+        })
+    }) {
+        app.link_popover = None;
         changed = true;
     }
     if app.ensure_doc_images_loaded() {

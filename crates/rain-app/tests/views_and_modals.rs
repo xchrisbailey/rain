@@ -38,7 +38,7 @@ fn make_runtime(tmp: &TempDir) -> (Runtime<RainApp>, RainClient) {
         embedded_server: Some(handle),
     };
     let settings_path = tmp.path().join(".rain/settings.json");
-    let app_state = RainApp::from_existing_client(
+    let mut app_state = RainApp::from_existing_client(
         tokio_rt,
         client.clone(),
         conn,
@@ -46,6 +46,7 @@ fn make_runtime(tmp: &TempDir) -> (Runtime<RainApp>, RainClient) {
         settings_path,
     )
     .unwrap();
+    app_state.suppress_external_open = true;
     let mut rt = App::new(app_spec(|| unreachable!()))
         .with_state(app_state)
         .titlebar(app_titlebar())
@@ -67,6 +68,42 @@ fn pump_until(rt: &mut Runtime<RainApp>, pred: impl Fn(&RainApp) -> bool) {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("condition not reached within timeout");
+}
+
+fn click_text_range(rt: &mut Runtime<RainApp>, key: &str, range: std::ops::Range<usize>) -> bool {
+    let Some(rect) = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .map(|e| e.rect)
+    else {
+        return false;
+    };
+    let mut first = None;
+    let mut last = None;
+    let mut x = rect[0] + 1.0;
+    while x < rect[0] + rect[2] {
+        if rt
+            .text_offset_on_edge_line(key, true, x)
+            .is_some_and(|offset| range.contains(&offset))
+        {
+            first.get_or_insert(x);
+            last = Some(x);
+        }
+        x += 1.0;
+    }
+    let (Some(first), Some(last)) = (first, last) else {
+        return false;
+    };
+    let x = (first + last) * 0.5;
+    let y = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    true
 }
 
 #[test]
@@ -1817,6 +1854,422 @@ fn editor_find_and_replace_shortcuts_navigation_and_undo() {
             );
         }
     }
+}
+
+#[test]
+fn editor_cmd_l_link_popover_apply_edit_remove_and_theme_overflows() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let path = PagePath::new("Links UI.md").unwrap();
+    let create_path = path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Links UI".into()),
+            Some("Visit Rain".into()),
+        );
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Links UI.md" && !doc.dirty && !doc.save_in_flight
+        })
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().unwrap();
+        doc.focused_block = 0;
+        doc.blocks[0].edit.set_selection(6, 10);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Cmd+L opens the popover prefilled from the selection and focuses the URL field.
+    rt.key(KeyEvent {
+        key: Key::Command('l'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let popover = rt.state.link_popover.as_ref().expect("link popover open");
+    assert_eq!(popover.label.text, "Rain");
+    assert!(popover.url.text.is_empty());
+    assert_eq!(popover.range, (6, 10));
+    assert!(!popover.editing_existing);
+    assert!(popover.error.is_none());
+    assert!(rt.find("editor-link-popover").is_some());
+    assert!(rt.find("editor-link-label-input").is_some());
+    assert!(rt.find("editor-link-url-input").is_some());
+    assert!(rt.find("editor-link-apply-btn").is_some());
+    assert!(rt.find("editor-link-cancel-btn").is_some());
+    assert!(rt.find("editor-link-remove-btn").is_none());
+    let url_input = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("editor-link-url-input"))
+        .expect("url input element");
+    assert!(url_input.focused, "URL input should receive focus");
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "link popover overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Typing an unsafe scheme surfaces an inline error and does not apply.
+    for ch in "javascript:alert(1)".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let popover = rt.state.link_popover.as_ref().expect("popover stays open");
+    assert!(popover.error.is_some());
+    assert!(rt.state.doc.as_ref().is_some_and(|doc| !doc.dirty));
+    assert!(
+        !rt.state.doc.as_ref().unwrap().blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| matches!(m.mark, rune::Mark::Link(_)))
+    );
+
+    // Entering a safe URL and pressing Enter applies the link and refocuses the block.
+    rt.update(|app, _tx| {
+        let popover = app.link_popover.as_mut().unwrap();
+        popover.url.replace_text("https://example.com");
+        popover.error = None;
+    });
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.link_popover.is_none());
+    assert!(rt.find("editor-link-popover").is_none());
+    let doc = rt.state.doc.as_ref().unwrap();
+    assert!(doc.dirty);
+    assert_eq!(doc.blocks[0].edit.text, "Visit Rain");
+    assert!(doc.blocks[0].edit.marks().iter().any(|m| {
+        m.start == 6 && m.end == 10 && m.mark == rune::Mark::Link("https://example.com".into())
+    }));
+    let block_id = doc.blocks[0].id.clone();
+    let block_key = EditorDoc::block_key(&block_id);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some(block_key.as_str()) && e.focused),
+        "applying link should refocus the block"
+    );
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+            && fs::read_to_string(tmp.path().join("Links UI.md"))
+                .is_ok_and(|md| md.contains("[Rain](https://example.com)"))
+    });
+    let saved = fs::read_to_string(tmp.path().join("Links UI.md")).unwrap();
+    assert!(saved.contains("[Rain](https://example.com)"), "{saved}");
+    assert!(!saved.contains("<!--"));
+
+    // Cmd+L on the existing link opens the editor pre-filled and offers Remove.
+    rt.key(KeyEvent {
+        key: Key::Command('l'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    let popover = rt
+        .state
+        .link_popover
+        .as_ref()
+        .expect("existing link popover");
+    assert!(popover.editing_existing);
+    assert_eq!(popover.label.text, "Rain");
+    assert_eq!(popover.url.text, "https://example.com");
+    assert!(rt.find("editor-link-remove-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "existing link popover overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Zero overflow across all four presets in Light and Dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "link popover overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Editing the URL and pressing Apply updates the link and persists it.
+    rt.update(|app, _tx| {
+        app.link_popover
+            .as_mut()
+            .unwrap()
+            .url
+            .replace_text("https://rust-lang.org");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("editor-link-apply-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.link_popover.is_none());
+    assert!(rt.state.doc.as_ref().is_some_and(|doc| doc.dirty));
+    assert!(
+        rt.state.doc.as_ref().unwrap().blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == rune::Mark::Link("https://rust-lang.org".into()))
+    );
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+            && fs::read_to_string(tmp.path().join("Links UI.md"))
+                .is_ok_and(|md| md.contains("[Rain](https://rust-lang.org)"))
+    });
+
+    // Cmd+L again, then Remove strips the mark while keeping the text; Cmd+Z restores it.
+    rt.key(KeyEvent {
+        key: Key::Command('l'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .link_popover
+            .as_ref()
+            .is_some_and(|popover| popover.editing_existing)
+    );
+    rt.click("editor-link-remove-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.link_popover.is_none());
+    let doc = rt.state.doc.as_ref().unwrap();
+    assert!(doc.dirty);
+    assert_eq!(doc.blocks[0].edit.text, "Visit Rain");
+    assert!(
+        !doc.blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| matches!(m.mark, rune::Mark::Link(_)))
+    );
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+            && fs::read_to_string(tmp.path().join("Links UI.md"))
+                .is_ok_and(|md| md.contains("Visit Rain") && !md.contains("rust-lang.org"))
+    });
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.doc.as_ref().unwrap().blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == rune::Mark::Link("https://rust-lang.org".into()))
+    );
+}
+
+#[test]
+fn editor_paste_url_onto_selection_auto_links_and_undoes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    let path = PagePath::new("Paste Link.md").unwrap();
+    let create_path = path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Paste Link".into()),
+            Some("Example docs".into()),
+        );
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Paste Link.md" && !doc.dirty && !doc.save_in_flight
+        })
+    });
+    let block_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let block_key = EditorDoc::block_key(&block_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            doc.blocks[0].edit.set_selection(8, 12);
+        }
+        tx.focus(block_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Pasting a URL onto selected text wraps the selection in a link in one undoable step.
+    clipboard.set_content(ClipboardContent::new("https://example.com"));
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let doc = rt.state.doc.as_ref().unwrap();
+    assert_eq!(doc.blocks[0].edit.text, "Example docs");
+    assert!(doc.dirty);
+    assert!(doc.blocks[0].edit.marks().iter().any(|m| {
+        m.start == 8 && m.end == 12 && m.mark == rune::Mark::Link("https://example.com".into())
+    }));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+            && fs::read_to_string(tmp.path().join("Paste Link.md"))
+                .is_ok_and(|md| md.contains("[docs](https://example.com)"))
+    });
+
+    // One Cmd+Z removes the auto-link and restores plain text.
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    let doc = rt.state.doc.as_ref().unwrap();
+    assert_eq!(doc.blocks[0].edit.text, "Example docs");
+    assert!(
+        !doc.blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| matches!(m.mark, rune::Mark::Link(_)))
+    );
+
+    // Pasting plain non-URL text behaves as normal text paste.
+    let block_key = EditorDoc::block_key(&block_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            doc.blocks[0].edit.set_selection(8, 12);
+        }
+        tx.focus(block_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    clipboard.set_content(ClipboardContent::new("plain"));
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.blocks[0].edit.text == "Example plain")
+    });
+    assert!(
+        !rt.state.doc.as_ref().unwrap().blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| matches!(m.mark, rune::Mark::Link(_)))
+    );
+}
+
+#[test]
+fn editor_click_links_opens_safe_urls_rejects_unsafe_and_keeps_wikilinks() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let path = PagePath::new("Click Links.md").unwrap();
+    let create_path = path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Click Links".into()),
+            Some("Visit [site](https://example.com) and [[Welcome]]".into()),
+        );
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Click Links.md" && !doc.dirty && !doc.save_in_flight
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let block_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let block_key = EditorDoc::block_key(&block_id);
+
+    assert!(
+        click_text_range(&mut rt, &block_key, 6..10),
+        "could not click external link text"
+    );
+    assert_eq!(
+        rt.state.last_opened_external_url.as_deref(),
+        Some("https://example.com")
+    );
+    assert!(rt.state.status_notice.is_none());
+
+    // Unsafe schemes never dispatch and leave a subtle status notice.
+    rt.update(|app, _tx| {
+        app.last_opened_external_url = None;
+        app.status_notice = None;
+        app.open_editor_link("javascript:alert(1)");
+        app.open_editor_link("file:///etc/passwd");
+    });
+    assert!(rt.state.last_opened_external_url.is_none());
+    assert!(rt.state.status_notice.is_some());
+
+    // Clicking a wikilink pill still navigates inside Rain.
+    assert!(
+        click_text_range(&mut rt, &block_key, 15..22),
+        "could not click wikilink pill"
+    );
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Welcome.md")
+    });
+    assert!(rt.state.last_opened_external_url.is_none());
 }
 
 #[test]

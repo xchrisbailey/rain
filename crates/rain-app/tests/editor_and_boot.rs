@@ -1,3 +1,7 @@
+use rain_app::editor::inline::{
+    is_external_http_url, link_at_caret_or_selection, sanitize_external_url,
+};
+use rain_app::editor::ops::{apply_inline_link, remove_inline_link};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -1016,5 +1020,190 @@ fn titlebar_keeps_traffic_lights_clear_across_layouts_and_fullscreen() {
         rt.overflow_warnings().is_empty(),
         "{:?}",
         rt.overflow_warnings()
+    );
+}
+
+#[test]
+fn external_url_sanitize_accepts_only_safe_http_urls() {
+    assert_eq!(
+        sanitize_external_url("  https://example.com/path?x=1#top  "),
+        Some("https://example.com/path?x=1#top".into())
+    );
+    assert_eq!(
+        sanitize_external_url("HTTP://Example.COM:8080/a"),
+        Some("http://Example.COM:8080/a".into())
+    );
+    assert!(is_external_http_url("https://rain.example"));
+    assert!(is_external_http_url("http://localhost:3000"));
+    assert!(!is_external_http_url("javascript:alert(1)"));
+
+    for bad in [
+        "javascript:alert(1)",
+        "JAVASCRIPT:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,<h1>hi</h1>",
+        "vbscript:msgbox(1)",
+        "ssh://host/path",
+        "cmd:calc.exe",
+        "https://",
+        "https:///missing-host",
+        "https://exa mple.com",
+        "https://exa\tmple.com",
+        "https://exa\nmple.com",
+        "https://:8080",
+        "https://example.com:port",
+    ] {
+        assert_eq!(
+            sanitize_external_url(bad),
+            None,
+            "expected reject for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn link_at_caret_or_selection_finds_existing_mark() {
+    let mut edit = markdown_to_text_edit("See [Rain](https://rain.example) now");
+    assert_eq!(edit.text, "See Rain now");
+    edit.set_selection(6, 7);
+    assert_eq!(
+        link_at_caret_or_selection(&edit),
+        Some((4, 8, "Rain".into(), "https://rain.example".into()))
+    );
+    edit.set_selection(4, 8);
+    assert!(link_at_caret_or_selection(&edit).is_some());
+    edit.set_selection(0, 3);
+    assert!(link_at_caret_or_selection(&edit).is_none());
+}
+
+#[test]
+fn inline_link_apply_remove_round_trip_and_undo() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph {
+            text: "Visit Rain Docs".into(),
+        },
+    }]);
+    assert_eq!(doc.blocks[0].edit.text, "Visit Rain Docs");
+
+    assert!(apply_inline_link(
+        &mut doc,
+        0,
+        6,
+        10,
+        "Rain",
+        "https://example.com"
+    ));
+    assert!(doc.dirty);
+    assert_eq!(doc.blocks[0].edit.text, "Visit Rain Docs");
+    assert!(doc.blocks[0].edit.marks().iter().any(|m| {
+        m.start == 6 && m.end == 10 && m.mark == Mark::Link("https://example.com".into())
+    }));
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[0].edit),
+        "Visit [Rain](https://example.com) Docs"
+    );
+
+    // Cmd+Z-style page undo restores the original unlinked text, redo restores the link.
+    assert!(undo_doc(&mut doc));
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[0].edit),
+        "Visit Rain Docs"
+    );
+    assert!(
+        !doc.blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| matches!(m.mark, Mark::Link(_)))
+    );
+    assert!(redo_doc(&mut doc));
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[0].edit),
+        "Visit [Rain](https://example.com) Docs"
+    );
+
+    // Blank labels fall back to the URL as visible text; unsafe URLs are rejected.
+    assert!(!apply_inline_link(
+        &mut doc,
+        0,
+        6,
+        10,
+        "Rain",
+        "javascript:alert(1)"
+    ));
+    assert!(apply_inline_link(
+        &mut doc,
+        0,
+        6,
+        10,
+        "   ",
+        "https://example.com"
+    ));
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[0].edit),
+        "Visit [https://example.com](https://example.com) Docs"
+    );
+    assert!(undo_doc(&mut doc));
+
+    // Removing the link keeps the text and is undoable.
+    assert!(remove_inline_link(&mut doc, 0, 6, 10));
+    assert_eq!(doc.blocks[0].edit.text, "Visit Rain Docs");
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[0].edit),
+        "Visit Rain Docs"
+    );
+    assert!(
+        !doc.blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| matches!(m.mark, Mark::Link(_)))
+    );
+    assert!(undo_doc(&mut doc));
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[0].edit),
+        "Visit [Rain](https://example.com) Docs"
+    );
+}
+
+#[test]
+fn apply_inline_link_preserves_other_marks() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph {
+            text: "**Rain** Guide".into(),
+        },
+    }]);
+    assert!(
+        doc.blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == Mark::Bold)
+    );
+    assert!(apply_inline_link(
+        &mut doc,
+        0,
+        0,
+        4,
+        "Rain",
+        "https://example.com"
+    ));
+    assert!(
+        doc.blocks[0]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| { m.start == 0 && m.end == 4 && m.mark == Mark::Bold })
+    );
+    assert!(doc.blocks[0].edit.marks().iter().any(|m| {
+        m.start == 0 && m.end == 4 && m.mark == Mark::Link("https://example.com".into())
+    }));
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[0].edit),
+        "[**Rain**](https://example.com) Guide"
     );
 }

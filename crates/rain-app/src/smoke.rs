@@ -84,6 +84,7 @@ pub fn run_smoke_suite() -> Result<(), String> {
     rt.frame(1.0 / 60.0);
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
+    rt.state.suppress_external_open = true;
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
 
@@ -170,6 +171,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 23: Editable GFM table and RawExtension editing.
     scenario_19_tables_and_raw_blocks(&mut rt, tmp.path())?;
+
+    // Scenario 24: External link insertion (Cmd+L), auto-link paste, and click-to-open.
+    scenario_19_external_links(&mut rt, tmp.path())?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -4754,6 +4758,219 @@ fn scenario_19_tables_and_raw_blocks(
     }
     rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
     rt.frame(1.0 / 60.0);
+    Ok(())
+}
+
+fn scenario_19_external_links(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    let page = PagePath::new("Links Smoke.md").unwrap();
+    let create_path = page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Links Smoke".into()),
+            Some("Visit Rain".into()),
+        );
+    });
+    pump_until(rt, "scenario 19: link page created", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Links Smoke.md" && !doc.dirty && !doc.save_in_flight
+            })
+    })?;
+
+    // Select "Rain" and open the link popover with Cmd+L.
+    rt.update(|app, _tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            doc.blocks[0].edit.set_selection(6, 10);
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    send_cmd(rt, 'l', false);
+    rt.frame(1.0 / 60.0);
+    let popover = rt
+        .state
+        .link_popover
+        .as_ref()
+        .ok_or_else(|| "scenario 19: Cmd+L did not open link popover".to_owned())?;
+    if popover.label.text != "Rain"
+        || !popover.url.text.is_empty()
+        || popover.editing_existing
+        || popover.range != (6, 10)
+    {
+        return Err(format!(
+            "scenario 19: unexpected popover prefill: label={:?} url={:?} existing={} range={:?}",
+            popover.label.text, popover.url.text, popover.editing_existing, popover.range
+        ));
+    }
+    if rt.find("editor-link-popover").is_none()
+        || rt.find("editor-link-label-input").is_none()
+        || rt.find("editor-link-url-input").is_none()
+        || rt.find("editor-link-apply-btn").is_none()
+        || rt.find("editor-link-cancel-btn").is_none()
+    {
+        return Err("scenario 19: link popover controls missing".into());
+    }
+    let url_focused = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("editor-link-url-input"))
+        .is_some_and(|e| e.focused);
+    if !url_focused {
+        return Err("scenario 19: URL input did not receive focus".into());
+    }
+    assert_no_overflows(rt, "scenario 19 (link popover open)")?;
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 19 (link popover {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    // Invalid unsafe scheme shows an inline error and never applies.
+    rt.update(|app, _tx| {
+        if let Some(popover) = app.link_popover.as_mut() {
+            popover.url.replace_text("javascript:alert(1)");
+        }
+    });
+    send_key(rt, Key::Enter, Mods::default());
+    rt.frame(1.0 / 60.0);
+    if rt
+        .state
+        .link_popover
+        .as_ref()
+        .and_then(|popover| popover.error.as_ref())
+        .is_none()
+    {
+        return Err("scenario 19: unsafe URL did not show inline error".into());
+    }
+    assert_no_overflows(rt, "scenario 19 (link error visible)")?;
+
+    // Enter a safe URL and apply it.
+    rt.update(|app, _tx| {
+        if let Some(popover) = app.link_popover.as_mut() {
+            popover.url.replace_text("https://example.com");
+            popover.error = None;
+        }
+    });
+    send_key(rt, Key::Enter, Mods::default());
+    rt.frame(1.0 / 60.0);
+    if rt.state.link_popover.is_some() || rt.find("editor-link-popover").is_some() {
+        return Err("scenario 19: applying link did not close popover".into());
+    }
+    if !rt.state.doc.as_ref().is_some_and(|doc| doc.dirty) {
+        return Err("scenario 19: applying link did not mark dirty".into());
+    }
+    pump_until(rt, "scenario 19: linked page saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+            && std::fs::read_to_string(vault.join("Links Smoke.md"))
+                .is_ok_and(|text| text.contains("[Rain](https://example.com)"))
+    })?;
+    let markdown = fs::read_to_string(vault.join("Links Smoke.md"))
+        .map_err(|e| format!("scenario 19: read saved page failed: {e}"))?;
+    if markdown.contains("<!--") {
+        return Err("scenario 19: saved page contains HTML comment block IDs".into());
+    }
+
+    // Click the rendered external link: safe URL is recorded without spawning a browser.
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.first())
+        .map(|b| b.id.clone())
+        .ok_or_else(|| "scenario 19: missing block".to_owned())?;
+    let block_key = EditorDoc::block_key(&block_id);
+    let rect = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(block_key.as_str()))
+        .map(|e| e.rect)
+        .ok_or_else(|| "scenario 19: block element missing".to_owned())?;
+    let mut first_x = None;
+    let mut last_x = None;
+    let mut x = rect[0] + 1.0;
+    while x < rect[0] + rect[2] {
+        if rt
+            .text_offset_on_edge_line(&block_key, true, x)
+            .is_some_and(|offset| (6..10).contains(&offset))
+        {
+            first_x.get_or_insert(x);
+            last_x = Some(x);
+        }
+        x += 1.0;
+    }
+    let click_x = match (first_x, last_x) {
+        (Some(a), Some(b)) => (a + b) * 0.5,
+        _ => return Err("scenario 19: could not locate link hit point".into()),
+    };
+    let click_y = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(click_x, click_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(click_x, click_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(click_x, click_y);
+    rt.frame(1.0 / 60.0);
+    if rt.state.last_opened_external_url.as_deref() != Some("https://example.com") {
+        return Err(format!(
+            "scenario 19: clicking external link recorded {:?}",
+            rt.state.last_opened_external_url
+        ));
+    }
+
+    // Unsafe schemes are rejected with a subtle notice and never recorded.
+    rt.update(|app, _tx| {
+        app.last_opened_external_url = None;
+        app.status_notice = None;
+        app.open_editor_link("javascript:alert(1)");
+    });
+    if rt.state.last_opened_external_url.is_some() || rt.state.status_notice.is_none() {
+        return Err("scenario 19: unsafe link was not rejected cleanly".into());
+    }
+
+    // Cmd+L on the existing link edits it, and Remove strips the mark while keeping text.
+    send_cmd(rt, 'l', false);
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .state
+        .link_popover
+        .as_ref()
+        .is_some_and(|popover| popover.editing_existing)
+        || rt.find("editor-link-remove-btn").is_none()
+    {
+        return Err("scenario 19: Cmd+L did not detect existing link".into());
+    }
+    rt.click("editor-link-remove-btn");
+    rt.frame(1.0 / 60.0);
+    if rt.state.link_popover.is_some() {
+        return Err("scenario 19: Remove did not close popover".into());
+    }
+    if !rt.state.doc.as_ref().is_some_and(|doc| {
+        doc.blocks[0].edit.text == "Visit Rain"
+            && !doc.blocks[0]
+                .edit
+                .marks()
+                .iter()
+                .any(|m| matches!(m.mark, rune::Mark::Link(_)))
+    }) {
+        return Err("scenario 19: Remove did not strip link mark".into());
+    }
+    pump_until(rt, "scenario 19: removed link saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+            && std::fs::read_to_string(vault.join("Links Smoke.md")).is_ok_and(|text| {
+                text.contains("Visit Rain") && !text.contains("https://example.com")
+            })
+    })?;
+    assert_no_overflows(rt, "scenario 19 (link removed)")?;
     Ok(())
 }
 

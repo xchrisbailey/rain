@@ -1,8 +1,10 @@
 //! Pure, unit-tested block editing operations on [`EditorDoc`].
 
-use rune::{Mark, TextEdit};
+use rune::{Mark, MarkRange, TextEdit};
 
-use crate::editor::inline::{WIKILINK_PILL_PREFIX, markdown_to_text_edit, text_edit_to_markdown};
+use crate::editor::inline::{
+    WIKILINK_PILL_PREFIX, markdown_to_text_edit, sanitize_external_url, text_edit_to_markdown,
+};
 use crate::editor::model::{
     EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, SlashMenuState, WikilinkMenuState,
 };
@@ -630,6 +632,150 @@ pub fn apply_wikilink_selection(doc: &mut EditorDoc, target: &str) -> bool {
     edit.focus = caret;
     edit.insert_pill(format!("{WIKILINK_PILL_PREFIX}{target}"), target);
     let _ = Mark::Bold; // keeps inline module aligned with rune::Mark
+    doc.mark_dirty();
+    true
+}
+
+/// Replaces `text[start..end]` with `label` (or `url` when the label is blank) while
+/// applying a validated external `Mark::Link(url)` over the replacement, preserving all
+/// other marks. Records a page-level undo snapshot and marks the document dirty.
+pub fn apply_inline_link(
+    doc: &mut EditorDoc,
+    block_idx: usize,
+    start: usize,
+    end: usize,
+    label: &str,
+    url: &str,
+) -> bool {
+    let Some(safe_url) = sanitize_external_url(url) else {
+        return false;
+    };
+    let Some(block) = doc.blocks.get(block_idx) else {
+        return false;
+    };
+    if matches!(block.kind, EditorBlockKind::Code { .. }) {
+        return false;
+    }
+    let old_text = block.edit.text.clone();
+    if start > end
+        || end > old_text.len()
+        || !old_text.is_char_boundary(start)
+        || !old_text.is_char_boundary(end)
+    {
+        return false;
+    }
+    let replacement = if label.trim().is_empty() {
+        safe_url.clone()
+    } else {
+        label.to_owned()
+    };
+    let new_text = format!("{}{}{}", &old_text[..start], replacement, &old_text[end..]);
+    let new_end = start + replacement.len();
+    let delta = i64::try_from(new_end).unwrap_or(0) - i64::try_from(end).unwrap_or(0);
+    let shift = |offset: usize, delta: i64| -> usize {
+        usize::try_from(i64::try_from(offset).unwrap_or(0) + delta).unwrap_or(0)
+    };
+
+    let old_marks = block.edit.marks().to_vec();
+    let mut new_marks: Vec<MarkRange> = Vec::with_capacity(old_marks.len() + 1);
+    for m in old_marks {
+        if m.end <= start {
+            new_marks.push(m);
+            continue;
+        }
+        if m.start >= end {
+            let s = shift(m.start, delta);
+            let e = shift(m.end, delta);
+            if s < e {
+                new_marks.push(MarkRange::new(s..e, m.mark));
+            }
+            continue;
+        }
+        match &m.mark {
+            Mark::Link(_) => {}
+            Mark::Pill(_) => {}
+            _ => {
+                let ms = if m.start < start { m.start } else { start };
+                let me = if m.end > end {
+                    shift(m.end, delta)
+                } else {
+                    new_end
+                };
+                if ms < me {
+                    new_marks.push(MarkRange::new(ms..me, m.mark.clone()));
+                }
+            }
+        }
+    }
+    new_marks.push(MarkRange::new(start..new_end, Mark::Link(safe_url)));
+
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+    let edit = &mut doc.blocks[block_idx].edit;
+    edit.amend_text(new_text);
+    edit.set_marks(new_marks);
+    edit.set_caret(new_end);
+    doc.mark_dirty();
+    true
+}
+
+/// Removes any `Mark::Link` mark overlapping `text[start..end]` while keeping the text.
+/// Records a page-level undo snapshot and marks the document dirty.
+pub fn remove_inline_link(doc: &mut EditorDoc, block_idx: usize, start: usize, end: usize) -> bool {
+    let Some(block) = doc.blocks.get(block_idx) else {
+        return false;
+    };
+    if matches!(block.kind, EditorBlockKind::Code { .. }) {
+        return false;
+    }
+    let text_len = block.edit.text.len();
+    if start > end
+        || end > text_len
+        || !block.edit.text.is_char_boundary(start)
+        || !block.edit.text.is_char_boundary(end)
+    {
+        return false;
+    }
+    let (start, end) = if start == end {
+        match block
+            .edit
+            .marks()
+            .iter()
+            .find(|m| matches!(m.mark, Mark::Link(_)) && m.start <= start && start < m.end)
+        {
+            Some(m) => (m.start, m.end),
+            None => return false,
+        }
+    } else {
+        (start, end)
+    };
+    let has_link = block
+        .edit
+        .marks()
+        .iter()
+        .any(|m| matches!(m.mark, Mark::Link(_)) && m.start < end && m.end > start);
+    if !has_link {
+        return false;
+    }
+    let old_marks = block.edit.marks().to_vec();
+    let mut new_marks: Vec<MarkRange> = Vec::with_capacity(old_marks.len());
+    for m in old_marks {
+        if matches!(m.mark, Mark::Link(_)) && m.start < end && m.end > start {
+            if m.start < start {
+                new_marks.push(MarkRange::new(m.start..start, m.mark.clone()));
+            }
+            if m.end > end {
+                new_marks.push(MarkRange::new(end..m.end, m.mark));
+            }
+        } else {
+            new_marks.push(m);
+        }
+    }
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+    let edit = &mut doc.blocks[block_idx].edit;
+    edit.set_marks(new_marks);
+    edit.set_selection(start, end);
     doc.mark_dirty();
     true
 }

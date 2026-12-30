@@ -122,7 +122,7 @@ pub fn start_at(
         ws_connected: options.ws_connected,
         embedded_server,
     };
-    let app_state = RainApp::from_existing_client(
+    let mut app_state = RainApp::from_existing_client(
         Arc::clone(&tokio_rt),
         client.clone(),
         conn,
@@ -130,6 +130,7 @@ pub fn start_at(
         vault.join(".rain/settings.json"),
     )
     .unwrap();
+    app_state.suppress_external_open = true;
     let mut rt = App::new(app_spec(|| unreachable!("with_state supplies RainApp")))
         .with_state(app_state)
         .titlebar(app_titlebar())
