@@ -5341,16 +5341,16 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
     assert!(rt.state.settings.check_for_updates);
 
     let dmg_url =
-        "https://github.com/xchrisbailey/rain/releases/download/v0.5.0/Rain-0.5.0-arm64.dmg";
-    let release_url = "https://github.com/xchrisbailey/rain/releases/tag/v0.5.0";
+        "https://github.com/xchrisbailey/rain/releases/download/v99.0.0/Rain-99.0.0-arm64.dmg";
+    let release_url = "https://github.com/xchrisbailey/rain/releases/tag/v99.0.0";
     let mock_body = r#"[{
-        "tag_name": "v0.5.0",
+        "tag_name": "v99.0.0",
         "draft": false,
         "prerelease": false,
-        "html_url": "https://github.com/xchrisbailey/rain/releases/tag/v0.5.0",
+        "html_url": "https://github.com/xchrisbailey/rain/releases/tag/v99.0.0",
         "published_at": "2026-01-02T00:00:00Z",
         "assets": [
-            { "name": "Rain-0.5.0-arm64.dmg", "browser_download_url": "https://github.com/xchrisbailey/rain/releases/download/v0.5.0/Rain-0.5.0-arm64.dmg" }
+            { "name": "Rain-99.0.0-arm64.dmg", "browser_download_url": "https://github.com/xchrisbailey/rain/releases/download/v99.0.0/Rain-99.0.0-arm64.dmg" }
         ]
     }]"#;
     let endpoint = start_mock_releases_server(&rt, mock_body);
@@ -5395,7 +5395,7 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
     });
     assert_eq!(
         rt.state.update_state.last_checked_status.as_deref(),
-        Some("Update available: v0.5.0")
+        Some("Update available: v99.0.0")
     );
     assert_eq!(
         rt.state
@@ -5466,13 +5466,13 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
     assert!(rt.find("update-available-banner").is_none());
     assert!(rt.state.update_state.available.is_none());
     let saved = AppSettings::load(&rt.state.settings_path).unwrap();
-    assert_eq!(saved.dismissed_update_version.as_deref(), Some("0.5.0"));
+    assert_eq!(saved.dismissed_update_version.as_deref(), Some("99.0.0"));
     assert!(saved.check_for_updates);
 
     // A dismissed version stays hidden on automatic checks but a newer release appears.
     let dismissed_update = AvailableUpdate {
-        version: "0.5.0".to_owned(),
-        tag_name: "v0.5.0".to_owned(),
+        version: "99.0.0".to_owned(),
+        tag_name: "v99.0.0".to_owned(),
         release_url: release_url.to_owned(),
         dmg_url: Some(dmg_url.to_owned()),
         published_at: None,
@@ -5491,9 +5491,9 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
     assert!(rt.state.update_state.available.is_none());
 
     let newer_update = AvailableUpdate {
-        version: "0.6.0".to_owned(),
-        tag_name: "v0.6.0".to_owned(),
-        release_url: "https://github.com/xchrisbailey/rain/releases/tag/v0.6.0".to_owned(),
+        version: "99.1.0".to_owned(),
+        tag_name: "v99.1.0".to_owned(),
+        release_url: "https://github.com/xchrisbailey/rain/releases/tag/v99.1.0".to_owned(),
         dmg_url: None,
         published_at: None,
         is_prerelease: false,
@@ -5511,7 +5511,7 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
             .available
             .as_ref()
             .map(|update| update.version.as_str()),
-        Some("0.6.0")
+        Some("99.1.0")
     );
 
     assert!(rt.state.update_state.suppress_update_check);
