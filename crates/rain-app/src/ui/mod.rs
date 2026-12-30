@@ -3,6 +3,7 @@
 pub mod backlinks;
 pub mod calendar_modal;
 pub mod calendar_view;
+pub mod clip_modal;
 pub mod database_view;
 pub mod delete_modal;
 pub mod editor_view;

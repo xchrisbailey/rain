@@ -2,6 +2,7 @@
 //! derived SQLite WAL + FTS5 index, and FSEvents watcher for Rain.
 
 pub mod atomic;
+pub mod clipper;
 pub mod config;
 pub mod domain;
 pub mod export;
@@ -17,6 +18,10 @@ pub mod spreadsheet;
 pub mod vault;
 pub mod watcher;
 
+pub use clipper::{
+    ClippedArticle, build_clipped_page_markdown, html_to_clipped_article, resolve_clip_path,
+    suggest_clip_path, validate_clip_url,
+};
 pub use config::{AppSettings, ConnectionMode, ThemeMode, ThemePreset};
 pub use domain::{
     AttachmentInfo, AttachmentPath, Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus,

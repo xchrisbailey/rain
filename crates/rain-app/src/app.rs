@@ -108,6 +108,7 @@ use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
 use crate::spreadsheet_edit::{EditMode, SheetRegion};
 use crate::tabs::{SplitContent, SplitPaneState, TabTarget, WorkspaceTabs};
 use crate::ui::backlinks::BacklinksState;
+use crate::ui::clip_modal::ClipModalState;
 use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::graph_view::{GRAPH_MAX_ZOOM, GRAPH_MIN_ZOOM, GraphViewState};
@@ -153,7 +154,7 @@ pub use crate::ui::history_modal::{HistoryModalState, HistoryModalTab};
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
-    backlinks, calendar_modal, calendar_view, database_view, delete_modal, editor_view,
+    backlinks, calendar_modal, calendar_view, clip_modal, database_view, delete_modal, editor_view,
     file_transfer, folder_modal, graph_view, history_modal, pair_modal, palette, quit_modal,
     settings_modal, sidebar, split_view, spreadsheet_view, tabs_bar, template_modal, todos_view,
     trash_view,
@@ -652,6 +653,7 @@ pub enum AppMsg {
         target: TabTarget,
         content: SplitContent,
     },
+    PageClipped(Result<Page, String>),
     Notice(String),
 }
 
@@ -696,6 +698,7 @@ pub struct RainApp {
     pub backlinks_open: bool,
     pub palette_open: bool,
     pub pair_modal_open: bool,
+    pub clip_modal: Option<ClipModalState>,
     pub folder_modal: Option<FolderModalState>,
     pub move_modal: Option<MovePageModalState>,
     pub(crate) persistence: Persistence,
@@ -974,6 +977,7 @@ impl RainApp {
             backlinks_open,
             palette_open: false,
             pair_modal_open: false,
+            clip_modal: None,
             folder_modal: None,
             move_modal: None,
             persistence: Persistence::new(),
@@ -2392,6 +2396,7 @@ impl RainApp {
     pub fn open_create_folder_modal(&mut self, parent: Option<FolderPath>) {
         self.palette_open = false;
         self.pair_modal_open = false;
+        self.clip_modal = None;
         self.move_modal = None;
         self.folder_modal = Some(FolderModalState::create(parent));
     }
@@ -2754,6 +2759,7 @@ impl RainApp {
     /// Opens the `Cmd+K` Quick Switcher and kicks off an FTS5 search refresh.
     pub fn open_palette(&mut self) {
         self.pair_modal_open = false;
+        self.clip_modal = None;
         self.template_modal = None;
         self.settings_modal = None;
         self.palette_open = true;
@@ -3909,6 +3915,86 @@ impl RainApp {
         self.refresh_calendar();
     }
 
+    /// Opens the Clip Web Page modal (`Cmd+Shift+U`).
+    pub fn open_clip_modal(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.template_modal = None;
+        self.delete_modal = None;
+        self.calendar.modal_open = false;
+        self.settings_modal = None;
+        self.clip_modal = Some(ClipModalState::new());
+    }
+
+    /// Closes the Clip Web Page modal.
+    pub fn close_clip_modal(&mut self) {
+        self.clip_modal = None;
+    }
+
+    /// Validates and submits the Clip Web Page modal, optionally using supplied HTML.
+    pub fn submit_clip_modal(&mut self, html_override: Option<String>) {
+        let Some(modal) = self.clip_modal.as_ref() else {
+            return;
+        };
+        if modal.clipping {
+            return;
+        }
+        let url = modal.url_input.text.trim().to_owned();
+        if url.is_empty() {
+            if let Some(modal) = self.clip_modal.as_mut() {
+                modal.error = Some("Enter a URL to clip".to_owned());
+            }
+            return;
+        }
+        if let Err(err) = rain_core::validate_clip_url(&url, html_override.is_some()) {
+            if let Some(modal) = self.clip_modal.as_mut() {
+                modal.error = Some(err);
+            }
+            return;
+        }
+        let path_raw = modal.path_input.text.trim().to_owned();
+        let path = if path_raw.is_empty() {
+            None
+        } else {
+            match PagePath::normalize_with_extension(&path_raw) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    if let Some(modal) = self.clip_modal.as_mut() {
+                        modal.error = Some(err.to_string());
+                    }
+                    return;
+                }
+            }
+        };
+        let tags: Vec<String> = modal
+            .tags_input
+            .text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if let Some(modal) = self.clip_modal.as_mut() {
+            modal.clipping = true;
+            modal.error = None;
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .clip_url(&url, path.as_ref(), &tags, html_override.as_deref())
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppMsg::PageClipped(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     /// Refreshes calendar status, preferences, sources, and cached events asynchronously.
     pub fn refresh_calendar(&self) {
         let client = self.client.clone();
@@ -4143,6 +4229,7 @@ impl RainApp {
     pub fn open_template_modal(&mut self) {
         self.palette_open = false;
         self.pair_modal_open = false;
+        self.clip_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.delete_modal = None;
@@ -4457,6 +4544,7 @@ impl RainApp {
     pub fn open_settings_modal(&mut self) {
         self.palette_open = false;
         self.pair_modal_open = false;
+        self.clip_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
@@ -4786,6 +4874,7 @@ impl RainApp {
         self.palette_open = false;
         self.pair_modal = PairModalState::default();
         self.pair_modal_open = false;
+        self.clip_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
@@ -5000,6 +5089,7 @@ impl RainApp {
     /// Opens the Connect Device QR pairing modal (`Cmd+Shift+P`).
     pub fn open_pair_modal(&mut self) {
         self.settings_modal = None;
+        self.clip_modal = None;
         self.palette_open = false;
         self.pair_modal_open = true;
         self.pair_modal.status_msg = None;
@@ -5432,6 +5522,7 @@ impl RainApp {
     fn has_modal_overlay(&self) -> bool {
         self.palette_open
             || self.pair_modal_open
+            || self.clip_modal.is_some()
             || self.folder_modal.is_some()
             || self.move_modal.is_some()
             || self.template_modal.is_some()
@@ -5448,6 +5539,7 @@ impl RainApp {
         self.code_lang_picker = None;
         self.link_popover = None;
         self.pair_modal_open = false;
+        self.clip_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
@@ -6843,6 +6935,34 @@ impl RainApp {
                         }
                     }
                 },
+                AppMsg::PageClipped(result) => match result {
+                    Ok(page) => {
+                        self.clip_modal = None;
+                        self.bump_pages_mutation();
+                        self.pending_sheet_target = None;
+                        let title = page.title.clone();
+                        self.set_last_open(page.path.as_str());
+                        self.record_recent(page.path.as_str());
+                        let nav_path = page.path.clone();
+                        self.install_page_doc(page);
+                        self.active_view = ActiveView::Editor;
+                        self.record_nav(NavLocation::Page(nav_path));
+                        self.refresh_pages();
+                        self.refresh_folders();
+                        self.refresh_tags();
+                        self.refresh_home_todos();
+                        if self.backlinks_open {
+                            self.refresh_backlinks();
+                        }
+                        self.status_notice = Some(format!("Clipped {title}"));
+                    }
+                    Err(message) => {
+                        if let Some(modal) = self.clip_modal.as_mut() {
+                            modal.clipping = false;
+                            modal.error = Some(message);
+                        }
+                    }
+                },
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
@@ -7107,6 +7227,10 @@ impl RainApp {
                 } else {
                     self.open_pair_modal();
                 }
+                true
+            }
+            ('u', true) => {
+                self.open_clip_modal();
                 true
             }
             ('i', true) => {
@@ -7463,6 +7587,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(palette::view(state, &palette));
     } else if state.pair_modal_open {
         root = root.child(pair_modal::view(state, &palette));
+    } else if state.clip_modal.is_some() {
+        root = root.child(clip_modal::view(state, &palette));
     } else if state.folder_modal.is_some() {
         root = root.child(folder_modal::view_folder_modal(state, &palette));
     } else if state.move_modal.is_some() {

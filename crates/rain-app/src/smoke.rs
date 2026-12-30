@@ -227,6 +227,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 39: Vault Activity Log and Page History diff + one-click restore.
     scenario_38_activity_history(&mut rt, tmp.path())?;
 
+    // Scenario 40: Markdown Web Clipper modal, SSRF guard, clipping, and themes.
+    scenario_38_web_clipper(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -6464,6 +6467,151 @@ fn scenario_32_database_views(
     })?;
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 35 (opened page)")?;
+    Ok(())
+}
+
+fn scenario_38_web_clipper(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    rt.enable_key_warnings();
+    rt.update(|app, _tx| {
+        app.close_overlays();
+        app.open_home_view();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    send_cmd(rt, 'u', true);
+    if rt.state.clip_modal.is_none() {
+        return Err("scenario 38: expected Cmd+Shift+U to open clip modal".into());
+    }
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "clip-modal",
+        "clip-url-input",
+        "clip-path-input",
+        "clip-tags-input",
+        "clip-cancel-btn",
+        "clip-submit-btn",
+    ] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 38: missing {key}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 38 (clip modal)")?;
+
+    rt.update(|app, _tx| {
+        if let Some(modal) = app.clip_modal.as_mut() {
+            modal.url_input.replace_text("http://127.0.0.1/secret");
+        }
+        app.submit_clip_modal(None);
+    });
+    rt.frame(1.0 / 60.0);
+    let err = rt
+        .state
+        .clip_modal
+        .as_ref()
+        .and_then(|modal| modal.error.clone())
+        .ok_or_else(|| "scenario 38: expected SSRF error".to_owned())?;
+    if !err.contains("not allowed") {
+        return Err(format!("scenario 38: unexpected SSRF error: {err}"));
+    }
+    if rt.find("clip-error").is_none() {
+        return Err("scenario 38: clip error element missing".into());
+    }
+    assert_no_overflows(rt, "scenario 38 (SSRF error)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 38: key warnings in clip modal: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    let html = r#"<html><head><meta property="og:title" content="Sample Article"></head><body><article><h1>Sample Article</h1><p>Hello <strong>bold</strong> web.</p><ul><li>Point one</li></ul></article></body></html>"#;
+    let html_owned = html.to_owned();
+    rt.update(move |app, _tx| {
+        if let Some(modal) = app.clip_modal.as_mut() {
+            modal
+                .url_input
+                .replace_text("https://example.com/clip-sample");
+            modal.tags_input.replace_text("research");
+        }
+        app.submit_clip_modal(Some(html_owned));
+    });
+    pump_until(rt, "scenario 38: clipped page opened", |app| {
+        app.clip_modal.is_none()
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Clippings/Sample Article.md"
+                    && doc.initial_title == "Sample Article"
+            })
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.active_view != ActiveView::Editor {
+        return Err("scenario 38: clipped page did not open in Editor".into());
+    }
+    if rt.state.status_notice.as_deref() != Some("Clipped Sample Article") {
+        return Err(format!(
+            "scenario 38: unexpected status notice: {:?}",
+            rt.state.status_notice
+        ));
+    }
+    let disk = fs::read_to_string(vault.join("Clippings/Sample Article.md"))
+        .map_err(|err| format!("scenario 38: cannot read clipped page: {err}"))?;
+    for expected in [
+        "source: https://example.com/clip-sample",
+        "clipped_at:",
+        "tags: [clipped, research]",
+        "# Sample Article",
+        "**bold**",
+        "- Point one",
+    ] {
+        if !disk.contains(expected) {
+            return Err(format!(
+                "scenario 38: expected {expected:?} in clipped page:\n{disk}"
+            ));
+        }
+    }
+    assert_no_overflows(rt, "scenario 38 (clipped page)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 38: key warnings after clipping: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+                app.open_clip_modal();
+                if let Some(modal) = app.clip_modal.as_mut() {
+                    modal
+                        .url_input
+                        .replace_text("https://example.com/clip-sample");
+                    modal.error = Some(
+                        "URL host '127.0.0.1' is not allowed (private or loopback address)"
+                            .to_owned(),
+                    );
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 38 (clip modal {preset:?} {mode:?})"))?;
+            if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                return Err(format!(
+                    "scenario 38: key warnings in clip modal {preset:?} {mode:?}: {:?}",
+                    rt.key_warnings()
+                ));
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.close_clip_modal();
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 38 (done)")?;
     Ok(())
 }
 

@@ -6796,3 +6796,190 @@ fn activity_history_modal_shortcuts_restore_and_theme_layout() {
     assert!(rt.overflow_warnings().is_empty());
     assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
 }
+
+#[test]
+fn clip_modal_shortcut_ssrf_sample_article_and_themes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    // Cmd+Shift+U opens the Clip Web Page modal with all inputs and buttons rendered.
+    send_cmd(&mut rt, 'u', true);
+    assert!(rt.state.clip_modal.is_some());
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "clip-modal",
+        "clip-url-input",
+        "clip-path-input",
+        "clip-tags-input",
+        "clip-cancel-btn",
+        "clip-submit-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key}");
+    }
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in clip modal: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in clip modal: {:?}",
+        rt.key_warnings()
+    );
+
+    // Palette action also exists with the Cmd+Shift+U hint.
+    assert!(
+        PaletteAction::ALL
+            .iter()
+            .any(|a| *a == PaletteAction::ClipWebPage && a.label() == "Clip Web Page...")
+    );
+
+    // SSRF loopback URL is rejected with inline error feedback and no page created.
+    rt.update(|app, _tx| {
+        if let Some(modal) = app.clip_modal.as_mut() {
+            modal.url_input.replace_text("http://127.0.0.1/secret");
+        }
+        app.submit_clip_modal(None);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.clip_modal.is_some());
+    let err = rt
+        .state
+        .clip_modal
+        .as_ref()
+        .and_then(|modal| modal.error.clone())
+        .expect("expected SSRF error");
+    assert!(err.contains("not allowed"), "{err}");
+    assert!(rt.find("clip-error").is_some());
+    assert!(!tmp.path().join("Clippings").exists());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows with clip error: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings with clip error: {:?}",
+        rt.key_warnings()
+    );
+
+    // Clip with a supplied sample HTML article.
+    let sample_html = r#"<html><head><meta property="og:title" content="Sample Article"><script>window.x=1</script><style>.x{display:none}</style></head><body><nav>Menu</nav><article><h1>Sample Article</h1><p>Hello <strong>bold</strong> and <em>italic</em> and <code>code()</code> plus <a href="/docs/guide">docs</a>.</p><ul><li>First item</li><li>Second item</li></ul><blockquote><p>Wise quote</p></blockquote><pre><code class="language-rust">fn main() {}</code></pre><hr></article><footer>Footer text</footer></body></html>"#;
+    let sample_owned = sample_html.to_owned();
+    rt.update(move |app, _tx| {
+        if let Some(modal) = app.clip_modal.as_mut() {
+            modal
+                .url_input
+                .replace_text("https://example.com/articles/sample");
+            modal.tags_input.replace_text("research, reading");
+            modal.path_input.replace_text("");
+        }
+        app.submit_clip_modal(Some(sample_owned));
+    });
+    pump_until(&mut rt, |app| {
+        app.clip_modal.is_none()
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Clippings/Sample Article.md"
+                    && doc.initial_title == "Sample Article"
+            })
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_view, ActiveView::Editor);
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Clipped Sample Article")
+    );
+    let doc_path = rt.state.doc.as_ref().unwrap().path.as_str().to_owned();
+    let disk = fs::read_to_string(tmp.path().join(&doc_path)).unwrap();
+    assert!(
+        disk.contains("source: https://example.com/articles/sample"),
+        "{disk}"
+    );
+    assert!(disk.contains("clipped_at:"), "{disk}");
+    assert!(
+        disk.contains("tags: [clipped, research, reading]"),
+        "{disk}"
+    );
+    assert!(disk.contains("# Sample Article"), "{disk}");
+    assert!(disk.contains("**bold**"), "{disk}");
+    assert!(disk.contains("*italic*"), "{disk}");
+    assert!(disk.contains("\u{60}code()\u{60}"), "{disk}");
+    assert!(
+        disk.contains("[docs](https://example.com/docs/guide)"),
+        "{disk}"
+    );
+    assert!(disk.contains("- First item"), "{disk}");
+    assert!(disk.contains("> Wise quote"), "{disk}");
+    assert!(disk.contains("\u{60}\u{60}\u{60}rust"), "{disk}");
+    for leaked in ["window.x", "display:none", "Menu", "Footer text"] {
+        assert!(!disk.contains(leaked), "leaked {leaked}: {disk}");
+    }
+    let (fm, _) = parse_frontmatter(&disk);
+    assert_eq!(
+        fm.extra.get("source").map(String::as_str),
+        Some("https://example.com/articles/sample")
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after clipping: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings after clipping: {:?}",
+        rt.key_warnings()
+    );
+
+    // Zero overflows and zero key warnings across all 4 presets in Light and Dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+                app.open_clip_modal();
+                if let Some(modal) = app.clip_modal.as_mut() {
+                    modal
+                        .url_input
+                        .replace_text("https://example.com/articles/sample");
+                    modal.error = Some(
+                        "URL host '127.0.0.1' is not allowed (private or loopback address)"
+                            .to_owned(),
+                    );
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in clip modal ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in clip modal ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            for key in [
+                "clip-modal",
+                "clip-url-input",
+                "clip-path-input",
+                "clip-tags-input",
+                "clip-error",
+                "clip-cancel-btn",
+                "clip-submit-btn",
+            ] {
+                assert!(
+                    rt.find(key).is_some(),
+                    "missing {key} in clip modal ({preset:?}, {mode:?})"
+                );
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.close_clip_modal();
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::System;
+    });
+    rt.frame(1.0 / 60.0);
+}

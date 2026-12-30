@@ -13,6 +13,50 @@ fn ephemeral_config(tmp: &TempDir) -> ServerConfig {
     cfg
 }
 
+#[tokio::test]
+async fn client_clip_url_with_html_override_and_ssrf_guard() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let err = client
+        .clip_url("http://127.0.0.1/secret", None, &[], None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)), "{err}");
+
+    let html = r#"<html><head><title>Client Clip</title></head><body><article><h1>Client Clip</h1><p><em>Hello</em> <a href="javascript:alert(1)">safe</a></p></article></body></html>"#;
+    let tags = vec!["Research".to_owned(), "clipped".to_owned()];
+    let page = client
+        .clip_url("https://example.com/client", None, &tags, Some(html))
+        .await
+        .unwrap();
+    assert_eq!(page.path.as_str(), "Clippings/Client Clip.md");
+    let disk = std::fs::read_to_string(tmp.path().join(page.path.as_str())).unwrap();
+    assert!(
+        disk.contains("source: https://example.com/client"),
+        "{disk}"
+    );
+    assert!(disk.contains("tags: [clipped, research]"), "{disk}");
+    assert!(disk.contains("*Hello*"), "{disk}");
+    assert!(!disk.contains("javascript:"), "{disk}");
+
+    let custom_path = PagePath::new("Notes/Custom.md").unwrap();
+    let custom = client
+        .clip_url(
+            "https://example.com/custom",
+            Some(&custom_path),
+            &[],
+            Some("<article><h1>Ignored</h1><p>Custom body</p></article>"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom.path, custom_path);
+    assert!(tmp.path().join("Notes/Custom.md").is_file());
+
+    handle.shutdown().await;
+}
+
 #[test]
 fn parse_pairing_uri_validates_inputs() {
     let parsed =

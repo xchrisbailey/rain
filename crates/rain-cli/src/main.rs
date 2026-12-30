@@ -20,8 +20,10 @@ use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets,
     DailyNotesPreferences, EditBatch, EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions,
     ExportReport, FolderPath, ImportOptions, MAX_READ_CELLS, PageExportFormat, PageExportOptions,
-    PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError, export_page_html,
-    export_page_pdf, free_import_target, plan_import_file_with_options, serialize_page,
+    PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError,
+    build_clipped_page_markdown, export_page_html, export_page_pdf, free_import_target,
+    html_to_clipped_article, plan_import_file_with_options, resolve_clip_path, serialize_page,
+    validate_clip_url,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -425,11 +427,129 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_attachment_cmd(&mut backend, cmd, json_out).await
         }
+        Command::Clip {
+            url,
+            path,
+            tags,
+            html_file,
+        } => {
+            handle_clip_cmd(
+                vault_flag,
+                server_flag,
+                token_flag,
+                &url,
+                path.as_deref(),
+                &tags,
+                html_file.as_deref(),
+                json_out,
+            )
+            .await
+        }
         Command::Mcp => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             mcp_stdio::run_stdio_mcp(backend).await
         }
     }
+}
+
+fn emit_clipped_page(page: &rain_core::Page, json_out: bool) {
+    if json_out {
+        emit_json_ok(page);
+    } else {
+        println!("Clipped {} -> {}", page.title, page.path);
+    }
+}
+
+fn offline_unique_clip_path(vault: &rain_core::Vault, base: PagePath) -> PagePath {
+    if !vault.root().join(base.to_relative_path()).exists() {
+        return base;
+    }
+    let stem = base.file_stem();
+    let folder = base.folder();
+    for suffix in 2usize..10_000 {
+        let candidate = match folder {
+            Some(dir) => format!("{dir}/{stem} {suffix}.md"),
+            None => format!("{stem} {suffix}.md"),
+        };
+        if let Ok(path) = PagePath::new(&candidate)
+            && !vault.root().join(path.to_relative_path()).exists()
+        {
+            return path;
+        }
+    }
+    base
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_clip_cmd(
+    vault_flag: Option<&Path>,
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    url: &str,
+    path: Option<&str>,
+    tags: &[String],
+    html_file: Option<&Path>,
+    json_out: bool,
+) -> Result<(), String> {
+    let html_override = match html_file {
+        Some(file) => Some(
+            fs::read_to_string(file)
+                .map_err(|err| format!("cannot read {}: {err}", file.display()))?,
+        ),
+        None => None,
+    };
+    let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+    match backend {
+        Backend::Remote(client) => {
+            let custom = match path.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(raw) if raw.ends_with('/') => {
+                    return Err(
+                        "--path folder destinations are only supported offline; pass a full .md path"
+                            .to_owned(),
+                    );
+                }
+                Some(raw) => {
+                    Some(PagePath::normalize_with_extension(raw).map_err(|err| err.to_string())?)
+                }
+                None => None,
+            };
+            let page = client
+                .clip_url(url, custom.as_ref(), tags, html_override.as_deref())
+                .await
+                .map_err(|err| err.to_string())?;
+            emit_clipped_page(&page, json_out);
+        }
+        Backend::Local(mut vault) => {
+            validate_clip_url(url, html_override.is_some())?;
+            let html = match html_override {
+                Some(html) => html,
+                None => rain_server::clip::fetch_clip_html(url)
+                    .await
+                    .map_err(|err| err.to_string())?,
+            };
+            let article = html_to_clipped_article(url, &html);
+            let markdown = build_clipped_page_markdown(&article, tags);
+            let custom = path.map(str::trim).filter(|p| !p.is_empty());
+            let mut target = resolve_clip_path(&article.title, custom)?;
+            if custom.is_none() {
+                target = offline_unique_clip_path(&vault, target);
+            }
+            if let Some(folder) = target.folder() {
+                let dir = vault.root().join(folder);
+                if !dir.is_dir() {
+                    let folder_path = FolderPath::new(folder).map_err(|err| err.to_string())?;
+                    vault
+                        .create_folder(folder_path, None, None)
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+            let page = vault
+                .create_page(target, Some(article.title.clone()), Some(markdown))
+                .map_err(|err| err.to_string())?;
+            emit_clipped_page(&page, json_out);
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -25,6 +25,113 @@ fn ephemeral_config(tmp: &TempDir) -> ServerConfig {
 }
 
 #[tokio::test]
+async fn clip_endpoint_html_override_events_and_ssrf_guard() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let mut events = handle.subscribe_events();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    // SSRF target without an HTML override is refused before any network access.
+    let blocked: serde_json::Value = client
+        .post(format!("{base}/v1/clip"))
+        .bearer_auth(tok)
+        .json(&json!({ "url": "http://127.0.0.1/secret" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        blocked["error"].as_str().unwrap().contains("not allowed"),
+        "{blocked}"
+    );
+    let scheme: reqwest::Response = client
+        .post(format!("{base}/v1/clip"))
+        .bearer_auth(tok)
+        .json(&json!({ "url": "file:///etc/passwd", "html": "<p>x</p>" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(scheme.status(), StatusCode::BAD_REQUEST);
+
+    let html = r#"<html><head><meta property="og:title" content="Clip Test"></head><body><article><h1>Clip Test</h1><p>Hello <strong>world</strong> with <a href="/next">link</a>.</p><ul><li>One</li></ul></article></body></html>"#;
+    let resp = client
+        .post(format!("{base}/v1/clip"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "url": "https://example.com/post",
+            "tags": ["research", "clipped"],
+            "html": html,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let page: Page = resp.json().await.unwrap();
+    assert_eq!(page.path.as_str(), "Clippings/Clip Test.md");
+    let disk = fs::read_to_string(tmp.path().join(page.path.as_str())).unwrap();
+    assert!(disk.contains("source: https://example.com/post"), "{disk}");
+    assert!(disk.contains("clipped_at:"), "{disk}");
+    assert!(disk.contains("tags: [clipped, research]"), "{disk}");
+    assert!(disk.contains("# Clip Test"), "{disk}");
+    assert!(disk.contains("**world**"), "{disk}");
+    assert!(disk.contains("[link](https://example.com/next)"), "{disk}");
+    assert!(disk.contains("- One"), "{disk}");
+
+    let mut saw_page = false;
+    let mut saw_folders = false;
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            VaultEvent::PageCreated { path, .. } => {
+                assert_eq!(path, page.path);
+                saw_page = true;
+            }
+            VaultEvent::FoldersChanged => saw_folders = true,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(saw_page && saw_folders);
+
+    // A second default clip with the same title gets a unique suffix.
+    let resp = client
+        .post(format!("{base}/v1/clip"))
+        .bearer_auth(tok)
+        .json(&json!({ "url": "https://example.com/post", "html": html }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let second: Page = resp.json().await.unwrap();
+    assert_eq!(second.path.as_str(), "Clippings/Clip Test 2.md");
+
+    // Explicit path and folder creation.
+    let resp = client
+        .post(format!("{base}/v1/clip"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "url": "https://example.com/other",
+            "path": "Work/Clipped/Note.md",
+            "html": html,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let custom: Page = resp.json().await.unwrap();
+    assert_eq!(custom.path.as_str(), "Work/Clipped/Note.md");
+    assert!(tmp.path().join("Work/Clipped/Note.md").is_file());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn attachments_upload_fetch_list_auth_and_headers() {
     let tmp = TempDir::new().unwrap();
     let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();

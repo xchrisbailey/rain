@@ -3592,3 +3592,153 @@ async fn cli_mcp_stdio_v2_tools_against_live_server() {
 
     handle.shutdown().await;
 }
+
+#[test]
+fn cli_clip_with_html_file_offline_tags_path_and_ssrf_error() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let html_path = tmp.path().join("clip-input.html");
+    let html = r#"<html><head><meta property="og:title" content="Offline Article"></head><body><article><h1>Offline Article</h1><p>Hello <strong>reader</strong> and <a href="/guide">guide</a>.</p></article></body></html>"#;
+    fs::write(&html_path, html).unwrap();
+
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "clip",
+            "https://example.com/post",
+            "--html-file",
+            html_path.to_str().unwrap(),
+            "--tag",
+            "research",
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Clippings/Offline Article.md");
+    let disk = fs::read_to_string(tmp.path().join("Clippings/Offline Article.md")).unwrap();
+    assert!(disk.contains("source: https://example.com/post"), "{disk}");
+    assert!(disk.contains("clipped_at:"), "{disk}");
+    assert!(disk.contains("tags: [clipped, research]"), "{disk}");
+    assert!(disk.contains("# Offline Article"), "{disk}");
+    assert!(disk.contains("**reader**"), "{disk}");
+    assert!(
+        disk.contains("[guide](https://example.com/guide)"),
+        "{disk}"
+    );
+
+    // Duplicate default destination uses a unique suffix.
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "clip",
+            "https://example.com/post",
+            "--html-file",
+            html_path.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Clippings/Offline Article 2.md");
+
+    // Custom path.
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "clip",
+            "https://example.com/post",
+            "--html-file",
+            html_path.to_str().unwrap(),
+            "--path",
+            "Reading/Custom Clip",
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Reading/Custom Clip.md");
+    assert!(tmp.path().join("Reading/Custom Clip.md").is_file());
+
+    // SSRF URL without --html-file is refused.
+    let (ok, val) = run_json(
+        &["--vault", v, "clip", "http://127.0.0.1/secret", "--json"],
+        None,
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+    assert!(
+        val["error"].as_str().unwrap().contains("not allowed"),
+        "{val}"
+    );
+}
+
+#[tokio::test]
+async fn cli_clip_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let vault_dir = tmp.path().to_path_buf();
+    let html_path = tmp.path().join("live-clip.html");
+    let html = r#"<html><head><title>Live Clipped</title></head><body><article><h1>Live Clipped</h1><p><em>From server</em></p><blockquote><p>Quote</p></blockquote></article></body></html>"#;
+    fs::write(&html_path, html).unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        let v = vault_dir.to_str().unwrap();
+        let (ok, val) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "clip",
+                "https://example.com/live",
+                "--html-file",
+                html_path.to_str().unwrap(),
+                "--tag",
+                "server",
+                "--json",
+            ],
+            None,
+        );
+        assert!(ok && val["ok"] == true, "{val}");
+        assert_eq!(val["data"]["path"], "Clippings/Live Clipped.md");
+        let disk = fs::read_to_string(vault_dir.join("Clippings/Live Clipped.md")).unwrap();
+        assert!(disk.contains("source: https://example.com/live"), "{disk}");
+        assert!(disk.contains("tags: [clipped, server]"), "{disk}");
+        assert!(disk.contains("*From server*"), "{disk}");
+        assert!(disk.contains("> Quote"), "{disk}");
+
+        // Live server rejects SSRF URLs without --html-file.
+        let (ok, val) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "clip",
+                "http://127.0.0.1/secret",
+                "--json",
+            ],
+            None,
+        );
+        assert!(!ok && val["ok"] == false, "{val}");
+        assert!(
+            val["error"].as_str().unwrap().contains("not allowed"),
+            "{val}"
+        );
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}

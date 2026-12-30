@@ -74,6 +74,20 @@ pub enum Command {
         #[arg(long)]
         frontmatter: bool,
     },
+    /// Clip a web page to a clean GFM Markdown Page.
+    Clip {
+        /// Public http(s) URL to clip (or the source URL when --html-file is used).
+        url: String,
+        /// Optional custom destination Page path (or a trailing-slash folder).
+        #[arg(long)]
+        path: Option<String>,
+        /// Extra tag to add alongside `clipped` (repeatable).
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Read HTML from a local file instead of fetching the URL.
+        #[arg(long = "html-file")]
+        html_file: Option<PathBuf>,
+    },
     /// List, create, update icon/color, rename, or delete vault folders.
     Folder {
         #[command(subcommand)]

@@ -27,16 +27,16 @@ use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
     ActivityListResponse, AddTodoRequest, AddTodoResponse, AppendPageRequest, ApplyTemplateRequest,
     AttachmentListResponse, BacklinksResponse, CalendarEventsResponse, CalendarSourcesResponse,
-    CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest, CreateFolderRequest,
-    CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse, DeleteFolderResponse,
-    DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse, DeleteViewResponse,
-    DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
-    ImportSpreadsheetRequest, OpenDailyNoteRequest, PageHistoryResponse, PageListResponse,
-    PairClaimRequest, PairClaimResponse, PairStartRequest, QueryResponse, RenameFolderRequest,
-    RenamePageRequest, RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse,
-    RevokeDeviceResponse, SearchResponse, SetPagePropertyRequest, SpreadsheetConflictResponse,
-    SpreadsheetListResponse, TagListResponse, TemplateListResponse, TodoListResponse,
-    ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
+    CalendarStatusResponse, ClipRequest, ConflictResponse, CreateEventNoteRequest,
+    CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse,
+    DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse,
+    DeleteViewResponse, DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse,
+    HealthResponse, ImportSpreadsheetRequest, OpenDailyNoteRequest, PageHistoryResponse,
+    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, QueryResponse,
+    RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest, RestoreTrashRequest,
+    ResultChangeResponse, RevokeDeviceResponse, SearchResponse, SetPagePropertyRequest,
+    SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse, TemplateListResponse,
+    TodoListResponse, ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
     UpdateDailyPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
     ViewListResponse,
 };
@@ -866,6 +866,101 @@ pub(crate) async fn get_page(
     match vault.read_page(&raw_path) {
         Ok(page) => Json(page).into_response(),
         Err(e) => map_vault_error(e),
+    }
+}
+
+fn fetch_clip_error_response(err: crate::clip::ClipFetchError) -> Response {
+    use crate::clip::ClipFetchError;
+    match err {
+        ClipFetchError::InvalidUrl(message) => json_error(StatusCode::BAD_REQUEST, message),
+        ClipFetchError::TooLarge(_) => json_error(StatusCode::PAYLOAD_TOO_LARGE, err.to_string()),
+        ClipFetchError::Upstream(message) | ClipFetchError::Network(message) => {
+            json_error(StatusCode::BAD_GATEWAY, message)
+        }
+    }
+}
+
+fn unique_clip_path(vault: &rain_core::Vault, base: PagePath) -> PagePath {
+    if !vault.root().join(base.to_relative_path()).exists() {
+        return base;
+    }
+    let stem = base.file_stem();
+    let folder = base.folder();
+    for suffix in 2usize..10_000 {
+        let candidate = match folder {
+            Some(dir) => format!("{dir}/{stem} {suffix}.md"),
+            None => format!("{stem} {suffix}.md"),
+        };
+        if let Ok(path) = PagePath::new(&candidate)
+            && !vault.root().join(path.to_relative_path()).exists()
+        {
+            return path;
+        }
+    }
+    base
+}
+
+pub(crate) async fn clip_url(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ClipRequest>,
+) -> Response {
+    let url = req.url.trim().to_owned();
+    let html = match req.html {
+        Some(html) => {
+            if let Err(err) = rain_core::validate_clip_url(&url, true) {
+                return json_error(StatusCode::BAD_REQUEST, err);
+            }
+            html
+        }
+        None => {
+            if let Err(err) = rain_core::validate_clip_url(&url, false) {
+                return json_error(StatusCode::BAD_REQUEST, err);
+            }
+            match crate::clip::fetch_clip_html(&url).await {
+                Ok(html) => html,
+                Err(err) => return fetch_clip_error_response(err),
+            }
+        }
+    };
+    let article = rain_core::html_to_clipped_article(&url, &html);
+    let markdown = rain_core::build_clipped_page_markdown(&article, &req.tags);
+    let custom_path = req.path.as_deref().filter(|p| !p.trim().is_empty());
+    let mut target = match rain_core::resolve_clip_path(&article.title, custom_path) {
+        Ok(path) => path,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+
+    let mut vault = state.vault.lock().await;
+    if custom_path.is_none() {
+        target = unique_clip_path(&vault, target);
+    }
+    let mut folder_created = false;
+    if let Some(folder) = target.folder() {
+        let dir = vault.root().join(folder);
+        if !dir.is_dir() {
+            let folder_path = match FolderPath::new(folder) {
+                Ok(path) => path,
+                Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+            };
+            if let Err(err) = vault.create_folder(folder_path, None, None) {
+                return map_vault_error(err);
+            }
+            folder_created = true;
+        }
+    }
+    match vault.create_page(target.clone(), Some(article.title.clone()), Some(markdown)) {
+        Ok(page) => {
+            drop(vault);
+            let _ = state.events_tx.send(VaultEvent::PageCreated {
+                path: target,
+                rev: page.rev,
+            });
+            if folder_created {
+                let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            }
+            (StatusCode::CREATED, Json(page)).into_response()
+        }
+        Err(err) => map_vault_error(err),
     }
 }
 

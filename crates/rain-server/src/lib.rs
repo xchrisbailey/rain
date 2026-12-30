@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod calendar;
+pub mod clip;
 pub mod mcp;
 pub mod pairing;
 pub mod protocol;
@@ -470,6 +471,7 @@ impl RainServer {
                 put(routes::update_template_preferences),
             )
             .route("/v1/templates/apply", post(routes::apply_template))
+            .route("/v1/clip", post(routes::clip_url))
             .route("/v1/events", get(routes::ws_events))
             .route("/v1/pair/start", post(routes::pair_start))
             .route("/v1/devices", get(routes::list_devices))

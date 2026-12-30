@@ -271,6 +271,17 @@ pub(crate) struct ErrorEnvelope {
 }
 
 #[derive(Serialize)]
+pub(crate) struct ClipUrlBody<'a> {
+    pub(crate) url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) path: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    pub(crate) tags: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) html: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 pub(crate) struct CreatePageBody<'a> {
     pub(crate) path: &'a PagePath,
     #[serde(skip_serializing_if = "Option::is_none")]

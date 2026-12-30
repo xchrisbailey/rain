@@ -20,13 +20,13 @@ use crate::pairing::parse_pairing_uri;
 use crate::types::{
     ActivityListEnvelope, AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody,
     ApplyTemplateBody, AttachmentListEnvelope, BacklinksBundle, CalendarEventsBundle,
-    CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope, CreateEventNoteBody,
-    CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DailyNoteResponse, DeleteViewEnvelope,
-    DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope, ErrorEnvelope, FolderListEnvelope,
-    HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageHistoryEnvelope, PageListEnvelope,
-    PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, QueryResponseEnvelope,
-    RenameFolderBody, RenamePageBody, RenameSpreadsheetBody, RestoreTrashBody,
-    ResultChangeEnvelope, SearchEnvelope, SearchResults, SetPagePropertyBody,
+    CalendarSourcesEnvelope, CalendarStatusBundle, ClipUrlBody, ConflictEnvelope,
+    CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
+    DailyNoteResponse, DeleteViewEnvelope, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope,
+    ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody,
+    PageHistoryEnvelope, PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody,
+    PairStartInfo, QueryResponseEnvelope, RenameFolderBody, RenamePageBody, RenameSpreadsheetBody,
+    RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults, SetPagePropertyBody,
     SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope, TemplatesBundle,
     TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
     UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody, UpdateFolderMetaBody,
@@ -676,6 +676,30 @@ impl RainClient {
             .post(url)
             .bearer_auth(&self.token)
             .json(&CreatePageBody { path, title, body })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/clip` converting a web page (or supplied HTML) into a Markdown Page.
+    pub async fn clip_url(
+        &self,
+        url: &str,
+        path: Option<&PagePath>,
+        tags: &[String],
+        html: Option<&str>,
+    ) -> Result<Page, ClientError> {
+        let endpoint = self.endpoint(&["v1", "clip"])?;
+        let resp = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.token)
+            .json(&ClipUrlBody {
+                url,
+                path: path.map(PagePath::as_str),
+                tags,
+                html,
+            })
             .send()
             .await?;
         decode_response(resp).await

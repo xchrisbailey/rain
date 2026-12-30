@@ -89,6 +89,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         |s| s.create_untitled_spreadsheet(),
     ));
     items.push(menu_item(
+        "file.clip_url",
+        "File",
+        "Clip Web Page...",
+        Some("mod+shift+u"),
+        |s| s.open_clip_modal(),
+    ));
+    items.push(menu_item(
         "file.import",
         "File",
         "Import Spreadsheet...",

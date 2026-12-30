@@ -159,6 +159,22 @@ pub struct ResultChangeResponse {
     pub total: usize,
 }
 
+/// Request body for `POST /v1/clip`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipRequest {
+    /// Public HTTP(S) URL to clip.
+    pub url: String,
+    /// Optional custom vault-relative destination Page path (or trailing-slash folder).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Extra tags to include alongside the default `clipped` tag.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// Optional pre-fetched HTML override used for offline/deterministic clipping.
+    #[serde(default)]
+    pub html: Option<String>,
+}
+
 /// Request body for `POST /v1/pages`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatePageRequest {
