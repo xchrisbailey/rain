@@ -1,4 +1,5 @@
 use rain_app::app::AttachmentImageState;
+use rain_app::editor::highlight::CodeSyntaxPalette;
 use rain_app::editor::model::{EditorBlockKind, EditorDoc};
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods};
 use std::fs;
@@ -1811,6 +1812,243 @@ fn editor_find_and_replace_shortcuts_navigation_and_undo() {
             assert!(
                 rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
                 "traffic-light overlaps with find bar ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
+}
+
+#[test]
+fn code_block_language_picker_copy_and_highlighting() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    let path = PagePath::new("Code.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            path,
+            Some("Code".into()),
+            Some("```\nlet x = 42; // note\n```\n".into()),
+        );
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Code.md" && !doc.save_in_flight)
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Code.md" && !doc.dirty && !doc.save_in_flight)
+    });
+
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Code { .. }))
+                .map(|b| b.id.clone())
+        })
+        .expect("code block");
+    let raw = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.iter().find(|b| b.id == block_id))
+        .map(|b| b.edit.text.clone())
+        .unwrap();
+    assert_eq!(raw, "let x = 42; // note");
+    assert!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .find(|b| b.id == block_id)
+            .unwrap()
+            .edit
+            .marks()
+            .is_empty()
+    );
+
+    // Open the language picker from the code block header.
+    rt.click(&format!("code-lang-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .code_lang_picker
+            .as_ref()
+            .is_some_and(|picker| picker.block_id == block_id)
+    );
+    assert!(rt.find(&format!("code-lang-input-{block_id}")).is_some());
+    assert!(rt.find("code-lang-opt-rust").is_some());
+
+    // Picking Rust updates the fence on disk and applies syntax marks.
+    rt.click("code-lang-opt-rust");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.code_lang_picker.is_none());
+    let saved_id = block_id.clone();
+    pump_until(&mut rt, move |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| {
+                b.id == saved_id
+                    && matches!(&b.kind, EditorBlockKind::Code { language: Some(lang) } if lang == "rust")
+            }) && !doc.dirty
+                && !doc.save_in_flight
+        })
+    });
+    let disk = fs::read_to_string(tmp.path().join("Code.md")).unwrap();
+    assert!(
+        disk.contains("```rust\n"),
+        "expected rust fence on disk: {disk}"
+    );
+    assert!(!disk.contains("```plain"));
+    let block = rt
+        .state
+        .doc
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .find(|b| b.id == block_id)
+        .unwrap();
+    assert_eq!(block.edit.text, raw);
+    assert!(
+        block
+            .edit
+            .marks()
+            .iter()
+            .any(|m| matches!(m.mark, rune::Mark::Color(_)))
+    );
+    assert!(
+        block
+            .edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == rune::Mark::Italic)
+    );
+
+    // Copy button copies the raw code body (without fences) and shows Copied.
+    rt.click(&format!("code-copy-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .copied_code_block
+            .as_ref()
+            .is_some_and(|(id, _)| id == &block_id)
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Copied")),
+        "expected Copied feedback on code block button"
+    );
+    pump_until(&mut rt, |_app| {
+        clipboard.text().as_deref().map(String::as_str) == Some(raw.as_str())
+    });
+
+    // Typing a custom language and pressing Enter applies it and closes the picker.
+    rt.click(&format!("code-lang-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    for ch in "python".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.code_lang_picker.is_none());
+    let python_id = block_id.clone();
+    pump_until(&mut rt, move |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| {
+                b.id == python_id
+                    && matches!(&b.kind, EditorBlockKind::Code { language: Some(lang) } if lang == "python")
+            }) && !doc.dirty
+                && !doc.save_in_flight
+        })
+    });
+    let disk = fs::read_to_string(tmp.path().join("Code.md")).unwrap();
+    assert!(
+        disk.contains("```python\n"),
+        "expected python fence on disk: {disk}"
+    );
+
+    // Cmd+Z undoes the language change back to rust.
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    let undo_id = block_id.clone();
+    pump_until(&mut rt, move |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| {
+                b.id == undo_id
+                    && matches!(&b.kind, EditorBlockKind::Code { language: Some(lang) } if lang == "rust")
+            }) && !doc.dirty
+                && !doc.save_in_flight
+        })
+    });
+    let disk = fs::read_to_string(tmp.path().join("Code.md")).unwrap();
+    assert!(
+        disk.contains("```rust\n"),
+        "undo should restore rust fence: {disk}"
+    );
+
+    // Zero overflows with the code block and picker across all 4 presets in light and dark.
+    rt.click(&format!("code-lang-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.code_lang_picker.is_some());
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            let expected_keyword = CodeSyntaxPalette::for_dark(mode == ThemeMode::Dark).keyword;
+            let highlighted = rt
+                .state
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.blocks.iter().find(|b| b.id == block_id))
+                .is_some_and(|block| {
+                    block
+                        .edit
+                        .marks()
+                        .iter()
+                        .any(|m| m.mark == rune::Mark::Color(expected_keyword.to_owned()))
+                });
+            assert!(
+                highlighted,
+                "syntax colours not synced for ({preset:?}, {mode:?})"
+            );
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "code block overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps ({preset:?}, {mode:?}): {:?}",
                 rain_app::smoke::traffic_light_overlaps(&rt)
             );
         }

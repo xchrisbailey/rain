@@ -106,7 +106,7 @@ pub fn check_live_prefix(doc: &mut EditorDoc, idx: usize) -> bool {
         );
         doc.focused_block = idx + 1;
     } else if matches!(block.kind, EditorBlockKind::Code { .. }) {
-        block.edit = TextEdit::new("");
+        block.edit = TextEdit::new("").allow_color(true);
     } else {
         block.edit = markdown_to_text_edit(&remainder);
         block.edit.anchor = 0;
@@ -340,6 +340,38 @@ pub fn reorder_block(doc: &mut EditorDoc, idx: usize, delta: i8) -> Option<usize
     Some(target)
 }
 
+/// Normalizes a raw language picker value into a Markdown fence language.
+///
+/// Empty and `plain` values clear the language (bare fence); anything else is trimmed.
+#[must_use]
+pub fn normalize_code_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("plain") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Updates a `Code` block's fence language, recording an undo snapshot when it changes.
+pub fn set_code_block_language(doc: &mut EditorDoc, idx: usize, raw: &str) -> bool {
+    let Some(block) = doc.blocks.get(idx) else {
+        return false;
+    };
+    let EditorBlockKind::Code { language } = &block.kind else {
+        return false;
+    };
+    let next = normalize_code_language(raw);
+    if *language == next {
+        return false;
+    }
+    let snap = doc.snapshot();
+    doc.undo.push_before_edit(snap);
+    doc.blocks[idx].kind = EditorBlockKind::Code { language: next };
+    doc.mark_dirty();
+    true
+}
+
 /// Toggles a `Todo` block's checkbox.
 pub fn toggle_todo_block(doc: &mut EditorDoc, idx: usize) -> bool {
     let Some(block) = doc.blocks.get_mut(idx) else {
@@ -420,8 +452,13 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
         },
     };
 
+    let is_code = matches!(kind, EditorBlockKind::Code { .. });
     doc.blocks[idx].kind = kind;
-    doc.blocks[idx].edit = TextEdit::new("").rich();
+    doc.blocks[idx].edit = if is_code {
+        TextEdit::new("").allow_color(true)
+    } else {
+        TextEdit::new("").rich()
+    };
     if matches!(cmd, SlashCommand::Divider) {
         let new_id = doc.fresh_block_id();
         doc.blocks.insert(

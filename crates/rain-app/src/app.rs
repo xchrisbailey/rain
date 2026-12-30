@@ -1,5 +1,6 @@
 //! Core `RainApp` state, background Tokio/WebSocket bridge, connection modes, and Rune `AppSpec`.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -28,6 +29,9 @@ use rune::{
 
 /// Unified custom titlebar height in points across macOS chrome bands.
 pub const TITLEBAR_HEIGHT: f32 = 38.0;
+
+/// How long a code block's Copy button keeps its "Copied" feedback.
+pub const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 
 /// Window chrome metrics read from Rune's `Cx` during view construction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,9 +80,12 @@ use tokio::runtime::{Builder, Runtime};
 use crate::editor::find::{
     FindReplaceState, recompute_matches, replace_all, replace_current, step_match,
 };
+use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::{WIKILINK_PILL_PREFIX, markdown_to_text_edit};
-use crate::editor::model::{ConflictBanner, EditorBlock, EditorBlockKind, EditorDoc};
-use crate::editor::ops::{redo_doc, undo_doc};
+use crate::editor::model::{
+    CODE_LANGUAGES, CodeLangPickerState, ConflictBanner, EditorBlock, EditorBlockKind, EditorDoc,
+};
+use crate::editor::ops::{redo_doc, set_code_block_language, undo_doc};
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
 use crate::recent;
@@ -414,6 +421,10 @@ pub struct RainApp {
     pub tag_filtered_pages: Vec<PageSummary>,
     pub doc: Option<EditorDoc>,
     pub find: FindReplaceState,
+    pub code_lang_picker: Option<CodeLangPickerState>,
+    pub copied_code_block: Option<(String, Instant)>,
+    /// Last host system dark-mode value observed while rendering.
+    pub observed_env_dark: Cell<bool>,
     pub image_cache: Option<ImageCache>,
     pub loaded_images: HashMap<String, AttachmentImageState>,
     pub active_view: ActiveView,
@@ -649,6 +660,9 @@ impl RainApp {
             tag_filtered_pages: Vec::new(),
             doc,
             find: FindReplaceState::default(),
+            code_lang_picker: None,
+            copied_code_block: None,
+            observed_env_dark: Cell::new(false),
             image_cache: None,
             loaded_images: HashMap::new(),
             active_view: initial_view,
@@ -920,6 +934,95 @@ impl RainApp {
             return true;
         }
         false
+    }
+
+    /// Effective light/dark appearance for the active theme mode.
+    #[must_use]
+    pub fn effective_is_dark(&self) -> bool {
+        match self.settings.theme {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => self.observed_env_dark.get(),
+        }
+    }
+
+    /// Recomputes code block syntax marks for the current light/dark scheme.
+    pub fn refresh_code_highlights(&mut self) {
+        let is_dark = self.effective_is_dark();
+        if let Some(doc) = self.doc.as_mut() {
+            apply_code_highlights(doc, is_dark);
+        }
+    }
+
+    /// Opens, switches, or closes the language picker for a Code block.
+    pub fn toggle_code_lang_picker(&mut self, block_id: &str) -> bool {
+        if self
+            .code_lang_picker
+            .as_ref()
+            .is_some_and(|picker| picker.block_id == block_id)
+        {
+            self.code_lang_picker = None;
+            return false;
+        }
+        let Some(block) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.blocks.iter().find(|b| b.id == block_id))
+        else {
+            self.code_lang_picker = None;
+            return false;
+        };
+        let EditorBlockKind::Code { language } = &block.kind else {
+            self.code_lang_picker = None;
+            return false;
+        };
+        let selected = language
+            .as_deref()
+            .and_then(|lang| {
+                CODE_LANGUAGES
+                    .iter()
+                    .position(|choice| choice.eq_ignore_ascii_case(lang))
+            })
+            .unwrap_or(0);
+        self.code_lang_picker = Some(CodeLangPickerState {
+            block_id: block_id.to_owned(),
+            input: TextEdit::new(""),
+            selected,
+        });
+        true
+    }
+
+    /// Changes a Code block's fence language, refreshes marks, and flushes the save.
+    pub fn set_code_block_language(&mut self, block_id: &str, raw: &str) -> bool {
+        let is_dark = self.effective_is_dark();
+        let mut changed = false;
+        if let Some(doc) = self.doc.as_mut()
+            && let Some(idx) = doc.blocks.iter().position(|b| b.id == block_id)
+        {
+            changed = set_code_block_language(doc, idx, raw);
+            apply_code_highlights(doc, is_dark);
+        }
+        self.code_lang_picker = None;
+        if changed {
+            self.flush_save(false);
+        }
+        changed
+    }
+
+    /// Copies a Code block's raw body (without fences) and arms the "Copied" feedback.
+    pub fn copy_code_block(&mut self, block_id: &str, tx: &mut Tx) -> bool {
+        let Some(code) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.blocks.iter().find(|b| b.id == block_id))
+            .filter(|b| matches!(b.kind, EditorBlockKind::Code { .. }))
+            .map(|b| b.edit.text.clone())
+        else {
+            return false;
+        };
+        tx.copy(code);
+        self.copied_code_block = Some((block_id.to_owned(), Instant::now()));
+        true
     }
 
     /// Removes an image block (or any block) by its in-memory ID and flushes the save.
@@ -2423,12 +2526,14 @@ impl RainApp {
         if let Some(ref handle) = self.app_handle {
             handle.set_color_scheme(color_scheme_of(self.settings.theme));
         }
+        self.refresh_code_highlights();
         self.persist_settings();
     }
 
     /// Selects an aesthetic theme preset and persists it to settings.
     pub fn set_theme_preset(&mut self, preset: ThemePreset) {
         self.settings.theme_preset = preset;
+        self.refresh_code_highlights();
         self.persist_settings();
     }
 
@@ -2563,8 +2668,11 @@ impl RainApp {
         } else {
             false
         };
-        if undone && self.find.open {
-            self.recompute_find_matches();
+        if undone {
+            self.refresh_code_highlights();
+            if self.find.open {
+                self.recompute_find_matches();
+            }
         }
         undone
     }
@@ -2576,8 +2684,11 @@ impl RainApp {
         } else {
             false
         };
-        if redone && self.find.open {
-            self.recompute_find_matches();
+        if redone {
+            self.refresh_code_highlights();
+            if self.find.open {
+                self.recompute_find_matches();
+            }
         }
         redone
     }
@@ -2648,6 +2759,7 @@ impl RainApp {
     /// Closes transient menus and overlays.
     pub fn close_overlays(&mut self) {
         self.palette_open = false;
+        self.code_lang_picker = None;
         self.pair_modal_open = false;
         self.folder_modal = None;
         self.move_modal = None;
@@ -3644,6 +3756,33 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
         app.find = FindReplaceState::default();
         changed = true;
     }
+    let is_dark = app.effective_is_dark();
+    if app
+        .doc
+        .as_ref()
+        .is_some_and(|doc| doc.highlight_dark != Some(is_dark))
+    {
+        app.refresh_code_highlights();
+        changed = true;
+    }
+    if app
+        .copied_code_block
+        .as_ref()
+        .is_some_and(|(_, at)| at.elapsed() >= COPY_FEEDBACK_DURATION)
+    {
+        app.copied_code_block = None;
+        changed = true;
+    }
+    if app.code_lang_picker.as_ref().is_some_and(|picker| {
+        !app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks
+                .iter()
+                .any(|b| b.id == picker.block_id && matches!(b.kind, EditorBlockKind::Code { .. }))
+        })
+    }) {
+        app.code_lang_picker = None;
+        changed = true;
+    }
     if app.ensure_doc_images_loaded() {
         changed = true;
     }
@@ -3693,6 +3832,7 @@ fn on_key(app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
+    state.observed_env_dark.set(cx.env().system_dark);
     let palette = ThemePalette::for_theme(
         state.settings.theme_preset,
         state.settings.theme,

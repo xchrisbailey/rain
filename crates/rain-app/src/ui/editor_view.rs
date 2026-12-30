@@ -7,10 +7,12 @@ use rune::{
     edit_access_opt, el, icon, row, text, text_input,
 };
 
-use crate::app::{AttachmentImageState, RainApp, WindowChrome};
+use crate::app::{AttachmentImageState, COPY_FEEDBACK_DURATION, RainApp, WindowChrome};
+use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::apply_inline_shortcut;
 use crate::editor::model::{
     EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, compute_numbered_ordinals,
+    filter_code_languages,
 };
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
@@ -300,6 +302,11 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
                 app.doc.as_mut().map(|d| &mut d.title_edit)
             }))
+            .on_focus_change(|app: &mut RainApp, focused, _tx| {
+                if focused {
+                    app.code_lang_picker = None;
+                }
+            })
             .on_input_change(|app: &mut RainApp, _tx| {
                 if let Some(doc) = app.doc.as_mut() {
                     doc.mark_dirty();
@@ -712,56 +719,158 @@ fn render_block_row(
             let id_key = id.clone();
             let id_chg = id.clone();
             let id_paste = id.clone();
-            palette
+            let id_lang = id.clone();
+            let id_copy = id.clone();
+            let picker_open = state
+                .code_lang_picker
+                .as_ref()
+                .is_some_and(|picker| picker.block_id == id);
+            let copied = state
+                .copied_code_block
+                .as_ref()
+                .is_some_and(|(block, at)| block == &id && at.elapsed() < COPY_FEEDBACK_DURATION);
+            let mono_small = TextStyle::new(10.5, 600.0).family(Family::Mono);
+            let button_style = TextStyle::new(10.5, 550.0).family(Family::Mono);
+            let header = row()
+                .key(format!("code-header-{id}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    el().key(format!("code-lang-btn-{id}"))
+                        .role("button")
+                        .label("Change code block language")
+                        .min_w(0.0)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if picker_open {
+                            palette.accent_soft
+                        } else {
+                            palette.surface
+                        })
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                            let opened = app.toggle_code_lang_picker(&id_lang);
+                            if opened {
+                                tx.focus(format!("code-lang-input-{id_lang}"), false);
+                            }
+                        })
+                        .child(
+                            row()
+                                .min_w(0.0)
+                                .gap(4.0)
+                                .center_y()
+                                .child(
+                                    el().min_w(0.0).clip_x().child(
+                                        text(lang_label)
+                                            .font(mono_small)
+                                            .color(if picker_open {
+                                                palette.accent
+                                            } else {
+                                                palette.fg_subtle
+                                            })
+                                            .truncate(),
+                                    ),
+                                )
+                                .child(
+                                    text("▾")
+                                        .font(TextStyle::new(9.0, 600.0).family(Family::Sans))
+                                        .color(palette.fg_subtle),
+                                ),
+                        ),
+                )
+                .child(
+                    el().key(format!("code-copy-btn-{id}"))
+                        .role("button")
+                        .label("Copy code")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                            app.copy_code_block(&id_copy, tx);
+                            app.code_lang_picker = None;
+                        })
+                        .child(
+                            text(if copied { "Copied" } else { "Copy" })
+                                .font(button_style)
+                                .color(if copied {
+                                    palette.success
+                                } else {
+                                    palette.fg_muted
+                                }),
+                        ),
+                );
+            let mut frame = palette
                 .style_well(
                     col()
                         .key(format!("editor-row-{id}"))
                         .w_full()
+                        .min_w(0.0)
                         .pl(indent_px)
                         .px(12.0)
                         .py(8.0)
-                        .gap(4.0),
+                        .gap(6.0),
                 )
                 .fill(palette.rich_style.code_block_bg)
-                .child(
-                    text(lang_label)
-                        .font(TextStyle::new(10.5, 600.0).family(Family::Mono))
-                        .color(palette.fg_subtle),
+                .child(header);
+            if picker_open {
+                frame = frame.child(render_code_lang_picker(state, &id, palette));
+            }
+            frame.child(
+                text_input(
+                    &block.edit,
+                    TextStyle::new(13.0, 400.0).family(Family::Mono),
                 )
-                .child(
-                    text_input(
-                        &block.edit,
-                        TextStyle::new(13.0, 400.0).family(Family::Mono),
-                    )
-                    .key(EditorDoc::block_key(&id))
-                    .w_full()
-                    .color(palette.fg)
-                    .caret(palette.accent, palette.sel)
-                    .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
-                        app.doc.as_mut().and_then(|d| {
-                            d.blocks
-                                .iter_mut()
-                                .find(|b| b.id == id_edit)
-                                .map(|b| &mut b.edit)
-                        })
-                    }))
-                    .on_input_paste(
-                        move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
-                            app.handle_editor_paste(&id_paste, content)
-                        },
-                    )
-                    .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
-                        handle_block_key(app, &id_key, ev, tx)
+                .key(EditorDoc::block_key(&id))
+                .label("Code block")
+                .w_full()
+                .min_w(0.0)
+                .color(palette.fg)
+                .caret(palette.accent, palette.sel)
+                .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                    app.doc.as_mut().and_then(|d| {
+                        d.blocks
+                            .iter_mut()
+                            .find(|b| b.id == id_edit)
+                            .map(|b| &mut b.edit)
                     })
-                    .on_input_change(move |app: &mut RainApp, _tx| {
-                        if let Some(doc) = app.doc.as_mut()
-                            && doc.blocks.iter().any(|b| b.id == id_chg)
-                        {
-                            doc.mark_dirty();
-                        }
-                        app.sync_find_matches_after_edit();
-                    }),
+                }))
+                .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+                    if focused
+                        && app
+                            .code_lang_picker
+                            .as_ref()
+                            .is_some_and(|picker| picker.block_id != id)
+                    {
+                        app.code_lang_picker = None;
+                    }
+                })
+                .on_input_paste(
+                    move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
+                        app.handle_editor_paste(&id_paste, content)
+                    },
                 )
+                .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                    handle_block_key(app, &id_key, ev, tx)
+                })
+                .on_input_change(move |app: &mut RainApp, _tx| {
+                    let is_dark = app.effective_is_dark();
+                    if let Some(doc) = app.doc.as_mut()
+                        && doc.blocks.iter().any(|b| b.id == id_chg)
+                    {
+                        apply_code_highlights(doc, is_dark);
+                        doc.mark_dirty();
+                    }
+                    app.sync_find_matches_after_edit();
+                }),
+            )
         }
         _ => {
             let (style, placeholder) = match &block.kind {
@@ -824,11 +933,13 @@ fn render_block_row(
                     }
                 })
                 .on_focus_change(move |app: &mut RainApp, focused, _tx| {
-                    if focused
-                        && let Some(doc) = app.doc.as_mut()
-                        && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus)
-                    {
-                        doc.focused_block = pos;
+                    if focused {
+                        app.code_lang_picker = None;
+                        if let Some(doc) = app.doc.as_mut()
+                            && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus)
+                        {
+                            doc.focused_block = pos;
+                        }
                     }
                 })
                 .on_input_paste(
@@ -1063,11 +1174,13 @@ fn render_image_block(
             })
         }))
         .on_focus_change(move |app: &mut RainApp, focused, _tx| {
-            if focused
-                && let Some(doc) = app.doc.as_mut()
-                && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus)
-            {
-                doc.focused_block = pos;
+            if focused {
+                app.code_lang_picker = None;
+                if let Some(doc) = app.doc.as_mut()
+                    && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus)
+                {
+                    doc.focused_block = pos;
+                }
             }
         })
         .on_input_paste(
@@ -1148,6 +1261,181 @@ fn render_image_block(
         );
     frame.child(meta)
 }
+fn render_code_lang_picker(state: &RainApp, block_id: &str, palette: &ThemePalette) -> El {
+    let Some(picker) = state
+        .code_lang_picker
+        .as_ref()
+        .filter(|picker| picker.block_id == block_id)
+    else {
+        return col();
+    };
+    let query = picker.input.text.trim();
+    let filtered = filter_code_languages(query);
+    let input_id = block_id.to_owned();
+    let input_key_id = block_id.to_owned();
+    let current_language = state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.iter().find(|b| b.id == block_id))
+        .and_then(|block| match &block.kind {
+            EditorBlockKind::Code { language } => language.clone(),
+            _ => None,
+        });
+    let input_style = TextStyle::new(12.0, 450.0).family(Family::Mono);
+    let option_style = TextStyle::new(11.0, 500.0).family(Family::Mono);
+    let hint_style = TextStyle::new(11.0, 450.0).family(Family::Sans);
+
+    let mut panel = col()
+        .key(format!("code-lang-picker-{block_id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .padding(8.0)
+        .radius(6.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border);
+
+    panel = panel.child(
+        text_input(&picker.input, input_style)
+            .key(format!("code-lang-input-{block_id}"))
+            .label("Code language")
+            .w_full()
+            .min_w(0.0)
+            .color(palette.fg)
+            .placeholder("Type a language (e.g. rust)", palette.fg_subtle)
+            .caret(palette.accent, palette.sel)
+            .single_line()
+            .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                app.code_lang_picker
+                    .as_mut()
+                    .filter(|picker| picker.block_id == input_id)
+                    .map(|picker| &mut picker.input)
+            }))
+            .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                handle_code_lang_key(app, &input_key_id, ev, tx)
+            })
+            .on_input_change(|app: &mut RainApp, _tx| {
+                if let Some(picker) = app.code_lang_picker.as_mut() {
+                    picker.selected = 0;
+                }
+            }),
+    );
+
+    if filtered.is_empty() {
+        panel = panel.child(
+            text(format!("Press Enter to use \"{query}\""))
+                .font(hint_style)
+                .color(palette.fg_muted),
+        );
+    } else {
+        let mut grid = row()
+            .key(format!("code-lang-options-{block_id}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .flex_wrap();
+        let selected_idx = picker.selected.min(filtered.len().saturating_sub(1));
+        for (idx, lang) in filtered.iter().enumerate() {
+            let chosen = (*lang).to_owned();
+            let target = block_id.to_owned();
+            let is_current = current_language
+                .as_deref()
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(lang));
+            let is_selected = idx == selected_idx;
+            grid = grid.child(
+                el().key(format!("code-lang-opt-{lang}"))
+                    .role("button")
+                    .label(format!("Use {lang}"))
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .fill(if is_current {
+                        palette.accent_soft
+                    } else if is_selected {
+                        palette.surface_hover
+                    } else {
+                        palette.well
+                    })
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover)
+                    .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                        app.set_code_block_language(&target, &chosen);
+                        tx.blur();
+                    })
+                    .child(text(*lang).font(option_style).color(if is_current {
+                        palette.accent
+                    } else {
+                        palette.fg_muted
+                    })),
+            );
+        }
+        panel = panel.child(grid);
+    }
+    panel
+}
+
+fn handle_code_lang_key(app: &mut RainApp, block_id: &str, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !app
+        .code_lang_picker
+        .as_ref()
+        .is_some_and(|picker| picker.block_id == block_id)
+    {
+        return false;
+    }
+    match ev.key {
+        Key::Escape => {
+            app.code_lang_picker = None;
+            tx.blur();
+            true
+        }
+        Key::Enter => {
+            let query = app
+                .code_lang_picker
+                .as_ref()
+                .map(|picker| picker.input.text.trim().to_owned())
+                .unwrap_or_default();
+            let selected = app
+                .code_lang_picker
+                .as_ref()
+                .map_or(0, |picker| picker.selected);
+            let filtered = filter_code_languages(&query);
+            let chosen = if !query.is_empty() {
+                query
+            } else if filtered.is_empty() {
+                "plain".to_owned()
+            } else {
+                filtered[selected.min(filtered.len() - 1)].to_owned()
+            };
+            app.set_code_block_language(block_id, &chosen);
+            tx.blur();
+            true
+        }
+        Key::Down => {
+            if let Some(picker) = app.code_lang_picker.as_mut() {
+                let count = filter_code_languages(&picker.input.text).len();
+                if count > 0 {
+                    picker.selected = (picker.selected + 1) % count;
+                }
+            }
+            true
+        }
+        Key::Up => {
+            if let Some(picker) = app.code_lang_picker.as_mut() {
+                let count = filter_code_languages(&picker.input.text).len();
+                if count > 0 {
+                    picker.selected = if picker.selected == 0 {
+                        count - 1
+                    } else {
+                        picker.selected - 1
+                    };
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn render_slash_menu(query: &str, selected: usize, palette: &ThemePalette) -> El {
     let cmds = SlashCommand::filter(query);
     let label_style = TextStyle::new(13.0, 500.0).family(Family::Sans);

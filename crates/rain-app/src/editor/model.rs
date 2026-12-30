@@ -5,9 +5,51 @@ use std::time::Instant;
 use rain_core::{Block, BlockKind, Frontmatter, Page, PagePath, PageRevision};
 use rune::TextEdit;
 
+use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::{markdown_to_text_edit, text_edit_to_markdown};
 
 const MAX_UNDO_ENTRIES: usize = 100;
+
+/// Curated language options offered by the code block language picker.
+pub const CODE_LANGUAGES: &[&str] = &[
+    "plain",
+    "rust",
+    "typescript",
+    "javascript",
+    "python",
+    "bash",
+    "json",
+    "sql",
+    "toml",
+    "yaml",
+    "swift",
+    "go",
+    "html",
+    "css",
+    "markdown",
+];
+
+/// Filters curated language options by a case-insensitive substring query.
+#[must_use]
+pub fn filter_code_languages(query: &str) -> Vec<&'static str> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return CODE_LANGUAGES.to_vec();
+    }
+    CODE_LANGUAGES
+        .iter()
+        .copied()
+        .filter(|lang| lang.contains(&q))
+        .collect()
+}
+
+/// Active code block language picker popover state.
+#[derive(Clone, Debug)]
+pub struct CodeLangPickerState {
+    pub block_id: String,
+    pub input: TextEdit,
+    pub selected: usize,
+}
 
 /// UI block variant stored inside [`EditorDoc`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,7 +102,7 @@ impl EditorBlock {
                 EditorBlockKind::Code {
                     language: language.clone(),
                 },
-                TextEdit::new(code.clone()),
+                TextEdit::new(code.clone()).allow_color(true),
             ),
             BlockKind::Divider => (EditorBlockKind::Divider, TextEdit::new("")),
             BlockKind::Image { alt, url } => (
@@ -369,6 +411,8 @@ pub struct EditorDoc {
     pub slash_menu: Option<SlashMenuState>,
     pub wikilink_menu: Option<WikilinkMenuState>,
     pub conflict: Option<ConflictBanner>,
+    /// Light/dark scheme currently reflected by code block syntax marks.
+    pub highlight_dark: Option<bool>,
 }
 
 impl EditorDoc {
@@ -385,7 +429,7 @@ impl EditorDoc {
             });
         }
         let next_seq = blocks.len() as u64;
-        Self {
+        let mut doc = Self {
             path: page.path,
             rev: page.rev,
             frontmatter: page.frontmatter,
@@ -400,7 +444,15 @@ impl EditorDoc {
             slash_menu: None,
             wikilink_menu: None,
             conflict: None,
-        }
+            highlight_dark: None,
+        };
+        apply_code_highlights(&mut doc, false);
+        doc
+    }
+
+    /// Recomputes syntax highlighting marks for all Code blocks under `is_dark`.
+    pub fn sync_code_highlights(&mut self, is_dark: bool) {
+        apply_code_highlights(self, is_dark);
     }
 
     /// Allocates a fresh unique in-memory block ID.
@@ -455,6 +507,7 @@ impl EditorDoc {
 
     /// Restores an [`EditorSnapshot`].
     pub fn restore_snapshot(&mut self, snap: EditorSnapshot) {
+        let highlight_dark = self.highlight_dark.unwrap_or(false);
         self.title_edit = TextEdit::new(snap.title);
         self.blocks = snap.blocks.iter().map(EditorBlock::from_core).collect();
         if self.blocks.is_empty() {
@@ -474,6 +527,7 @@ impl EditorDoc {
         }
         self.slash_menu = None;
         self.wikilink_menu = None;
+        apply_code_highlights(self, highlight_dark);
         self.mark_dirty();
     }
 

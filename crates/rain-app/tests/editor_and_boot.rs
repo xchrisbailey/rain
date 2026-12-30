@@ -2,6 +2,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::editor::highlight::{
+    CodeSyntaxPalette, TokenKind, apply_code_highlights, highlight_code,
+};
 use rain_app::editor::inline::{
     WIKILINK_PILL_PREFIX, apply_inline_shortcut, markdown_to_text_edit, text_edit_to_markdown,
 };
@@ -10,8 +13,8 @@ use rain_app::editor::model::{
 };
 use rain_app::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
-    indent_block, redo_doc, reorder_block, split_block_on_enter, sync_slash_menu,
-    sync_wikilink_menu, toggle_todo_block, undo_doc,
+    indent_block, normalize_code_language, redo_doc, reorder_block, set_code_block_language,
+    split_block_on_enter, sync_slash_menu, sync_wikilink_menu, toggle_todo_block, undo_doc,
 };
 use rain_app::smoke::traffic_light_overlaps;
 use rain_client::RainClient;
@@ -317,6 +320,199 @@ fn numbered_ordinals_reset_between_lists() {
         },
     ]);
     assert_eq!(compute_numbered_ordinals(&doc.blocks), vec![1, 2, 1, 1]);
+}
+
+#[test]
+fn syntax_highlighting_produces_valid_marks_and_preserves_code() {
+    let samples = [
+        (
+            "rust",
+            "fn main() {\n    // greet\n    let x: u32 = 42;\n    println!(\"hi {}\", x);\n}\n",
+        ),
+        (
+            "typescript",
+            "// comment\nconst x: number = 42;\nfunction greet(name: string) { return \"${name}\"; }\n",
+        ),
+        (
+            "python",
+            "# comment\ndef greet(name: str) -> None:\n    x = 42\n    print(\"hi\", name)\n",
+        ),
+        (
+            "json",
+            "{\n  \"name\": \"rain\",\n  \"count\": 42,\n  \"ok\": true\n}\n",
+        ),
+        (
+            "sql",
+            "-- comment\nSELECT id, name FROM users WHERE id = 42 AND name = 'rain';\n",
+        ),
+        (
+            "bash",
+            "#!/bin/bash\n# comment\nname=\"rain\"\necho \"hello $name\"\nfor x in 1 2 3; do echo $x; done\n",
+        ),
+    ];
+
+    for (lang, code) in samples {
+        for dark in [false, true] {
+            let marks = highlight_code(Some(lang), code, dark);
+            assert!(!marks.is_empty(), "{lang} dark={dark} produced no marks");
+            let palette = CodeSyntaxPalette::for_dark(dark);
+            let palette_colors = [
+                palette.keyword,
+                palette.string,
+                palette.comment,
+                palette.number,
+                palette.ty,
+                palette.macro_token,
+                palette.key,
+            ];
+            for mark in &marks {
+                assert!(mark.start < mark.end, "{lang} invalid span {mark:?}");
+                assert!(mark.end <= code.len(), "{lang} span past end {mark:?}");
+                assert!(code.is_char_boundary(mark.start));
+                assert!(code.is_char_boundary(mark.end));
+                match &mark.mark {
+                    Mark::Color(hex) => {
+                        assert!(
+                            hex.len() == 7
+                                && hex.starts_with('#')
+                                && hex[1..]
+                                    .chars()
+                                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+                            "invalid hex {hex}"
+                        );
+                        assert!(palette_colors.contains(&hex.as_str()));
+                    }
+                    Mark::Italic => {}
+                    other => panic!("unexpected highlight mark: {other:?}"),
+                }
+            }
+            assert!(marks.windows(2).all(|w| w[0].start <= w[1].start));
+        }
+        let light = highlight_code(Some(lang), code, false);
+        let dark = highlight_code(Some(lang), code, true);
+        assert_ne!(light, dark, "{lang} should adapt to light/dark");
+        assert!(light.iter().any(|m| matches!(&m.mark, Mark::Color(_))));
+    }
+
+    // Unsupported / plain languages stay untouched.
+    for lang in [None, Some(""), Some("plain"), Some("not-a-language")] {
+        assert!(highlight_code(lang, "let x = 1; // hi", false).is_empty());
+    }
+
+    // Unicode text keeps every span on char boundaries.
+    let unicode = "// café 日本語\nlet s = \"héllo\";\n";
+    let unicode_marks = highlight_code(Some("rust"), unicode, false);
+    assert!(!unicode_marks.is_empty());
+    for mark in &unicode_marks {
+        assert!(unicode.is_char_boundary(mark.start));
+        assert!(unicode.is_char_boundary(mark.end));
+        assert!(mark.end <= unicode.len());
+    }
+
+    // Keyword, macro, and italic comment tokens map to their palette colours.
+    let code = "fn main() { // hi\n    println!(\"x\");\n}";
+    let marks = highlight_code(Some("rust"), code, false);
+    let palette = CodeSyntaxPalette::from_is_dark(false);
+    let fn_mark = marks
+        .iter()
+        .find(|m| &code[m.start..m.end] == "fn")
+        .expect("keyword mark");
+    assert_eq!(fn_mark.mark, Mark::Color(palette.keyword.into()));
+    assert_eq!(palette.color(TokenKind::Keyword), palette.keyword);
+    assert!(marks.iter().any(|m| &code[m.start..m.end] == "println!"));
+    let comment = marks
+        .iter()
+        .find(|m| matches!(m.mark, Mark::Italic))
+        .expect("italic comment");
+    assert_eq!(&code[comment.start..comment.end], "// hi");
+    assert!(
+        marks
+            .iter()
+            .any(|m| m.start == comment.start && m.mark == Mark::Color(palette.comment.into()))
+    );
+
+    // Highlighting only sets visual marks; raw code text and Markdown stay identical.
+    let raw = "fn main() {\n    let x = 42; // note\n}\n";
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Code {
+            language: Some("rust".into()),
+            code: raw.into(),
+        },
+    }]);
+    apply_code_highlights(&mut doc, true);
+    assert_eq!(doc.blocks[0].edit.text, raw);
+    assert!(!doc.blocks[0].edit.marks().is_empty());
+    let core = doc.to_core_blocks();
+    assert_eq!(
+        core[0].kind,
+        BlockKind::Code {
+            language: Some("rust".into()),
+            code: raw.into(),
+        }
+    );
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &core);
+    assert!(markdown.contains(raw));
+    assert!(!markdown.contains("#c4a7ff"));
+    assert!(!markdown.contains("<!--"));
+}
+
+#[test]
+fn code_block_language_fences_normalize_and_undo() {
+    assert_eq!(normalize_code_language(""), None);
+    assert_eq!(normalize_code_language("   "), None);
+    assert_eq!(normalize_code_language("plain"), None);
+    assert_eq!(normalize_code_language(" PLAIN "), None);
+    assert_eq!(normalize_code_language(" rust "), Some("rust".to_owned()));
+
+    let raw = "fn main() {}\n";
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Code {
+            language: None,
+            code: raw.into(),
+        },
+    }]);
+    assert!(set_code_block_language(&mut doc, 0, "rust"));
+    assert_eq!(
+        doc.blocks[0].kind,
+        EditorBlockKind::Code {
+            language: Some("rust".into())
+        }
+    );
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(markdown.contains("```rust\n"), "{markdown}");
+    assert!(markdown.contains(raw));
+
+    // Same language is a no-op.
+    assert!(!set_code_block_language(&mut doc, 0, "rust"));
+
+    // "plain" normalizes to a bare fence.
+    assert!(set_code_block_language(&mut doc, 0, "plain"));
+    assert_eq!(doc.blocks[0].kind, EditorBlockKind::Code { language: None });
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(markdown.contains("```\n"), "{markdown}");
+    assert!(!markdown.contains("```plain"));
+
+    // Undo/redo walks the language changes.
+    assert!(undo_doc(&mut doc));
+    assert_eq!(
+        doc.blocks[0].kind,
+        EditorBlockKind::Code {
+            language: Some("rust".into())
+        }
+    );
+    assert!(undo_doc(&mut doc));
+    assert_eq!(doc.blocks[0].kind, EditorBlockKind::Code { language: None });
+    assert!(redo_doc(&mut doc));
+    assert_eq!(
+        doc.blocks[0].kind,
+        EditorBlockKind::Code {
+            language: Some("rust".into())
+        }
+    );
 }
 
 #[test]

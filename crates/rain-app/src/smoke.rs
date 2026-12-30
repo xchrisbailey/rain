@@ -84,6 +84,8 @@ pub fn run_smoke_suite() -> Result<(), String> {
     rt.frame(1.0 / 60.0);
     let clipboard = rune::clipboard::memory();
     rt.use_clipboard(&clipboard);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
 
     // Give the WebSocket event forwarder a brief window to complete its handshake.
     std::thread::sleep(Duration::from_millis(120));
@@ -162,6 +164,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 21: In-page find across blocks, navigation, replace, replace all, and undo.
     scenario_18_find_replace(&mut rt, tmp.path())?;
+
+    // Scenario 22: Code block language picker, copy button, and syntax highlighting.
+    scenario_18_code_blocks(&mut rt, tmp.path(), &clipboard)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -4409,6 +4414,123 @@ fn scenario_18_find_replace(
         rt.frame(1.0 / 60.0);
         assert_no_overflows(rt, &format!("scenario 18 (find replace {preset:?})"))?;
     }
+    Ok(())
+}
+
+fn scenario_18_code_blocks(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    clipboard: &rune::clipboard::MemoryClipboard,
+) -> Result<(), String> {
+    let page = PagePath::new("Code Blocks Smoke.md").unwrap();
+    let create_path = page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Code Blocks Smoke".into()),
+            Some("```\nfn main() {\n    println!(\"hi\");\n}\n```\n".into()),
+        );
+    });
+    pump_until(rt, "scenario 18: code page created", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Code Blocks Smoke.md" && !doc.dirty && !doc.save_in_flight
+            })
+    })?;
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Code { .. }))
+                .map(|b| b.id.clone())
+        })
+        .ok_or_else(|| "scenario 18: missing code block".to_owned())?;
+    let raw = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.iter().find(|b| b.id == block_id))
+        .map(|b| b.edit.text.clone())
+        .ok_or_else(|| "scenario 18: missing code block text".to_owned())?;
+
+    // Open the language picker and choose Rust.
+    rt.click(&format!("code-lang-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    if rt.state.code_lang_picker.is_none()
+        || rt.find(&format!("code-lang-input-{block_id}")).is_none()
+    {
+        return Err("scenario 18: language picker did not open".into());
+    }
+    rt.click("code-lang-opt-rust");
+    rt.frame(1.0 / 60.0);
+    let saved_id = block_id.clone();
+    pump_until(rt, "scenario 18: rust language saved", |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| {
+                b.id == saved_id
+                    && matches!(&b.kind, EditorBlockKind::Code { language: Some(lang) } if lang == "rust")
+            }) && !doc.dirty
+                && !doc.save_in_flight
+        })
+    })?;
+    let disk = fs::read_to_string(vault.join("Code Blocks Smoke.md"))
+        .map_err(|e| format!("scenario 18: read page failed: {e}"))?;
+    if !disk.contains("```rust\n") {
+        return Err(format!(
+            "scenario 18: expected rust fence on disk: {disk:?}"
+        ));
+    }
+    let block = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.iter().find(|b| b.id == block_id))
+        .ok_or_else(|| "scenario 18: code block vanished".to_owned())?;
+    if block.edit.text != raw {
+        return Err("scenario 18: highlighting altered raw code text".into());
+    }
+    if !block
+        .edit
+        .marks()
+        .iter()
+        .any(|m| matches!(m.mark, rune::Mark::Color(_)))
+    {
+        return Err("scenario 18: expected syntax highlight marks".into());
+    }
+
+    // Copy copies the exact raw body without fences and shows feedback.
+    rt.click(&format!("code-copy-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    if rt.state.copied_code_block.is_none() {
+        return Err("scenario 18: copy feedback not set".into());
+    }
+    pump_until(rt, "scenario 18: clipboard populated", |_| {
+        clipboard.text().as_deref().map(String::as_str) == Some(raw.as_str())
+    })?;
+
+    // Escape closes the picker.
+    rt.click(&format!("code-lang-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    send_key(rt, Key::Escape, Mods::default());
+    if rt.state.code_lang_picker.is_some() {
+        return Err("scenario 18: Escape did not close language picker".into());
+    }
+
+    // Code block plus open picker stays overflow-free across all theme presets.
+    rt.click(&format!("code-lang-btn-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 18 (code block + picker)")?;
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 18 (code block {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
     Ok(())
 }
 
