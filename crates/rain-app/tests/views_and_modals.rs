@@ -4,7 +4,7 @@ use rain_app::editor::model::{EditorBlockKind, EditorDoc};
 use rain_app::editor::table::TableAlign;
 use rain_app::history::NavLocation;
 use rain_app::tabs::{SplitContent, TabTarget};
-use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods};
+use rune::{ClipboardContent, ClipboardImage, FileDialogKind, Key, KeyEvent, Mods, SaveFileChoice};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -19,7 +19,8 @@ use rain_app::updater::AvailableUpdate;
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp,
-    PagePath, SpreadsheetPath, ThemeMode, ThemePreset, TodoFilter, parse_frontmatter,
+    PageExportFormat, PagePath, SpreadsheetPath, ThemeMode, ThemePreset, TodoFilter,
+    parse_frontmatter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Env, Runtime};
@@ -5386,4 +5387,150 @@ fn split_view_page_and_spreadsheet_swap_live_refresh_and_themes() {
     rt.click("split-pane-close");
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.split_pane.open);
+}
+
+#[test]
+fn export_page_html_and_pdf_from_palette_writes_standalone_files() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    // With no Page open the palette omits Page export actions and shows a clear notice.
+    let entries = palette::build_entries(&rt.state);
+    for action in [PaletteAction::ExportPageHtml, PaletteAction::ExportPagePdf] {
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry, PaletteEntry::Action(a) if *a == action)),
+            "{action:?} should not be offered without an open Page"
+        );
+    }
+    rt.update(|app, _tx| {
+        assert!(!app.request_page_export(PageExportFormat::Html));
+    });
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Open a Page to export")
+    );
+    rt.update(|app, _tx| app.status_notice = None);
+
+    // Open a rich Page with frontmatter, markdown, todos, code, table and unsafe input.
+    let page_path = PagePath::new("Export Test.md").unwrap();
+    let body = "---\ntitle: Export Test\ntags: work\n---\n\n# Exporting\n\nHello **world** with [[Alias|Wiki]] and <script>alert(1)</script>.\n\n- [x] Done\n- [ ] Open\n\n\u{60}\u{60}\u{60}rust\nfn main() {}\n\u{60}\u{60}\u{60}\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n";
+    rt.update(move |app, _tx| {
+        app.create_page(page_path, Some("Export Test".into()), Some(body.into()));
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Export Test.md")
+    });
+    rt.update(|app, _tx| app.status_notice = None);
+    rt.frame(1.0 / 60.0);
+
+    let entries = palette::build_entries(&rt.state);
+    for action in [PaletteAction::ExportPageHtml, PaletteAction::ExportPagePdf] {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| matches!(entry, PaletteEntry::Action(a) if *a == action)),
+            "{action:?} should be offered with an open Page"
+        );
+    }
+
+    let out_dir = tmp.path().join("exports");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Export Page as HTML through the palette action and save dialog.
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::ExportPageHtml));
+    });
+    let options = wait_save_dialog(&mut rt, "Export Test.html");
+    assert_eq!(options.title, "Export Export Test as HTML");
+    assert!(options.filters[0].1.iter().any(|ext| ext == "html"));
+    let html_dest = out_dir.join("Export Test.html");
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: html_dest.clone(),
+        filter_index: Some(0),
+    }))
+    .unwrap();
+    pump_until(&mut rt, |app| {
+        app.status_notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("Exported Export Test.html ("))
+    });
+    let html = fs::read_to_string(&html_dest).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("<title>Export Test</title>"));
+    assert!(html.contains("<strong>world</strong>"));
+    assert!(html.contains("<span class=\"wikilink\">Wiki</span>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("<table><thead>"));
+    assert!(html.contains("type=\"checkbox\" disabled checked"));
+
+    // Export Page as PDF through the palette action and save dialog.
+    rt.update(|app, _tx| app.status_notice = None);
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::ExportPagePdf));
+    });
+    let options = wait_save_dialog(&mut rt, "Export Test.pdf");
+    assert_eq!(options.title, "Export Export Test as PDF");
+    assert!(options.filters[0].1.iter().any(|ext| ext == "pdf"));
+    let pdf_dest = out_dir.join("Export Test.pdf");
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: pdf_dest.clone(),
+        filter_index: Some(0),
+    }))
+    .unwrap();
+    pump_until(&mut rt, |app| {
+        app.status_notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("Exported Export Test.pdf ("))
+    });
+    let pdf = fs::read(&pdf_dest).unwrap();
+    assert!(pdf.starts_with(b"%PDF-1.4"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+    assert!(
+        pdf.windows(b"Export Test".len())
+            .any(|w| w == b"Export Test")
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after exporting: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Direct headless API writes synchronously and reports the same notice.
+    let direct = out_dir.join("Direct.html");
+    let mut wrote = false;
+    rt.update(|app, _tx| {
+        wrote = app.export_active_page_to(PageExportFormat::Html, direct.clone());
+    });
+    assert!(wrote);
+    assert!(direct.is_file());
+    let notice = rt.state.status_notice.clone().unwrap_or_default();
+    assert!(notice.starts_with("Exported Direct.html ("), "{notice}");
+}
+
+fn wait_save_dialog(rt: &mut Runtime<RainApp>, expected_name: &str) -> rune::FileDialogOptions {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        rt.frame(1.0 / 60.0);
+        if let Some((kind, options)) = rt.file_dialog() {
+            assert_eq!(kind, FileDialogKind::Save, "wrong file dialog kind");
+            assert_eq!(
+                options.file_name.as_deref(),
+                Some(expected_name),
+                "unexpected suggested filename"
+            );
+            return options.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Page export save dialog"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

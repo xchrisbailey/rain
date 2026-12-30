@@ -4,6 +4,7 @@
 pub mod atomic;
 pub mod config;
 pub mod domain;
+pub mod export;
 pub mod index;
 pub mod markdown;
 pub mod paths;
@@ -24,6 +25,7 @@ pub use domain::{
     TagSummary, TemplatePreferences, TemplateSummary, TemplateVars, TodoItem, TrashItem,
     TrashItemKind, VaultEvent, VaultItemPath, Wikilink, render_template, resolve_attachment_path,
 };
+pub use export::{PageExportFormat, PageExportOptions, export_page_html, export_page_pdf};
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{
     extract_frontmatter_tags, extract_page_tags, extract_tags, extract_wikilinks,

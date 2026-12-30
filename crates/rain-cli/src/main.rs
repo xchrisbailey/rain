@@ -19,9 +19,9 @@ use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets,
     DailyNotesPreferences, EditBatch, EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions,
-    ExportReport, FolderPath, ImportOptions, MAX_READ_CELLS, PagePath, SpreadsheetPath,
-    SpreadsheetRevision, TodoFilter, VaultError, free_import_target, plan_import_file_with_options,
-    serialize_page,
+    ExportReport, FolderPath, ImportOptions, MAX_READ_CELLS, PageExportFormat, PageExportOptions,
+    PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError, export_page_html,
+    export_page_pdf, free_import_target, plan_import_file_with_options, serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -33,7 +33,7 @@ use crate::backend::{
 };
 use crate::cli::{
     AttachmentCmd, CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd,
-    SheetCmd, SheetReadView, TagCmd, TemplateCmd, TodoCmd, TrashCmd, VaultCmd,
+    PageExportFormatArg, SheetCmd, SheetReadView, TagCmd, TemplateCmd, TodoCmd, TrashCmd, VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -235,6 +235,24 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Page { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_page_cmd(&mut backend, cmd, json_out).await
+        }
+        Command::Export {
+            page,
+            format,
+            output,
+            frontmatter,
+        } => {
+            handle_page_export(
+                vault_flag,
+                server_flag,
+                token_flag,
+                &page,
+                format,
+                &output,
+                frontmatter,
+                json_out,
+            )
+            .await
         }
         Command::Folder { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
@@ -650,6 +668,73 @@ async fn interrupted() {
         }
         notified.await;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_page_export(
+    vault_flag: Option<&Path>,
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    target: &str,
+    format_arg: Option<PageExportFormatArg>,
+    output: &Path,
+    include_frontmatter: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let format = match format_arg {
+        Some(arg) => PageExportFormat::from(arg),
+        None => {
+            let extension = output
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or_default();
+            PageExportFormat::parse(extension).ok_or_else(|| {
+                "output path must end in .html or .pdf when --format is omitted".to_owned()
+            })?
+        }
+    };
+    let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+    let page = match backend {
+        Backend::Remote(client) => client.read_page(target).await.map_err(|e| e.to_string())?,
+        Backend::Local(vault) => vault.read_page(target).map_err(|e| e.to_string())?,
+    };
+    let options = PageExportOptions {
+        include_frontmatter,
+    };
+    let bytes = match format {
+        PageExportFormat::Html => export_page_html(&page, &options).into_bytes(),
+        PageExportFormat::Pdf => export_page_pdf(&page, &options),
+    };
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && !parent.is_dir()
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            format!(
+                "cannot create output directory {}: {error}",
+                parent.display()
+            )
+        })?;
+    }
+    rain_core::atomic::write_atomic(output, &bytes, ".rain-export", None)
+        .map_err(|error| format!("cannot write {}: {error}", output.display()))?;
+    if json_out {
+        emit_json_ok(&json!({
+            "page": page.path.as_str(),
+            "format": format.as_str(),
+            "output": output.display().to_string(),
+            "bytes": bytes.len(),
+        }));
+    } else {
+        println!(
+            "Exported {} to {} ({} bytes)",
+            page.path,
+            output.display(),
+            bytes.len()
+        );
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

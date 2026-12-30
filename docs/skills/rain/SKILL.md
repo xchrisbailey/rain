@@ -40,6 +40,7 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain page append <path> [--text <md> | --todo <text> | --stdin] --json`
 - `rain page delete <path> [--permanent] --json` (moves to `.rain/trash/` unless `--permanent`)
 - `rain page rename <from> <to> [--update-links] --json`
+- `rain export <page> --format <html|pdf> --output <path> [--frontmatter] --json` (exports a Page as a standalone print-friendly HTML5 document or pure-Rust PDF 1.4; `--format` may be omitted when the output path ends in `.html` or `.pdf`; works against a running server or offline; returns the page, format, output path and byte count)
 - `rain folder list --json`
 - `rain folder create <path> [--icon <slug>] [--color <slug>] --json`
 - `rain folder update <path> [--icon <slug>] [--color <slug>] --json`

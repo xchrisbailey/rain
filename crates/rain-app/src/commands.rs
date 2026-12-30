@@ -107,6 +107,24 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         )
         .enabled(export_enabled),
     );
+    items.push(menu_item(
+        "file.export_page_html",
+        "File",
+        "Export Page as HTML...",
+        None,
+        |s| {
+            s.request_page_export(rain_core::PageExportFormat::Html);
+        },
+    ));
+    items.push(menu_item(
+        "file.export_page_pdf",
+        "File",
+        "Export Page as PDF...",
+        None,
+        |s| {
+            s.request_page_export(rain_core::PageExportFormat::Pdf);
+        },
+    ));
     items.push(menu_item("file.save", "File", "Save", Some("mod+s"), |s| {
         s.flush_save(false)
     }));

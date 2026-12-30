@@ -207,6 +207,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 33: Multi-tab workspace and Split View side-by-side Page + Spreadsheet.
     scenario_25_tabs_and_split_view(&mut rt)?;
 
+    // Scenario 34: Export the open Page as standalone HTML and pure-Rust PDF.
+    scenario_31_page_export(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -6161,6 +6164,111 @@ fn scenario_25_tabs_and_split_view(rt: &mut Runtime<RainApp>) -> Result<(), Stri
     }
     assert_no_overflows(rt, "scenario 32 (split closed)")?;
     Ok(())
+}
+
+fn scenario_31_page_export(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    let out_dir = TempDir::new().map_err(|e| format!("scenario 33: out dir: {e}"))?;
+    rt.update(|app, _tx| app.open_page("Inbox.md"));
+    pump_until(rt, "scenario 33: Inbox open", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Inbox.md")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 33 (Inbox open for export)")?;
+
+    let entries = palette::build_entries(&rt.state);
+    for action in [PaletteAction::ExportPageHtml, PaletteAction::ExportPagePdf] {
+        if !entries
+            .iter()
+            .any(|entry| matches!(entry, PaletteEntry::Action(a) if *a == action))
+        {
+            return Err(format!("scenario 33: palette is missing {action:?}"));
+        }
+    }
+
+    let wait_dialog = |rt: &mut Runtime<RainApp>, expected_name: &str| -> Result<(), String> {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            rt.frame(1.0 / 60.0);
+            if let Some((kind, options)) = rt.file_dialog() {
+                if kind != FileDialogKind::Save {
+                    return Err(format!("scenario 33: expected save dialog, got {kind:?}"));
+                }
+                if options.file_name.as_deref() != Some(expected_name) {
+                    return Err(format!(
+                        "scenario 33: save dialog suggested {:?}",
+                        options.file_name
+                    ));
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("scenario 33: export save dialog did not open".into());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+
+    // HTML export through the palette and save dialog.
+    rt.update(|app, _tx| app.status_notice = None);
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::ExportPageHtml));
+    });
+    wait_dialog(rt, "Inbox.html")?;
+    let html_path = out_dir.path().join("Inbox.html");
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: html_path.clone(),
+        filter_index: Some(0),
+    }))
+    .map_err(|e| format!("scenario 33: resolve HTML save dialog: {e}"))?;
+    pump_until(rt, "scenario 33: HTML export notice", |app| {
+        app.status_notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("Exported Inbox.html ("))
+    })?;
+    let html = fs::read_to_string(&html_path)
+        .map_err(|e| format!("scenario 33: read exported HTML: {e}"))?;
+    if !html.starts_with("<!DOCTYPE html>") || !html.contains("<h1>") {
+        return Err("scenario 33: exported HTML is not a standalone document".into());
+    }
+    if !vault.join("Inbox.md").is_file() {
+        return Err("scenario 33: exporting changed the source Page".into());
+    }
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 33 (HTML exported)")?;
+
+    // PDF export through the palette and save dialog.
+    rt.update(|app, _tx| app.status_notice = None);
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::ExportPagePdf));
+    });
+    wait_dialog(rt, "Inbox.pdf")?;
+    let pdf_path = out_dir.path().join("Inbox.pdf");
+    rt.resolve_save_file_dialog(Some(SaveFileChoice {
+        path: pdf_path.clone(),
+        filter_index: Some(0),
+    }))
+    .map_err(|e| format!("scenario 33: resolve PDF save dialog: {e}"))?;
+    pump_until(rt, "scenario 33: PDF export notice", |app| {
+        app.status_notice
+            .as_deref()
+            .is_some_and(|notice| notice.starts_with("Exported Inbox.pdf ("))
+    })?;
+    let pdf = fs::read(&pdf_path).map_err(|e| format!("scenario 33: read exported PDF: {e}"))?;
+    if !pdf.starts_with(b"%PDF-1.4") || !pdf.ends_with(b"%%EOF\n") {
+        return Err("scenario 33: exported PDF is missing header or EOF".into());
+    }
+    if !pdf.windows(b"xref".len()).any(|w| w == b"xref") {
+        return Err("scenario 33: exported PDF has no xref table".into());
+    }
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 33 (PDF exported)")
 }
 
 fn move_caret_to_end(edit: &mut TextEdit) {

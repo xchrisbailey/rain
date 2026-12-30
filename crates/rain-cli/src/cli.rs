@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rain_core::PageExportFormat;
 
 #[derive(Parser, Debug)]
 #[command(name = "rain", version, about = "Local-first Markdown second brain")]
@@ -58,6 +59,20 @@ pub enum Command {
     Page {
         #[command(subcommand)]
         cmd: PageCmd,
+    },
+    /// Export a Page as standalone HTML or a pure-Rust PDF.
+    Export {
+        /// Target page path, path without .md, or title.
+        page: String,
+        /// Output format (html or pdf); inferred from the output extension when omitted.
+        #[arg(long, value_enum)]
+        format: Option<PageExportFormatArg>,
+        /// Output file path (.html or .pdf).
+        #[arg(long)]
+        output: PathBuf,
+        /// Include frontmatter properties in the export.
+        #[arg(long)]
+        frontmatter: bool,
     },
     /// List, create, update icon/color, rename, or delete vault folders.
     Folder {
@@ -400,6 +415,24 @@ Colours: rose, amber, green, blue, violet, grey, none, auto. Align: auto, left, 
         #[arg(long, conflicts_with_all = ["show", "formulas"])]
         both: bool,
     },
+}
+
+/// CLI value for `rain export --format`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PageExportFormatArg {
+    /// Standalone HTML5 document.
+    Html,
+    /// Pure-Rust PDF 1.4 document.
+    Pdf,
+}
+
+impl From<PageExportFormatArg> for PageExportFormat {
+    fn from(value: PageExportFormatArg) -> Self {
+        match value {
+            PageExportFormatArg::Html => Self::Html,
+            PageExportFormatArg::Pdf => Self::Pdf,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

@@ -14,11 +14,11 @@ use rain_core::{
     AppSettings, AttachmentInfo, AttachmentPath, Block, CalendarEvent, CalendarPermission,
     CalendarPreferences, CalendarSource, CalendarSyncStatus, CellRange, ConnectionMode,
     CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet, FolderPath,
-    FolderSummary, Frontmatter, ImportPlan, Page, PagePath, PageQueryRow, PageRevision,
-    PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences,
-    TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent,
-    VaultItemPath, column_letters, default_settings_path, parse_rain_query_spec,
+    FolderSummary, Frontmatter, ImportPlan, Page, PageExportFormat, PagePath, PageQueryRow,
+    PageRevision, PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary,
+    TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem,
+    VaultEvent, VaultItemPath, column_letters, default_settings_path, parse_rain_query_spec,
     parse_rain_sheet_spec, resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
@@ -572,6 +572,7 @@ pub enum AppMsg {
         sheet: Option<String>,
         result: Result<ExportedSpreadsheet, String>,
     },
+    PageExported(Result<(PathBuf, PageExportFormat, usize), String>),
     AttachmentUploaded {
         page_path: PagePath,
         anchor_block_id: Option<String>,
@@ -4807,6 +4808,9 @@ impl RainApp {
                     result,
                 } => {
                     self.apply_export_finished(task, dest, sheet, result);
+                }
+                AppMsg::PageExported(result) => {
+                    self.apply_page_exported(result);
                 }
                 AppMsg::SpreadsheetEdge { request, result } => {
                     self.apply_spreadsheet_edge(request, result);

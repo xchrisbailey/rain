@@ -130,6 +130,184 @@ async fn cli_attachment_add_and_list_against_live_server() {
 
     handle.shutdown().await;
 }
+#[test]
+fn cli_export_page_html_and_pdf_offline() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let markdown = "---\ntitle: Inbox Export\ntags: work\n---\n\n# Export Heading\n\nHello **bold** and [[Other|Alias]] with <script>alert(1)</script> and [bad](javascript:alert(1)).\n\n- [ ] Open task\n\n| Name | Value |\n| --- | --- |\n| Alpha | 1 |\n";
+    let (ok, written) = run_json(
+        &[
+            "--vault", v, "--json", "page", "write", "Inbox.md", "--stdin",
+        ],
+        Some(markdown),
+    );
+    assert!(ok && written["ok"] == true, "{written}");
+
+    let out_dir = tmp.path().join("nested/exports");
+    let html_path = out_dir.join("Inbox.html");
+    let (ok, html_val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "export",
+            "Inbox.md",
+            "--format",
+            "html",
+            "--output",
+            html_path.to_str().unwrap(),
+            "--frontmatter",
+        ],
+        None,
+    );
+    assert!(ok && html_val["ok"] == true, "{html_val}");
+    assert_eq!(html_val["data"]["page"], "Inbox.md");
+    assert_eq!(html_val["data"]["format"], "html");
+    assert_eq!(html_val["data"]["output"], html_path.to_str().unwrap());
+    let html = fs::read_to_string(&html_path).unwrap();
+    assert_eq!(
+        html_val["data"]["bytes"].as_u64().unwrap() as usize,
+        html.len()
+    );
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("<title>Inbox Export</title>"));
+    assert!(html.contains("<h1>Inbox Export</h1>"));
+    assert!(html.contains("<h1>Export Heading</h1>"));
+    assert!(html.contains("<strong>bold</strong>"));
+    assert!(html.contains("<span class=\"wikilink\">Alias</span>"));
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!html.contains("<script>"));
+    assert!(!html.contains("javascript:"));
+    assert!(html.contains("<table><thead>"));
+    assert!(html.contains("<th>tags</th><td>work</td>"));
+
+    // --format can be inferred from a .pdf output extension.
+    let pdf_path = out_dir.join("Inbox.pdf");
+    let (ok, pdf_val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "export",
+            "Inbox.md",
+            "--output",
+            pdf_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(ok && pdf_val["ok"] == true, "{pdf_val}");
+    assert_eq!(pdf_val["data"]["format"], "pdf");
+    assert_eq!(pdf_val["data"]["page"], "Inbox.md");
+    let pdf = fs::read(&pdf_path).unwrap();
+    assert_eq!(
+        pdf_val["data"]["bytes"].as_u64().unwrap() as usize,
+        pdf.len()
+    );
+    assert!(pdf.starts_with(b"%PDF-1.4"));
+    assert!(pdf.ends_with(b"%%EOF\n"));
+    assert!(pdf.windows(b"xref".len()).any(|w| w == b"xref"));
+    assert!(
+        pdf.windows(b"Export Heading".len())
+            .any(|w| w == b"Export Heading")
+    );
+    assert!(!pdf.windows(b"<script>".len()).any(|w| w == b"<script>"));
+}
+
+#[tokio::test]
+async fn cli_export_page_html_and_pdf_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let vault_dir = tmp.path().to_path_buf();
+    let out_dir = tmp.path().join("live-exports");
+
+    tokio::task::spawn_blocking(move || {
+        let v = vault_dir.to_str().unwrap();
+        let (ok, written) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "page",
+                "write",
+                "Inbox.md",
+                "--body",
+                "# Live Export\n\nLive paragraph with **bold**.\n\n- [x] Done\n",
+            ],
+            None,
+        );
+        assert!(ok && written["ok"] == true, "{written}");
+
+        let html_path = out_dir.join("Inbox.html");
+        let (ok, html_val) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "export",
+                "Inbox.md",
+                "--format",
+                "html",
+                "--output",
+                html_path.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(ok && html_val["ok"] == true, "{html_val}");
+        assert_eq!(html_val["data"]["page"], "Inbox.md");
+        assert_eq!(html_val["data"]["format"], "html");
+        let html = fs::read_to_string(&html_path).unwrap();
+        assert!(html.contains("<h1>Live Export</h1>"));
+        assert!(html.contains("<strong>bold</strong>"));
+        assert!(html.contains("type=\"checkbox\" disabled checked"));
+
+        let pdf_path = out_dir.join("Inbox.pdf");
+        let (ok, pdf_val) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "export",
+                "Inbox.md",
+                "--format",
+                "pdf",
+                "--output",
+                pdf_path.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(ok && pdf_val["ok"] == true, "{pdf_val}");
+        assert_eq!(pdf_val["data"]["format"], "pdf");
+        let pdf = fs::read(&pdf_path).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        assert!(
+            pdf.windows(b"Live Export".len())
+                .any(|w| w == b"Live Export")
+        );
+        assert!(pdf.windows(b"[x]".len()).any(|w| w == b"[x]"));
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}
+
 fn rain_cmd() -> Command {
     Command::new(env!("CARGO_BIN_EXE_rain"))
 }

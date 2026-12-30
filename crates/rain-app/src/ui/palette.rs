@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use rain_core::{CellRef, PagePath, SearchHit, SpreadsheetPath, ThemePreset, VaultItemPath};
+use rain_core::{
+    CellRef, PageExportFormat, PagePath, SearchHit, SpreadsheetPath, ThemePreset, VaultItemPath,
+};
 use rune::{
     El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
     text_input,
@@ -49,6 +51,8 @@ pub enum PaletteAction {
     NewSpreadsheet,
     ImportFile,
     ExportSpreadsheet,
+    ExportPageHtml,
+    ExportPagePdf,
     NewFolder,
     MovePage,
     TogglePinPage,
@@ -82,6 +86,8 @@ impl PaletteAction {
         Self::NewSpreadsheet,
         Self::ImportFile,
         Self::ExportSpreadsheet,
+        Self::ExportPageHtml,
+        Self::ExportPagePdf,
         Self::NewFolder,
         Self::MovePage,
         Self::TogglePinPage,
@@ -116,6 +122,8 @@ impl PaletteAction {
             Self::NewSpreadsheet => "New Spreadsheet",
             Self::ImportFile => "Import Spreadsheet...",
             Self::ExportSpreadsheet => "Export Spreadsheet...",
+            Self::ExportPageHtml => "Export Page as HTML...",
+            Self::ExportPagePdf => "Export Page as PDF...",
             Self::NewFolder => "New Folder...",
             Self::MovePage => "Move Page to Folder...",
             Self::TogglePinPage => "Pin / Unpin Current Page",
@@ -151,6 +159,8 @@ impl PaletteAction {
             Self::NewSpreadsheet => "⌘⇧N",
             Self::ImportFile => "⌘⇧I",
             Self::ExportSpreadsheet => "⌘⇧E",
+            Self::ExportPageHtml => "",
+            Self::ExportPagePdf => "",
             Self::NewFolder => "",
             Self::MovePage => "",
             Self::TogglePinPage => "",
@@ -272,6 +282,13 @@ pub fn build_entries(state: &RainApp) -> Vec<PaletteEntry> {
         if *action == PaletteAction::SwapSplitPanes && !state.split_pane.open {
             continue;
         }
+        if matches!(
+            action,
+            PaletteAction::ExportPageHtml | PaletteAction::ExportPagePdf
+        ) && !state.page_export_applicable()
+        {
+            continue;
+        }
         if q_lower.is_empty() || action.label().to_ascii_lowercase().contains(&q_lower) {
             out.push(PaletteEntry::Action(*action));
         }
@@ -332,6 +349,12 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
             PaletteAction::ImportFile => app.request_import(),
             PaletteAction::ExportSpreadsheet => {
                 app.request_export();
+            }
+            PaletteAction::ExportPageHtml => {
+                app.request_page_export(PageExportFormat::Html);
+            }
+            PaletteAction::ExportPagePdf => {
+                app.request_page_export(PageExportFormat::Pdf);
             }
             PaletteAction::NewFolder => app.open_create_folder_modal(None),
             PaletteAction::MovePage => {

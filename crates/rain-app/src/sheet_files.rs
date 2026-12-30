@@ -5,6 +5,7 @@
 //! Mac, so the same flow works against an embedded or a remote server.
 
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -12,8 +13,9 @@ use std::time::{Duration, Instant};
 use rain_client::ClientError;
 use rain_core::{
     CellValue, CreateSpreadsheetResponse, ExportFormat, ExportNotice, ExportNoticeKind,
-    ExportReport, ExportedSpreadsheet, FolderPath, ImportFormat, ImportOptions, ImportPlan,
-    Spreadsheet, SpreadsheetPath, free_import_target,
+    ExportReport, ExportedSpreadsheet, FolderPath, ImportFormat, ImportOptions, ImportPlan, Page,
+    PageExportFormat, PageExportOptions, Spreadsheet, SpreadsheetPath, export_page_html,
+    export_page_pdf, free_import_target,
 };
 use rune::{FileDialogOptions, SaveFileChoice, TextEdit, Tx};
 
@@ -121,6 +123,9 @@ pub enum PendingFileAction {
         path: SpreadsheetPath,
         sheet: String,
         multi_sheet: bool,
+    },
+    PickPageExport {
+        format: PageExportFormat,
     },
 }
 
@@ -351,6 +356,25 @@ pub fn export_dialog_options(
     opts
 }
 
+/// Options for the native save dialog for Page export.
+#[must_use]
+pub fn page_export_dialog_options(format: PageExportFormat, page_stem: &str) -> FileDialogOptions {
+    let (label, filter, ext) = match format {
+        PageExportFormat::Html => ("HTML", "HTML Document (.html)", "html"),
+        PageExportFormat::Pdf => ("PDF", "PDF Document (.pdf)", "pdf"),
+    };
+    let mut opts = FileDialogOptions {
+        title: format!("Export {page_stem} as {label}"),
+        file_name: Some(format!("{page_stem}.{ext}")),
+        filter_label: Some("Format:".to_owned()),
+        confirm_label: Some("Export".to_owned()),
+        ..FileDialogOptions::default()
+    };
+    opts.directory = downloads_dir();
+    opts.filters = vec![(filter.to_owned(), vec![ext.to_owned()])];
+    opts
+}
+
 static DOWNLOADS_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 
 fn discover_downloads_dir() -> Option<PathBuf> {
@@ -415,6 +439,37 @@ fn write_export_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     rain_core::atomic::write_atomic(dest, bytes, ".rain-export", None)
         .map_err(|error| format!("could not write {}: {error}", dest.display()))
+}
+
+fn render_page_export_bytes(page: &Page, format: PageExportFormat) -> Vec<u8> {
+    let options = PageExportOptions::default();
+    match format {
+        PageExportFormat::Html => export_page_html(page, &options).into_bytes(),
+        PageExportFormat::Pdf => export_page_pdf(page, &options),
+    }
+}
+
+fn write_page_export_bytes(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.is_dir() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    rain_core::atomic::write_atomic(dest, bytes, ".rain-export", None)
+        .map_err(|error| format!("could not write {}: {error}", dest.display()))
+}
+
+fn generate_and_write_page_export(
+    page: &Page,
+    format: PageExportFormat,
+    dest: &Path,
+) -> Result<usize, String> {
+    let bytes = render_page_export_bytes(page, format);
+    write_page_export_bytes(dest, &bytes)?;
+    Ok(bytes.len())
 }
 
 fn human_export_size(bytes: usize) -> String {
@@ -581,6 +636,120 @@ impl RainApp {
                 .as_ref()
                 .is_some_and(|overview| overview.problem.is_none())
             && self.spreadsheet.active_sheet_name().is_some()
+    }
+
+    /// Whether exporting the open Page applies to the current screen.
+    #[must_use]
+    pub fn page_export_applicable(&self) -> bool {
+        self.active_view == ActiveView::Editor && self.doc.is_some()
+    }
+
+    fn active_page_snapshot(&self) -> Option<Page> {
+        let doc = self.doc.as_ref()?;
+        let trimmed = doc.title_edit.text.trim();
+        let title = if trimmed.is_empty() {
+            doc.initial_title.clone()
+        } else {
+            trimmed.to_owned()
+        };
+        Some(Page {
+            path: doc.path.clone(),
+            title,
+            rev: doc.rev,
+            frontmatter: doc.build_frontmatter(),
+            blocks: doc.to_core_blocks(),
+        })
+    }
+
+    /// Queues the save dialog for exporting the open Page as HTML or PDF.
+    pub fn request_page_export(&mut self, format: PageExportFormat) -> bool {
+        if !self.page_export_applicable() {
+            self.status_notice = Some("Open a Page to export".to_owned());
+            return false;
+        }
+        if self.file_transfer.modal.is_some() || self.file_transfer.pending_action.is_some() {
+            return false;
+        }
+        self.close_other_overlays_for_file();
+        self.file_transfer.pending_action = Some(PendingFileAction::PickPageExport { format });
+        true
+    }
+
+    /// Requests exporting the open Page through the native save dialog.
+    pub fn export_active_page(&mut self, format: PageExportFormat, _tx: &mut Tx) -> bool {
+        self.request_page_export(format)
+    }
+
+    /// Exports the open Page directly to `dest` (used by tests and headless flows).
+    pub fn export_active_page_to(&mut self, format: PageExportFormat, dest: PathBuf) -> bool {
+        let Some(page) = self.active_page_snapshot() else {
+            self.status_notice = Some("Open a Page to export".to_owned());
+            return false;
+        };
+        match generate_and_write_page_export(&page, format, &dest) {
+            Ok(bytes) => {
+                let file_name = dest
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dest.display().to_string());
+                self.status_notice = Some(format!("Exported {file_name} ({bytes} bytes)"));
+                true
+            }
+            Err(message) => {
+                self.status_notice = Some(format!("Export failed: {message}"));
+                false
+            }
+        }
+    }
+
+    fn start_page_export_job(&mut self, format: PageExportFormat, dest: PathBuf) {
+        let Some(page) = self.active_page_snapshot() else {
+            self.status_notice = Some("Open a Page to export".to_owned());
+            return;
+        };
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let dest_for_result = dest.clone();
+        self.rt.spawn_blocking(move || {
+            let result = generate_and_write_page_export(&page, format, &dest)
+                .map(|bytes| (dest_for_result, format, bytes));
+            let _ = tx.send(AppMsg::PageExported(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn handle_page_export_choice(&mut self, format: PageExportFormat, choice: &SaveFileChoice) {
+        let mut dest = choice.path.clone();
+        let expected = format.extension();
+        let extension = dest
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase);
+        if extension.as_deref() != Some(expected) {
+            dest.set_extension(expected);
+        }
+        self.start_page_export_job(format, dest);
+    }
+
+    /// Shows the outcome of a background Page export in the status notice.
+    pub(crate) fn apply_page_exported(
+        &mut self,
+        result: Result<(PathBuf, PageExportFormat, usize), String>,
+    ) {
+        match result {
+            Ok((dest, _format, bytes)) => {
+                let file_name = dest
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| dest.display().to_string());
+                self.status_notice = Some(format!("Exported {file_name} ({bytes} bytes)"));
+            }
+            Err(message) => {
+                self.status_notice = Some(format!("Export failed: {message}"));
+            }
+        }
     }
 
     fn close_other_overlays_for_file(&mut self) {
@@ -1324,6 +1493,24 @@ impl RainApp {
                                 error.to_string(),
                                 "Try File > Export Spreadsheet again.",
                             ),
+                        }
+                    });
+                }
+                PendingFileAction::PickPageExport { format } => {
+                    let page_stem = self
+                        .doc
+                        .as_ref()
+                        .map(|doc| doc.path.file_stem().to_owned())
+                        .unwrap_or_else(|| "Page".to_owned());
+                    let options = page_export_dialog_options(format, &page_stem);
+                    tx.save_file_with_filter(options, move |app: &mut RainApp, result, _tx| {
+                        match result {
+                            Ok(Some(choice)) => app.handle_page_export_choice(format, &choice),
+                            Ok(None) => {}
+                            Err(error) => {
+                                app.status_notice =
+                                    Some(format!("Cannot open the save dialog: {error}"));
+                            }
                         }
                     });
                 }
