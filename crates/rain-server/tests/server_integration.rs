@@ -1358,7 +1358,7 @@ async fn daily_notes_rest_preferences_events_and_mcp() {
     let explicit: Value = client
         .post(format!("{base}/v1/daily"))
         .bearer_auth(tok)
-        .json(&json!({ "date": "2026-12-30" }))
+        .json(&json!({ "date": "2027-01-01" }))
         .send()
         .await
         .unwrap()
@@ -1366,7 +1366,7 @@ async fn daily_notes_rest_preferences_events_and_mcp() {
         .await
         .unwrap();
     assert_eq!(explicit["created"], true);
-    assert_eq!(explicit["page"]["path"], "Journal/2026-12-30.md");
+    assert_eq!(explicit["page"]["path"], "Journal/2027-01-01.md");
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .unwrap()
