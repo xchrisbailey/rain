@@ -3742,3 +3742,249 @@ async fn cli_clip_against_live_server() {
 
     handle.shutdown().await;
 }
+
+fn write_import_fixture(root: &std::path::Path) {
+    fs::create_dir_all(root.join(".obsidian")).unwrap();
+    fs::write(root.join(".obsidian/config.json"), "{\"x\":1}").unwrap();
+    fs::create_dir_all(root.join("assets")).unwrap();
+    fs::write(root.join("assets/hero.png"), b"\x89PNG-hero").unwrap();
+    fs::create_dir_all(root.join("Guides")).unwrap();
+    fs::write(
+        root.join("Guides/Welcome.md"),
+        "---\ntitle: Welcome\n# kept comment\ncustom_key: kept\n---\n\n![[hero.png|300]]\n\n> [!NOTE] Callout\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_import_vault_dry_run_execute_and_conflicts_offline() {
+    let vault = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    write_import_fixture(source.path());
+    let v = vault.path().to_str().unwrap();
+    let s = source.path().to_str().unwrap();
+
+    // Dry-run reports exact counts and writes nothing to the vault.
+    let (ok, plan) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "import-vault",
+            s,
+            "--dest-folder",
+            "Imported",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert!(ok && plan["ok"] == true, "{plan}");
+    assert_eq!(plan["data"]["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["data"]["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["data"]["converted_embeds"], 1);
+    assert_eq!(plan["data"]["skipped_conflicts"], 0);
+    assert_eq!(plan["data"]["renamed_conflicts"], 0);
+    assert_eq!(plan["data"]["warnings"].as_array().unwrap().len(), 0);
+    assert!(!vault.path().join("Imported/Guides/Welcome.md").exists());
+    assert!(!vault.path().join("attachments").exists());
+
+    // Execute imports the converted Page and referenced attachment.
+    let (ok, result) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "import-vault",
+            s,
+            "--dest-folder",
+            "Imported",
+        ],
+        None,
+    );
+    assert!(ok && result["ok"] == true, "{result}");
+    assert_eq!(
+        result["data"]["imported_pages"][0],
+        "Imported/Guides/Welcome.md"
+    );
+    assert_eq!(
+        result["data"]["imported_attachments"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(result["data"]["converted_embeds"], 1);
+    let disk = fs::read_to_string(vault.path().join("Imported/Guides/Welcome.md")).unwrap();
+    assert!(disk.contains("custom_key: kept"), "{disk}");
+    assert!(disk.contains("# kept comment"), "{disk}");
+    assert!(disk.contains("![hero.png](attachments/hero.png)"), "{disk}");
+    assert!(disk.contains("> [!note] Callout"), "{disk}");
+    assert_eq!(
+        fs::read(vault.path().join("attachments/hero.png")).unwrap(),
+        b"\x89PNG-hero"
+    );
+
+    // Conflict skip keeps the existing Page untouched.
+    let (ok, skipped) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "import-vault",
+            s,
+            "--dest-folder",
+            "Imported",
+            "--on-conflict",
+            "skip",
+        ],
+        None,
+    );
+    assert!(ok && skipped["ok"] == true, "{skipped}");
+    assert!(
+        skipped["data"]["imported_pages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(skipped["data"]["skipped_conflicts"], 1);
+    assert_eq!(
+        fs::read_to_string(vault.path().join("Imported/Guides/Welcome.md")).unwrap(),
+        disk
+    );
+
+    // Conflict rename creates a unique suffixed Page.
+    let (ok, renamed) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "import-vault",
+            s,
+            "--dest-folder",
+            "Imported",
+            "--on-conflict",
+            "rename",
+        ],
+        None,
+    );
+    assert!(ok && renamed["ok"] == true, "{renamed}");
+    assert_eq!(renamed["data"]["renamed_conflicts"], 1);
+    assert_eq!(
+        renamed["data"]["imported_pages"][0],
+        "Imported/Guides/Welcome (2).md"
+    );
+    assert!(
+        vault
+            .path()
+            .join("Imported/Guides/Welcome (2).md")
+            .is_file()
+    );
+
+    // Missing source folder is a clean CLI error.
+    let (ok, err) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "import-vault",
+            vault.path().join("missing").to_str().unwrap(),
+            "--dry-run",
+        ],
+        None,
+    );
+    assert!(!ok && err["ok"] == false, "{err}");
+    assert!(
+        err["error"].as_str().unwrap().contains("does not exist"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn cli_import_vault_against_live_server() {
+    let vault = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    write_import_fixture(source.path());
+    let mut cfg = ServerConfig::new(vault.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let vault_path = vault.path().to_path_buf();
+    let source_path = source.path().to_path_buf();
+    let check_client = RainClient::new(&url, &tok);
+
+    tokio::task::spawn_blocking(move || {
+        let v = vault_path.to_str().unwrap();
+        let s = source_path.to_str().unwrap();
+        let (ok, plan) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "import-vault",
+                s,
+                "--dest-folder",
+                "Imported",
+                "--dry-run",
+            ],
+            None,
+        );
+        assert!(ok && plan["ok"] == true, "{plan}");
+        assert_eq!(plan["data"]["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(plan["data"]["converted_embeds"], 1);
+        assert!(!vault_path.join("Imported/Guides/Welcome.md").exists());
+
+        let (ok, result) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "import-vault",
+                s,
+                "--dest-folder",
+                "Imported",
+            ],
+            None,
+        );
+        assert!(ok && result["ok"] == true, "{result}");
+        assert_eq!(
+            result["data"]["imported_pages"][0],
+            "Imported/Guides/Welcome.md"
+        );
+        let disk = fs::read_to_string(vault_path.join("Imported/Guides/Welcome.md")).unwrap();
+        assert!(disk.contains("![hero.png](attachments/hero.png)"), "{disk}");
+        assert!(disk.contains("> [!note] Callout"), "{disk}");
+        assert_eq!(
+            fs::read(vault_path.join("attachments/hero.png")).unwrap(),
+            b"\x89PNG-hero"
+        );
+    })
+    .await
+    .unwrap();
+
+    // The live server index and connected client immediately see the imported Page.
+    let pages = check_client.list_pages(None).await.unwrap();
+    assert!(
+        pages
+            .iter()
+            .any(|page| page.path.as_str() == "Imported/Guides/Welcome.md"),
+        "{pages:?}"
+    );
+    let attachments = check_client.list_attachments().await.unwrap();
+    assert!(
+        attachments
+            .iter()
+            .any(|info| info.path.as_str() == "attachments/hero.png"),
+        "{attachments:?}"
+    );
+
+    handle.shutdown().await;
+}

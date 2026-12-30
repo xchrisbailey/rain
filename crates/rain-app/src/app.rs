@@ -113,6 +113,7 @@ use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
 use crate::ui::graph_view::{GRAPH_MAX_ZOOM, GRAPH_MIN_ZOOM, GraphViewState};
 use crate::ui::home_view::{self, CaptureKind, HomeViewState};
+use crate::ui::import_md_modal::ImportMdModalState;
 use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
 use crate::ui::quit_modal::QuitConfirmState;
@@ -156,9 +157,9 @@ use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, capture_modal, clip_modal, database_view,
-    delete_modal, editor_view, file_transfer, folder_modal, graph_view, history_modal, pair_modal,
-    palette, quit_modal, settings_modal, sidebar, split_view, spreadsheet_view, tabs_bar,
-    template_modal, todos_view, trash_view,
+    delete_modal, editor_view, file_transfer, folder_modal, graph_view, history_modal,
+    import_md_modal, pair_modal, palette, quit_modal, settings_modal, sidebar, split_view,
+    spreadsheet_view, tabs_bar, template_modal, todos_view, trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -656,6 +657,8 @@ pub enum AppMsg {
         content: SplitContent,
     },
     PageClipped(Result<Page, String>),
+    MarkdownImportPlanned(Result<rain_core::MarkdownImportPlan, String>),
+    MarkdownImportFinished(Result<rain_core::MarkdownImportResult, String>),
     Notice(String),
 }
 
@@ -701,6 +704,7 @@ pub struct RainApp {
     pub palette_open: bool,
     pub pair_modal_open: bool,
     pub clip_modal: Option<ClipModalState>,
+    pub import_md_modal: Option<ImportMdModalState>,
     pub folder_modal: Option<FolderModalState>,
     pub move_modal: Option<MovePageModalState>,
     pub(crate) persistence: Persistence,
@@ -983,6 +987,7 @@ impl RainApp {
             palette_open: false,
             pair_modal_open: false,
             clip_modal: None,
+            import_md_modal: None,
             folder_modal: None,
             move_modal: None,
             persistence: Persistence::new(),
@@ -2404,6 +2409,7 @@ impl RainApp {
         self.palette_open = false;
         self.pair_modal_open = false;
         self.clip_modal = None;
+        self.import_md_modal = None;
         self.move_modal = None;
         self.capture_modal = None;
         self.folder_modal = Some(FolderModalState::create(parent));
@@ -2769,6 +2775,7 @@ impl RainApp {
     pub fn open_palette(&mut self) {
         self.pair_modal_open = false;
         self.clip_modal = None;
+        self.import_md_modal = None;
         self.template_modal = None;
         self.capture_modal = None;
         self.settings_modal = None;
@@ -3922,6 +3929,7 @@ impl RainApp {
         self.template_modal = None;
         self.capture_modal = None;
         self.settings_modal = None;
+        self.import_md_modal = None;
         self.calendar.events_folder_edit = TextEdit::new(&self.calendar.preferences.events_folder);
         self.calendar.modal_open = true;
         self.refresh_calendar();
@@ -3931,6 +3939,7 @@ impl RainApp {
     pub fn open_clip_modal(&mut self) {
         self.palette_open = false;
         self.pair_modal_open = false;
+        self.import_md_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
@@ -3943,6 +3952,133 @@ impl RainApp {
     /// Closes the Clip Web Page modal.
     pub fn close_clip_modal(&mut self) {
         self.clip_modal = None;
+    }
+
+    /// Opens the Import Markdown / Obsidian Folder modal.
+    pub fn open_import_md_modal(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.clip_modal = None;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.template_modal = None;
+        self.delete_modal = None;
+        self.calendar.modal_open = false;
+        self.settings_modal = None;
+        self.history_modal = None;
+        self.import_md_modal = Some(ImportMdModalState::new());
+    }
+
+    /// Closes the Import Markdown / Obsidian Folder modal.
+    pub fn close_import_md_modal(&mut self) {
+        self.import_md_modal = None;
+    }
+
+    fn import_md_options(&self) -> Result<(String, rain_core::MarkdownImportOptions), String> {
+        let Some(modal) = self.import_md_modal.as_ref() else {
+            return Err("Import modal is not open".to_owned());
+        };
+        let source = modal.source_input.text.trim().to_owned();
+        if source.is_empty() {
+            return Err("Choose a source folder to import".to_owned());
+        }
+        let dest_raw = modal
+            .dest_folder_input
+            .text
+            .trim()
+            .trim_matches('/')
+            .to_owned();
+        let dest_folder = if dest_raw.is_empty() {
+            None
+        } else {
+            FolderPath::new(&dest_raw).map_err(|err| format!("Destination folder: {err}"))?;
+            Some(dest_raw)
+        };
+        Ok((
+            source,
+            rain_core::MarkdownImportOptions {
+                dest_folder,
+                on_conflict: modal.on_conflict,
+            },
+        ))
+    }
+
+    /// Previews the pending Markdown folder import asynchronously without writing to the vault.
+    pub fn preview_markdown_import(&mut self) {
+        let Some(modal) = self.import_md_modal.as_ref() else {
+            return;
+        };
+        if modal.busy {
+            return;
+        }
+        let (source, options) = match self.import_md_options() {
+            Ok(value) => value,
+            Err(message) => {
+                if let Some(modal) = self.import_md_modal.as_mut() {
+                    modal.error = Some(message);
+                    modal.plan = None;
+                }
+                return;
+            }
+        };
+        if let Some(modal) = self.import_md_modal.as_mut() {
+            modal.busy = true;
+            modal.error = None;
+            modal.plan = None;
+            modal.result = None;
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .plan_markdown_import(&source, &options)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppMsg::MarkdownImportPlanned(result));
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    }
+
+    /// Runs the pending Markdown folder import asynchronously and refreshes vault lists.
+    pub fn run_markdown_import(&mut self) {
+        let Some(modal) = self.import_md_modal.as_ref() else {
+            return;
+        };
+        if modal.busy {
+            return;
+        }
+        let (source, options) = match self.import_md_options() {
+            Ok(value) => value,
+            Err(message) => {
+                if let Some(modal) = self.import_md_modal.as_mut() {
+                    modal.error = Some(message);
+                    modal.result = None;
+                }
+                return;
+            }
+        };
+        if let Some(modal) = self.import_md_modal.as_mut() {
+            modal.busy = true;
+            modal.error = None;
+            modal.plan = None;
+            modal.result = None;
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .execute_markdown_import(&source, &options)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppMsg::MarkdownImportFinished(result));
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
     }
 
     /// Validates and submits the Clip Web Page modal, optionally using supplied HTML.
@@ -4378,6 +4514,7 @@ impl RainApp {
         self.palette_open = false;
         self.pair_modal_open = false;
         self.clip_modal = None;
+        self.import_md_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.delete_modal = None;
@@ -4705,6 +4842,7 @@ impl RainApp {
         self.palette_open = false;
         self.pair_modal_open = false;
         self.clip_modal = None;
+        self.import_md_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
@@ -5036,6 +5174,7 @@ impl RainApp {
         self.pair_modal = PairModalState::default();
         self.pair_modal_open = false;
         self.clip_modal = None;
+        self.import_md_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
@@ -5253,6 +5392,7 @@ impl RainApp {
         self.settings_modal = None;
         self.clip_modal = None;
         self.capture_modal = None;
+        self.import_md_modal = None;
         self.palette_open = false;
         self.pair_modal_open = true;
         self.pair_modal.status_msg = None;
@@ -5686,6 +5826,7 @@ impl RainApp {
         self.palette_open
             || self.pair_modal_open
             || self.clip_modal.is_some()
+            || self.import_md_modal.is_some()
             || self.folder_modal.is_some()
             || self.move_modal.is_some()
             || self.template_modal.is_some()
@@ -5704,6 +5845,7 @@ impl RainApp {
         self.link_popover = None;
         self.pair_modal_open = false;
         self.clip_modal = None;
+        self.import_md_modal = None;
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
@@ -7154,6 +7296,50 @@ impl RainApp {
                         }
                     }
                 },
+                AppMsg::MarkdownImportPlanned(result) => {
+                    if let Some(modal) = self.import_md_modal.as_mut() {
+                        modal.busy = false;
+                        match result {
+                            Ok(plan) => {
+                                modal.plan = Some(plan);
+                                modal.error = None;
+                            }
+                            Err(message) => {
+                                modal.plan = None;
+                                modal.error = Some(message);
+                            }
+                        }
+                    }
+                }
+                AppMsg::MarkdownImportFinished(result) => match result {
+                    Ok(summary) => {
+                        let page_count = summary.imported_pages.len();
+                        let attachment_count = summary.imported_attachments.len();
+                        if let Some(modal) = self.import_md_modal.as_mut() {
+                            modal.busy = false;
+                            modal.error = None;
+                            modal.plan = None;
+                            modal.result = Some(summary);
+                        }
+                        self.bump_pages_mutation();
+                        self.refresh_pages();
+                        self.refresh_folders();
+                        self.refresh_tags();
+                        self.refresh_home_todos();
+                        if self.backlinks_open {
+                            self.refresh_backlinks();
+                        }
+                        self.status_notice = Some(format!(
+                            "Imported {page_count} pages and {attachment_count} attachments"
+                        ));
+                    }
+                    Err(message) => {
+                        if let Some(modal) = self.import_md_modal.as_mut() {
+                            modal.busy = false;
+                            modal.error = Some(message);
+                        }
+                    }
+                },
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
@@ -7917,6 +8103,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(pair_modal::view(state, &palette));
     } else if state.clip_modal.is_some() {
         root = root.child(clip_modal::view(state, &palette));
+    } else if state.import_md_modal.is_some() {
+        root = root.child(import_md_modal::view(state, &palette));
     } else if state.folder_modal.is_some() {
         root = root.child(folder_modal::view_folder_modal(state, &palette));
     } else if state.move_modal.is_some() {

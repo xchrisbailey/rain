@@ -4,11 +4,11 @@ use rain_core::{
     ActivityEntry, ActivitySource, AttachmentInfo, AttachmentPath, Block, CalendarSource,
     CellRange, CellRef, CreateSpreadsheetResponse, DailyNotesPreferences, EditBatch,
     EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet,
-    FolderPath, FolderSummary, Frontmatter, Page, PageHistoryDiff, PagePath, PageQuery,
-    PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, RestoreOutcome, SavedView,
-    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats,
-    SpreadsheetSummary, TagSummary, TemplatePreferences, TodoFilter, TodoItem, TrashItem,
-    VaultGraph,
+    FolderPath, FolderSummary, Frontmatter, MarkdownImportOptions, MarkdownImportPlan,
+    MarkdownImportResult, Page, PageHistoryDiff, PagePath, PageQuery, PageQueryRow, PageRevision,
+    PageSnapshotSummary, PageSummary, RestoreOutcome, SavedView, SearchHit, SpreadsheetCells,
+    SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary, TagSummary,
+    TemplatePreferences, TodoFilter, TodoItem, TrashItem, VaultGraph,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -23,12 +23,12 @@ use crate::types::{
     CalendarSourcesEnvelope, CalendarStatusBundle, ClipUrlBody, ConflictEnvelope,
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
     DailyNoteResponse, DeleteViewEnvelope, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope,
-    ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody,
-    PageHistoryEnvelope, PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody,
-    PairStartInfo, QueryResponseEnvelope, RenameFolderBody, RenamePageBody, RenameSpreadsheetBody,
-    RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults, SetPagePropertyBody,
-    SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope, TemplatesBundle,
-    TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
+    ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, MarkdownImportBody,
+    OpenDailyNoteBody, PageHistoryEnvelope, PageListEnvelope, PairClaimBody, PairClaimInfo,
+    PairStartBody, PairStartInfo, QueryResponseEnvelope, RenameFolderBody, RenamePageBody,
+    RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
+    SetPagePropertyBody, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope,
+    TemplatesBundle, TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
     UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody, UpdateFolderMetaBody,
     UpdateMarkdownBody, VaultInfo, ViewListEnvelope,
 };
@@ -699,6 +699,46 @@ impl RainClient {
                 path: path.map(PagePath::as_str),
                 tags,
                 html,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/import-markdown/plan` returning a dry-run plan without modifying the vault.
+    pub async fn plan_markdown_import(
+        &self,
+        source_dir: &str,
+        options: &MarkdownImportOptions,
+    ) -> Result<MarkdownImportPlan, ClientError> {
+        let endpoint = self.endpoint(&["v1", "import-markdown", "plan"])?;
+        let resp = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.token)
+            .json(&MarkdownImportBody {
+                source_dir,
+                options,
+            })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/import-markdown/execute` importing Pages and attachments into the vault.
+    pub async fn execute_markdown_import(
+        &self,
+        source_dir: &str,
+        options: &MarkdownImportOptions,
+    ) -> Result<MarkdownImportResult, ClientError> {
+        let endpoint = self.endpoint(&["v1", "import-markdown", "execute"])?;
+        let resp = self
+            .http
+            .post(endpoint)
+            .bearer_auth(&self.token)
+            .json(&MarkdownImportBody {
+                source_dir,
+                options,
             })
             .send()
             .await?;

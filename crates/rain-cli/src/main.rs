@@ -19,11 +19,12 @@ use clap::Parser as _;
 use rain_core::{
     CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets,
     DailyNotesPreferences, EditBatch, EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions,
-    ExportReport, FolderPath, ImportOptions, MAX_READ_CELLS, PageExportFormat, PageExportOptions,
-    PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError,
-    build_clipped_page_markdown, export_page_html, export_page_pdf, free_import_target,
-    html_to_clipped_article, plan_import_file_with_options, resolve_clip_path, serialize_page,
-    validate_clip_url,
+    ExportReport, FolderPath, ImportOptions, MAX_READ_CELLS, MarkdownImportConflictPolicy,
+    MarkdownImportOptions, MarkdownImportPlan, MarkdownImportResult, PageExportFormat,
+    PageExportOptions, PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter, VaultError,
+    build_clipped_page_markdown, execute_markdown_import, export_page_html, export_page_pdf,
+    free_import_target, html_to_clipped_article, plan_import_file_with_options,
+    plan_markdown_import, resolve_clip_path, serialize_page, validate_clip_url,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -445,6 +446,24 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             )
             .await
         }
+        Command::ImportVault {
+            source_dir,
+            dest_folder,
+            on_conflict,
+            dry_run,
+        } => {
+            handle_import_vault_cmd(
+                vault_flag,
+                server_flag,
+                token_flag,
+                &source_dir,
+                dest_folder.as_deref(),
+                on_conflict.into(),
+                dry_run,
+                json_out,
+            )
+            .await
+        }
         Command::Mcp => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             mcp_stdio::run_stdio_mcp(backend).await
@@ -547,6 +566,99 @@ async fn handle_clip_cmd(
                 .create_page(target, Some(article.title.clone()), Some(markdown))
                 .map_err(|err| err.to_string())?;
             emit_clipped_page(&page, json_out);
+        }
+    }
+    Ok(())
+}
+
+fn emit_import_plan(plan: &MarkdownImportPlan, json_out: bool) {
+    if json_out {
+        emit_json_ok(plan);
+        return;
+    }
+    println!("Import plan for {}:", plan.source_root.display());
+    let active_pages = plan.pages.iter().filter(|page| !page.skipped).count();
+    println!(
+        "  Pages: {active_pages} ({} renamed, {} skipped)",
+        plan.renamed_conflicts, plan.skipped_conflicts
+    );
+    println!("  Attachments: {}", plan.attachments.len());
+    println!("  Converted embeds: {}", plan.converted_embeds);
+    println!(
+        "  Conflicts: {}",
+        plan.skipped_conflicts + plan.renamed_conflicts
+    );
+    for warning in &plan.warnings {
+        println!("  Warning: {warning}");
+    }
+}
+
+fn emit_import_result(result: &MarkdownImportResult, json_out: bool) {
+    if json_out {
+        emit_json_ok(result);
+        return;
+    }
+    println!(
+        "Imported {} pages and {} attachments.",
+        result.imported_pages.len(),
+        result.imported_attachments.len()
+    );
+    println!("  Converted embeds: {}", result.converted_embeds);
+    println!(
+        "  Conflicts: {} renamed, {} skipped",
+        result.renamed_conflicts, result.skipped_conflicts
+    );
+    for warning in &result.warnings {
+        println!("  Warning: {warning}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_import_vault_cmd(
+    vault_flag: Option<&Path>,
+    server_flag: Option<&str>,
+    token_flag: Option<&str>,
+    source_dir: &Path,
+    dest_folder: Option<&str>,
+    on_conflict: MarkdownImportConflictPolicy,
+    dry_run: bool,
+    json_out: bool,
+) -> Result<(), String> {
+    let options = MarkdownImportOptions {
+        dest_folder: dest_folder
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        on_conflict,
+    };
+    let source_str = source_dir.to_string_lossy().into_owned();
+    let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+    match backend {
+        Backend::Remote(client) => {
+            if dry_run {
+                let plan = client
+                    .plan_markdown_import(&source_str, &options)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                emit_import_plan(&plan, json_out);
+            } else {
+                let result = client
+                    .execute_markdown_import(&source_str, &options)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                emit_import_result(&result, json_out);
+            }
+        }
+        Backend::Local(mut vault) => {
+            if dry_run {
+                let plan = plan_markdown_import(&vault, source_dir, &options)
+                    .map_err(|err| err.to_string())?;
+                emit_import_plan(&plan, json_out);
+            } else {
+                let result = execute_markdown_import(&mut vault, source_dir, &options)
+                    .map_err(|err| err.to_string())?;
+                emit_import_result(&result, json_out);
+            }
         }
     }
     Ok(())

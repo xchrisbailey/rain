@@ -472,6 +472,14 @@ impl RainServer {
             )
             .route("/v1/templates/apply", post(routes::apply_template))
             .route("/v1/clip", post(routes::clip_url))
+            .route(
+                "/v1/import-markdown/plan",
+                post(routes::plan_markdown_import),
+            )
+            .route(
+                "/v1/import-markdown/execute",
+                post(routes::execute_markdown_import),
+            )
             .route("/v1/events", get(routes::ws_events))
             .route("/v1/pair/start", post(routes::pair_start))
             .route("/v1/devices", get(routes::list_devices))

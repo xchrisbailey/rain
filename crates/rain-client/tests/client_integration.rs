@@ -2,7 +2,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use rain_client::{ClientError, RainClient, parse_pairing_uri};
-use rain_core::{PagePath, PageRevision, TodoFilter, VaultEvent};
+use rain_core::{
+    MarkdownImportConflictPolicy, MarkdownImportOptions, PagePath, PageRevision, TodoFilter,
+    VaultEvent,
+};
 use rain_server::{RainServer, ServerConfig};
 use tempfile::TempDir;
 
@@ -4566,6 +4569,109 @@ async fn client_sheet_charts_round_trip_through_overview_and_reverse() {
         .unwrap();
     let overview = client.read_spreadsheet(&path).await.unwrap();
     assert!(overview.sheets[0].charts.is_empty());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_markdown_import_plan_execute_and_conflicts() {
+    let tmp = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    std::fs::create_dir_all(source.path().join(".obsidian")).unwrap();
+    std::fs::write(source.path().join(".obsidian/app.json"), "{}").unwrap();
+    std::fs::create_dir_all(source.path().join("assets")).unwrap();
+    std::fs::write(source.path().join("assets/hero.png"), b"hero-bytes").unwrap();
+    std::fs::create_dir_all(source.path().join("Guides")).unwrap();
+    std::fs::write(
+        source.path().join("Guides/Welcome.md"),
+        "---
+title: Welcome
+# comment
+custom_key: kept
+---
+
+![[hero.png|300]]
+
+> [!WARNING] Careful
+",
+    )
+    .unwrap();
+
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let source_str = source.path().to_str().unwrap();
+    let options = MarkdownImportOptions {
+        dest_folder: Some("Imported".to_owned()),
+        on_conflict: MarkdownImportConflictPolicy::Rename,
+    };
+
+    let plan = client
+        .plan_markdown_import(source_str, &options)
+        .await
+        .unwrap();
+    assert_eq!(plan.pages.len(), 1);
+    assert_eq!(
+        plan.pages[0].dest_path.as_str(),
+        "Imported/Guides/Welcome.md"
+    );
+    assert_eq!(plan.attachments.len(), 1);
+    assert_eq!(plan.converted_embeds, 1);
+    assert!(!tmp.path().join("Imported/Guides/Welcome.md").exists());
+
+    let result = client
+        .execute_markdown_import(source_str, &options)
+        .await
+        .unwrap();
+    assert_eq!(result.imported_pages.len(), 1);
+    assert_eq!(result.imported_attachments.len(), 1);
+    assert_eq!(result.converted_embeds, 1);
+    let page = client
+        .read_page("Imported/Guides/Welcome.md")
+        .await
+        .unwrap();
+    assert_eq!(
+        page.frontmatter.extra.get("custom_key").map(String::as_str),
+        Some("kept")
+    );
+    let disk = std::fs::read_to_string(tmp.path().join("Imported/Guides/Welcome.md")).unwrap();
+    assert!(disk.contains("# comment"), "{disk}");
+    assert!(disk.contains("![hero.png](attachments/hero.png)"), "{disk}");
+    assert!(disk.contains("> [!warning] Careful"), "{disk}");
+    let attachments = client.list_attachments().await.unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].path.as_str(), "attachments/hero.png");
+    assert_eq!(attachments[0].size_bytes, "hero-bytes".len() as u64);
+
+    // Skip conflict keeps existing Page; Rename creates a new one.
+    let skip = MarkdownImportOptions {
+        dest_folder: Some("Imported".to_owned()),
+        on_conflict: MarkdownImportConflictPolicy::Skip,
+    };
+    let skipped = client
+        .execute_markdown_import(source_str, &skip)
+        .await
+        .unwrap();
+    assert!(skipped.imported_pages.is_empty());
+    assert_eq!(skipped.skipped_conflicts, 1);
+    let renamed = client
+        .execute_markdown_import(source_str, &options)
+        .await
+        .unwrap();
+    assert_eq!(renamed.renamed_conflicts, 1);
+    assert_eq!(
+        renamed.imported_pages[0].as_str(),
+        "Imported/Guides/Welcome (2).md"
+    );
+
+    // Missing source returns a client BadRequest error.
+    let err = client
+        .plan_markdown_import(
+            tmp.path().join("missing-source").to_str().unwrap(),
+            &options,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)), "{err}");
 
     handle.shutdown().await;
 }

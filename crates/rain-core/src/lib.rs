@@ -8,6 +8,7 @@ pub mod domain;
 pub mod export;
 pub mod graph;
 pub mod history;
+pub mod import_md;
 pub mod index;
 pub mod markdown;
 pub mod paths;
@@ -37,6 +38,11 @@ pub use graph::{GraphEdge, GraphNode, VaultGraph};
 pub use history::{
     ActivityEntry, ActivitySource, DiffLine, DiffLineKind, MAX_ACTIVITY_ENTRIES,
     MAX_SNAPSHOTS_PER_PAGE, PageHistoryDiff, PageSnapshotSummary, compute_line_diff,
+};
+pub use import_md::{
+    MarkdownImportConflictPolicy, MarkdownImportOptions, MarkdownImportPlan, MarkdownImportResult,
+    PlannedAttachment, PlannedMarkdownPage, execute_markdown_import, plan_markdown_import,
+    rewrite_obsidian_markdown,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{

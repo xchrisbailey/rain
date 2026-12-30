@@ -7157,3 +7157,311 @@ fn quick_capture_deep_link_prefills_and_appends_to_inbox() {
     assert!(rt.overflow_warnings().is_empty());
     assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
 }
+
+#[test]
+fn import_markdown_modal_preview_execute_open_and_themes() {
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    let source = TempDir::new().unwrap();
+    fs::create_dir_all(source.path().join(".obsidian")).unwrap();
+    fs::write(source.path().join(".obsidian/config.json"), "{\"x\":1}").unwrap();
+    fs::create_dir_all(source.path().join("assets")).unwrap();
+    fs::write(source.path().join("assets/hero.png"), TINY_PNG).unwrap();
+    fs::create_dir_all(source.path().join("Guides")).unwrap();
+    fs::write(
+        source.path().join("Guides/Welcome.md"),
+        "---\ntitle: Welcome\n# kept comment\ncustom_key: kept\n---\n\n![[hero.png|300]]\n\n> [!NOTE] Callout\n",
+    )
+    .unwrap();
+
+    assert!(PaletteAction::ALL.iter().any(|action| {
+        *action == PaletteAction::ImportMarkdownFolder
+            && action.label() == "Import Markdown / Obsidian Folder..."
+    }));
+
+    // Settings Vault tab exposes the entry point and opens the modal.
+    rt.update(|app, _tx| {
+        app.open_settings_modal();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-import-md-btn").is_some());
+    rt.click("settings-import-md-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.import_md_modal.is_some());
+    for key in [
+        "import-md-modal",
+        "import-md-source",
+        "import-md-dest",
+        "import-md-choose-btn",
+        "import-md-policy-rename",
+        "import-md-policy-skip",
+        "import-md-preview-btn",
+        "import-md-run-btn",
+        "import-md-close-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key}");
+    }
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in import modal: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in import modal: {:?}",
+        rt.key_warnings()
+    );
+
+    // Empty source shows inline error feedback without touching the vault.
+    rt.click("import-md-preview-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("import-md-error").is_some());
+    let err = rt
+        .state
+        .import_md_modal
+        .as_ref()
+        .and_then(|modal| modal.error.clone())
+        .expect("expected empty source error");
+    assert!(err.contains("source folder"), "{err}");
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows with import error: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings with import error: {:?}",
+        rt.key_warnings()
+    );
+
+    // Preview a temp Obsidian folder with a dry-run plan.
+    let source_str = source.path().to_str().unwrap().to_owned();
+    rt.update(move |app, _tx| {
+        if let Some(modal) = app.import_md_modal.as_mut() {
+            modal.source_input.replace_text(source_str);
+            modal.dest_folder_input.replace_text("Imported");
+        }
+        app.preview_markdown_import();
+    });
+    pump_until(&mut rt, |app| {
+        app.import_md_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.busy && (modal.plan.is_some() || modal.error.is_some()))
+    });
+    rt.frame(1.0 / 60.0);
+    let plan = rt
+        .state
+        .import_md_modal
+        .as_ref()
+        .and_then(|modal| modal.plan.clone())
+        .expect("expected import plan");
+    assert_eq!(plan.pages.len(), 1);
+    assert_eq!(plan.attachments.len(), 1);
+    assert_eq!(plan.converted_embeds, 1);
+    assert_eq!(plan.warnings, Vec::<String>::new());
+    assert!(!tmp.path().join("Imported/Guides/Welcome.md").exists());
+    assert!(rt.find("import-md-plan-summary").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows with import plan: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings with import plan: {:?}",
+        rt.key_warnings()
+    );
+
+    // Conflict policy toggle updates state and clears the stale plan.
+    rt.click("import-md-policy-skip");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.import_md_modal.as_ref().unwrap().on_conflict,
+        rain_core::MarkdownImportConflictPolicy::Skip
+    );
+    rt.click("import-md-policy-rename");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.import_md_modal.as_ref().unwrap().on_conflict,
+        rain_core::MarkdownImportConflictPolicy::Rename
+    );
+
+    // Run the import, verify summary, disk output and vault refresh.
+    rt.click("import-md-run-btn");
+    pump_until(&mut rt, |app| {
+        app.import_md_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.busy && (modal.result.is_some() || modal.error.is_some()))
+    });
+    rt.frame(1.0 / 60.0);
+    let result = rt
+        .state
+        .import_md_modal
+        .as_ref()
+        .and_then(|modal| modal.result.clone())
+        .expect("expected import result");
+    assert_eq!(result.imported_pages.len(), 1);
+    assert_eq!(
+        result.imported_pages[0].as_str(),
+        "Imported/Guides/Welcome.md"
+    );
+    assert_eq!(result.imported_attachments.len(), 1);
+    assert_eq!(result.converted_embeds, 1);
+    assert!(rt.find("import-md-result-summary").is_some());
+    assert_eq!(
+        rt.state.status_notice.as_deref(),
+        Some("Imported 1 pages and 1 attachments")
+    );
+    let disk = fs::read_to_string(tmp.path().join("Imported/Guides/Welcome.md")).unwrap();
+    assert!(disk.contains("custom_key: kept"), "{disk}");
+    assert!(disk.contains("# kept comment"), "{disk}");
+    assert!(disk.contains("![hero.png](attachments/hero.png)"), "{disk}");
+    assert!(disk.contains("> [!note] Callout"), "{disk}");
+    assert!(!disk.contains(".obsidian"), "{disk}");
+    let attachment_path = result.imported_attachments[0].as_str().to_owned();
+    assert_eq!(
+        fs::read(tmp.path().join(&attachment_path)).unwrap(),
+        TINY_PNG.to_vec()
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after import: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings after import: {:?}",
+        rt.key_warnings()
+    );
+
+    pump_until(&mut rt, |app| {
+        app.pages
+            .iter()
+            .any(|page| page.path.as_str() == "Imported/Guides/Welcome.md")
+    });
+    rt.update(|app, _tx| {
+        app.open_page("Imported/Guides/Welcome.md");
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Imported/Guides/Welcome.md")
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_view, ActiveView::Editor);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after opening imported page: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings after opening imported page: {:?}",
+        rt.key_warnings()
+    );
+
+    // Zero overflows and zero key warnings across all 4 presets in Light and Dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let plan_clone = plan.clone();
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+                app.open_import_md_modal();
+                if let Some(modal) = app.import_md_modal.as_mut() {
+                    modal.source_input.replace_text("/tmp/obsidian-vault");
+                    modal.dest_folder_input.replace_text("Imported");
+                    modal.plan = Some(plan_clone);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in import modal plan ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in import modal plan ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            for key in [
+                "import-md-modal",
+                "import-md-source",
+                "import-md-dest",
+                "import-md-choose-btn",
+                "import-md-policy-rename",
+                "import-md-policy-skip",
+                "import-md-preview-btn",
+                "import-md-run-btn",
+                "import-md-close-btn",
+                "import-md-plan-summary",
+            ] {
+                assert!(
+                    rt.find(key).is_some(),
+                    "missing {key} in import modal ({preset:?}, {mode:?})"
+                );
+            }
+
+            let result_clone = result.clone();
+            rt.update(move |app, _tx| {
+                if let Some(modal) = app.import_md_modal.as_mut() {
+                    modal.plan = None;
+                    modal.result = Some(result_clone);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in import modal result ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in import modal result ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            assert!(rt.find("import-md-result-summary").is_some());
+
+            rt.update(|app, _tx| {
+                if let Some(modal) = app.import_md_modal.as_mut() {
+                    modal.result = None;
+                    modal.error = Some(
+                        "invalid markdown import: source folder does not exist: /missing/vault"
+                            .to_owned(),
+                    );
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in import modal error ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in import modal error ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            assert!(rt.find("import-md-error").is_some());
+        }
+    }
+    rt.update(|app, _tx| {
+        app.close_import_md_modal();
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::System;
+    });
+    rt.frame(1.0 / 60.0);
+}

@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
-use rain_core::{Page, PagePath, VaultEvent};
+use rain_core::{MarkdownImportPlan, MarkdownImportResult, Page, PagePath, VaultEvent};
 use rain_server::mcp::JsonRpcResponse;
 use rain_server::protocol::{
     AddTodoResponse, BacklinksResponse, ConflictResponse, DeviceListResponse, HealthResponse,
@@ -3041,6 +3041,139 @@ async fn streamable_http_mcp_v2_sheet_conditional_formats_and_charts() {
         let result = call(name, arguments).await;
         assert_eq!(result["isError"], true, "{name} should refuse: {result}");
     }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn import_markdown_plan_execute_events_and_refusals() {
+    let tmp = TempDir::new().unwrap();
+    let source = TempDir::new().unwrap();
+    fs::create_dir_all(source.path().join(".obsidian")).unwrap();
+    fs::write(
+        source.path().join(".obsidian/config.json"),
+        "{\"legacyEditor\":false}",
+    )
+    .unwrap();
+    fs::create_dir_all(source.path().join("assets")).unwrap();
+    fs::write(source.path().join("assets/hero.png"), b"\x89PNG-hero").unwrap();
+    fs::create_dir_all(source.path().join("Guides")).unwrap();
+    fs::write(
+        source.path().join("Guides/Welcome.md"),
+        "---\ntitle: Welcome\n# kept\ncustom_key: kept\n---\n\n![[hero.png|300]]\n\n> [!NOTE] Callout\n",
+    )
+    .unwrap();
+
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let mut events = handle.subscribe_events();
+    let http = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+    let body = json!({
+        "source_dir": source.path().to_str().unwrap(),
+        "options": { "dest_folder": "Imported", "on_conflict": "rename" },
+    });
+
+    // Dry-run plan does not touch the vault.
+    let resp = http
+        .post(format!("{base}/v1/import-markdown/plan"))
+        .bearer_auth(tok)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let plan: MarkdownImportPlan = resp.json().await.unwrap();
+    assert_eq!(plan.pages.len(), 1);
+    assert_eq!(plan.attachments.len(), 1);
+    assert_eq!(plan.converted_embeds, 1);
+    assert!(plan.warnings.is_empty(), "{:?}", plan.warnings);
+    assert!(!tmp.path().join("Imported/Guides/Welcome.md").exists());
+
+    // Missing source folder is a 400 and leaves the vault untouched.
+    let resp = http
+        .post(format!("{base}/v1/import-markdown/plan"))
+        .bearer_auth(tok)
+        .json(&json!({ "source_dir": tmp.path().join("missing").to_str().unwrap() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Execute imports the Page and attachment and broadcasts both events.
+    let resp = http
+        .post(format!("{base}/v1/import-markdown/execute"))
+        .bearer_auth(tok)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let result: MarkdownImportResult = resp.json().await.unwrap();
+    assert_eq!(result.imported_pages.len(), 1);
+    assert_eq!(
+        result.imported_pages[0].as_str(),
+        "Imported/Guides/Welcome.md"
+    );
+    assert_eq!(result.imported_attachments.len(), 1);
+    assert_eq!(result.converted_embeds, 1);
+    let disk = fs::read_to_string(tmp.path().join("Imported/Guides/Welcome.md")).unwrap();
+    assert!(disk.contains("custom_key: kept"), "{disk}");
+    assert!(disk.contains("# kept"), "{disk}");
+    assert!(disk.contains("![hero.png](attachments/hero.png)"), "{disk}");
+    assert!(disk.contains("> [!note] Callout"), "{disk}");
+    assert_eq!(
+        fs::read(tmp.path().join("attachments/hero.png")).unwrap(),
+        b"\x89PNG-hero"
+    );
+
+    let mut saw_rescan = false;
+    let mut saw_folders = false;
+    for _ in 0..2 {
+        match tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            VaultEvent::VaultRescanned => saw_rescan = true,
+            VaultEvent::FoldersChanged => saw_folders = true,
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+    assert!(saw_rescan && saw_folders);
+
+    // Conflict skip leaves the existing Page and reports the skip.
+    let resp = http
+        .post(format!("{base}/v1/import-markdown/execute"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "source_dir": source.path().to_str().unwrap(),
+            "options": { "dest_folder": "Imported", "on_conflict": "skip" },
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let skipped: MarkdownImportResult = resp.json().await.unwrap();
+    assert!(skipped.imported_pages.is_empty());
+    assert_eq!(skipped.skipped_conflicts, 1);
+    assert!(skipped.imported_attachments.is_empty());
+
+    // Rename creates a unique suffixed Page.
+    let resp = http
+        .post(format!("{base}/v1/import-markdown/execute"))
+        .bearer_auth(tok)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let renamed: MarkdownImportResult = resp.json().await.unwrap();
+    assert_eq!(renamed.renamed_conflicts, 1);
+    assert_eq!(
+        renamed.imported_pages[0].as_str(),
+        "Imported/Guides/Welcome (2).md"
+    );
 
     handle.shutdown().await;
 }

@@ -103,6 +103,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         |s| s.open_clip_modal(),
     ));
     items.push(menu_item(
+        "file.import_markdown",
+        "File",
+        "Import Markdown / Obsidian Folder...",
+        None,
+        |s| s.open_import_md_modal(),
+    ));
+    items.push(menu_item(
         "file.import",
         "File",
         "Import Spreadsheet...",

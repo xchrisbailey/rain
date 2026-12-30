@@ -16,6 +16,7 @@ pub mod grid;
 pub mod history_modal;
 pub mod home_view;
 pub mod icons;
+pub mod import_md_modal;
 pub mod pair_modal;
 pub mod palette;
 pub mod quit_modal;

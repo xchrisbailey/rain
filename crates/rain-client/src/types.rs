@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 
 use rain_core::{
     ActivityEntry, AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences,
-    CalendarSource, CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page,
-    PagePath, PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, ResultChange,
-    SavedView, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary,
-    TagSummary, TemplatePreferences, TemplateSummary, TodoItem, TrashItem,
+    CalendarSource, CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter,
+    MarkdownImportOptions, OutgoingLink, Page, PagePath, PageQueryRow, PageRevision,
+    PageSnapshotSummary, PageSummary, ResultChange, SavedView, SearchHit, SheetCellRef,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences,
+    TemplateSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -279,6 +280,12 @@ pub(crate) struct ClipUrlBody<'a> {
     pub(crate) tags: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) html: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct MarkdownImportBody<'a> {
+    pub(crate) source_dir: &'a str,
+    pub(crate) options: &'a MarkdownImportOptions,
 }
 
 #[derive(Serialize)]

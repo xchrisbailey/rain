@@ -4,10 +4,11 @@ use std::collections::BTreeSet;
 
 use rain_core::{
     ActivityEntry, AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences,
-    CalendarSource, CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page,
-    PagePath, PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, RestoreOutcome,
-    ResultChange, SavedView, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, TodoItem, TrashItem,
+    CalendarSource, CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter,
+    MarkdownImportOptions, OutgoingLink, Page, PagePath, PageQueryRow, PageRevision,
+    PageSnapshotSummary, PageSummary, RestoreOutcome, ResultChange, SavedView, SearchHit,
+    SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary,
+    TemplatePreferences, TemplateSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +174,16 @@ pub struct ClipRequest {
     /// Optional pre-fetched HTML override used for offline/deterministic clipping.
     #[serde(default)]
     pub html: Option<String>,
+}
+
+/// Request body for `POST /v1/import-markdown/plan` and `POST /v1/import-markdown/execute`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownImportRequest {
+    /// Source folder path on the server host.
+    pub source_dir: String,
+    /// Destination folder and conflict policy options.
+    #[serde(default)]
+    pub options: MarkdownImportOptions,
 }
 
 /// Request body for `POST /v1/pages`.

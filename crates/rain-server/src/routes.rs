@@ -31,14 +31,14 @@ use crate::protocol::{
     CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse,
     DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse,
     DeleteViewResponse, DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse,
-    HealthResponse, ImportSpreadsheetRequest, OpenDailyNoteRequest, PageHistoryResponse,
-    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, QueryResponse,
-    RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest, RestoreTrashRequest,
-    ResultChangeResponse, RevokeDeviceResponse, SearchResponse, SetPagePropertyRequest,
-    SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse, TemplateListResponse,
-    TodoListResponse, ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
-    UpdateDailyPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
-    ViewListResponse,
+    HealthResponse, ImportSpreadsheetRequest, MarkdownImportRequest, OpenDailyNoteRequest,
+    PageHistoryResponse, PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest,
+    QueryResponse, RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest,
+    RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse, SearchResponse,
+    SetPagePropertyRequest, SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse,
+    TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
+    UpdateCalendarPreferencesRequest, UpdateDailyPreferencesRequest, UpdateFolderMetaRequest,
+    UpdatePageRequest, VaultInfoResponse, ViewListResponse,
 };
 
 fn percent_encode(bytes: &[u8]) -> String {
@@ -152,6 +152,7 @@ fn map_vault_error(err: VaultError) -> Response {
             ),
         ),
         VaultError::InvalidAttachment(message) => json_error(StatusCode::BAD_REQUEST, message),
+        VaultError::InvalidImport(message) => json_error(StatusCode::BAD_REQUEST, message),
         other => json_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
 }
@@ -959,6 +960,35 @@ pub(crate) async fn clip_url(
                 let _ = state.events_tx.send(VaultEvent::FoldersChanged);
             }
             (StatusCode::CREATED, Json(page)).into_response()
+        }
+        Err(err) => map_vault_error(err),
+    }
+}
+
+pub(crate) async fn plan_markdown_import(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MarkdownImportRequest>,
+) -> Response {
+    let source_dir = std::path::Path::new(req.source_dir.trim());
+    let vault = state.vault.lock().await;
+    match rain_core::plan_markdown_import(&vault, source_dir, &req.options) {
+        Ok(plan) => Json(plan).into_response(),
+        Err(err) => map_vault_error(err),
+    }
+}
+
+pub(crate) async fn execute_markdown_import(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MarkdownImportRequest>,
+) -> Response {
+    let source_dir = std::path::Path::new(req.source_dir.trim());
+    let mut vault = state.vault.lock().await;
+    match rain_core::execute_markdown_import(&mut vault, source_dir, &req.options) {
+        Ok(result) => {
+            drop(vault);
+            let _ = state.events_tx.send(VaultEvent::VaultRescanned);
+            let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            Json(result).into_response()
         }
         Err(err) => map_vault_error(err),
     }

@@ -233,6 +233,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 41: Quick Capture overlay shortcut, Today/Inbox capture, deep link, themes.
     scenario_39_quick_capture(&mut rt, tmp.path())?;
 
+    // Scenario 42: Obsidian / Markdown folder importer modal, preview, import, and themes.
+    scenario_39_markdown_importer(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -6615,6 +6618,259 @@ fn scenario_38_web_clipper(
     });
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 38 (done)")?;
+    Ok(())
+}
+
+fn scenario_39_markdown_importer(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    rt.enable_key_warnings();
+    let source = TempDir::new().map_err(|e| format!("scenario 41: temp source: {e}"))?;
+    let src = source.path();
+    fs::create_dir_all(src.join(".obsidian"))
+        .map_err(|e| format!("scenario 41: create .obsidian: {e}"))?;
+    fs::write(src.join(".obsidian/config.json"), "{\"x\":1}")
+        .map_err(|e| format!("scenario 41: write .obsidian config: {e}"))?;
+    fs::create_dir_all(src.join("assets"))
+        .map_err(|e| format!("scenario 41: create assets: {e}"))?;
+    fs::write(src.join("assets/hero.png"), TINY_PNG)
+        .map_err(|e| format!("scenario 41: write hero.png: {e}"))?;
+    fs::create_dir_all(src.join("Guides"))
+        .map_err(|e| format!("scenario 41: create Guides: {e}"))?;
+    fs::write(
+        src.join("Guides/Welcome.md"),
+        "---\ntitle: Welcome\n# kept comment\ncustom_key: kept\n---\n\n![[hero.png|300]]\n\n> [!NOTE] Callout\n",
+    )
+    .map_err(|e| format!("scenario 41: write Welcome.md: {e}"))?;
+
+    rt.update(|app, _tx| {
+        app.close_overlays();
+        app.open_home_view();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if !PaletteAction::ALL.iter().any(|action| {
+        *action == PaletteAction::ImportMarkdownFolder
+            && action.label() == "Import Markdown / Obsidian Folder..."
+    }) {
+        return Err("scenario 41: palette action missing".into());
+    }
+
+    // Settings Vault tab opens the modal.
+    rt.update(|app, _tx| {
+        app.open_settings_modal();
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.find("settings-import-md-btn").is_none() {
+        return Err("scenario 41: settings import button missing".into());
+    }
+    rt.click("settings-import-md-btn");
+    rt.frame(1.0 / 60.0);
+    if rt.state.import_md_modal.is_none() {
+        return Err("scenario 41: expected import modal to open".into());
+    }
+    for key in [
+        "import-md-modal",
+        "import-md-source",
+        "import-md-dest",
+        "import-md-choose-btn",
+        "import-md-policy-rename",
+        "import-md-policy-skip",
+        "import-md-preview-btn",
+        "import-md-run-btn",
+        "import-md-close-btn",
+    ] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 41: missing {key}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 41 (import modal)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 41: key warnings in import modal: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    let source_str = src.to_string_lossy().into_owned();
+    rt.update(move |app, _tx| {
+        if let Some(modal) = app.import_md_modal.as_mut() {
+            modal.source_input.replace_text(source_str);
+            modal.dest_folder_input.replace_text("Imported");
+        }
+        app.preview_markdown_import();
+    });
+    pump_until(rt, "scenario 41: preview plan", |app| {
+        app.import_md_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.busy && (modal.plan.is_some() || modal.error.is_some()))
+    })?;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let Some(plan) = rt
+        .state
+        .import_md_modal
+        .as_ref()
+        .and_then(|modal| modal.plan.clone())
+    else {
+        return Err(format!(
+            "scenario 41: preview failed: {:?}",
+            rt.state
+                .import_md_modal
+                .as_ref()
+                .and_then(|modal| modal.error.clone())
+        ));
+    };
+    if plan.pages.len() != 1 || plan.attachments.len() != 1 || plan.converted_embeds != 1 {
+        return Err(format!("scenario 41: unexpected plan: {plan:?}"));
+    }
+    if rt.find("import-md-plan-summary").is_none() {
+        return Err("scenario 41: plan summary missing".into());
+    }
+    assert_no_overflows(rt, "scenario 41 (import plan)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 41: key warnings with plan: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    rt.update(|app, _tx| {
+        app.run_markdown_import();
+    });
+    pump_until(rt, "scenario 41: import finished", |app| {
+        app.import_md_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.busy && (modal.result.is_some() || modal.error.is_some()))
+    })?;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let Some(result) = rt
+        .state
+        .import_md_modal
+        .as_ref()
+        .and_then(|modal| modal.result.clone())
+    else {
+        return Err(format!(
+            "scenario 41: import failed: {:?}",
+            rt.state
+                .import_md_modal
+                .as_ref()
+                .and_then(|modal| modal.error.clone())
+        ));
+    };
+    if result.imported_pages.len() != 1
+        || result.imported_pages[0].as_str() != "Imported/Guides/Welcome.md"
+        || result.imported_attachments.len() != 1
+        || result.converted_embeds != 1
+    {
+        return Err(format!("scenario 41: unexpected result: {result:?}"));
+    }
+    if rt.find("import-md-result-summary").is_none() {
+        return Err("scenario 41: result summary missing".into());
+    }
+    let disk = fs::read_to_string(vault.join("Imported/Guides/Welcome.md"))
+        .map_err(|e| format!("scenario 41: read imported page: {e}"))?;
+    for expected in [
+        "custom_key: kept",
+        "# kept comment",
+        "![hero.png](attachments/hero.png)",
+        "> [!note] Callout",
+    ] {
+        if !disk.contains(expected) {
+            return Err(format!(
+                "scenario 41: expected {expected:?} in imported page:\n{disk}"
+            ));
+        }
+    }
+    if disk.contains(".obsidian") {
+        return Err("scenario 41: hidden folder leaked into page".into());
+    }
+    let attachment_path = result.imported_attachments[0].as_str().to_owned();
+    let attachment_bytes = fs::read(vault.join(&attachment_path))
+        .map_err(|e| format!("scenario 41: read attachment: {e}"))?;
+    if attachment_bytes != TINY_PNG {
+        return Err("scenario 41: attachment bytes differ".into());
+    }
+    assert_no_overflows(rt, "scenario 41 (import result)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 41: key warnings after import: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    pump_until(rt, "scenario 41: imported page listed", |app| {
+        app.pages
+            .iter()
+            .any(|page| page.path.as_str() == "Imported/Guides/Welcome.md")
+    })?;
+    rt.update(|app, _tx| {
+        app.open_page("Imported/Guides/Welcome.md");
+    });
+    pump_until(rt, "scenario 41: imported page opened", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Imported/Guides/Welcome.md")
+    })?;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.active_view != ActiveView::Editor {
+        return Err("scenario 41: imported page did not open in Editor".into());
+    }
+    assert_no_overflows(rt, "scenario 41 (imported page)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 41: key warnings after opening page: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            let plan_clone = plan.clone();
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+                app.open_import_md_modal();
+                if let Some(modal) = app.import_md_modal.as_mut() {
+                    modal.source_input.replace_text("/tmp/obsidian-vault");
+                    modal.dest_folder_input.replace_text("Imported");
+                    modal.plan = Some(plan_clone);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(
+                rt,
+                &format!("scenario 41 (import modal {preset:?} {mode:?})"),
+            )?;
+            if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                return Err(format!(
+                    "scenario 41: key warnings in import modal {preset:?} {mode:?}: {:?}",
+                    rt.key_warnings()
+                ));
+            }
+            if rt.find("import-md-plan-summary").is_none() {
+                return Err("scenario 41: plan summary missing in theme loop".into());
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.close_import_md_modal();
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 41 (done)")?;
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rain_core::PageExportFormat;
+use rain_core::{MarkdownImportConflictPolicy, PageExportFormat};
 
 #[derive(Parser, Debug)]
 #[command(name = "rain", version, about = "Local-first Markdown second brain")]
@@ -87,6 +87,20 @@ pub enum Command {
         /// Read HTML from a local file instead of fetching the URL.
         #[arg(long = "html-file")]
         html_file: Option<PathBuf>,
+    },
+    /// Import a Markdown or Obsidian folder into the vault as plain GFM Pages.
+    ImportVault {
+        /// Source folder containing Markdown files and attachments.
+        source_dir: PathBuf,
+        /// Optional destination folder inside the vault.
+        #[arg(long)]
+        dest_folder: Option<String>,
+        /// How to handle Pages that already exist at the destination path.
+        #[arg(long, value_enum, default_value = "rename")]
+        on_conflict: ImportConflictArg,
+        /// Show the import plan without writing anything to the vault.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// List, create, update icon/color, rename, or delete vault folders.
     Folder {
@@ -438,6 +452,25 @@ pub enum PageExportFormatArg {
     Html,
     /// Pure-Rust PDF 1.4 document.
     Pdf,
+}
+
+/// CLI value for `rain import-vault --on-conflict`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum ImportConflictArg {
+    /// Import conflicts under a unique suffixed name such as `Name (2).md`.
+    #[default]
+    Rename,
+    /// Leave existing Pages untouched and skip incoming conflicts.
+    Skip,
+}
+
+impl From<ImportConflictArg> for MarkdownImportConflictPolicy {
+    fn from(value: ImportConflictArg) -> Self {
+        match value {
+            ImportConflictArg::Rename => Self::Rename,
+            ImportConflictArg::Skip => Self::Skip,
+        }
+    }
 }
 
 impl From<PageExportFormatArg> for PageExportFormat {

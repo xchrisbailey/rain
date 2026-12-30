@@ -806,6 +806,9 @@ pub enum VaultError {
     /// An attachment name or path was invalid.
     #[error("invalid attachment: {0}")]
     InvalidAttachment(String),
+    /// A Markdown folder import source or destination was rejected.
+    #[error("invalid markdown import: {0}")]
+    InvalidImport(String),
 }
 
 /// On-disk envelope for saved database views in `.rain/views.json`.

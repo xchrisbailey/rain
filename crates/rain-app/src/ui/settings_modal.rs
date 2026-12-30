@@ -318,6 +318,40 @@ fn vault_tab(
                 ),
         );
 
+    let import_md_row = row()
+        .key("settings-import-md-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            palette
+                .style_control(
+                    el().key("settings-import-md-btn")
+                        .role("button")
+                        .label("Import Markdown / Obsidian Folder...")
+                        .px(10.0)
+                        .py(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_import_md_modal();
+                })
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::FOLDER_OPEN, 13.0).color(palette.fg_muted))
+                        .child(
+                            text("Import Markdown / Obsidian Folder...")
+                                .font(small_style)
+                                .color(palette.fg),
+                        ),
+                ),
+        );
+
     let recent = if state.settings.recent_vaults.is_empty() {
         col().key("settings-recent-empty").w_full().child(
             text("No recent vaults yet.")
@@ -392,6 +426,7 @@ fn vault_tab(
         )
         .child(path_row)
         .child(choose_row)
+        .child(import_md_row)
         .child(
             text("RECENT VAULTS")
                 .key("settings-recent-heading")

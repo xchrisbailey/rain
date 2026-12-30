@@ -41,6 +41,7 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain page delete <path> [--permanent] --json` (moves to `.rain/trash/` unless `--permanent`)
 - `rain page rename <from> <to> [--update-links] --json`
 - `rain clip <url> [--path <dest>] [--tag <t>...] [--html-file <path>] --json` (clips a public http(s) web page into a clean GFM Markdown Page with `title`, `source`, `clipped_at`, and `tags: [clipped, ...]` frontmatter; defaults to `Clippings/<Title>.md`, adds a numeric suffix on collision, rejects private/loopback/metadata URLs, and works offline with `--html-file`)
+- `rain import-vault <source-dir> [--dest-folder <dir>] [--on-conflict <rename|skip>] [--dry-run] --json` (imports a Markdown or Obsidian folder into the vault as plain GFM Pages, preserving YAML frontmatter and fenced code blocks; rewrites `![[file]]` embeds to `attachments/` links, lowercases Obsidian callout tags, copies referenced attachments, and skips hidden folders such as `.obsidian/`, `.git/`, `.trash/` and `.rain/`; `--dry-run` previews the plan without writing)
 - `rain export <page> --format <html|pdf> --output <path> [--frontmatter] --json` (exports a Page as a standalone print-friendly HTML5 document or pure-Rust PDF 1.4; `--format` may be omitted when the output path ends in `.html` or `.pdf`; works against a running server or offline; returns the page, format, output path and byte count)
 - `rain folder list --json`
 - `rain folder create <path> [--icon <slug>] [--color <slug>] --json`
