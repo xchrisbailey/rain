@@ -4054,6 +4054,15 @@ impl RainApp {
             }
             return false;
         }
+        if self.spreadsheet.condfmt.open {
+            if ev.key == Key::Escape {
+                self.close_condfmt_panel(tx);
+                return true;
+            }
+            if !ev.mods.cmd {
+                return false;
+            }
+        }
         if self.spreadsheet.filters.pending_hidden.is_some() && ev.key == Key::Escape {
             self.cancel_hidden_edit(tx);
             return true;
@@ -5200,6 +5209,7 @@ fn history_focus_sheet(ops: &[EditOp]) -> Option<String> {
             | EditOp::Format { sheet, .. }
             | EditOp::SetColumnWidths { sheet, .. }
             | EditOp::SetFrozen { sheet, .. }
+            | EditOp::SetConditionalFormats { sheet, .. }
             | EditOp::Sort { sheet, .. }
             | EditOp::SetCells { sheet, .. }
             | EditOp::ClearCells { sheet, .. } => return Some(sheet.clone()),

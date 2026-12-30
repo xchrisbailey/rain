@@ -42,11 +42,17 @@
 //!   in order per attribute, so later lines win including turning an attribute
 //!   off; [`Sheet::cell_format`] resolves the resulting format for a cell.
 //!   Quoted strings escape `\\` and `"`.
+//! - `@condfmt RANGE OP [ARGS] TONE` adds a conditional formatting rule for
+//!   a cell range such as `B2:B20 gt 1000 green`. Operators are `gt`, `lt`,
+//!   `gte`, `lte`, `eq`, `not_eq`, `between`, `contains` and `not_empty`;
+//!   text values use double quotes with `\\` and `"` escapes; tones are
+//!   `green|amber|red|blue|violet|accent`. Unknown or malformed `@condfmt`
+//!   lines are preserved verbatim.
 //! - `@kept CELL =FORMULA` stores a kept formula using the same cell escapes.
 //! - Unknown `@` lines and `#` comments are preserved verbatim at their place
 //!   within the sheet (or in the file preamble before the first sheet).
 //! - The writer uses canonical order within each sheet: columns, frozen panes,
-//!   format rules, kept values, then `@rows` runs. Consecutive rows share a run
+//!   format rules, conditional formatting rules, kept values, then `@rows` runs. Consecutive rows share a run
 //!   unless starting a new run is shorter than padding with tabs; a row with
 //!   far-apart cells may therefore use more than one `@rows` run.
 //! - Parsing never writes to disk. Malformed, newer-version or non-UTF-8 files
@@ -70,11 +76,12 @@ pub use export::{
 };
 mod structure;
 
-pub(crate) use calc::{CalcQuery, PrecomputedStructural};
 pub use calc::{
-    CommittedSpreadsheetEdit, PREPARED_READ_ATTEMPTS, PreparedReadSelection,
-    PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome, SpreadsheetDisplaySnapshot,
+    CANCELLATION_REASON, CalcCancelToken, CommittedSpreadsheetEdit, PREPARED_READ_ATTEMPTS,
+    PreparedReadSelection, PreparedSpreadsheetRead, PreparedSpreadsheetReadOutcome,
+    SpreadsheetDisplaySnapshot,
 };
+pub(crate) use calc::{CalcQuery, PrecomputedStructural};
 pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, IndexCalcMode, IndexCalcOutcome,
     SpreadsheetCalculations, Validator, file_validator,
@@ -87,11 +94,15 @@ pub use clipboard::{
 pub use edit::{
     AppliedEdit, CellAssignment, CellAssignments, CellInput, ClearCell, ClearTargets, ColumnWidth,
     ColumnWidthsRestore, EditBatch, EditError, EditOp, FormatsRestore, FrozenRestore,
-    MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell, parse_typed_cell, typed_cell_text,
+    MAX_CONDITIONAL_FORMAT_RULES, MAX_EDIT_CELLS, SheetCellRef, encode_typed_cell,
+    parse_typed_cell, typed_cell_text,
 };
 pub(crate) use engine::{Engine, EngineError, EngineResult, verify_formula_references};
 pub use fill::fill_preview_value;
-pub use format::{apply_format_rule, restored_formats, simplify_format_rules, whole_sheet_target};
+pub use format::{
+    CondFormatOp, CondFormatTone, ConditionalFormatRule, apply_format_rule, restored_formats,
+    simplify_format_rules, whole_sheet_target,
+};
 pub use formula::{
     FormulaReference, ReferenceCell, ReferenceKind, adjust_formula, formula_references,
     quote_sheet_name,
@@ -897,6 +908,7 @@ pub(super) enum ExtraAnchor {
     AfterColumns,
     AfterFrozen,
     AfterFormat(usize),
+    AfterCondFmt(usize),
     AfterKept(CellRef),
     BeforeRow(u32),
 }
@@ -914,6 +926,9 @@ pub struct Sheet {
     pub frozen: FrozenPanes,
     /// Ordered format rules (later rules win per attribute).
     pub formats: Vec<FormatRule>,
+    /// Ordered plain-text conditional formatting rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_formats: Vec<ConditionalFormatRule>,
     /// Kept formulas keyed by cell, including leading `=`.
     pub kept_values: BTreeMap<CellRef, String>,
     #[serde(skip)]
@@ -930,6 +945,7 @@ impl Sheet {
             column_widths: BTreeMap::new(),
             frozen: FrozenPanes::default(),
             formats: Vec::new(),
+            conditional_formats: Vec::new(),
             kept_values: BTreeMap::new(),
             preserved: Vec::new(),
         }
@@ -973,6 +989,7 @@ impl Sheet {
             frozen: self.frozen,
             column_widths: self.column_widths.clone(),
             formats: self.formats.len(),
+            conditional_formats: self.conditional_formats.clone(),
             kept_values: self.kept_values.len(),
             format_rules: self.formats.clone(),
             kept_cells: self.kept_values.keys().copied().collect(),
@@ -1259,7 +1276,7 @@ pub struct SpreadsheetSummary {
 }
 
 /// Per-Sheet summary inside [`SpreadsheetOverview`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SheetOverview {
     /// Sheet name.
     pub name: String,
@@ -1278,6 +1295,9 @@ pub struct SheetOverview {
     /// Ordered format rules for the whole Sheet.
     #[serde(default)]
     pub format_rules: Vec<FormatRule>,
+    /// Ordered conditional formatting rules for the whole Sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_formats: Vec<ConditionalFormatRule>,
     /// Number of kept values.
     pub kept_values: usize,
     /// Cells that hold a Kept Value.
@@ -1286,7 +1306,7 @@ pub struct SheetOverview {
 }
 
 /// Overview of one Spreadsheet file, or its plain text when malformed/newer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpreadsheetOverview {
     /// Vault-relative path ending in `.sheet`.
     pub path: SpreadsheetPath,

@@ -1480,6 +1480,36 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                     .to_owned(),
             ),
         },
+        EditOp::SetConditionalFormats { sheet, rules } => {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued conditional format was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            let mut mapped_rules = Vec::new();
+            for rule in rules {
+                let start = map(sheet, rule.range.start.row, rule.range.start.column);
+                let end = map(sheet, rule.range.end.row, rule.range.end.column);
+                if let (Some((sheet_a, r1, c1)), Some((sheet_b, r2, c2))) = (start, end)
+                    && sheet_a == new_sheet
+                    && sheet_b == new_sheet
+                {
+                    mapped_rules.push(rain_core::ConditionalFormatRule {
+                        range: CellRange {
+                            start: CellRef::new(r1.min(r2), c1.min(c2)),
+                            end: CellRef::new(r1.max(r2), c1.max(c2)),
+                        },
+                        op: rule.op.clone(),
+                        tone: rule.tone,
+                    });
+                }
+            }
+            EditOpMap::Mapped(EditOp::SetConditionalFormats {
+                sheet: new_sheet,
+                rules: mapped_rules,
+            })
+        }
         EditOp::Sort {
             sheet,
             range,

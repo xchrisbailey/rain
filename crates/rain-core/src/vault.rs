@@ -1833,6 +1833,7 @@ impl Vault {
         path: &SpreadsheetPath,
         batch: &EditBatch,
     ) -> Result<PreparedEditSnapshot, VaultError> {
+        self.cancel_spreadsheet_calculations(path);
         let _lock = self.acquire_lock()?;
         self.prepare_revisions(true, true)?;
         let bytes = self.read_spreadsheet_bytes(path)?;
@@ -1995,6 +1996,7 @@ impl Vault {
         calculation_touched.sort();
         calculation_touched.dedup();
         let request = EditCalculationRequest {
+            path: checked.path.clone(),
             old_digest: checked.old_digest,
             new_digest: checked.new_digest,
             old_spreadsheet: checked.old_spreadsheet,
@@ -2226,6 +2228,14 @@ impl Vault {
                 _ => PreparedReadSelection::Unexpected,
             },
         )?
+    }
+
+    /// Cancels any in-flight calculation for one Spreadsheet path.
+    ///
+    /// The cancelled calculation returns promptly and its worker slot is retired
+    /// so a fresh worker can calculate the newer revision immediately.
+    pub fn cancel_spreadsheet_calculations(&self, path: &SpreadsheetPath) {
+        self.calculations.cancel_path(path);
     }
 
     /// Sets the time limit used for Spreadsheet calculations (default 10 s).

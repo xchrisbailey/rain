@@ -5,7 +5,7 @@
 
 use std::f32::consts::FRAC_PI_4;
 
-use rain_core::{NamedColor, ThemeMode, ThemePreset};
+use rain_core::{CondFormatTone, NamedColor, ThemeMode, ThemePreset};
 use rune::{
     BackdropBlur, Color, ColorScheme, El, Family, RichStyle, Shadow, TextStyle, el, oklch, oklcha,
 };
@@ -1405,6 +1405,32 @@ impl ThemePalette {
             oklch(0.80, chroma * chroma_scale * 0.85, hue + hue_shift)
         } else {
             oklch(0.46, chroma * chroma_scale, hue + hue_shift)
+        }
+    }
+
+    /// Theme-aware soft fill for a conditional formatting tone.
+    #[must_use]
+    pub fn conditional_fill(&self, tone: CondFormatTone) -> Color {
+        match tone {
+            CondFormatTone::Accent => self.accent_soft,
+            CondFormatTone::Green => self.spreadsheet_fill(NamedColor::Green),
+            CondFormatTone::Amber => self.spreadsheet_fill(NamedColor::Amber),
+            CondFormatTone::Red => self.spreadsheet_fill(NamedColor::Rose),
+            CondFormatTone::Blue => self.spreadsheet_fill(NamedColor::Blue),
+            CondFormatTone::Violet => self.spreadsheet_fill(NamedColor::Violet),
+        }
+    }
+
+    /// Theme-aware readable text colour for a conditional formatting tone.
+    #[must_use]
+    pub fn conditional_text(&self, tone: CondFormatTone) -> Color {
+        match tone {
+            CondFormatTone::Accent => self.accent,
+            CondFormatTone::Green => self.spreadsheet_text(NamedColor::Green),
+            CondFormatTone::Amber => self.spreadsheet_text(NamedColor::Amber),
+            CondFormatTone::Red => self.spreadsheet_text(NamedColor::Rose),
+            CondFormatTone::Blue => self.spreadsheet_text(NamedColor::Blue),
+            CondFormatTone::Violet => self.spreadsheet_text(NamedColor::Violet),
         }
     }
 }

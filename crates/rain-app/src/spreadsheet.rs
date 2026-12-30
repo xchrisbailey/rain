@@ -11,12 +11,13 @@ use crate::spreadsheet_edit::{EditMode, OverlayKind, SheetEditState};
 use crate::spreadsheet_formats::PreparedFormats;
 use rain_client::ClientError;
 use rain_core::{
-    Alignment, CellRange, CellRef, CellValue, CellValueType, ChangedRange, EdgeDirection,
-    EditSpreadsheetResponse, FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, SheetCell,
-    SheetOverview, SpreadsheetCells, SpreadsheetEdge, SpreadsheetOverview, SpreadsheetParseError,
-    SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats, StructureChange, typed_cell_text,
+    Alignment, CellRange, CellRef, CellValue, CellValueType, ChangedRange, CondFormatOp,
+    CondFormatTone, ConditionalFormatRule, EdgeDirection, EditSpreadsheetResponse, FrozenPanes,
+    MAX_COLUMNS, MAX_ROWS, NamedColor, SheetCell, SheetOverview, SpreadsheetCells, SpreadsheetEdge,
+    SpreadsheetOverview, SpreadsheetParseError, SpreadsheetPath, SpreadsheetRevision,
+    SpreadsheetStats, StructureChange, typed_cell_text,
 };
-use rune::{Color, Tx};
+use rune::{Color, TextEdit, Tx};
 
 use crate::app::{ActiveView, AppMsg, RainApp};
 use crate::ui::grid::{
@@ -192,6 +193,100 @@ pub struct ColumnResizeSession {
     pub current: Vec<(u32, f32)>,
 }
 
+/// Operator choice shown in the conditional formatting form.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CondFormatOpChoice {
+    #[default]
+    Gt,
+    Lt,
+    Gte,
+    Lte,
+    Eq,
+    NotEq,
+    Between,
+    Contains,
+    NotEmpty,
+}
+
+impl CondFormatOpChoice {
+    pub const ALL: [Self; 9] = [
+        Self::Gt,
+        Self::Lt,
+        Self::Gte,
+        Self::Lte,
+        Self::Eq,
+        Self::NotEq,
+        Self::Between,
+        Self::Contains,
+        Self::NotEmpty,
+    ];
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Gt => "gt",
+            Self::Lt => "lt",
+            Self::Gte => "gte",
+            Self::Lte => "lte",
+            Self::Eq => "eq",
+            Self::NotEq => "not_eq",
+            Self::Between => "between",
+            Self::Contains => "contains",
+            Self::NotEmpty => "not_empty",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Gt => ">",
+            Self::Lt => "<",
+            Self::Gte => "≥",
+            Self::Lte => "≤",
+            Self::Eq => "=",
+            Self::NotEq => "≠",
+            Self::Between => "between",
+            Self::Contains => "contains",
+            Self::NotEmpty => "not empty",
+        }
+    }
+
+    #[must_use]
+    pub const fn needs_value(self) -> bool {
+        !matches!(self, Self::NotEmpty)
+    }
+
+    #[must_use]
+    pub const fn needs_max(self) -> bool {
+        matches!(self, Self::Between)
+    }
+}
+
+/// State of the conditional formatting rules popover.
+pub struct ConditionalFormatState {
+    pub open: bool,
+    pub range: TextEdit,
+    pub op: CondFormatOpChoice,
+    pub value: TextEdit,
+    pub max: TextEdit,
+    pub tone: CondFormatTone,
+    pub error: Option<String>,
+}
+
+impl Default for ConditionalFormatState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            range: TextEdit::new(""),
+            op: CondFormatOpChoice::Gt,
+            value: TextEdit::new(""),
+            max: TextEdit::new(""),
+            tone: CondFormatTone::Green,
+            error: None,
+        }
+    }
+}
+
 /// State owned by the Spreadsheet screen.
 pub struct SpreadsheetState {
     pub path: Option<SpreadsheetPath>,
@@ -224,6 +319,7 @@ pub struct SpreadsheetState {
     pub prepared_formats: PreparedFormats,
     pub sheet_region: crate::spreadsheet_edit::SheetRegion,
     pub toolbar: crate::ui::spreadsheet_toolbar::ToolbarState,
+    pub condfmt: ConditionalFormatState,
     pub column_resize: Option<ColumnResizeSession>,
     pub edit: SheetEditState,
     pub clipboard: crate::sheet_clipboard::SheetClipboardState,
@@ -283,6 +379,7 @@ impl Default for SpreadsheetState {
             prepared_formats: PreparedFormats::default(),
             sheet_region: crate::spreadsheet_edit::SheetRegion::default(),
             toolbar: crate::ui::spreadsheet_toolbar::ToolbarState::default(),
+            condfmt: ConditionalFormatState::default(),
             column_resize: None,
             edit: SheetEditState::default(),
             clipboard: crate::sheet_clipboard::SheetClipboardState::default(),
@@ -371,6 +468,7 @@ impl SpreadsheetState {
         self.prepared_formats = PreparedFormats::default();
         self.toolbar.menu = None;
         self.toolbar.focused = false;
+        self.condfmt = ConditionalFormatState::default();
         self.chrome = crate::sheet_actions::SheetChromeState::default();
         self.clipboard.clear_gestures();
         self.clipboard.fill_to_data_request = None;
@@ -746,6 +844,7 @@ impl SpreadsheetState {
         self.reveal_pending = false;
         self.toolbar.menu = None;
         self.toolbar.focused = false;
+        self.condfmt = ConditionalFormatState::default();
         self.column_resize = None;
         self.stats_failed = false;
         self.stats_retry_delay = Duration::ZERO;
@@ -928,6 +1027,14 @@ impl SpreadsheetState {
                     };
                     if let Some(target) = overview.sheets.iter_mut().find(|s| s.name == *sheet) {
                         target.frozen = *frozen;
+                    }
+                }
+                rain_core::EditOp::SetConditionalFormats { sheet, rules } => {
+                    let Some(overview) = self.overview.as_mut() else {
+                        continue;
+                    };
+                    if let Some(target) = overview.sheets.iter_mut().find(|s| s.name == *sheet) {
+                        target.conditional_formats = rules.clone();
                     }
                 }
                 _ => {}
@@ -1271,6 +1378,28 @@ impl SpreadsheetState {
         None
     }
 
+    /// Returns the first matching conditional formatting tone for a cell.
+    #[must_use]
+    pub fn conditional_tone(
+        &self,
+        cell: CellRef,
+        numeric: Option<f64>,
+        displayed: &str,
+    ) -> Option<CondFormatTone> {
+        self.active_sheet_overview()?
+            .conditional_formats
+            .iter()
+            .find(|rule| rule.range.contains(cell) && rule.matches(numeric, displayed))
+            .map(|rule| rule.tone)
+    }
+
+    #[must_use]
+    pub fn conditional_formats(&self) -> &[ConditionalFormatRule] {
+        self.active_sheet_overview()
+            .map(|sheet| sheet.conditional_formats.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub fn grid_cell(&self, row: usize, col: usize, palette: &ThemePalette) -> GridCell {
         let cell_ref = crate::grid_coords::clamped_cell_ref(row, col);
         let resolved = self.prepared_formats.resolve(cell_ref);
@@ -1359,6 +1488,10 @@ impl SpreadsheetState {
         {
             a11y_text = Some(text.clone());
             text = "###".to_owned();
+        }
+        if let Some(tone) = self.conditional_tone(cell_ref, cell_numeric_value(cell), &text) {
+            style.fill = Some(palette.conditional_fill(tone));
+            style.color = Some(palette.conditional_text(tone));
         }
         GridCell {
             text,
@@ -2452,6 +2585,25 @@ impl SpreadsheetState {
     }
 }
 
+fn cell_numeric_value(cell: &SheetCell) -> Option<f64> {
+    if let CellValue::Number(value) = &cell.contents {
+        return value.is_finite().then_some(*value);
+    }
+    if cell.value_type != CellValueType::Number {
+        return None;
+    }
+    let raw = cell.displayed.trim();
+    let percent = raw.ends_with('%');
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .collect();
+    let parsed: f64 = cleaned.parse().ok()?;
+    parsed
+        .is_finite()
+        .then_some(if percent { parsed / 100.0 } else { parsed })
+}
+
 pub fn named_fill(palette: &ThemePalette, color: NamedColor) -> Color {
     palette.spreadsheet_fill(color)
 }
@@ -3287,6 +3439,187 @@ impl RainApp {
         changed
     }
 
+    /// Toggles the conditional formatting rules popover.
+    pub fn toggle_condfmt_panel(&mut self, tx: &mut Tx) {
+        if self.spreadsheet.condfmt.open {
+            self.close_condfmt_panel(tx);
+            return;
+        }
+        if self.spreadsheet.path.is_none() || self.spreadsheet.active_sheet_overview().is_none() {
+            return;
+        }
+        self.spreadsheet.toolbar.menu = None;
+        self.spreadsheet.chrome.menu = None;
+        self.spreadsheet.condfmt.open = true;
+        self.spreadsheet.condfmt.error = None;
+        self.spreadsheet.condfmt.range = TextEdit::new(self.sheet_selection_range_text());
+        self.spreadsheet.condfmt.value = TextEdit::new("");
+        self.spreadsheet.condfmt.max = TextEdit::new("");
+    }
+
+    /// Closes the conditional formatting rules popover.
+    pub fn close_condfmt_panel(&mut self, tx: &mut Tx) {
+        if self.spreadsheet.condfmt.open {
+            self.spreadsheet.condfmt.open = false;
+            self.spreadsheet.condfmt.error = None;
+            tx.focus_when_shown(SHEET_GRID_KEY, false);
+        }
+    }
+
+    /// Selects the conditional formatting operator pill.
+    pub fn condfmt_select_op(&mut self, op: CondFormatOpChoice) {
+        self.spreadsheet.condfmt.op = op;
+        self.spreadsheet.condfmt.error = None;
+    }
+
+    /// Selects the conditional formatting tone swatch.
+    pub fn condfmt_select_tone(&mut self, tone: CondFormatTone) {
+        self.spreadsheet.condfmt.tone = tone;
+        self.spreadsheet.condfmt.error = None;
+    }
+
+    /// Current selection as an A1 range string for the rules form.
+    pub fn sheet_selection_range_text(&self) -> String {
+        let (top, bottom, left, right) = self
+            .spreadsheet
+            .selection
+            .bounds(MAX_ROWS_USIZE, MAX_COLS_USIZE);
+        let range = crate::grid_coords::clamped_grid_range(top, bottom, left, right);
+        if range.start == range.end {
+            range.start.to_a1()
+        } else {
+            range.to_string()
+        }
+    }
+
+    /// Adds a rule from the popover form and sends it through the server edit pipeline.
+    pub fn condfmt_add_rule(&mut self, _tx: &mut Tx) {
+        let range_raw = self.spreadsheet.condfmt.range.text.trim().to_owned();
+        let range = match CellRange::parse_a1(&range_raw) {
+            Ok(range) => range,
+            Err(_) => {
+                self.spreadsheet.condfmt.error = Some("Enter a range such as B2:B20.".to_owned());
+                return;
+            }
+        };
+        let op_choice = self.spreadsheet.condfmt.op;
+        let value_raw = self.spreadsheet.condfmt.value.text.trim().to_owned();
+        let max_raw = self.spreadsheet.condfmt.max.text.trim().to_owned();
+        let parse_number = |raw: &str| -> Result<f64, ()> {
+            let value: f64 = raw.parse().map_err(|_| ())?;
+            value.is_finite().then_some(value).ok_or(())
+        };
+        let op = match op_choice {
+            CondFormatOpChoice::Gt => match parse_number(&value_raw) {
+                Ok(value) => CondFormatOp::Gt(value),
+                Err(()) => {
+                    self.spreadsheet.condfmt.error = Some("Enter a number.".to_owned());
+                    return;
+                }
+            },
+            CondFormatOpChoice::Lt => match parse_number(&value_raw) {
+                Ok(value) => CondFormatOp::Lt(value),
+                Err(()) => {
+                    self.spreadsheet.condfmt.error = Some("Enter a number.".to_owned());
+                    return;
+                }
+            },
+            CondFormatOpChoice::Gte => match parse_number(&value_raw) {
+                Ok(value) => CondFormatOp::Gte(value),
+                Err(()) => {
+                    self.spreadsheet.condfmt.error = Some("Enter a number.".to_owned());
+                    return;
+                }
+            },
+            CondFormatOpChoice::Lte => match parse_number(&value_raw) {
+                Ok(value) => CondFormatOp::Lte(value),
+                Err(()) => {
+                    self.spreadsheet.condfmt.error = Some("Enter a number.".to_owned());
+                    return;
+                }
+            },
+            CondFormatOpChoice::Between => {
+                let (Ok(min), Ok(max)) = (parse_number(&value_raw), parse_number(&max_raw)) else {
+                    self.spreadsheet.condfmt.error =
+                        Some("Enter two numbers for between.".to_owned());
+                    return;
+                };
+                if min > max {
+                    self.spreadsheet.condfmt.error =
+                        Some("The lower number must not be greater than the upper.".to_owned());
+                    return;
+                }
+                CondFormatOp::Between { min, max }
+            }
+            CondFormatOpChoice::Eq => {
+                if value_raw.is_empty() {
+                    self.spreadsheet.condfmt.error = Some("Enter a value.".to_owned());
+                    return;
+                }
+                CondFormatOp::Eq(value_raw)
+            }
+            CondFormatOpChoice::NotEq => {
+                if value_raw.is_empty() {
+                    self.spreadsheet.condfmt.error = Some("Enter a value.".to_owned());
+                    return;
+                }
+                CondFormatOp::NotEq(value_raw)
+            }
+            CondFormatOpChoice::Contains => {
+                if value_raw.is_empty() {
+                    self.spreadsheet.condfmt.error = Some("Enter text to match.".to_owned());
+                    return;
+                }
+                CondFormatOp::Contains(value_raw)
+            }
+            CondFormatOpChoice::NotEmpty => CondFormatOp::NotEmpty,
+        };
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        if !self.sheet_can_edit() {
+            self.spreadsheet.condfmt.error =
+                Some("This Spreadsheet cannot be edited right now.".to_owned());
+            return;
+        }
+        let mut rules = self.spreadsheet.conditional_formats().to_vec();
+        rules.push(ConditionalFormatRule {
+            range,
+            op,
+            tone: self.spreadsheet.condfmt.tone,
+        });
+        self.enqueue_sheet_ops(
+            path,
+            vec![rain_core::EditOp::SetConditionalFormats { sheet, rules }],
+        );
+        self.spreadsheet.condfmt.value = TextEdit::new("");
+        self.spreadsheet.condfmt.max = TextEdit::new("");
+        self.spreadsheet.condfmt.error = None;
+    }
+
+    /// Removes one conditional formatting rule through the server edit pipeline.
+    pub fn condfmt_delete_rule(&mut self, index: usize) {
+        let Some(path) = self.spreadsheet.path.clone() else {
+            return;
+        };
+        let Some(sheet) = self.spreadsheet.active_sheet_name().map(str::to_owned) else {
+            return;
+        };
+        let mut rules = self.spreadsheet.conditional_formats().to_vec();
+        if index >= rules.len() {
+            return;
+        }
+        rules.remove(index);
+        self.spreadsheet.condfmt.error = None;
+        self.enqueue_sheet_ops(
+            path,
+            vec![rain_core::EditOp::SetConditionalFormats { sheet, rules }],
+        );
+    }
+
     /// Builds the Spreadsheet grid element for the current state.
     pub(crate) fn build_spreadsheet_grid(&self, palette: &ThemePalette) -> rune::El {
         let frozen = self.spreadsheet.frozen();
@@ -3402,6 +3735,7 @@ mod tests {
                             ..CellFormat::default()
                         },
                     }],
+                    conditional_formats: Vec::new(),
                     kept_values: 1,
                     kept_cells: vec![CellRef::parse_a1("E2").unwrap()],
                 },
@@ -3413,6 +3747,7 @@ mod tests {
                     column_widths: Default::default(),
                     formats: 0,
                     format_rules: Vec::new(),
+                    conditional_formats: Vec::new(),
                     kept_values: 0,
                     kept_cells: Vec::new(),
                 },

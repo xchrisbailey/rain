@@ -31,14 +31,17 @@ use super::structure::{
 };
 use super::{
     CELL_TEXT_LIMIT, CellFormat, CellRange, CellRef, CellValue, ChangedRange, ColumnsRestore,
-    FormatRange, FormatRule, FormulaRestore, FrozenPanes, MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS,
-    MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet, SheetRestore, Spreadsheet,
-    SpreadsheetDate, StructureChange, apply_format_rule, apply_structural, format_number,
-    is_structural, parse_column_letters, parse_number, validate_structural,
+    CondFormatOp, ConditionalFormatRule, FormatRange, FormatRule, FormulaRestore, FrozenPanes,
+    MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS, MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet,
+    SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange, apply_format_rule,
+    apply_structural, format_number, is_structural, parse_column_letters, parse_number,
+    validate_structural,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
 pub const MAX_EDIT_CELLS: usize = 10_000;
+/// Maximum number of conditional formatting rules one Sheet may hold.
+pub const MAX_CONDITIONAL_FORMAT_RULES: usize = 1_000;
 
 /// Exact earlier formatting restored by a reversing Format operation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -538,6 +541,13 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore: Option<Box<FrozenRestore>>,
     },
+    /// Replace the ordered conditional formatting rules of one Sheet.
+    SetConditionalFormats {
+        /// Sheet name.
+        sheet: String,
+        /// Complete ordered list of rules for the Sheet.
+        rules: Vec<ConditionalFormatRule>,
+    },
     /// Sort a range by one or more columns using calculated results.
     Sort {
         /// Sheet name.
@@ -653,6 +663,7 @@ impl EditOp {
             | Self::Format { sheet, .. }
             | Self::SetColumnWidths { sheet, .. }
             | Self::SetFrozen { sheet, .. }
+            | Self::SetConditionalFormats { sheet, .. }
             | Self::Sort { sheet, .. } => sheet,
             _ => unreachable!("structural handled above"),
         };
@@ -738,6 +749,9 @@ impl EditOp {
                         "restored frozen panes are outside spreadsheet limits".to_owned(),
                     ));
                 }
+            }
+            Self::SetConditionalFormats { rules, .. } => {
+                validate_conditional_formats(rules)?;
             }
             Self::Sort {
                 sheet,
@@ -851,7 +865,8 @@ impl EditOp {
             | Self::ClearCells { sheet, .. }
             | Self::Format { sheet, .. }
             | Self::SetColumnWidths { sheet, .. }
-            | Self::SetFrozen { sheet, .. } => sheet.clone(),
+            | Self::SetFrozen { sheet, .. }
+            | Self::SetConditionalFormats { sheet, .. } => sheet.clone(),
             _ => return Err(EditError("not a cell operation".to_owned())),
         };
         let sheet_index = spreadsheet
@@ -952,6 +967,14 @@ impl EditOp {
                     widths: before_list,
                     after_widths: Some(after_list),
                 })),
+            }]);
+        }
+        if let Self::SetConditionalFormats { rules, .. } = self {
+            let sheet = &mut spreadsheet.sheets[sheet_index];
+            let before = std::mem::replace(&mut sheet.conditional_formats, rules.clone());
+            return Ok(vec![EditOp::SetConditionalFormats {
+                sheet: sheet_name,
+                rules: before,
             }]);
         }
         if let Self::SetFrozen {
@@ -1214,6 +1237,7 @@ impl EditBatch {
                     | EditOp::Format { .. }
                     | EditOp::SetColumnWidths { .. }
                     | EditOp::SetFrozen { .. }
+                    | EditOp::SetConditionalFormats { .. }
             )
         })
     }
@@ -1434,6 +1458,7 @@ impl Spreadsheet {
                     EditOp::Format { .. }
                         | EditOp::SetColumnWidths { .. }
                         | EditOp::SetFrozen { .. }
+                        | EditOp::SetConditionalFormats { .. }
                 )
             }),
             number_format_ranges,
@@ -1540,6 +1565,36 @@ fn validate_format_range(range: &FormatRange) -> Result<(), EditError> {
                     "format rows are outside spreadsheet limits".to_owned(),
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_conditional_formats(
+    rules: &[ConditionalFormatRule],
+) -> Result<(), EditError> {
+    if rules.len() > MAX_CONDITIONAL_FORMAT_RULES {
+        return Err(EditError(format!(
+            "a Sheet can have at most {MAX_CONDITIONAL_FORMAT_RULES} conditional formatting rules"
+        )));
+    }
+    for rule in rules {
+        validate_format_range(&FormatRange::Cells(rule.range))?;
+        let numbers_ok = match &rule.op {
+            CondFormatOp::Gt(value)
+            | CondFormatOp::Lt(value)
+            | CondFormatOp::Gte(value)
+            | CondFormatOp::Lte(value) => value.is_finite(),
+            CondFormatOp::Between { min, max } => min.is_finite() && max.is_finite() && min <= max,
+            CondFormatOp::Eq(text) | CondFormatOp::NotEq(text) | CondFormatOp::Contains(text) => {
+                !text.contains('\0') && text.chars().count() <= CELL_TEXT_LIMIT
+            }
+            CondFormatOp::NotEmpty => true,
+        };
+        if !numbers_ok {
+            return Err(EditError(
+                "conditional formatting rule has an invalid value".to_owned(),
+            ));
         }
     }
     Ok(())

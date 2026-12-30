@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, ExtraAnchor, FILE_VERSION,
-    FormatRange, FormatRule, FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, PreservedLine, Sheet,
-    Spreadsheet, SpreadsheetDate, SpreadsheetParseError, column_letters, escape_cell_text,
-    format_number, parse_column_letters, parse_number,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, CondFormatOp,
+    CondFormatTone, ConditionalFormatRule, ExtraAnchor, FILE_VERSION, FormatRange, FormatRule,
+    FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, PreservedLine, Sheet, Spreadsheet,
+    SpreadsheetDate, SpreadsheetParseError, column_letters, escape_cell_text, format_number,
+    parse_column_letters, parse_number,
 };
 
 struct SheetBuild {
@@ -121,6 +122,17 @@ pub(super) fn parse(input: &str) -> Result<Spreadsheet, SpreadsheetParseError> {
                 let rule_idx = b.sheet.formats.len();
                 b.sheet.formats.push(rule);
                 b.anchor = ExtraAnchor::AfterFormat(rule_idx);
+            } else if let Some(rest) = directive_rest(line, "@condfmt") {
+                finish_run(&mut run, &mut build);
+                let b = build.as_mut().expect("sheet present");
+                if let Some(rule) = parse_condfmt(rest) {
+                    let rule_idx = b.sheet.conditional_formats.len();
+                    b.sheet.conditional_formats.push(rule);
+                    b.anchor = ExtraAnchor::AfterCondFmt(rule_idx);
+                } else {
+                    // Malformed or future-operator rules stay verbatim in the sheet.
+                    push_preserved(b, line.to_owned());
+                }
             } else if let Some(rest) = directive_rest(line, "@kept") {
                 finish_run(&mut run, &mut build);
                 let b = build.as_mut().expect("sheet present");
@@ -472,6 +484,199 @@ fn parse_format_styles(raw: &str, line_no: usize) -> Result<CellFormat, Spreadsh
     Ok(format)
 }
 
+fn parse_condfmt(rest: &str) -> Option<ConditionalFormatRule> {
+    let tokens = condfmt_tokens(rest)?;
+    if tokens.len() < 3 {
+        return None;
+    }
+    let range = CellRange::parse_a1(&tokens[0]).ok()?;
+    let op_name = tokens[1].to_ascii_lowercase();
+    let op = match op_name.as_str() {
+        "gt" => {
+            if tokens.len() != 4 {
+                return None;
+            }
+            CondFormatOp::Gt(parse_condfmt_number(&tokens[2])?)
+        }
+        "lt" => {
+            if tokens.len() != 4 {
+                return None;
+            }
+            CondFormatOp::Lt(parse_condfmt_number(&tokens[2])?)
+        }
+        "gte" => {
+            if tokens.len() != 4 {
+                return None;
+            }
+            CondFormatOp::Gte(parse_condfmt_number(&tokens[2])?)
+        }
+        "lte" => {
+            if tokens.len() != 4 {
+                return None;
+            }
+            CondFormatOp::Lte(parse_condfmt_number(&tokens[2])?)
+        }
+        "between" => {
+            if tokens.len() != 5 {
+                return None;
+            }
+            let min = parse_condfmt_number(&tokens[2])?;
+            let max = parse_condfmt_number(&tokens[3])?;
+            if min > max {
+                return None;
+            }
+            CondFormatOp::Between { min, max }
+        }
+        "eq" => {
+            if tokens.len() != 4 {
+                return None;
+            }
+            CondFormatOp::Eq(tokens[2].clone())
+        }
+        "neq" | "not_eq" => {
+            if tokens.len() != 4 {
+                return None;
+            }
+            CondFormatOp::NotEq(tokens[2].clone())
+        }
+        "contains" => {
+            if tokens.len() != 4 {
+                return None;
+            }
+            CondFormatOp::Contains(tokens[2].clone())
+        }
+        "not_empty" => {
+            if tokens.len() != 3 {
+                return None;
+            }
+            CondFormatOp::NotEmpty
+        }
+        _ => return None,
+    };
+    let tone_token = tokens.last()?;
+    let tone = CondFormatTone::parse(tone_token)?;
+    Some(ConditionalFormatRule { range, op, tone })
+}
+
+fn parse_condfmt_number(raw: &str) -> Option<f64> {
+    let value: f64 = raw.trim().parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+fn condfmt_tokens(raw: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] == '"' {
+            i += 1;
+            let mut value = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                match chars[i] {
+                    '"' => {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    '\\' => {
+                        i += 1;
+                        if i >= chars.len() {
+                            return None;
+                        }
+                        match chars[i] {
+                            '"' | '\\' => value.push(chars[i]),
+                            'n' => value.push('\n'),
+                            't' => value.push('\t'),
+                            'r' => value.push('\r'),
+                            _ => return None,
+                        }
+                    }
+                    c => value.push(c),
+                }
+                i += 1;
+            }
+            if !closed || (i < chars.len() && !chars[i].is_whitespace()) {
+                return None;
+            }
+            tokens.push(value);
+        } else {
+            let start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            tokens.push(chars[start..i].iter().collect());
+        }
+    }
+    Some(tokens)
+}
+
+fn quote_condfmt_text(value: &str) -> String {
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_condfmt_rule(rule: &ConditionalFormatRule) -> String {
+    let mut parts = vec![rule.range.to_string()];
+    match &rule.op {
+        CondFormatOp::Gt(value) => {
+            parts.push("gt".to_owned());
+            parts.push(format_number(*value));
+        }
+        CondFormatOp::Lt(value) => {
+            parts.push("lt".to_owned());
+            parts.push(format_number(*value));
+        }
+        CondFormatOp::Gte(value) => {
+            parts.push("gte".to_owned());
+            parts.push(format_number(*value));
+        }
+        CondFormatOp::Lte(value) => {
+            parts.push("lte".to_owned());
+            parts.push(format_number(*value));
+        }
+        CondFormatOp::Eq(value) => {
+            parts.push("eq".to_owned());
+            parts.push(quote_condfmt_text(value));
+        }
+        CondFormatOp::NotEq(value) => {
+            parts.push("not_eq".to_owned());
+            parts.push(quote_condfmt_text(value));
+        }
+        CondFormatOp::Between { min, max } => {
+            parts.push("between".to_owned());
+            parts.push(format_number(*min));
+            parts.push(format_number(*max));
+        }
+        CondFormatOp::Contains(value) => {
+            parts.push("contains".to_owned());
+            parts.push(quote_condfmt_text(value));
+        }
+        CondFormatOp::NotEmpty => {
+            parts.push("not_empty".to_owned());
+        }
+    }
+    parts.push(rule.tone.as_str().to_owned());
+    parts.join(" ")
+}
+
 fn parse_kept(rest: &str, line_no: usize) -> Result<(CellRef, String), SpreadsheetParseError> {
     let rest = rest.trim_start();
     let mut split = rest.splitn(2, char::is_whitespace);
@@ -670,6 +875,33 @@ fn serialize_sheet(sheet: &Sheet, lines: &mut Vec<String>) {
                 lines,
                 sheet,
                 &|a| matches!(a, ExtraAnchor::AfterFormat(i) if *i == idx),
+            );
+        }
+    }
+
+    for (idx, rule) in sheet.conditional_formats.iter().enumerate() {
+        lines.push(format!("@condfmt {}", format_condfmt_rule(rule)));
+        emit_anchor(
+            lines,
+            sheet,
+            &|a| matches!(a, ExtraAnchor::AfterCondFmt(i) if *i == idx),
+        );
+    }
+    let condfmt_count = sheet.conditional_formats.len();
+    if let Some(max_idx) = sheet
+        .preserved
+        .iter()
+        .filter_map(|p| match p.anchor {
+            ExtraAnchor::AfterCondFmt(i) if i >= condfmt_count => Some(i),
+            _ => None,
+        })
+        .max()
+    {
+        for idx in condfmt_count..=max_idx {
+            emit_anchor(
+                lines,
+                sheet,
+                &|a| matches!(a, ExtraAnchor::AfterCondFmt(i) if *i == idx),
             );
         }
     }

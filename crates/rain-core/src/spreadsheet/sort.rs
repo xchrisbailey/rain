@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 
+use super::edit::validate_conditional_formats;
 use super::edit::{EditError, EditOp, validate_cell_ref, validate_kept, validate_sheet_name};
 use super::engine::Engine;
 use super::formula::{SortReferenceMap, rewrite_formula_for_sort};
@@ -147,6 +148,7 @@ fn validate_sheet_snapshot(
         validate_kept(text)?;
     }
     validate_formats(&snapshot.formats)?;
+    validate_conditional_formats(&snapshot.conditional_formats)?;
     validate_preserved(&snapshot.preserved)?;
     if snapshot.frozen.rows > MAX_ROWS || snapshot.frozen.columns > MAX_COLUMNS {
         return Err(EditError(
@@ -488,6 +490,7 @@ fn snapshot_sheet(sheet: &Sheet) -> SheetSnapshot {
         column_widths: sheet.column_widths.clone(),
         frozen: sheet.frozen,
         formats: sheet.formats.clone(),
+        conditional_formats: sheet.conditional_formats.clone(),
         kept_values: sheet.kept_values.clone(),
         preserved: sheet.preserved.clone(),
     }
@@ -560,6 +563,7 @@ pub(crate) fn apply_sort(
             column_widths: current.column_widths.clone(),
             frozen: current.frozen,
             formats: formats.clone(),
+            conditional_formats: current.conditional_formats.clone(),
             kept_values,
             preserved: restore.sheet.preserved.clone(),
         };
@@ -658,6 +662,7 @@ pub(crate) fn apply_sort(
         column_widths: working.column_widths,
         frozen: working.frozen,
         formats: new_formats,
+        conditional_formats: working.conditional_formats,
         kept_values,
         preserved,
     };

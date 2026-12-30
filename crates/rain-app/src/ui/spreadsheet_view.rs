@@ -812,6 +812,20 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             )
             .child(panel);
     }
+    if state.spreadsheet.condfmt.open {
+        shell = shell.child(
+            el().key("sheet-condfmt-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                    app.close_condfmt_panel(tx);
+                }),
+        );
+        if let Some(panel) = crate::ui::sheet_chrome::condfmt_panel(state, palette) {
+            shell = shell.child(panel);
+        }
+    }
     for backdrop in crate::ui::sheet_tools::sort_filter_backdrops(state, palette) {
         shell = shell.child(backdrop);
     }

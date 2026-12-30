@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::{
     Alignment, CellFormat, CellRange, CellRef, ColorChoice, FormatRange, FormatRule, MAX_COLUMNS,
     MAX_ROWS, NamedColor,
@@ -234,6 +236,125 @@ fn regions<T: Clone + PartialEq>(
         }
     }
     out
+}
+
+/// Comparison performed by a plain-text `@condfmt` conditional formatting rule.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CondFormatOp {
+    /// Numeric value strictly greater than the operand.
+    Gt(f64),
+    /// Numeric value strictly less than the operand.
+    Lt(f64),
+    /// Numeric value greater than or equal to the operand.
+    Gte(f64),
+    /// Numeric value less than or equal to the operand.
+    Lte(f64),
+    /// Displayed text equals the operand, trimmed and case-insensitive.
+    Eq(String),
+    /// Displayed text differs from the operand, trimmed and case-insensitive.
+    NotEq(String),
+    /// Numeric value is between `min` and `max` inclusive.
+    Between {
+        /// Lower bound.
+        min: f64,
+        /// Upper bound.
+        max: f64,
+    },
+    /// Displayed text contains the operand, case-insensitive.
+    Contains(String),
+    /// Displayed text is not empty after trimming.
+    NotEmpty,
+}
+
+/// Semantic tone used to tint cells matched by a conditional formatting rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CondFormatTone {
+    /// Positive / good.
+    Green,
+    /// Warning / attention.
+    Amber,
+    /// Negative / bad.
+    Red,
+    /// Informational.
+    Blue,
+    /// Secondary emphasis.
+    Violet,
+    /// UI accent.
+    Accent,
+}
+
+impl CondFormatTone {
+    /// All tones in canonical order.
+    pub const ALL: [Self; 6] = [
+        Self::Green,
+        Self::Amber,
+        Self::Red,
+        Self::Blue,
+        Self::Violet,
+        Self::Accent,
+    ];
+
+    /// Returns the plain-text spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Green => "green",
+            Self::Amber => "amber",
+            Self::Red => "red",
+            Self::Blue => "blue",
+            Self::Violet => "violet",
+            Self::Accent => "accent",
+        }
+    }
+
+    /// Parses a plain-text spelling.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "green" => Some(Self::Green),
+            "amber" => Some(Self::Amber),
+            "red" => Some(Self::Red),
+            "blue" => Some(Self::Blue),
+            "violet" => Some(Self::Violet),
+            "accent" => Some(Self::Accent),
+            _ => None,
+        }
+    }
+}
+
+/// One plain-text `@condfmt` rule applied to a cell range.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConditionalFormatRule {
+    /// Cell range the rule applies to.
+    pub range: CellRange,
+    /// Comparison that selects matching cells.
+    pub op: CondFormatOp,
+    /// Semantic tone used to tint matching cells.
+    pub tone: CondFormatTone,
+}
+
+impl ConditionalFormatRule {
+    /// Returns true when this rule matches a cell with the given evaluated numeric value and displayed text.
+    ///
+    /// Numeric comparisons require a numeric value; text comparisons trim and ignore
+    /// case on the displayed text.
+    #[must_use]
+    pub fn matches(&self, numeric: Option<f64>, displayed: &str) -> bool {
+        let text = displayed.trim();
+        match &self.op {
+            CondFormatOp::Gt(value) => numeric.is_some_and(|n| n > *value),
+            CondFormatOp::Lt(value) => numeric.is_some_and(|n| n < *value),
+            CondFormatOp::Gte(value) => numeric.is_some_and(|n| n >= *value),
+            CondFormatOp::Lte(value) => numeric.is_some_and(|n| n <= *value),
+            CondFormatOp::Between { min, max } => numeric.is_some_and(|n| n >= *min && n <= *max),
+            CondFormatOp::Eq(expected) => text.eq_ignore_ascii_case(expected.trim()),
+            CondFormatOp::NotEq(expected) => !text.eq_ignore_ascii_case(expected.trim()),
+            CondFormatOp::Contains(needle) => {
+                text.to_lowercase().contains(&needle.trim().to_lowercase())
+            }
+            CondFormatOp::NotEmpty => !text.is_empty(),
+        }
+    }
 }
 
 /// Rewrites any rule list into a tidy, non-redundant and deterministic equivalent.

@@ -6110,3 +6110,218 @@ fn graph_view_renders_without_overflows_across_all_theme_presets_and_modes() {
         }
     }
 }
+
+#[test]
+fn sheet_conditional_formatting_rules_add_undo_redo_and_theme_layout() {
+    use rain_app::ui::grid::{GridCellPos, GridSelection};
+    use rain_app::ui::theme::ThemePalette;
+    use rain_core::{
+        CellAssignment, CellAssignments, CellRef, CondFormatTone, EditBatch, EditOp,
+        SpreadsheetPath,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    let path = SpreadsheetPath::new("Rules.sheet").unwrap();
+    let created = rt
+        .state
+        .rt
+        .block_on(client.create_spreadsheet(&path, Some("Data")))
+        .unwrap();
+    let batch = EditBatch {
+        base_rev: created.rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".to_owned(),
+            cells: CellAssignments(
+                [
+                    ("A1", "Name"),
+                    ("B1", "Amount"),
+                    ("A2", "Rent"),
+                    ("B2", "1500"),
+                    ("A3", "Food"),
+                    ("B3", "50"),
+                    ("A4", "Refund"),
+                    ("B4", "-10"),
+                    ("A5", "Coffee"),
+                    ("B5", "500"),
+                ]
+                .into_iter()
+                .map(|(a1, value)| CellAssignment {
+                    cell: CellRef::parse_a1(a1).unwrap(),
+                    value: value.into(),
+                    kept: None,
+                })
+                .collect(),
+            ),
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    rt.state
+        .rt
+        .block_on(client.edit_spreadsheet(&path, &batch))
+        .unwrap();
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(&path)
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B2").unwrap())
+                .is_some_and(|cell| cell.displayed == "1500")
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Select B2:B5 so the Rules range is pre-filled from the selection.
+    rt.update(|app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::cells(
+            GridCellPos::new(1, 1),
+            GridCellPos::new(4, 1),
+        ));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-condfmt-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-condfmt-popover").is_some());
+    assert_eq!(rt.state.spreadsheet.condfmt.range.text, "B2:B5");
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+
+    let type_into = |rt: &mut Runtime<RainApp>, key: &str, value: &str| {
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+        for ch in value.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    // Rule 1: B2:B5 > 100 -> Green.
+    type_into(&mut rt, "sheet-condfmt-value", "100");
+    rt.click("sheet-condfmt-tone-green");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-condfmt-add");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet.conditional_formats().len() == 1
+            && app.spreadsheet.conditional_formats()[0].tone == CondFormatTone::Green
+    });
+    let file = tmp.path().join("Rules.sheet");
+    pump_until(&mut rt, |_| {
+        fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("@condfmt B2:B5 gt 100 green")
+    });
+    let disk = fs::read_to_string(&file).unwrap();
+    assert!(disk.contains("@condfmt B2:B5 gt 100 green"), "{disk}");
+
+    // Matching cells evaluate to the Green tone; B3/B5 do not match.
+    let palette = ThemePalette::for_theme(ThemePreset::Atelier, ThemeMode::Light, false);
+    let b2 = rt.state.spreadsheet.grid_cell(1, 1, &palette);
+    assert_eq!(
+        b2.style.fill,
+        Some(palette.conditional_fill(CondFormatTone::Green))
+    );
+    let b3 = rt.state.spreadsheet.grid_cell(2, 1, &palette);
+    assert_ne!(
+        b3.style.fill,
+        Some(palette.conditional_fill(CondFormatTone::Green))
+    );
+
+    // Rule 2: B2:B5 < 0 -> Red.
+    rt.click("sheet-condfmt-op-lt");
+    rt.frame(1.0 / 60.0);
+    type_into(&mut rt, "sheet-condfmt-value", "0");
+    rt.click("sheet-condfmt-tone-red");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-condfmt-add");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet.conditional_formats().len() == 2
+    });
+    pump_until(&mut rt, |_| {
+        fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("@condfmt B2:B5 lt 0 red")
+    });
+    let disk = fs::read_to_string(&file).unwrap();
+    assert!(disk.contains("@condfmt B2:B5 lt 0 red"), "{disk}");
+    let b4 = rt.state.spreadsheet.grid_cell(3, 1, &palette);
+    assert_eq!(
+        b4.style.fill,
+        Some(palette.conditional_fill(CondFormatTone::Red))
+    );
+
+    // Cmd+Z removes the last rule and Cmd+Shift+Z restores it.
+    send_cmd(&mut rt, 'z', false);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet.conditional_formats().len() == 1
+    });
+    pump_until(&mut rt, |_| {
+        !fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("@condfmt B2:B5 lt 0 red")
+    });
+    send_cmd(&mut rt, 'z', true);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet.conditional_formats().len() == 2
+    });
+    pump_until(&mut rt, |_| {
+        fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("@condfmt B2:B5 lt 0 red")
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+
+    // Zero overflow warnings across all four presets in Light and Dark with the panel open.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Spreadsheet rules popover ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Delete one rule with the × button and verify the file updates.
+    rt.click("sheet-condfmt-del-1");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet.conditional_formats().len() == 1
+    });
+    pump_until(&mut rt, |_| {
+        !fs::read_to_string(&file)
+            .unwrap_or_default()
+            .contains("@condfmt B2:B5 lt 0 red")
+    });
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "{:?}",
+        rt.overflow_warnings()
+    );
+}

@@ -12,15 +12,17 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::edit::{
-    EditError, EditOp, validate_cell_ref, validate_cell_text, validate_kept, validate_sheet_name,
+    EditError, EditOp, validate_cell_ref, validate_cell_text, validate_conditional_formats,
+    validate_kept, validate_sheet_name,
 };
 use super::engine::{
     ReferenceMove, RestoredCheck, check_structural_results, verify_formula_references,
 };
 use super::formula::{ReferenceEdit, rewrite_formula};
 use super::{
-    CellRef, CellValue, Engine, ExtraAnchor, FormatRange, FormatRule, FrozenPanes, MAX_COLUMNS,
-    MAX_ROWS, PreservedLine, Sheet, SheetCellRef, Spreadsheet,
+    CellRange, CellRef, CellValue, ConditionalFormatRule, Engine, ExtraAnchor, FormatRange,
+    FormatRule, FrozenPanes, MAX_COLUMNS, MAX_ROWS, PreservedLine, Sheet, SheetCellRef,
+    Spreadsheet,
 };
 
 mod formula_map_serde {
@@ -266,6 +268,12 @@ pub struct RowsRestore {
     /// Format rules right after the structural edit, to tell later changes apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_formats: Option<Vec<FormatRule>>,
+    /// Earlier conditional formatting rules, when they must be restored exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_formats: Option<Vec<ConditionalFormatRule>>,
+    /// Conditional formatting rules right after the structural edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_conditional_formats: Option<Vec<ConditionalFormatRule>>,
     /// Earlier frozen panes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<FrozenPanes>,
@@ -299,6 +307,12 @@ pub struct ColumnsRestore {
     /// Format rules right after the structural edit, to tell later changes apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_formats: Option<Vec<FormatRule>>,
+    /// Earlier conditional formatting rules, when they must be restored exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditional_formats: Option<Vec<ConditionalFormatRule>>,
+    /// Conditional formatting rules right after the structural edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_conditional_formats: Option<Vec<ConditionalFormatRule>>,
     /// Earlier frozen panes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<FrozenPanes>,
@@ -344,6 +358,8 @@ pub struct SheetSnapshot {
     pub frozen: FrozenPanes,
     #[serde(default)]
     pub formats: Vec<FormatRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditional_formats: Vec<ConditionalFormatRule>,
     #[serde(default)]
     pub kept_values: BTreeMap<CellRef, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -615,6 +631,12 @@ fn validate_rows_restore(restore: Option<&RowsRestore>) -> Result<(), EditError>
     if let Some(after) = &restore.after_formats {
         validate_formats(after)?;
     }
+    if let Some(rules) = &restore.conditional_formats {
+        validate_conditional_formats(rules)?;
+    }
+    if let Some(rules) = &restore.after_conditional_formats {
+        validate_conditional_formats(rules)?;
+    }
     if let Some(frozen) = &restore.frozen {
         validate_frozen(*frozen)?;
     }
@@ -646,6 +668,12 @@ fn validate_columns_restore(restore: Option<&ColumnsRestore>) -> Result<(), Edit
     }
     if let Some(after) = &restore.after_formats {
         validate_formats(after)?;
+    }
+    if let Some(rules) = &restore.conditional_formats {
+        validate_conditional_formats(rules)?;
+    }
+    if let Some(rules) = &restore.after_conditional_formats {
+        validate_conditional_formats(rules)?;
     }
     if let Some(frozen) = &restore.frozen {
         validate_frozen(*frozen)?;
@@ -710,6 +738,7 @@ fn validate_sheet_restore(
             validate_kept(text)?;
         }
         validate_formats(&snapshot.formats)?;
+        validate_conditional_formats(&snapshot.conditional_formats)?;
         validate_frozen(snapshot.frozen)?;
         for column in snapshot.column_widths.keys() {
             if *column == 0 || *column > MAX_COLUMNS {
@@ -1200,6 +1229,20 @@ impl<'a> AxisRestore<'a> {
         }
     }
 
+    fn conditional_formats(&self) -> Option<&Vec<ConditionalFormatRule>> {
+        match self {
+            Self::Rows(r) => r.conditional_formats.as_ref(),
+            Self::Columns(r) => r.conditional_formats.as_ref(),
+        }
+    }
+
+    fn after_conditional_formats(&self) -> Option<&Vec<ConditionalFormatRule>> {
+        match self {
+            Self::Rows(r) => r.after_conditional_formats.as_ref(),
+            Self::Columns(r) => r.after_conditional_formats.as_ref(),
+        }
+    }
+
     fn preserved(&self) -> Option<&Vec<PreservedLine>> {
         match self {
             Self::Rows(r) => r.preserved.as_ref(),
@@ -1257,12 +1300,14 @@ fn apply_axis(
         }
     }
     let old_formats;
+    let old_conditional_formats;
     let old_frozen;
     let old_preserved;
     let old_widths;
     {
         let sheet = &spreadsheet.sheets[target_index];
         old_formats = sheet.formats.clone();
+        old_conditional_formats = sheet.conditional_formats.clone();
         old_frozen = sheet.frozen;
         old_preserved = sheet.preserved.clone();
         old_widths = sheet.column_widths.clone();
@@ -1369,6 +1414,7 @@ fn apply_axis(
             sheet.column_widths = new_widths;
         }
         transform_frozen(&mut sheet.frozen, movement);
+        transform_conditional_formats(&mut sheet.conditional_formats, movement);
         transform_formats_and_preserved(sheet, movement);
     }
 
@@ -1456,6 +1502,18 @@ fn apply_axis(
                 super::restored_formats(formats, &after_in_geometry, &sheet.formats)
             } else {
                 formats.clone()
+            };
+        }
+        if let Some(rules) = restore.conditional_formats() {
+            sheet.conditional_formats = if let Some(after) = restore.after_conditional_formats() {
+                let after_in_geometry = transform_conditional_formats_only(after, movement);
+                if sheet.conditional_formats == after_in_geometry {
+                    rules.clone()
+                } else {
+                    sheet.conditional_formats.clone()
+                }
+            } else {
+                rules.clone()
             };
         }
         if let Some(before_frozen) = restore.frozen() {
@@ -1566,6 +1624,10 @@ fn apply_axis(
                 kept: deleted_kept,
                 formats: Some(old_formats),
                 after_formats: Some(spreadsheet.sheets[target_index].formats.clone()),
+                conditional_formats: Some(old_conditional_formats),
+                after_conditional_formats: Some(
+                    spreadsheet.sheets[target_index].conditional_formats.clone(),
+                ),
                 frozen: Some(old_frozen),
                 after_frozen: Some(spreadsheet.sheets[target_index].frozen),
                 preserved: Some(old_preserved),
@@ -1593,6 +1655,10 @@ fn apply_axis(
                 kept: deleted_kept,
                 formats: Some(old_formats),
                 after_formats: Some(spreadsheet.sheets[target_index].formats.clone()),
+                conditional_formats: Some(old_conditional_formats),
+                after_conditional_formats: Some(
+                    spreadsheet.sheets[target_index].conditional_formats.clone(),
+                ),
                 frozen: Some(old_frozen),
                 after_frozen: Some(spreadsheet.sheets[target_index].frozen),
                 column_widths: Some(old_widths),
@@ -1756,6 +1822,60 @@ fn transform_widths_only(widths: &BTreeMap<u32, u32>, movement: AxisMove) -> BTr
     out
 }
 
+fn transform_conditional_range(range: CellRange, movement: AxisMove) -> Option<CellRange> {
+    match movement.axis {
+        Axis::Rows => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.row >= movement.at && range.end.row <= end {
+                    return None;
+                }
+            }
+            let (new_start, new_end) = movement.move_range_clamped(range.start.row, range.end.row);
+            CellRange::new(
+                CellRef::new(new_start, range.start.column),
+                CellRef::new(new_end, range.end.column),
+            )
+            .ok()
+        }
+        Axis::Columns => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.column >= movement.at && range.end.column <= end {
+                    return None;
+                }
+            }
+            let (new_start, new_end) =
+                movement.move_range_clamped(range.start.column, range.end.column);
+            CellRange::new(
+                CellRef::new(range.start.row, new_start),
+                CellRef::new(range.end.row, new_end),
+            )
+            .ok()
+        }
+    }
+}
+
+fn transform_conditional_formats(rules: &mut Vec<ConditionalFormatRule>, movement: AxisMove) {
+    *rules = transform_conditional_formats_only(rules, movement);
+}
+
+fn transform_conditional_formats_only(
+    rules: &[ConditionalFormatRule],
+    movement: AxisMove,
+) -> Vec<ConditionalFormatRule> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            transform_conditional_range(rule.range, movement).map(|range| ConditionalFormatRule {
+                range,
+                op: rule.op.clone(),
+                tone: rule.tone,
+            })
+        })
+        .collect()
+}
+
 fn transform_formats_only(rules: &[FormatRule], movement: AxisMove) -> Vec<FormatRule> {
     rules
         .iter()
@@ -1819,6 +1939,10 @@ fn transform_formats_and_preserved(sheet: &mut Sheet, movement: AxisMove) {
                     }
                 }
             },
+            ExtraAnchor::AfterCondFmt(index) => {
+                let count = sheet.conditional_formats.len();
+                ExtraAnchor::AfterCondFmt((*index).min(count.saturating_sub(1)))
+            }
             other => other.clone(),
         };
     }
@@ -1924,6 +2048,7 @@ fn apply_add_sheet(
             column_widths: snapshot.column_widths.clone(),
             frozen: snapshot.frozen,
             formats: snapshot.formats.clone(),
+            conditional_formats: snapshot.conditional_formats.clone(),
             kept_values: snapshot.kept_values.clone(),
             preserved: snapshot.preserved.clone(),
         }
@@ -2166,6 +2291,7 @@ fn apply_delete_sheet(
         column_widths: sheet.column_widths.clone(),
         frozen: sheet.frozen,
         formats: sheet.formats.clone(),
+        conditional_formats: sheet.conditional_formats.clone(),
         kept_values: sheet.kept_values.clone(),
         preserved: sheet.preserved.clone(),
     };

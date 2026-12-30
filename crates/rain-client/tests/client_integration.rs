@@ -4365,3 +4365,78 @@ async fn client_saved_views_and_page_property_round_trip() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_conditional_formats_edit_undo_and_redo_round_trip() {
+    use rain_core::{
+        CellRange, CondFormatOp, CondFormatTone, ConditionalFormatRule, EditBatch, EditOp,
+        SpreadsheetPath,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let path = SpreadsheetPath::new("Rules.sheet").unwrap();
+    let created = client
+        .create_spreadsheet(&path, Some("Data"))
+        .await
+        .unwrap();
+
+    let rules = vec![
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("B2:B10").unwrap(),
+            op: CondFormatOp::Gt(1000.0),
+            tone: CondFormatTone::Green,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("B2:B10").unwrap(),
+            op: CondFormatOp::Lt(0.0),
+            tone: CondFormatTone::Red,
+        },
+        ConditionalFormatRule {
+            range: CellRange::parse_a1("C2:C10").unwrap(),
+            op: CondFormatOp::Contains("urgent".to_owned()),
+            tone: CondFormatTone::Blue,
+        },
+    ];
+    let batch = EditBatch {
+        base_rev: created.rev,
+        ops: vec![EditOp::SetConditionalFormats {
+            sheet: "Data".to_owned(),
+            rules: rules.clone(),
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    let response = client.edit_spreadsheet(&path, &batch).await.unwrap();
+    assert!(response.calculated);
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert_eq!(overview.sheets[0].conditional_formats, rules);
+    let disk = std::fs::read_to_string(tmp.path().join("Rules.sheet")).unwrap();
+    assert!(disk.contains("@condfmt B2:B10 gt 1000 green"), "{disk}");
+    assert!(disk.contains("@condfmt B2:B10 lt 0 red"), "{disk}");
+    assert!(
+        disk.contains("@condfmt C2:C10 contains \"urgent\" blue"),
+        "{disk}"
+    );
+
+    // Undo restores the earlier (empty) rule list.
+    let undone = client
+        .edit_spreadsheet(&path, &response.reverse)
+        .await
+        .unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert!(overview.sheets[0].conditional_formats.is_empty());
+    let disk = std::fs::read_to_string(tmp.path().join("Rules.sheet")).unwrap();
+    assert!(!disk.contains("@condfmt"), "{disk}");
+
+    // Redo restores them through the reverse of the undo.
+    client
+        .edit_spreadsheet(&path, &undone.reverse)
+        .await
+        .unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert_eq!(overview.sheets[0].conditional_formats, rules);
+
+    handle.shutdown().await;
+}

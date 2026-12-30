@@ -5,8 +5,9 @@
 //! fixed number of workers run at once, and identical Spreadsheet contents
 //! never start a second worker.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,6 +44,111 @@ const MAX_CACHED_CALCULATIONS: usize = 8;
 const TIMEOUT_REASON: &str = "Spreadsheet took too long to calculate";
 /// Reported when every worker slot is occupied.
 const BUSY_REASON: &str = "Too many Spreadsheets are calculating; try again";
+/// Reported when an in-flight calculation was superseded or cancelled.
+pub const CANCELLATION_REASON: &str = "Spreadsheet calculation cancelled";
+
+/// Cooperative cancellation token for one Spreadsheet calculation.
+#[derive(Clone, Debug, Default)]
+pub struct CalcCancelToken(Arc<AtomicBool>);
+
+impl CalcCancelToken {
+    /// Creates a token that is not cancelled.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Marks the calculation as cancelled.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns true once cancel has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+struct TestWorkerGate {
+    remaining: std::sync::atomic::AtomicUsize,
+    entered: Mutex<usize>,
+    entered_cv: Condvar,
+    released: Mutex<bool>,
+    release_cv: Condvar,
+}
+
+#[cfg(test)]
+impl TestWorkerGate {
+    fn new(blocked: usize) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: std::sync::atomic::AtomicUsize::new(blocked),
+            entered: Mutex::new(0),
+            entered_cv: Condvar::new(),
+            released: Mutex::new(false),
+            release_cv: Condvar::new(),
+        })
+    }
+
+    fn wait_if_armed(&self) {
+        if self
+            .remaining
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            *self
+                .entered
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+            self.entered_cv.notify_all();
+            let mut released = self
+                .released
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*released {
+                released = self
+                    .release_cv
+                    .wait(released)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    }
+
+    fn wait_entered(&self, count: usize) {
+        let mut entered = self
+            .entered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *entered < count {
+            entered = self
+                .entered_cv
+                .wait(entered)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn release(&self) {
+        *self
+            .released
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.release_cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn wait_on_worker_gate(inner: &Arc<Inner>) {
+    let gate = inner
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .worker_gate
+        .clone();
+    if let Some(gate) = gate {
+        gate.wait_if_armed();
+    }
+}
 
 pub(crate) type Digest = [u8; 32];
 pub(crate) type Validator = Arc<dyn Fn() -> Option<Digest> + Send + Sync>;
@@ -67,10 +173,15 @@ struct PoolState {
     timezone: String,
     entries: HashMap<Digest, CachedEntry>,
     running_workers: usize,
+    active_jobs: HashSet<u64>,
+    job_tokens: HashMap<u64, CalcCancelToken>,
+    path_jobs: HashMap<SpreadsheetPath, Vec<u64>>,
     next_job: u64,
     tick: u64,
     #[cfg(test)]
     spawned_workers: usize,
+    #[cfg(test)]
+    worker_gate: Option<Arc<TestWorkerGate>>,
 }
 
 struct CachedEntry {
@@ -138,10 +249,15 @@ impl SpreadsheetCalculations {
                     timezone,
                     entries: HashMap::new(),
                     running_workers: 0,
+                    active_jobs: HashSet::new(),
+                    job_tokens: HashMap::new(),
+                    path_jobs: HashMap::new(),
                     next_job: 0,
                     tick: 0,
                     #[cfg(test)]
                     spawned_workers: 0,
+                    #[cfg(test)]
+                    worker_gate: None,
                 }),
                 ready: Condvar::new(),
             }),
@@ -175,6 +291,34 @@ impl SpreadsheetCalculations {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.timezone = timezone.to_owned();
         state.entries.clear();
+    }
+
+    pub(crate) fn cancel_path(&self, path: &SpreadsheetPath) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(jobs) = state.path_jobs.remove(path) {
+            for job in jobs {
+                if let Some(token) = state.job_tokens.remove(&job) {
+                    token.cancel();
+                }
+                retire_job_locked(&mut state, job);
+            }
+        }
+        self.inner.ready.notify_all();
+    }
+
+    #[cfg(test)]
+    fn install_worker_gate(&self, blocked: usize) -> Arc<TestWorkerGate> {
+        let gate = TestWorkerGate::new(blocked);
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .worker_gate = Some(Arc::clone(&gate));
+        gate
     }
 
     pub(crate) fn export_settings(&self) -> (Duration, String) {
@@ -287,6 +431,7 @@ impl SpreadsheetCalculations {
                     let job = state.next_job;
                     state.next_job = state.next_job.wrapping_add(1);
                     state.running_workers += 1;
+                    register_job_locked(&mut state, Some(&path), job, false);
                     state.tick = state.tick.wrapping_add(1);
                     let tick = state.tick;
                     let timezone = state.timezone.clone();
@@ -324,7 +469,23 @@ impl SpreadsheetCalculations {
                     drop(state);
                     return failure(&path, &spreadsheet, sheet_index, query, reason);
                 }
-                Some(CalcState::Running { .. }) => {
+                Some(CalcState::Running { job }) => {
+                    let cancelled = state
+                        .job_tokens
+                        .get(job)
+                        .is_some_and(CalcCancelToken::is_cancelled);
+                    if cancelled {
+                        let job = *job;
+                        retire_job_locked(&mut state, job);
+                        drop(state);
+                        return failure(
+                            &path,
+                            &spreadsheet,
+                            sheet_index,
+                            query,
+                            CANCELLATION_REASON.to_owned(),
+                        );
+                    }
                     let now = Instant::now();
                     if now >= deadline {
                         drop(state);
@@ -337,7 +498,7 @@ impl SpreadsheetCalculations {
                         );
                     }
                     let remaining = deadline.saturating_duration_since(now);
-                    let slice = remaining.min(Duration::from_millis(50));
+                    let slice = remaining.min(Duration::from_millis(20));
                     let (guard, _wait) = self
                         .inner
                         .ready
@@ -368,6 +529,7 @@ impl SpreadsheetCalculations {
                         let job = state.next_job;
                         state.next_job = state.next_job.wrapping_add(1);
                         state.running_workers += 1;
+                        register_job_locked(&mut state, Some(&path), job, false);
                         state.tick = state.tick.wrapping_add(1);
                         let tick = state.tick;
                         state.entries.insert(
@@ -517,6 +679,8 @@ impl SpreadsheetCalculations {
             .name("rain-sheet-calc".to_owned())
             .stack_size(CALC_STACK_BYTES)
             .spawn(move || {
+                #[cfg(test)]
+                wait_on_worker_gate(&worker_inner);
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     Engine::new(Arc::clone(&spreadsheet), &timezone)
                 }))
@@ -560,6 +724,8 @@ impl SpreadsheetCalculations {
             .name("rain-sheet-calc".to_owned())
             .stack_size(CALC_STACK_BYTES)
             .spawn(move || {
+                #[cfg(test)]
+                wait_on_worker_gate(&worker_inner);
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     let mut engine = engine;
                     match engine.recalculate(&spreadsheet) {
@@ -812,6 +978,7 @@ pub(crate) struct PrecomputedStructural {
 
 /// Input for calculating an edit and listing changed results.
 pub(crate) struct EditCalculationRequest {
+    pub(crate) path: SpreadsheetPath,
     pub(crate) old_digest: Digest,
     pub(crate) new_digest: Digest,
     pub(crate) old_spreadsheet: Arc<Spreadsheet>,
@@ -844,6 +1011,45 @@ impl From<EngineError> for CheckWorkerError {
     fn from(error: EngineError) -> Self {
         Self::Engine(error)
     }
+}
+
+fn retire_job_locked(state: &mut PoolState, job: u64) {
+    if state.active_jobs.remove(&job) {
+        state.running_workers = state.running_workers.saturating_sub(1);
+    }
+    state.job_tokens.remove(&job);
+    for jobs in state.path_jobs.values_mut() {
+        jobs.retain(|mapped| *mapped != job);
+    }
+    state.path_jobs.retain(|_, jobs| !jobs.is_empty());
+    for entry in state.entries.values_mut() {
+        if matches!(entry.state, CalcState::Running { job: running } if running == job) {
+            entry.state = CalcState::Stale;
+        }
+    }
+}
+
+fn register_job_locked(
+    state: &mut PoolState,
+    path: Option<&SpreadsheetPath>,
+    job: u64,
+    supersede: bool,
+) -> CalcCancelToken {
+    let token = CalcCancelToken::new();
+    if let Some(path) = path {
+        if supersede && let Some(previous_jobs) = state.path_jobs.remove(path) {
+            for previous_job in previous_jobs {
+                if let Some(previous_token) = state.job_tokens.remove(&previous_job) {
+                    previous_token.cancel();
+                }
+                retire_job_locked(state, previous_job);
+            }
+        }
+        state.path_jobs.entry(path.clone()).or_default().push(job);
+    }
+    state.active_jobs.insert(job);
+    state.job_tokens.insert(job, token.clone());
+    token
 }
 
 fn finish_check_worker(inner: &Arc<Inner>) {
@@ -1204,6 +1410,7 @@ impl SpreadsheetCalculations {
     /// none is loaded) and recalculates off the caller's lock with a time limit.
     pub(crate) fn calculate_edit(&self, request: EditCalculationRequest) -> EditCalculationOutcome {
         let EditCalculationRequest {
+            path,
             old_digest,
             new_digest,
             old_spreadsheet,
@@ -1272,7 +1479,7 @@ impl SpreadsheetCalculations {
         let deadline = Instant::now() + timeout;
         let baseline_budget = (timeout >= Duration::from_millis(200))
             .then(|| (timeout / 2).min(Duration::from_millis(250)));
-        let (job, old_engine, timezone, baseline_budget) = {
+        let (job, old_engine, timezone, baseline_budget, cancel_token) = {
             let mut state = self
                 .inner
                 .state
@@ -1298,6 +1505,7 @@ impl SpreadsheetCalculations {
             let job = state.next_job;
             state.next_job = state.next_job.wrapping_add(1);
             state.running_workers += 1;
+            let cancel_token = register_job_locked(&mut state, Some(&path), job, true);
             let tick = state.tick.wrapping_add(1);
             state.tick = tick;
             let timezone = state.timezone.clone();
@@ -1314,7 +1522,7 @@ impl SpreadsheetCalculations {
             {
                 state.spawned_workers += 1;
             }
-            (job, old_engine, timezone, baseline_budget)
+            (job, old_engine, timezone, baseline_budget, cancel_token)
         };
         Self::spawn_edit_worker(
             Arc::clone(&self.inner),
@@ -1331,6 +1539,17 @@ impl SpreadsheetCalculations {
             number_format_ranges,
         );
         loop {
+            if cancel_token.is_cancelled() {
+                let mut state = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                retire_job_locked(&mut state, job);
+                drop(state);
+                self.inner.ready.notify_all();
+                return edit_failure(touched, CANCELLATION_REASON.to_owned());
+            }
             if validator().as_ref() != Some(&new_digest) {
                 return edit_failure(
                     touched,
@@ -1384,7 +1603,7 @@ impl SpreadsheetCalculations {
                         return edit_failure(touched, TIMEOUT_REASON.to_owned());
                     }
                     let remaining = deadline.saturating_duration_since(now);
-                    let slice = remaining.min(Duration::from_millis(50));
+                    let slice = remaining.min(Duration::from_millis(20));
                     let (guard, _wait) = self
                         .inner
                         .ready
@@ -1591,6 +1810,7 @@ impl SpreadsheetCalculations {
                     let job = state.next_job;
                     state.next_job = state.next_job.wrapping_add(1);
                     state.running_workers += 1;
+                    register_job_locked(&mut state, Some(&snapshot.path), job, false);
                     state.tick = state.tick.wrapping_add(1);
                     let tick = state.tick;
                     let timezone = state.timezone.clone();
@@ -1625,13 +1845,22 @@ impl SpreadsheetCalculations {
                 Some(CalcState::Failed(_reason)) => {
                     return IndexCalcOutcome::Failed;
                 }
-                Some(CalcState::Running { .. }) => {
+                Some(CalcState::Running { job }) => {
+                    let cancelled = state
+                        .job_tokens
+                        .get(job)
+                        .is_some_and(CalcCancelToken::is_cancelled);
+                    if cancelled {
+                        let job = *job;
+                        retire_job_locked(&mut state, job);
+                        return IndexCalcOutcome::Failed;
+                    }
                     let now = Instant::now();
                     if now >= deadline {
                         return IndexCalcOutcome::Failed;
                     }
                     let remaining = deadline.saturating_duration_since(now);
-                    let slice = remaining.min(Duration::from_millis(50));
+                    let slice = remaining.min(Duration::from_millis(20));
                     let (guard, _wait) = self
                         .inner
                         .ready
@@ -1675,6 +1904,8 @@ impl SpreadsheetCalculations {
             .name("rain-sheet-calc".to_owned())
             .stack_size(CALC_STACK_BYTES)
             .spawn(move || {
+                #[cfg(test)]
+                wait_on_worker_gate(&worker_inner);
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     if structural {
                         let new_engine =
@@ -1867,7 +2098,14 @@ fn complete_job(
             entry.edit_results_known = known;
         }
     }
-    state.running_workers = state.running_workers.saturating_sub(1);
+    if state.active_jobs.remove(&job) {
+        state.running_workers = state.running_workers.saturating_sub(1);
+    }
+    state.job_tokens.remove(&job);
+    for jobs in state.path_jobs.values_mut() {
+        jobs.retain(|mapped| *mapped != job);
+    }
+    state.path_jobs.retain(|_, jobs| !jobs.is_empty());
     while state.entries.len() > MAX_CACHED_CALCULATIONS {
         let oldest = state
             .entries
@@ -2628,6 +2866,7 @@ mod tests {
             *current_digest.lock().expect("digest") = digest;
             let new_spreadsheet = Arc::new(updated.clone());
             let outcome = calculations.calculate_edit(EditCalculationRequest {
+                path: SpreadsheetPath::new("Warm.sheet").expect("path"),
                 old_digest,
                 new_digest: digest,
                 old_spreadsheet,
@@ -2719,5 +2958,86 @@ mod tests {
             );
             spreadsheet = updated;
         }
+    }
+
+    #[test]
+    fn cancelling_active_calculation_returns_promptly_and_fresh_worker_succeeds() {
+        let calculations = SpreadsheetCalculations::new(DEFAULT_TIMEOUT, "UTC".into());
+        let gate = calculations.install_worker_gate(1);
+        let path = SpreadsheetPath::new("Slow.sheet").expect("path");
+        let old_spreadsheet = sheet_with_formula("=1+2");
+        let mut updated = (*old_spreadsheet).clone();
+        updated.sheets[0]
+            .cells
+            .insert(CellRef::parse_a1("B1").unwrap(), CellValue::Number(99.0));
+        let new_spreadsheet = Arc::new(updated);
+        let old_digest = [1; 32];
+        let new_digest = [2; 32];
+        let validator: Validator = Arc::new(move || Some(new_digest));
+
+        let elapsed = std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                calculations.calculate_edit(EditCalculationRequest {
+                    path: path.clone(),
+                    old_digest,
+                    new_digest,
+                    old_spreadsheet: Arc::clone(&old_spreadsheet),
+                    new_spreadsheet: Arc::clone(&new_spreadsheet),
+                    touched: Vec::new(),
+                    changes: Vec::new(),
+                    validator: Arc::clone(&validator),
+                    structural: false,
+                    precomputed: None,
+                    skip_calculation_reason: None,
+                    style_only: false,
+                    number_format_ranges: Vec::new(),
+                })
+            });
+            gate.wait_entered(1);
+            let start = Instant::now();
+            calculations.cancel_path(&path);
+            let outcome = worker.join().expect("calculation thread");
+            assert!(!outcome.calculated);
+            assert_eq!(outcome.problem.as_deref(), Some(CANCELLATION_REASON));
+            start.elapsed()
+        });
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "cancelled calculation blocked for {elapsed:?}"
+        );
+
+        // The retired slot is free: a fresh worker calculates a new revision immediately.
+        let fresh_path = SpreadsheetPath::new("Fresh.sheet").expect("path");
+        let fresh_sheet = sheet_with_formula("=2*3");
+        let fresh_digest = [3; 32];
+        let fresh_validator: Validator = Arc::new(move || Some(fresh_digest));
+        let started = Instant::now();
+        let outcome = calculations.calculate_edit(EditCalculationRequest {
+            path: fresh_path,
+            old_digest: [4; 32],
+            new_digest: fresh_digest,
+            old_spreadsheet: Arc::clone(&fresh_sheet),
+            new_spreadsheet: Arc::clone(&fresh_sheet),
+            touched: Vec::new(),
+            changes: Vec::new(),
+            validator: fresh_validator,
+            structural: false,
+            precomputed: None,
+            skip_calculation_reason: None,
+            style_only: false,
+            number_format_ranges: Vec::new(),
+        });
+        assert!(
+            outcome.calculated && outcome.problem.is_none(),
+            "fresh calculation failed: {:?}",
+            outcome.problem
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "fresh worker took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(calculations.spawned_workers(), 2);
+        gate.release();
     }
 }

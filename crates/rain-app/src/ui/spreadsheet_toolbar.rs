@@ -67,6 +67,7 @@ enum ToolbarAction {
     FreezeFirstRow,
     FreezeFirstColumn,
     Unfreeze,
+    ToggleCondFmt,
     OpenMenu(ToolbarMenu),
 }
 
@@ -219,10 +220,16 @@ pub(crate) fn handle_format_shortcut(app: &mut RainApp, letter: char, tx: &mut T
     apply_action(app, action, tx);
 }
 
-fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
+fn apply_action(app: &mut RainApp, action: ToolbarAction, tx: &mut Tx) {
+    if let ToolbarAction::ToggleCondFmt = action {
+        app.toggle_condfmt_panel(tx);
+        return;
+    }
     if let ToolbarAction::OpenMenu(menu) = action {
         app.spreadsheet.chrome.menu = None;
         app.spreadsheet.chrome.rename = None;
+        app.spreadsheet.condfmt.open = false;
+        app.spreadsheet.condfmt.error = None;
         app.spreadsheet.toolbar.menu = if app.spreadsheet.toolbar.menu == Some(menu) {
             None
         } else {
@@ -377,7 +384,7 @@ fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
             );
             app.spreadsheet.toolbar.menu = None;
         }
-        ToolbarAction::OpenMenu(_) => {}
+        ToolbarAction::ToggleCondFmt | ToolbarAction::OpenMenu(_) => {}
     }
     app.spreadsheet.toolbar.menu = None;
     let focus_key = if app.spreadsheet.edit.mode != crate::spreadsheet_edit::EditMode::Select {
@@ -386,7 +393,7 @@ fn apply_action(app: &mut RainApp, action: ToolbarAction, _tx: &mut Tx) {
         crate::spreadsheet::SHEET_GRID_KEY
     };
     app.spreadsheet.toolbar.focused = false;
-    _tx.focus_when_shown(focus_key, false);
+    tx.focus_when_shown(focus_key, false);
 }
 
 struct ToolbarPainter<'a> {
@@ -779,6 +786,17 @@ pub fn toolbar(state: &RainApp, palette: &ThemePalette) -> El {
             None,
             active.fill.is_some() || menu_open == Some(ToolbarMenu::FillColor),
             ToolbarAction::OpenMenu(ToolbarMenu::FillColor),
+        ))
+        .child(ui.button(
+            "sheet-condfmt-btn",
+            (
+                "Conditional formatting rules",
+                "Conditional formatting rules",
+            ),
+            46.0,
+            state.spreadsheet.condfmt.open,
+            ToolbarAction::ToggleCondFmt,
+            glyph(palette, "Rules", state.spreadsheet.condfmt.open),
         ));
     if !compact {
         let frozen = !state

@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use rain_client::{ClientError, RainClient};
 use rain_core::{
-    AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue, ConnectionMode,
-    EditBatch, EditOp, FolderPath, PagePath, SavedViewLayout, SearchHit, SpreadsheetPath,
-    ThemePreset, TodoFilter,
+    AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue, CondFormatTone,
+    ConnectionMode, EditBatch, EditOp, FolderPath, PagePath, SavedViewLayout, SearchHit,
+    SpreadsheetPath, ThemePreset, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{
@@ -216,6 +216,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 36: Structured Database Views (Table inline edit, Board move, themes, open page).
     scenario_32_database_views(&mut rt, tmp.path(), &tokio_rt)?;
+
+    // Scenario 37: Plain-text @condfmt rules added in the Rules popover, undo/redo and themes.
+    scenario_35_sheet_conditional_formatting(&mut rt, tmp.path(), &tokio_rt)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -6710,4 +6713,197 @@ fn scenario_34_knowledge_graph(
     });
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 34 (done)")
+}
+
+fn scenario_35_sheet_conditional_formatting(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+) -> Result<(), String> {
+    let client = rt.state.client.clone();
+    let path = SpreadsheetPath::new("Conditional.sheet").map_err(|e| e.to_string())?;
+    let created = tokio_rt
+        .block_on(client.create_spreadsheet(&path, Some("Data")))
+        .map_err(|e| format!("scenario 36: create: {e}"))?;
+    let cells = [
+        ("A1", "Name"),
+        ("B1", "Amount"),
+        ("A2", "Rent"),
+        ("B2", "1500"),
+        ("A3", "Food"),
+        ("B3", "50"),
+        ("A4", "Refund"),
+        ("B4", "-10"),
+        ("A5", "Coffee"),
+        ("B5", "500"),
+    ];
+    let batch = EditBatch {
+        base_rev: created.rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".to_owned(),
+            cells: CellAssignments(
+                cells
+                    .iter()
+                    .map(|(a1, value)| CellAssignment {
+                        cell: CellRef::parse_a1(a1).unwrap(),
+                        value: (*value).into(),
+                        kept: None,
+                    })
+                    .collect(),
+            ),
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&path, &batch))
+        .map_err(|e| format!("scenario 36: seed cells: {e}"))?;
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(rt, "scenario 36: Conditional open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B2").unwrap())
+                .is_some_and(|cell| cell.displayed == "1500")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 36 (open)")?;
+
+    rt.update(|app, _tx| {
+        app.spreadsheet
+            .set_selection(crate::ui::grid::GridSelection::cells(
+                crate::ui::grid::GridCellPos::new(1, 1),
+                crate::ui::grid::GridCellPos::new(4, 1),
+            ));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-condfmt-btn");
+    rt.frame(1.0 / 60.0);
+    if rt.find("sheet-condfmt-popover").is_none() {
+        return Err("scenario 36: rules popover did not open".into());
+    }
+    if rt.state.spreadsheet.condfmt.range.text != "B2:B5" {
+        return Err(format!(
+            "scenario 36: range prefill was {:?}",
+            rt.state.spreadsheet.condfmt.range.text
+        ));
+    }
+    assert_no_overflows(rt, "scenario 36 (popover open)")?;
+    let type_into = |rt: &mut Runtime<RainApp>, key: &str, value: &str| {
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+        for ch in value.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(1.0 / 60.0);
+        }
+    };
+    let read_file = || {
+        fs::read_to_string(vault.join("Conditional.sheet"))
+            .map_err(|e| format!("scenario 36: read file: {e}"))
+    };
+    type_into(rt, "sheet-condfmt-value", "100");
+    rt.click("sheet-condfmt-tone-green");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-condfmt-add");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 36: first rule saved", |_| {
+        fs::read_to_string(vault.join("Conditional.sheet"))
+            .is_ok_and(|text| text.contains("@condfmt B2:B5 gt 100 green"))
+    })?;
+    if rt.state.spreadsheet.conditional_formats().len() != 1 {
+        return Err("scenario 36: first rule missing from overview".into());
+    }
+    rt.click("sheet-condfmt-op-lt");
+    rt.frame(1.0 / 60.0);
+    type_into(rt, "sheet-condfmt-value", "0");
+    rt.click("sheet-condfmt-tone-red");
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-condfmt-add");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 36: second rule saved", |_| {
+        fs::read_to_string(vault.join("Conditional.sheet"))
+            .is_ok_and(|text| text.contains("@condfmt B2:B5 lt 0 red"))
+    })?;
+    if rt.state.spreadsheet.conditional_formats().len() != 2 {
+        return Err("scenario 36: second rule missing from overview".into());
+    }
+    let text = read_file()?;
+    if !text.contains("@condfmt B2:B5 gt 100 green") || !text.contains("@condfmt B2:B5 lt 0 red") {
+        return Err(format!("scenario 36: @condfmt lines missing:\n{text}"));
+    }
+    let palette = crate::ui::theme::ThemePalette::for_theme(
+        ThemePreset::Atelier,
+        rain_core::ThemeMode::Light,
+        false,
+    );
+    let matching = rt.state.spreadsheet.grid_cell(1, 1, &palette);
+    if matching.style.fill != Some(palette.conditional_fill(CondFormatTone::Green)) {
+        return Err("scenario 36: matching cell not tinted green".into());
+    }
+    let negative = rt.state.spreadsheet.grid_cell(3, 1, &palette);
+    if negative.style.fill != Some(palette.conditional_fill(CondFormatTone::Red)) {
+        return Err("scenario 36: negative cell not tinted red".into());
+    }
+    assert_no_overflows(rt, "scenario 36 (rules added)")?;
+
+    // Cmd+Z removes the last rule; Cmd+Shift+Z restores it.
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 36: undo rule", |app| {
+        app.spreadsheet.conditional_formats().len() == 1
+    })?;
+    pump_until(rt, "scenario 36: undo rule saved", |_| {
+        fs::read_to_string(vault.join("Conditional.sheet"))
+            .is_ok_and(|text| !text.contains("@condfmt B2:B5 lt 0 red"))
+    })?;
+    send_cmd(rt, 'z', true);
+    pump_until(rt, "scenario 36: redo rule", |app| {
+        app.spreadsheet.conditional_formats().len() == 2
+    })?;
+    pump_until(rt, "scenario 36: redo rule saved", |_| {
+        fs::read_to_string(vault.join("Conditional.sheet"))
+            .is_ok_and(|text| text.contains("@condfmt B2:B5 lt 0 red"))
+    })?;
+    rt.frame(1.0 / 60.0);
+
+    // Rules popover stays overflow-free across all four presets in Light and Dark.
+    for preset in [
+        ThemePreset::Atelier,
+        ThemePreset::Sunshower,
+        ThemePreset::Cloudberry,
+        ThemePreset::Greenhouse,
+    ] {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 36 (rules {preset:?} {mode:?})"))?;
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-condfmt-del-1");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 36: delete rule", |app| {
+        app.spreadsheet.conditional_formats().len() == 1
+    })?;
+    pump_until(rt, "scenario 36: delete rule saved", |_| {
+        fs::read_to_string(vault.join("Conditional.sheet"))
+            .is_ok_and(|text| !text.contains("@condfmt B2:B5 lt 0 red"))
+    })?;
+    rt.click("sheet-condfmt-close");
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 36 (closed)")?;
+    Ok(())
 }

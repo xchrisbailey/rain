@@ -5180,3 +5180,191 @@ fn structural_result_checks_cover_range_size_and_position_functions() {
         "{changes:?}"
     );
 }
+
+#[test]
+fn conditional_formats_round_trip_all_operators_and_preserve_unknown_lines() {
+    use rain_core::{CondFormatOp, CondFormatTone, ConditionalFormatRule};
+
+    let fixture = "# rain-spreadsheet 1\n\n@sheet S\n@format A1 bold\n@condfmt B2:B20 gt 1000 green\n@condfmt B2:B20 lt 0 red\n@condfmt B2:B20 gte 1.5 amber\n@condfmt B2:B20 lte 2.5 blue\n@condfmt B2:B20 between 0 100 amber\n@condfmt A2:A20 contains \"urgent case\" blue\n@condfmt C2:C20 eq \"done\" green\n@condfmt C2:C20 not_eq \"todo\" violet\n@condfmt D2:D20 not_empty accent\n@condfmt E1 future_op 42 green\n@rows 1\nName\tValue\nRent\t1450\n";
+    let parsed = Spreadsheet::parse(fixture).expect("parse conditional formats");
+    let sheet = &parsed.sheets[0];
+    assert_eq!(sheet.conditional_formats.len(), 9);
+    assert_eq!(sheet.conditional_formats[0].tone, CondFormatTone::Green);
+    assert_eq!(sheet.conditional_formats[0].op, CondFormatOp::Gt(1000.0));
+    assert_eq!(
+        sheet.conditional_formats[4].op,
+        CondFormatOp::Between {
+            min: 0.0,
+            max: 100.0
+        }
+    );
+    assert_eq!(
+        sheet.conditional_formats[5].op,
+        CondFormatOp::Contains("urgent case".to_owned())
+    );
+    assert_eq!(
+        sheet.conditional_formats[6].op,
+        CondFormatOp::Eq("done".to_owned())
+    );
+    assert_eq!(
+        sheet.conditional_formats[7].op,
+        CondFormatOp::NotEq("todo".to_owned())
+    );
+    assert!(matches!(
+        sheet.conditional_formats[8].op,
+        CondFormatOp::NotEmpty
+    ));
+
+    let text = parsed.to_text();
+    for expected in [
+        "@condfmt B2:B20 gt 1000 green",
+        "@condfmt B2:B20 lt 0 red",
+        "@condfmt B2:B20 gte 1.5 amber",
+        "@condfmt B2:B20 lte 2.5 blue",
+        "@condfmt B2:B20 between 0 100 amber",
+        "@condfmt A2:A20 contains \"urgent case\" blue",
+        "@condfmt C2:C20 eq \"done\" green",
+        "@condfmt C2:C20 not_eq \"todo\" violet",
+        "@condfmt D2:D20 not_empty accent",
+        "@condfmt E1 future_op 42 green",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    let reparsed = Spreadsheet::parse(&text).expect("reparse");
+    assert_eq!(reparsed.to_text(), text);
+    assert_eq!(
+        reparsed.sheets[0].conditional_formats,
+        sheet.conditional_formats
+    );
+
+    let gt = &sheet.conditional_formats[0];
+    assert!(gt.matches(Some(1001.0), "1001"));
+    assert!(!gt.matches(Some(1000.0), "1000"));
+    assert!(!gt.matches(None, "2000"));
+    let contains = &sheet.conditional_formats[5];
+    assert!(contains.matches(None, "This is URGENT CASE now"));
+    assert!(!contains.matches(None, "later"));
+    let eq = &sheet.conditional_formats[6];
+    assert!(eq.matches(None, "  DONE "));
+    assert!(!eq.matches(None, "doing"));
+    let between = &sheet.conditional_formats[4];
+    assert!(between.matches(Some(0.0), "0"));
+    assert!(between.matches(Some(100.0), "100"));
+    assert!(!between.matches(Some(100.1), "100.1"));
+    let not_empty = &sheet.conditional_formats[8];
+    assert!(not_empty.matches(None, "x"));
+    assert!(!not_empty.matches(None, "   "));
+    let _ = ConditionalFormatRule {
+        range: rain_core::CellRange::parse_a1("A1").unwrap(),
+        op: CondFormatOp::NotEmpty,
+        tone: CondFormatTone::Accent,
+    };
+}
+
+#[test]
+fn conditional_formats_edit_undo_redo_and_shift_with_structure() {
+    use rain_core::{CellRange, CondFormatOp, CondFormatTone, ConditionalFormatRule, EditOp};
+
+    let mut sheet = Sheet::new("S");
+    sheet
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(1.0));
+    sheet.conditional_formats.push(ConditionalFormatRule {
+        range: CellRange::parse_a1("B2:B4").unwrap(),
+        op: CondFormatOp::Gt(10.0),
+        tone: CondFormatTone::Green,
+    });
+    let mut ss = Spreadsheet::new(vec![sheet]);
+    let new_rules = vec![ConditionalFormatRule {
+        range: CellRange::parse_a1("C2:C5").unwrap(),
+        op: CondFormatOp::Lt(0.0),
+        tone: CondFormatTone::Red,
+    }];
+    let applied = ss
+        .apply_edit(&[EditOp::SetConditionalFormats {
+            sheet: "S".to_owned(),
+            rules: new_rules.clone(),
+        }])
+        .expect("apply conditional formats");
+    assert_eq!(ss.sheets[0].conditional_formats, new_rules);
+    let reverse = applied.reverse_ops.clone();
+    ss.apply_edit(&reverse).expect("undo conditional formats");
+    assert_eq!(ss.sheets[0].conditional_formats.len(), 1);
+    assert_eq!(
+        ss.sheets[0].conditional_formats[0].op,
+        CondFormatOp::Gt(10.0)
+    );
+    ss.apply_edit(&[EditOp::SetConditionalFormats {
+        sheet: "S".to_owned(),
+        rules: new_rules.clone(),
+    }])
+    .expect("redo conditional formats");
+    assert_eq!(ss.sheets[0].conditional_formats, new_rules);
+
+    // Reset to the shifting rule B2:B4 and insert a row inside it.
+    let mut sheet = Sheet::new("S");
+    sheet
+        .cells
+        .insert(CellRef::parse_a1("A1").unwrap(), CellValue::Number(1.0));
+    sheet.conditional_formats.push(ConditionalFormatRule {
+        range: CellRange::parse_a1("B2:B4").unwrap(),
+        op: CondFormatOp::Gt(10.0),
+        tone: CondFormatTone::Green,
+    });
+    let mut ss = Spreadsheet::new(vec![sheet]);
+    let applied = ss
+        .apply_edit(&[EditOp::InsertRows {
+            sheet: "S".to_owned(),
+            row: 3,
+            count: 1,
+            restore: None,
+        }])
+        .expect("insert row");
+    assert_eq!(
+        ss.sheets[0].conditional_formats[0].range,
+        CellRange::parse_a1("B2:B5").unwrap()
+    );
+    ss.apply_edit(&applied.reverse_ops).expect("undo insert");
+    assert_eq!(
+        ss.sheets[0].conditional_formats[0].range,
+        CellRange::parse_a1("B2:B4").unwrap()
+    );
+    // Deleting the whole range drops the rule; undo restores it.
+    let applied = ss
+        .apply_edit(&[EditOp::DeleteRows {
+            sheet: "S".to_owned(),
+            row: 2,
+            count: 3,
+            restore: None,
+        }])
+        .expect("delete rows");
+    assert!(ss.sheets[0].conditional_formats.is_empty());
+    ss.apply_edit(&applied.reverse_ops).expect("undo delete");
+    assert_eq!(
+        ss.sheets[0].conditional_formats[0].range,
+        CellRange::parse_a1("B2:B4").unwrap()
+    );
+    // Columns shift too.
+    let applied = ss
+        .apply_edit(&[EditOp::InsertColumns {
+            sheet: "S".to_owned(),
+            column: 2,
+            count: 1,
+            restore: None,
+        }])
+        .expect("insert column");
+    assert_eq!(
+        ss.sheets[0].conditional_formats[0].range,
+        CellRange::parse_a1("C2:C4").unwrap()
+    );
+    ss.apply_edit(&applied.reverse_ops).expect("undo column");
+    assert_eq!(
+        ss.sheets[0].conditional_formats[0].range,
+        CellRange::parse_a1("B2:B4").unwrap()
+    );
+    let overview = ss.overview(
+        rain_core::SpreadsheetPath::new("Test.sheet").unwrap(),
+        rain_core::SpreadsheetRevision::new(1),
+    );
+    assert_eq!(overview.sheets[0].conditional_formats.len(), 1);
+}

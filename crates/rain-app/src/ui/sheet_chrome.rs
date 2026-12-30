@@ -551,3 +551,395 @@ pub fn menu_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
         ),
     })
 }
+
+fn condfmt_rule_label(rule: &rain_core::ConditionalFormatRule) -> String {
+    let op = match &rule.op {
+        rain_core::CondFormatOp::Gt(value) => format!("> {}", format_condfmt_number(*value)),
+        rain_core::CondFormatOp::Lt(value) => format!("< {}", format_condfmt_number(*value)),
+        rain_core::CondFormatOp::Gte(value) => format!("≥ {}", format_condfmt_number(*value)),
+        rain_core::CondFormatOp::Lte(value) => format!("≤ {}", format_condfmt_number(*value)),
+        rain_core::CondFormatOp::Eq(value) => format!("= \"{value}\""),
+        rain_core::CondFormatOp::NotEq(value) => format!("≠ \"{value}\""),
+        rain_core::CondFormatOp::Between { min, max } => format!(
+            "between {} and {}",
+            format_condfmt_number(*min),
+            format_condfmt_number(*max)
+        ),
+        rain_core::CondFormatOp::Contains(value) => format!("contains \"{value}\""),
+        rain_core::CondFormatOp::NotEmpty => "not empty".to_owned(),
+    };
+    format!("{} {op} · {}", rule.range, tone_name(rule.tone))
+}
+
+fn format_condfmt_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{value}")
+    }
+}
+
+fn tone_name(tone: rain_core::CondFormatTone) -> &'static str {
+    match tone {
+        rain_core::CondFormatTone::Green => "Green",
+        rain_core::CondFormatTone::Amber => "Amber",
+        rain_core::CondFormatTone::Red => "Red",
+        rain_core::CondFormatTone::Blue => "Blue",
+        rain_core::CondFormatTone::Violet => "Violet",
+        rain_core::CondFormatTone::Accent => "Accent",
+    }
+}
+
+/// Conditional formatting rules popover anchored below the Rules toolbar button.
+pub fn condfmt_panel(state: &RainApp, palette: &ThemePalette) -> Option<El> {
+    let fmt = &state.spreadsheet.condfmt;
+    if !fmt.open {
+        return None;
+    }
+    let rules = state.spreadsheet.conditional_formats();
+    let mut content = col()
+        .key("sheet-condfmt-content")
+        .gap(6.0)
+        .w_full()
+        .min_w(0.0)
+        .child(
+            row()
+                .key("sheet-condfmt-header")
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text("Conditional formatting")
+                        .key("sheet-condfmt-title")
+                        .font(palette.ui_font(13.0, 650.0))
+                        .color(palette.fg)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    el().key("sheet-condfmt-close")
+                        .role("button")
+                        .label("Close rules")
+                        .focusable(true)
+                        .press_on_return()
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(5.0)
+                        .fill(Color::TRANSPARENT)
+                        .hover(palette.surface_hover)
+                        .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                            app.close_condfmt_panel(tx);
+                        })
+                        .child(
+                            text("×")
+                                .font(palette.ui_font(14.0, 600.0))
+                                .color(palette.fg_muted),
+                        ),
+                ),
+        );
+    if rules.is_empty() {
+        content = content.child(
+            text("No rules on this Sheet yet.")
+                .key("sheet-condfmt-empty")
+                .font(palette.ui_font(11.5, 450.0))
+                .color(palette.fg_subtle)
+                .wrap(),
+        );
+    } else {
+        let mut list = col()
+            .key("sheet-condfmt-rules")
+            .gap(3.0)
+            .w_full()
+            .min_w(0.0);
+        for (index, rule) in rules.iter().enumerate() {
+            let label = condfmt_rule_label(rule);
+            let tone = rule.tone;
+            list = list.child(
+                row()
+                    .key(format!("sheet-condfmt-rule-{index}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(label)
+                            .key(format!("sheet-condfmt-rule-text-{index}"))
+                            .font(palette.ui_font(11.5, 500.0))
+                            .color(palette.conditional_text(tone))
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0)
+                            .grow(1.0),
+                    )
+                    .child(
+                        el().key(format!("sheet-condfmt-del-{index}"))
+                            .role("button")
+                            .label(format!("Delete rule {index}"))
+                            .help("Delete rule")
+                            .focusable(true)
+                            .press_on_return()
+                            .px(6.0)
+                            .py(1.0)
+                            .radius(4.0)
+                            .fill(palette.surface)
+                            .border(1.0, palette.border)
+                            .hover(palette.surface_hover)
+                            .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                                app.condfmt_delete_rule(index);
+                            })
+                            .child(
+                                text("×")
+                                    .font(palette.ui_font(12.0, 600.0))
+                                    .color(palette.fg_muted),
+                            ),
+                    ),
+            );
+        }
+        let list_height = (rules.len().min(4) as f32 * 25.0 + 4.0).clamp(29.0, 104.0);
+        content = content.child(
+            el().key("sheet-condfmt-rules-wrap")
+                .w_full()
+                .min_w(0.0)
+                .h(list_height)
+                .scroll(rune::ScrollSpec::default())
+                .child(list),
+        );
+    }
+    content = content.child(
+        el().key("sheet-condfmt-sep")
+            .w_full()
+            .h(1.0)
+            .fill(palette.border),
+    );
+    content = content.child(
+        text("Add rule")
+            .key("sheet-condfmt-add-title")
+            .font(palette.ui_font(11.5, 600.0))
+            .color(palette.fg_subtle),
+    );
+    let input_style = palette.ui_font(12.0, 450.0);
+    content = content.child(
+        text_input(&fmt.range, input_style)
+            .key("sheet-condfmt-range")
+            .label("Rule range")
+            .placeholder("B2:B20", palette.fg_subtle)
+            .single_line()
+            .w_full()
+            .min_w(0.0)
+            .px(6.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(palette.surface)
+            .border(1.0, palette.border)
+            .color(palette.fg)
+            .caret(palette.accent, palette.accent_soft)
+            .on_edit(|app: &mut RainApp| &mut app.spreadsheet.condfmt.range),
+    );
+    let mut ops = row()
+        .key("sheet-condfmt-ops")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .flex_wrap();
+    for op in crate::spreadsheet::CondFormatOpChoice::ALL {
+        let selected = fmt.op == op;
+        let key = format!("sheet-condfmt-op-{}", op.slug());
+        let label = op.label();
+        ops = ops.child(
+            el().key(key)
+                .role("button")
+                .label(format!("Operator {label}"))
+                .focusable(true)
+                .press_on_return()
+                .px(6.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(if selected {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                })
+                .border(
+                    1.0,
+                    if selected {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.condfmt_select_op(op);
+                })
+                .child(
+                    text(label)
+                        .font(palette.ui_font(11.0, if selected { 650.0 } else { 500.0 }))
+                        .color(if selected { palette.accent } else { palette.fg }),
+                ),
+        );
+    }
+    content = content.child(ops);
+    if fmt.op.needs_value() {
+        let placeholder = if fmt.op.needs_max() {
+            "Minimum value"
+        } else if matches!(
+            fmt.op,
+            crate::spreadsheet::CondFormatOpChoice::Eq
+                | crate::spreadsheet::CondFormatOpChoice::NotEq
+                | crate::spreadsheet::CondFormatOpChoice::Contains
+        ) {
+            "Text or value"
+        } else {
+            "Value"
+        };
+        content = content.child(
+            text_input(&fmt.value, input_style)
+                .key("sheet-condfmt-value")
+                .label("Rule value")
+                .placeholder(placeholder, palette.fg_subtle)
+                .single_line()
+                .w_full()
+                .min_w(0.0)
+                .px(6.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .color(palette.fg)
+                .caret(palette.accent, palette.accent_soft)
+                .on_edit(|app: &mut RainApp| &mut app.spreadsheet.condfmt.value),
+        );
+    }
+    if fmt.op.needs_max() {
+        content = content.child(
+            text_input(&fmt.max, input_style)
+                .key("sheet-condfmt-max")
+                .label("Rule maximum value")
+                .placeholder("Maximum value", palette.fg_subtle)
+                .single_line()
+                .w_full()
+                .min_w(0.0)
+                .px(6.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .color(palette.fg)
+                .caret(palette.accent, palette.accent_soft)
+                .on_edit(|app: &mut RainApp| &mut app.spreadsheet.condfmt.max),
+        );
+    }
+    let mut tones = row()
+        .key("sheet-condfmt-tones")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .flex_wrap();
+    for tone in rain_core::CondFormatTone::ALL {
+        let selected = fmt.tone == tone;
+        let key = format!("sheet-condfmt-tone-{}", tone.as_str());
+        let name = tone_name(tone);
+        tones = tones.child(
+            el().key(key)
+                .role("button")
+                .label(format!("{name} tone"))
+                .focusable(true)
+                .press_on_return()
+                .px(6.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(if selected {
+                    palette.conditional_fill(tone)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if selected {
+                        palette.conditional_text(tone)
+                    } else {
+                        palette.border
+                    },
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.condfmt_select_tone(tone);
+                })
+                .child(
+                    text(name)
+                        .font(palette.ui_font(10.5, if selected { 650.0 } else { 500.0 }))
+                        .color(if selected {
+                            palette.conditional_text(tone)
+                        } else {
+                            palette.fg_muted
+                        }),
+                ),
+        );
+    }
+    content = content.child(tones);
+    if let Some(error) = &fmt.error {
+        content = content.child(
+            text(error.clone())
+                .key("sheet-condfmt-error")
+                .font(palette.ui_font(11.5, 500.0))
+                .color(palette.danger)
+                .wrap(),
+        );
+    }
+    content = content.child(
+        row()
+            .key("sheet-condfmt-actions")
+            .w_full()
+            .min_w(0.0)
+            .justify_end()
+            .child(
+                el().key("sheet-condfmt-add")
+                    .role("button")
+                    .label("Add Rule")
+                    .focusable(true)
+                    .press_on_return()
+                    .px(10.0)
+                    .py(4.0)
+                    .radius(6.0)
+                    .fill(palette.accent)
+                    .border(1.0, palette.accent)
+                    .hover(palette.accent_soft)
+                    .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                        app.condfmt_add_rule(tx);
+                    })
+                    .child(
+                        text("Add Rule")
+                            .font(palette.ui_font(12.0, 600.0))
+                            .color(palette.surface),
+                    ),
+            ),
+    );
+    let shell = state
+        .spreadsheet
+        .toolbar
+        .shell_rect
+        .unwrap_or([0.0, 0.0, 1280.0, 820.0]);
+    let anchor = state
+        .spreadsheet
+        .toolbar
+        .rects
+        .get("sheet-condfmt-btn")
+        .copied()
+        .unwrap_or([shell[0] + shell[2] - 120.0, shell[1] + 20.0, 46.0, 26.0]);
+    let width = 310.0_f32.min((shell[2] - 16.0).max(180.0));
+    let x =
+        (anchor[0] - shell[0] + anchor[2] - width).clamp(8.0, (shell[2] - width - 8.0).max(8.0));
+    let y = (anchor[1] - shell[1]) + anchor[3] + 4.0;
+    Some(
+        el().key("sheet-condfmt-popover")
+            .absolute(x, y)
+            .w(width)
+            .child(
+                palette
+                    .style_modal(content.padding(10.0).gap(6.0).w_full().min_w(0.0))
+                    .w_full()
+                    .min_w(0.0),
+            ),
+    )
+}
