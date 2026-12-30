@@ -1964,3 +1964,152 @@ async fn tags_rest_mcp_and_filtered_listings() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn templates_rest_preferences_list_apply_and_events() {
+    use serde_json::Value;
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("Templates")).unwrap();
+    fs::write(
+        tmp.path().join("Templates/Meeting Note.md"),
+        "---\nstatus: active\ntags: [meeting]\n---\n\n# {{title}}\n\nOn {{date}} ({{weekday}}).\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let mut rx = handle.subscribe_events();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    let unauthorized = client
+        .get(format!("{base}/v1/templates"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let listed: Value = client
+        .get(format!("{base}/v1/templates"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["templates"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["templates"][0]["name"], "Meeting Note");
+    assert_eq!(listed["templates"][0]["path"], "Templates/Meeting Note.md");
+    assert_eq!(listed["preferences"]["folder"], "Templates");
+    assert!(listed["preferences"]["daily_template"].is_null());
+
+    let updated: Value = client
+        .put(format!("{base}/v1/templates/preferences"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "folder": "Templates",
+            "daily_template": "Templates/Meeting Note.md",
+            "event_template": null
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["daily_template"], "Templates/Meeting Note.md");
+    assert!(tmp.path().join(".rain/templates.json").is_file());
+
+    let bad = client
+        .put(format!("{base}/v1/templates/preferences"))
+        .bearer_auth(tok)
+        .json(&json!({ "folder": "../escape" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    let applied = client
+        .post(format!("{base}/v1/templates/apply"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "template": "Templates/Meeting Note.md",
+            "path": "Meetings/Kickoff.md",
+            "title": "Kickoff"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(applied.status(), StatusCode::CREATED);
+    let page: Page = applied.json().await.unwrap();
+    assert_eq!(page.path.as_str(), "Meetings/Kickoff.md");
+    assert_eq!(page.title, "Kickoff");
+    assert_eq!(
+        page.frontmatter.extra.get("status").map(String::as_str),
+        Some("active")
+    );
+    assert!(page.frontmatter.id.is_some());
+    let disk = fs::read_to_string(tmp.path().join("Meetings/Kickoff.md")).unwrap();
+    assert!(disk.contains("# Kickoff"), "{disk}");
+    assert!(disk.contains("On "), "{disk}");
+    assert!(!disk.contains("{{"), "{disk}");
+    assert!(!disk.contains("<!--"), "{disk}");
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev1, VaultEvent::PageCreated { .. }));
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev2, VaultEvent::FoldersChanged);
+
+    let again = client
+        .post(format!("{base}/v1/templates/apply"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "template": "Templates/Meeting Note.md",
+            "path": "Meetings/Kickoff.md"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::CONFLICT);
+
+    let missing = client
+        .post(format!("{base}/v1/templates/apply"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "template": "Templates/Nope.md",
+            "path": "Meetings/Nope.md"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // The configured daily template is honored by POST /v1/daily.
+    let daily: Value = client
+        .post(format!("{base}/v1/daily"))
+        .bearer_auth(tok)
+        .json(&json!({ "date": "2026-12-30" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(daily["created"], true);
+    let daily_disk = fs::read_to_string(tmp.path().join("Daily/2026-12-30.md")).unwrap();
+    assert!(
+        daily_disk.contains("On 2026-12-30 (Wednesday)."),
+        "{daily_disk}"
+    );
+    assert!(daily_disk.contains("status: active"), "{daily_disk}");
+
+    handle.shutdown().await;
+}

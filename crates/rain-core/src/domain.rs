@@ -1474,3 +1474,151 @@ impl DailyNotesPreferences {
         })
     }
 }
+
+/// Persisted Page Template preferences stored at `.rain/templates.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TemplatePreferences {
+    /// Vault-relative folder holding templates (`""` disables template discovery).
+    #[serde(default = "default_templates_folder")]
+    pub folder: String,
+    /// Optional template Page path used when creating a new Daily Note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_template: Option<String>,
+    /// Optional template Page path used when creating a new Calendar Event note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_template: Option<String>,
+}
+
+fn default_templates_folder() -> String {
+    "Templates".to_owned()
+}
+
+impl Default for TemplatePreferences {
+    fn default() -> Self {
+        Self {
+            folder: default_templates_folder(),
+            daily_template: None,
+            event_template: None,
+        }
+    }
+}
+
+impl TemplatePreferences {
+    /// Validates the templates folder and optional daily/event template Page paths.
+    pub fn normalized(&self) -> Result<Self, DomainError> {
+        let raw_folder = self.folder.trim().trim_matches('/');
+        let folder = if raw_folder.is_empty() {
+            String::new()
+        } else {
+            FolderPath::new(raw_folder)?.as_str().to_owned()
+        };
+        let normalize_template = |value: &Option<String>| -> Result<Option<String>, DomainError> {
+            match value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => {
+                    let path = PagePath::normalize_with_extension(raw)?;
+                    Ok(Some(path.as_str().to_owned()))
+                }
+                None => Ok(None),
+            }
+        };
+        Ok(Self {
+            folder,
+            daily_template: normalize_template(&self.daily_template)?,
+            event_template: normalize_template(&self.event_template)?,
+        })
+    }
+}
+
+/// One Markdown template discovered under the configured templates folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateSummary {
+    /// Vault-relative Page path of the template.
+    pub path: PagePath,
+    /// Path relative to the templates folder without the `.md` extension.
+    pub name: String,
+    /// Derived Page title (frontmatter title, first H1, or filename stem).
+    pub title: String,
+}
+
+/// Variables substituted into template Markdown via `{{name}}` placeholders.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateVars {
+    /// Page title.
+    pub title: String,
+    /// `YYYY-MM-DD` date.
+    pub date: String,
+    /// `HH:MM` time.
+    pub time: String,
+    /// `YYYY-MM-DD HH:MM` date and time.
+    pub datetime: String,
+    /// Localized weekday name (for example `Monday`).
+    pub weekday: String,
+}
+
+impl TemplateVars {
+    /// Builds variables from the local current date and time.
+    #[must_use]
+    pub fn for_now(title: impl Into<String>) -> Self {
+        let now = chrono::Local::now();
+        Self {
+            title: title.into(),
+            date: now.format("%Y-%m-%d").to_string(),
+            time: now.format("%H:%M").to_string(),
+            datetime: now.format("%Y-%m-%d %H:%M").to_string(),
+            weekday: now.format("%A").to_string(),
+        }
+    }
+
+    /// Builds variables for an explicit date (used by Daily Notes and event notes).
+    #[must_use]
+    pub fn for_date(title: impl Into<String>, date: chrono::NaiveDate) -> Self {
+        let now = chrono::Local::now();
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let time = now.format("%H:%M").to_string();
+        Self {
+            title: title.into(),
+            datetime: format!("{date_str} {time}"),
+            date: date_str,
+            time,
+            weekday: date.format("%A").to_string(),
+        }
+    }
+}
+
+/// Replaces `{{title}}`, `{{date}}`, `{{time}}`, `{{datetime}}` and `{{weekday}}`
+/// placeholders (case-insensitive, optional inner whitespace), preserving everything else.
+#[must_use]
+pub fn render_template(raw: &str, vars: &TemplateVars) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find("}}") {
+            let inner = after[..end].trim();
+            let replacement = match inner.to_ascii_lowercase().as_str() {
+                "title" => Some(vars.title.as_str()),
+                "date" => Some(vars.date.as_str()),
+                "time" => Some(vars.time.as_str()),
+                "datetime" => Some(vars.datetime.as_str()),
+                "weekday" => Some(vars.weekday.as_str()),
+                _ => None,
+            };
+            match replacement {
+                Some(value) => out.push_str(value),
+                None => {
+                    out.push_str("{{");
+                    out.push_str(&after[..end]);
+                    out.push_str("}}");
+                }
+            }
+            rest = &after[end + 2..];
+        } else {
+            out.push_str("{{");
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}

@@ -33,7 +33,7 @@ use crate::backend::{
 };
 use crate::cli::{
     AttachmentCmd, CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd,
-    SheetCmd, SheetReadView, TagCmd, TodoCmd, TrashCmd, VaultCmd,
+    SheetCmd, SheetReadView, TagCmd, TemplateCmd, TodoCmd, TrashCmd, VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -398,6 +398,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Daily(args) => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_daily_cmd(&mut backend, args, json_out).await
+        }
+        Command::Template { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_template_cmd(&mut backend, cmd, json_out).await
         }
         Command::Attachment { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
@@ -1995,6 +1999,169 @@ fn daily_folder_label(folder: &str) -> &str {
     } else {
         folder
     }
+}
+
+async fn handle_template_cmd(
+    backend: &mut Backend,
+    cmd: TemplateCmd,
+    json_out: bool,
+) -> Result<(), String> {
+    match cmd {
+        TemplateCmd::List => {
+            let (templates, preferences) = match backend {
+                Backend::Remote(c) => {
+                    let bundle = c.list_templates().await.map_err(|e| e.to_string())?;
+                    (bundle.templates, bundle.preferences)
+                }
+                Backend::Local(v) => (
+                    v.list_templates().map_err(|e| e.to_string())?,
+                    v.load_template_preferences(),
+                ),
+            };
+            if json_out {
+                emit_json_ok(&json!({
+                    "templates": templates,
+                    "preferences": preferences,
+                }));
+            } else if templates.is_empty() {
+                println!(
+                    "No templates found in {}.",
+                    template_folder_label(&preferences.folder)
+                );
+            } else {
+                for t in templates {
+                    println!("{}  ({})  {}", t.path, t.name, t.title);
+                }
+            }
+            Ok(())
+        }
+        TemplateCmd::Apply {
+            template,
+            dest,
+            title,
+        } => {
+            let template_path = resolve_template_path(backend, &template).await?;
+            let dest_path = PagePath::normalize_with_extension(&dest).map_err(|e| e.to_string())?;
+            let page = match backend {
+                Backend::Remote(c) => c
+                    .create_page_from_template(&dest_path, &template_path, title.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(v) => v
+                    .create_page_from_template(dest_path, &template_path, title, None)
+                    .map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&page);
+            } else {
+                println!("Created {} ({})", page.path, page.title);
+            }
+            Ok(())
+        }
+        TemplateCmd::Config {
+            folder,
+            daily,
+            event,
+        } => {
+            let changing = folder.is_some() || daily.is_some() || event.is_some();
+            let current = match backend {
+                Backend::Remote(c) => {
+                    c.list_templates()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .preferences
+                }
+                Backend::Local(v) => v.load_template_preferences(),
+            };
+            let prefs = if changing {
+                let mut next = current;
+                if let Some(raw) = folder {
+                    next.folder = if raw.trim().eq_ignore_ascii_case("none") {
+                        String::new()
+                    } else {
+                        raw
+                    };
+                }
+                if let Some(raw) = daily {
+                    next.daily_template = parse_optional_template_arg(&raw);
+                }
+                if let Some(raw) = event {
+                    next.event_template = parse_optional_template_arg(&raw);
+                }
+                let normalized = next.normalized().map_err(|e| e.to_string())?;
+                match backend {
+                    Backend::Remote(c) => c
+                        .update_template_preferences(&normalized)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    Backend::Local(v) => {
+                        v.save_template_preferences(&normalized)
+                            .map_err(|e| e.to_string())?;
+                        normalized
+                    }
+                }
+            } else {
+                current
+            };
+            if json_out {
+                emit_json_ok(&prefs);
+            } else {
+                println!("Templates folder: {}", template_folder_label(&prefs.folder));
+                println!(
+                    "Daily template:   {}",
+                    optional_template_label(prefs.daily_template.as_deref())
+                );
+                println!(
+                    "Event template:   {}",
+                    optional_template_label(prefs.event_template.as_deref())
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn parse_optional_template_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn template_folder_label(folder: &str) -> &str {
+    if folder.is_empty() {
+        "(disabled)"
+    } else {
+        folder
+    }
+}
+
+fn optional_template_label(template: Option<&str>) -> &str {
+    template.unwrap_or("(none)")
+}
+
+async fn resolve_template_path(backend: &Backend, raw: &str) -> Result<PagePath, String> {
+    let templates = match backend {
+        Backend::Remote(c) => {
+            c.list_templates()
+                .await
+                .map_err(|e| e.to_string())?
+                .templates
+        }
+        Backend::Local(v) => v.list_templates().map_err(|e| e.to_string())?,
+    };
+    let trimmed = raw.trim();
+    if let Some(found) = templates.iter().find(|t| {
+        t.path.as_str().eq_ignore_ascii_case(trimmed)
+            || t.name.eq_ignore_ascii_case(trimmed)
+            || t.path.file_stem().eq_ignore_ascii_case(trimmed)
+    }) {
+        return Ok(found.path.clone());
+    }
+    PagePath::normalize_with_extension(trimmed)
+        .map_err(|e| format!("template not found: {raw} ({e})"))
 }
 
 async fn handle_cal_cmd(backend: &mut Backend, cmd: CalCmd, json_out: bool) -> Result<(), String> {

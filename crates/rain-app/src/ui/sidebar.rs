@@ -175,10 +175,11 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .key("sidebar-new-spreadsheet")
                 .role("button")
                 .label("New Spreadsheet")
-                .w_full()
-                .px(12.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
                 .py(6.5)
-                .gap(7.0)
+                .gap(6.0)
                 .justify_center()
                 .center_y(),
         )
@@ -187,10 +188,39 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         })
         .child(icon(&icons::SHEET, 13.0).color(palette.fg_muted))
         .child(
-            text("New spreadsheet")
+            text("Spreadsheet")
                 .font(palette.ui_font(12.0, 520.0))
                 .color(palette.fg_muted),
         );
+
+    let new_from_template_btn = palette
+        .style_control(
+            row()
+                .key("sidebar-new-from-template")
+                .role("button")
+                .label("New Page from Template")
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.5)
+                .gap(6.0)
+                .justify_center()
+                .center_y(),
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_template_modal();
+        })
+        .child(icon(&icons::FILE_TEXT, 13.0).color(palette.fg_subtle))
+        .child(
+            text("Template")
+                .font(palette.ui_font(12.0, 500.0))
+                .color(palette.fg_subtle),
+        );
+    let secondary_btns = row()
+        .w_full()
+        .gap(6.0)
+        .child(new_sheet_btn)
+        .child(new_from_template_btn);
 
     // Sleek search trigger bar (Cmd+K)
     let search_btn = palette
@@ -935,7 +965,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .px(10.0)
         .gap(7.0)
         .child(new_page_btn)
-        .child(new_sheet_btn)
+        .child(secondary_btns)
         .child(search_btn)
         .child(
             col()

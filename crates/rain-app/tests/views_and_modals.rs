@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
-use rain_app::ui::palette::{self, PaletteEntry};
+use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
 use rain_client::{ClientError, RainClient};
 use rain_core::{AppSettings, ConnectionMode, PagePath, ThemeMode, ThemePreset, TodoFilter};
 use rain_server::{RainServer, ServerConfig};
@@ -3569,4 +3569,116 @@ fn navigation_history_back_forward_buttons_rename_and_delete() {
         vec![NavLocation::Home, NavLocation::Todos]
     );
     assert_eq!(rt.state.nav_history.cursor, Some(0));
+}
+
+#[test]
+fn template_modal_creates_page_with_substitution_and_all_theme_presets() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    // The Cmd+K palette action opens the modal.
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::NewFromTemplate));
+    });
+    pump_until(&mut rt, |app| {
+        app.template_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading)
+    });
+    assert!(rt.state.templates.is_empty());
+    assert!(rt.find("template-modal").is_some());
+    assert!(rt.find("template-create-starter").is_some());
+
+    // Empty state fits cleanly under every preset.
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| {
+            app.set_theme_preset(preset);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "empty template modal overflows ({preset:?}): {:?}",
+            rt.overflow_warnings()
+        );
+        assert!(rt.find("template-modal").is_some());
+        assert!(rt.find("template-create-starter").is_some());
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Create the starter template from the empty state; it appears selected with a dated name.
+    rt.click("template-create-starter");
+    pump_until(&mut rt, |app| {
+        app.templates.iter().any(|t| t.name == "Meeting Note")
+            && app
+                .template_modal
+                .as_ref()
+                .is_some_and(|modal| !modal.loading)
+    });
+    assert!(tmp.path().join("Templates/Meeting Note.md").is_file());
+    let dest = rt.state.template_modal.as_ref().unwrap().dest.text.clone();
+    assert!(dest.starts_with("Meeting Note "), "{dest}");
+    assert!(dest.ends_with(".md"), "{dest}");
+
+    // Template list state also fits cleanly under every preset.
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| {
+            app.set_theme_preset(preset);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "template modal overflows ({preset:?}): {:?}",
+            rt.overflow_warnings()
+        );
+        assert!(rt.find("template-option-0").is_some());
+        assert!(rt.find("template-dest-input").is_some());
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Pick a destination path and create the page through the modal button.
+    assert!(rt.find("sidebar-new-from-template").is_some());
+    rt.update(|app, _tx| {
+        app.template_modal
+            .as_mut()
+            .unwrap()
+            .dest
+            .replace_text("Meetings/Kickoff.md");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("template-modal-create");
+    pump_until(&mut rt, |app| {
+        app.template_modal.is_none()
+            && app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Meetings/Kickoff.md")
+    });
+    pump_until(&mut rt, |app| {
+        app.pages
+            .iter()
+            .any(|page| page.path.as_str() == "Meetings/Kickoff.md")
+    });
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after template apply: {:?}",
+        rt.overflow_warnings()
+    );
+
+    let disk = fs::read_to_string(tmp.path().join("Meetings/Kickoff.md")).unwrap();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert!(disk.contains("# Kickoff"), "{disk}");
+    assert!(disk.contains(&today), "{disk}");
+    assert!(!disk.contains("{{"), "{disk}");
+    assert!(!disk.contains("<!--"), "{disk}");
+    let page = rt.state.doc.as_ref().unwrap();
+    assert_eq!(page.path.as_str(), "Meetings/Kickoff.md");
 }

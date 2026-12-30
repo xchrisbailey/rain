@@ -20,8 +20,8 @@ pub use domain::{
     CalendarSyncStatus, DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary,
     Frontmatter, MAX_ATTACHMENT_BYTES, OutgoingLink, Page, PagePath, PageRevision, PageSearchHit,
     RestoreOutcome, SearchHit, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit,
-    TagSummary, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath, Wikilink,
-    resolve_attachment_path,
+    TagSummary, TemplatePreferences, TemplateSummary, TemplateVars, TodoItem, TrashItem,
+    TrashItemKind, VaultEvent, VaultItemPath, Wikilink, render_template, resolve_attachment_path,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{

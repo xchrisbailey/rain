@@ -19,6 +19,7 @@ pub mod sheet_tools;
 pub mod sidebar;
 pub mod spreadsheet_toolbar;
 pub mod spreadsheet_view;
+pub mod template_modal;
 pub mod theme;
 pub mod todos_view;
 pub mod trash_view;

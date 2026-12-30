@@ -6,7 +6,8 @@ use rain_core::{
     AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
     PageRevision, PageSummary, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetSummary, TagSummary, TodoItem, TrashItem,
+    SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary,
+    TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -368,4 +369,21 @@ pub(crate) struct OpenDailyNoteBody<'a> {
 #[derive(Serialize)]
 pub(crate) struct UpdateDailyPreferencesBody<'a> {
     pub(crate) folder: &'a str,
+}
+
+/// Response for `GET /v1/templates`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplatesBundle {
+    /// Templates discovered under the configured templates folder.
+    pub templates: Vec<TemplateSummary>,
+    /// Persisted template preferences.
+    pub preferences: TemplatePreferences,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ApplyTemplateBody<'a> {
+    pub(crate) template: &'a PagePath,
+    pub(crate) path: &'a PagePath,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) title: Option<&'a str>,
 }

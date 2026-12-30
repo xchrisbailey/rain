@@ -14,8 +14,8 @@ use rain_core::{
     AttachmentPath, CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch,
     ExportFormat, ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES,
     MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
-    PreparedSpreadsheetExportOutcome, SpreadsheetPath, TodoFilter, TrashItemKind, VaultError,
-    VaultEvent, VaultItemPath, parse_daily_date, parse_markdown,
+    PreparedSpreadsheetExportOutcome, SpreadsheetPath, TemplatePreferences, TodoFilter,
+    TrashItemKind, VaultError, VaultEvent, VaultItemPath, parse_daily_date, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -24,16 +24,17 @@ use crate::AppState;
 use crate::mcp::JsonRpcRequest;
 use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
-    AddTodoRequest, AddTodoResponse, AppendPageRequest, AttachmentListResponse, BacklinksResponse,
-    CalendarEventsResponse, CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse,
-    CreateEventNoteRequest, CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest,
-    DailyNoteResponse, DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse,
-    DeleteTrashItemResponse, DeviceListResponse, EmptyTrashResponse, ErrorResponse,
-    FolderListResponse, HealthResponse, ImportSpreadsheetRequest, OpenDailyNoteRequest,
-    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest,
-    RenamePageRequest, RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse,
-    RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse,
-    TagListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
+    AddTodoRequest, AddTodoResponse, AppendPageRequest, ApplyTemplateRequest,
+    AttachmentListResponse, BacklinksResponse, CalendarEventsResponse, CalendarSourcesResponse,
+    CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest, CreateFolderRequest,
+    CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse, DeleteFolderResponse,
+    DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse, DeviceListResponse,
+    EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
+    ImportSpreadsheetRequest, OpenDailyNoteRequest, PageListResponse, PairClaimRequest,
+    PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
+    RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
+    SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse,
+    TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
     UpdateCalendarPreferencesRequest, UpdateDailyPreferencesRequest, UpdateFolderMetaRequest,
     UpdatePageRequest, VaultInfoResponse,
 };
@@ -1598,4 +1599,57 @@ pub(crate) async fn update_daily_preferences(
         return map_vault_error(e);
     }
     Json(prefs).into_response()
+}
+
+pub(crate) async fn list_templates(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    let templates = match vault.list_templates() {
+        Ok(templates) => templates,
+        Err(e) => return map_vault_error(e),
+    };
+    let preferences = vault.load_template_preferences();
+    Json(TemplateListResponse {
+        templates,
+        preferences,
+    })
+    .into_response()
+}
+
+pub(crate) async fn update_template_preferences(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TemplatePreferences>,
+) -> Response {
+    let prefs = match req.normalized() {
+        Ok(prefs) => prefs,
+        Err(e) => return map_vault_error(VaultError::Domain(e)),
+    };
+    let vault = state.vault.lock().await;
+    if let Err(e) = vault.save_template_preferences(&prefs) {
+        return map_vault_error(e);
+    }
+    Json(prefs).into_response()
+}
+
+pub(crate) async fn apply_template(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ApplyTemplateRequest>,
+) -> Response {
+    let mut vault = state.vault.lock().await;
+    let folder_existed = req
+        .path
+        .folder()
+        .is_none_or(|folder| vault.root().join(folder).is_dir());
+    match vault.create_page_from_template(req.path.clone(), &req.template, req.title, None) {
+        Ok(page) => {
+            let _ = state.events_tx.send(VaultEvent::PageCreated {
+                path: req.path.clone(),
+                rev: page.rev,
+            });
+            if !folder_existed {
+                let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+            }
+            (StatusCode::CREATED, Json(page)).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
 }

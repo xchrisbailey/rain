@@ -109,6 +109,11 @@ pub enum Command {
     },
     /// Open or create a Daily Note, or show/update Daily Notes preferences.
     Daily(DailyArgs),
+    /// List, apply, or configure plain Markdown Page templates.
+    Template {
+        #[command(subcommand)]
+        cmd: TemplateCmd,
+    },
     /// Run the stdio JSON-RPC 2.0 MCP server bridge.
     Mcp,
 }
@@ -478,6 +483,34 @@ pub enum DailyCmd {
         /// Vault-relative folder (`""` for vault root); omit to show the current folder.
         #[arg(long)]
         folder: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TemplateCmd {
+    /// List templates in the configured templates folder.
+    List,
+    /// Create a new page from a template.
+    Apply {
+        /// Template path, name, or filename stem.
+        template: String,
+        /// Destination vault-relative page path (appends .md if omitted).
+        dest: String,
+        /// Optional explicit page title.
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Show or update template preferences.
+    Config {
+        /// Vault-relative templates folder (use "none" or "" to disable).
+        #[arg(long)]
+        folder: Option<String>,
+        /// Template path for new Daily Notes (use "none" to clear).
+        #[arg(long)]
+        daily: Option<String>,
+        /// Template path for new Calendar Event notes (use "none" to clear).
+        #[arg(long)]
+        event: Option<String>,
     },
 }
 

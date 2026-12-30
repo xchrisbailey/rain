@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{NaiveDate, Utc};
+use chrono::{Local, NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -16,8 +16,9 @@ use crate::domain::{
     AttachmentInfo, AttachmentPath, Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences,
     CalendarSource, DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary,
     Frontmatter, MAX_ATTACHMENT_BYTES, OutgoingLink, Page, PagePath, PageRevision, RestoreOutcome,
-    SearchHit, SpreadsheetPath, SpreadsheetRevision, TagSummary, TodoItem, TrashItem,
-    TrashItemKind, VaultEvent, VaultItemPath,
+    SearchHit, SpreadsheetPath, SpreadsheetRevision, TagSummary, TemplatePreferences,
+    TemplateSummary, TemplateVars, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath,
+    render_template,
 };
 use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
@@ -4083,6 +4084,136 @@ impl Vault {
         Ok(())
     }
 
+    fn template_prefs_path(&self) -> PathBuf {
+        self.root.join(".rain").join("templates.json")
+    }
+
+    /// Loads persisted Page Template preferences from `.rain/templates.json`.
+    #[must_use]
+    pub fn load_template_preferences(&self) -> TemplatePreferences {
+        let path = self.template_prefs_path();
+        if !path.exists() {
+            return TemplatePreferences::default();
+        }
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves Page Template preferences atomically to `.rain/templates.json` (0600 on Unix).
+    pub fn save_template_preferences(&self, prefs: &TemplatePreferences) -> Result<(), VaultError> {
+        let normalized = prefs.normalized()?;
+        let path = self.template_prefs_path();
+        let parent = path.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(&normalized)?;
+        crate::atomic::write_atomic(&path, &json, ".rain-templates-tmp", Some(0o600))?;
+        Ok(())
+    }
+
+    /// Lists plain Markdown templates under the configured templates folder, sorted by name.
+    pub fn list_templates(&self) -> Result<Vec<TemplateSummary>, VaultError> {
+        let prefs = self.load_template_preferences().normalized()?;
+        if prefs.folder.is_empty() {
+            return Ok(Vec::new());
+        }
+        let folder = FolderPath::new(&prefs.folder)?;
+        let base = self.root.join(folder.to_relative_path());
+        if !base.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        collect_template_files(&base, &mut files)?;
+        let rel_prefix = format!("{}/", folder.as_str());
+        let mut out = Vec::new();
+        for abs in files {
+            let Ok(rel) = abs.strip_prefix(&self.root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let Ok(path) = PagePath::new(&rel_str) else {
+                continue;
+            };
+            let Some(name) = rel_str
+                .strip_prefix(&rel_prefix)
+                .and_then(|rest| rest.strip_suffix(".md"))
+            else {
+                continue;
+            };
+            let raw = fs::read_to_string(&abs)?;
+            let title = parse_markdown(path.clone(), PageRevision::new(1), &raw).title;
+            out.push(TemplateSummary {
+                path,
+                name: name.to_owned(),
+                title,
+            });
+        }
+        out.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(out)
+    }
+
+    fn render_template_markdown(
+        &self,
+        template_path: &PagePath,
+        dest: &PagePath,
+        title: Option<String>,
+        vars: Option<TemplateVars>,
+        extra_overrides: &BTreeMap<String, String>,
+    ) -> Result<(Frontmatter, String), VaultError> {
+        let abs = self.abs_path(template_path);
+        if !abs.is_file() {
+            return Err(VaultError::NotFound(template_path.to_string()));
+        }
+        let raw = fs::read_to_string(&abs)?;
+        let effective_title = title
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| dest.file_stem().to_owned());
+        let vars = vars.unwrap_or_else(|| TemplateVars::for_now(effective_title.clone()));
+        let rendered = render_template(&raw, &vars);
+        let (mut fm, body) = parse_frontmatter(&rendered);
+        let now = Utc::now().to_rfc3339();
+        fm.id = Some(generate_id()?);
+        fm.title = Some(effective_title);
+        fm.created = Some(now.clone());
+        fm.updated = Some(now);
+        for (key, value) in extra_overrides {
+            fm.extra.insert(key.clone(), value.clone());
+        }
+        Ok((fm, body.to_owned()))
+    }
+
+    /// Creates a new page from a template, substituting template variables and keeping custom
+    /// frontmatter keys while generating fresh id/title/created/updated fields.
+    pub fn create_page_from_template(
+        &mut self,
+        dest: PagePath,
+        template_path: &PagePath,
+        title: Option<String>,
+        vars: Option<TemplateVars>,
+    ) -> Result<Page, VaultError> {
+        let _lock = self.acquire_lock()?;
+        if self.abs_path(&dest).exists() {
+            return Err(VaultError::AlreadyExists(dest));
+        }
+        let (frontmatter, body) =
+            self.render_template_markdown(template_path, &dest, title, vars, &BTreeMap::new())?;
+        if let Some(folder) = dest.folder() {
+            fs::create_dir_all(self.root.join(folder))?;
+        }
+        let parsed = parse_markdown(dest.clone(), PageRevision::new(1), &body);
+        let markdown = serialize_markdown(&frontmatter, &parsed.blocks);
+        self.write_atomic(&dest, markdown.as_bytes())?;
+        self.index
+            .reindex_file(&self.root, &dest, Some(PageRevision::new(1)))
+    }
+
     /// Opens the Daily Note for `date`, creating and indexing it when missing.
     pub fn open_or_create_daily_note(
         &mut self,
@@ -4107,6 +4238,22 @@ impl Vault {
 
         if let Some(folder) = path.folder() {
             fs::create_dir_all(self.root.join(folder))?;
+        }
+        let template_prefs = self.load_template_preferences().normalized()?;
+        let template_path = template_prefs
+            .daily_template
+            .as_deref()
+            .and_then(|raw| PagePath::new(raw).ok())
+            .filter(|template| self.abs_path(template).is_file());
+        if let Some(template_path) = template_path {
+            let vars = TemplateVars::for_date(date_str.clone(), date);
+            let page = self.create_page_from_template(
+                path.clone(),
+                &template_path,
+                Some(date_str),
+                Some(vars),
+            )?;
+            return Ok((page, true));
         }
         let page = self.create_page(path, Some(date_str), None)?;
         Ok((page, true))
@@ -4187,6 +4334,41 @@ impl Vault {
         while self.abs_path(&candidate).exists() {
             candidate = make_candidate(n)?;
             n += 1;
+        }
+
+        let local_date = chrono::DateTime::parse_from_rfc3339(&event.start_at)
+            .ok()
+            .map(|dt| dt.with_timezone(&Local).date_naive())
+            .or_else(|| NaiveDate::parse_from_str(&date_prefix, "%Y-%m-%d").ok())
+            .unwrap_or_else(|| Local::now().date_naive());
+        let template_prefs = self.load_template_preferences().normalized()?;
+        let template_path = template_prefs
+            .event_template
+            .as_deref()
+            .and_then(|raw| PagePath::new(raw).ok())
+            .filter(|template| self.abs_path(template).is_file());
+        if let Some(template_path) = template_path {
+            let mut overrides = BTreeMap::new();
+            overrides.insert("calendar_event_uid".to_owned(), event.uid.clone());
+            overrides.insert("calendar".to_owned(), event.calendar_title.clone());
+            let _lock = self.acquire_lock()?;
+            let (frontmatter, body) = self.render_template_markdown(
+                &template_path,
+                &candidate,
+                Some(event.title.clone()),
+                Some(TemplateVars::for_date(event.title.clone(), local_date)),
+                &overrides,
+            )?;
+            if let Some(folder) = candidate.folder() {
+                fs::create_dir_all(self.root.join(folder))?;
+            }
+            let parsed = parse_markdown(candidate.clone(), PageRevision::new(1), &body);
+            let serialized = serialize_markdown(&frontmatter, &parsed.blocks);
+            self.write_atomic(&candidate, serialized.as_bytes())?;
+            let page =
+                self.index
+                    .reindex_file(&self.root, &candidate, Some(PageRevision::new(1)))?;
+            return Ok(page);
         }
 
         let now = Utc::now().to_rfc3339();
@@ -4619,6 +4801,25 @@ pub fn parse_daily_date(raw: &str) -> Result<NaiveDate, VaultError> {
 
 fn normalize_meta_opt(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn collect_template_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), VaultError> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_template_files(&entry.path(), out)?;
+        } else if file_type.is_file() && name_str.ends_with(".md") {
+            out.push(entry.path());
+        }
+    }
+    Ok(())
 }
 
 fn collect_vault_folders(

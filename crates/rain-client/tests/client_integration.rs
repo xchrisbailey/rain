@@ -3812,6 +3812,106 @@ async fn client_daily_notes_preferences_open_idempotent_and_events() {
 }
 
 #[tokio::test]
+async fn client_templates_preferences_apply_and_events() {
+    use rain_core::TemplatePreferences;
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("Templates")).unwrap();
+    std::fs::write(
+        tmp.path().join("Templates/Meeting Note.md"),
+        "---\nstatus: active\ntags: [meeting]\n---\n\n# {{title}}\n\nOn {{date}} ({{weekday}}).\n",
+    )
+    .unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let bundle = client.list_templates().await.unwrap();
+    assert_eq!(bundle.templates.len(), 1);
+    assert_eq!(bundle.templates[0].name, "Meeting Note");
+    assert_eq!(
+        bundle.templates[0].path.as_str(),
+        "Templates/Meeting Note.md"
+    );
+    assert_eq!(bundle.preferences, TemplatePreferences::default());
+
+    let prefs = TemplatePreferences {
+        folder: "Templates".into(),
+        daily_template: Some("Templates/Meeting Note.md".into()),
+        event_template: None,
+    };
+    let saved = client.update_template_preferences(&prefs).await.unwrap();
+    assert_eq!(saved, prefs);
+    assert!(matches!(
+        client
+            .update_template_preferences(&TemplatePreferences {
+                folder: "../bad".into(),
+                ..TemplatePreferences::default()
+            })
+            .await
+            .unwrap_err(),
+        ClientError::BadRequest(_)
+    ));
+
+    let mut sub = client.subscribe_events().unwrap();
+    assert!(sub.wait_connected(Duration::from_secs(3)).await);
+
+    let dest = PagePath::new("Meetings/Kickoff.md").unwrap();
+    let template = PagePath::new("Templates/Meeting Note.md").unwrap();
+    let page = client
+        .create_page_from_template(&dest, &template, Some("Kickoff"))
+        .await
+        .unwrap();
+    assert_eq!(page.path, dest);
+    assert_eq!(page.title, "Kickoff");
+    assert_eq!(
+        page.frontmatter.extra.get("status").map(String::as_str),
+        Some("active")
+    );
+    assert!(page.frontmatter.created.is_some());
+    let disk = std::fs::read_to_string(tmp.path().join("Meetings/Kickoff.md")).unwrap();
+    assert!(disk.contains("# Kickoff"), "{disk}");
+    assert!(disk.contains("On "), "{disk}");
+    assert!(!disk.contains("{{"), "{disk}");
+
+    wait_for_event(
+        &mut sub,
+        |ev| matches!(ev, VaultEvent::PageCreated { path, .. } if *path == dest),
+    )
+    .await;
+    wait_for_event(&mut sub, |ev| *ev == VaultEvent::FoldersChanged).await;
+
+    assert!(
+        client
+            .create_page_from_template(&dest, &template, None)
+            .await
+            .is_err()
+    );
+    let missing = PagePath::new("Templates/Nope.md").unwrap();
+    assert!(matches!(
+        client
+            .create_page_from_template(&PagePath::new("Meetings/Nope.md").unwrap(), &missing, None)
+            .await
+            .unwrap_err(),
+        ClientError::NotFound(_)
+    ));
+
+    let daily = client
+        .open_or_create_daily_note(Some("2026-12-30"))
+        .await
+        .unwrap();
+    assert!(daily.created);
+    let daily_disk = std::fs::read_to_string(tmp.path().join("Daily/2026-12-30.md")).unwrap();
+    assert!(
+        daily_disk.contains("On 2026-12-30 (Wednesday)."),
+        "{daily_disk}"
+    );
+    assert!(daily_disk.contains("status: active"), "{daily_disk}");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
 async fn client_trash_list_restore_conflict_delete_empty_and_events() {
     use rain_core::{PagePath, SpreadsheetPath, TrashItemKind, VaultEvent};
     let tmp = TempDir::new().unwrap();

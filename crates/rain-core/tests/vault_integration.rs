@@ -3,10 +3,11 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rain_core::{
-    AppSettings, Block, BlockKind, ConnectionMode, DailyNotesPreferences, FolderPath, PagePath,
-    PageRevision, SpreadsheetPath, ThemeMode, ThemePreset, TodoFilter, TrashItemKind, Vault,
-    VaultError, VaultWatchEvent, VaultWatcher, parse_daily_date, resolve_vault_path,
-    seed_starter_vault,
+    AppSettings, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarSource,
+    ConnectionMode, DailyNotesPreferences, FolderPath, PagePath, PageRevision, SpreadsheetPath,
+    TemplatePreferences, TemplateVars, ThemeMode, ThemePreset, TodoFilter, TrashItemKind, Vault,
+    VaultError, VaultWatchEvent, VaultWatcher, parse_daily_date, render_template,
+    resolve_vault_path, seed_starter_vault,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -1324,5 +1325,313 @@ fn tags_index_filters_todos_and_rebuilds() {
             .unwrap()
             .iter()
             .any(|t| t.tag == "rain/app")
+    );
+}
+
+#[test]
+fn templates_render_substitute_custom_frontmatter_and_list() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    // A missing templates folder lists cleanly as empty.
+    assert!(vault.list_templates().unwrap().is_empty());
+    assert_eq!(
+        vault.load_template_preferences(),
+        TemplatePreferences::default()
+    );
+
+    let templates_dir = tmp.path().join("Templates");
+    fs::create_dir_all(templates_dir.join("Work")).unwrap();
+    let raw_template = "---\nid: template-id\ntitle: Template Title\ncreated: 2000-01-01T00:00:00Z\nupdated: 2000-01-01T00:00:00Z\n# keep this comment\nstatus: draft-{{date}}\ntags: [meeting, {{weekday}}]\n---\n\n# {{ title }}\n\nPrepared for {{Title}} on {{ DATE }} ({{weekday}}) at {{time}} / {{ datetime }}.\n\nUnknown {{unknown}} stays.\n";
+    fs::write(templates_dir.join("Meeting Note.md"), raw_template).unwrap();
+    fs::write(templates_dir.join("Work/One on One.md"), "# 1:1\n").unwrap();
+
+    let vars = TemplateVars {
+        title: "Kickoff".into(),
+        date: "2026-12-30".into(),
+        time: "09:30".into(),
+        datetime: "2026-12-30 09:30".into(),
+        weekday: "Wednesday".into(),
+    };
+    let rendered = render_template(
+        "{{title}} / {{ Title }} / {{DATE}} / {{ date }} / {{time}} / {{datetime}} / {{weekday}} / {{other}}",
+        &vars,
+    );
+    assert_eq!(
+        rendered,
+        "Kickoff / Kickoff / 2026-12-30 / 2026-12-30 / 09:30 / 2026-12-30 09:30 / Wednesday / {{other}}"
+    );
+
+    let listed = vault.list_templates().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].name, "Meeting Note");
+    assert_eq!(listed[0].path.as_str(), "Templates/Meeting Note.md");
+    assert_eq!(listed[0].title, "Template Title");
+    assert_eq!(listed[1].name, "Work/One on One");
+    assert_eq!(listed[1].path.as_str(), "Templates/Work/One on One.md");
+
+    let template_path = PagePath::new("Templates/Meeting Note.md").unwrap();
+    let dest = PagePath::new("Meetings/Kickoff.md").unwrap();
+    let page = vault
+        .create_page_from_template(
+            dest.clone(),
+            &template_path,
+            Some("Kickoff".into()),
+            Some(vars.clone()),
+        )
+        .unwrap();
+    assert_eq!(page.path, dest);
+    assert_eq!(page.title, "Kickoff");
+    assert_eq!(page.rev, PageRevision::new(1));
+    let id = page.frontmatter.id.clone().unwrap();
+    assert_ne!(id, "template-id");
+    assert_eq!(page.frontmatter.title.as_deref(), Some("Kickoff"));
+    assert_ne!(
+        page.frontmatter.created.as_deref(),
+        Some("2000-01-01T00:00:00Z")
+    );
+    assert_ne!(
+        page.frontmatter.updated.as_deref(),
+        Some("2000-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        page.frontmatter.extra.get("status").map(String::as_str),
+        Some("draft-2026-12-30")
+    );
+    let tags = page.frontmatter.extra.get("tags").unwrap();
+    assert!(tags.contains("meeting"), "{tags}");
+    assert!(tags.contains("Wednesday"), "{tags}");
+    let disk = fs::read_to_string(tmp.path().join("Meetings/Kickoff.md")).unwrap();
+    assert!(disk.contains("# keep this comment"), "{disk}");
+    assert!(
+        disk.contains(
+            "Prepared for Kickoff on 2026-12-30 (Wednesday) at 09:30 / 2026-12-30 09:30."
+        ),
+        "{disk}"
+    );
+    assert!(disk.contains("Unknown {{unknown}} stays."), "{disk}");
+    assert!(!disk.contains("<!--"), "{disk}");
+    assert!(!disk.contains("template-id"), "{disk}");
+
+    // Default variables fill from local now using the explicit title.
+    let second_dest = PagePath::new("Meetings/Standup.md").unwrap();
+    let second = vault
+        .create_page_from_template(second_dest, &template_path, Some("Standup".into()), None)
+        .unwrap();
+    assert_eq!(second.title, "Standup");
+    let second_disk = fs::read_to_string(tmp.path().join("Meetings/Standup.md")).unwrap();
+    assert!(
+        second_disk.contains("Prepared for Standup on "),
+        "{second_disk}"
+    );
+    assert!(!second_disk.contains("{{ DATE }}"));
+
+    // Existing destination is refused and a missing template reports NotFound.
+    assert!(matches!(
+        vault.create_page_from_template(
+            PagePath::new("Meetings/Kickoff.md").unwrap(),
+            &template_path,
+            None,
+            None,
+        ),
+        Err(VaultError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        vault.create_page_from_template(
+            PagePath::new("Meetings/Missing.md").unwrap(),
+            &PagePath::new("Templates/Nope.md").unwrap(),
+            None,
+            None,
+        ),
+        Err(VaultError::NotFound(_))
+    ));
+
+    // Preferences persist atomically with 0600 permissions on Unix.
+    let prefs = TemplatePreferences {
+        folder: "Templates".into(),
+        daily_template: Some("Templates/Meeting Note.md".into()),
+        event_template: None,
+    };
+    vault.save_template_preferences(&prefs).unwrap();
+    assert_eq!(vault.load_template_preferences(), prefs);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(tmp.path().join(".rain/templates.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert!(
+        vault
+            .save_template_preferences(&TemplatePreferences {
+                folder: "../escape".into(),
+                ..TemplatePreferences::default()
+            })
+            .is_err()
+    );
+    assert!(
+        vault
+            .save_template_preferences(&TemplatePreferences {
+                daily_template: Some("../escape.md".into()),
+                ..TemplatePreferences::default()
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn daily_and_event_templates_apply_with_fallback_and_event_uid() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let templates_dir = tmp.path().join("Templates");
+    fs::create_dir_all(&templates_dir).unwrap();
+    fs::write(
+        templates_dir.join("Daily.md"),
+        "---\ntags: [daily, journal]\nstatus: open-{{date}}\n---\n\n# {{title}}\n\nDate: {{date}}\nWeekday: {{weekday}}\n",
+    )
+    .unwrap();
+    fs::write(
+        templates_dir.join("Event.md"),
+        "---\ncalendar_event_uid: stale-uid\ntags: [meeting]\nstatus: planned\n---\n\n# {{title}}\n\nEvent on {{date}} ({{weekday}})\n\n- [ ] Prep\n",
+    )
+    .unwrap();
+
+    vault
+        .save_template_preferences(&TemplatePreferences {
+            folder: "Templates".into(),
+            daily_template: Some("Templates/Daily.md".into()),
+            event_template: Some("Templates/Event.md".into()),
+        })
+        .unwrap();
+
+    let date = parse_daily_date("2026-12-30").unwrap();
+    let (daily, created) = vault.open_or_create_daily_note(date).unwrap();
+    assert!(created);
+    assert_eq!(daily.path.as_str(), "Daily/2026-12-30.md");
+    assert_eq!(daily.title, "2026-12-30");
+    assert_eq!(
+        daily.frontmatter.extra.get("status").map(String::as_str),
+        Some("open-2026-12-30")
+    );
+    assert!(
+        daily
+            .frontmatter
+            .extra
+            .get("tags")
+            .unwrap()
+            .contains("daily")
+    );
+    let daily_disk = fs::read_to_string(tmp.path().join("Daily/2026-12-30.md")).unwrap();
+    assert!(daily_disk.contains("# 2026-12-30"), "{daily_disk}");
+    assert!(daily_disk.contains("Date: 2026-12-30"), "{daily_disk}");
+    assert!(daily_disk.contains("Weekday: Wednesday"), "{daily_disk}");
+    assert!(!daily_disk.contains("{{"), "{daily_disk}");
+
+    let sources = vec![CalendarSource {
+        id: "cal".into(),
+        provider: rain_core::CalendarProviderKind::AppleEventKit,
+        account: "iCloud".into(),
+        title: "Work".into(),
+        color_hex: Some("#112233".into()),
+        read_only: false,
+        enabled: true,
+    }];
+    let make_event = |uid: &str, title: &str, start_at: &str| CalendarEvent {
+        uid: uid.into(),
+        event_id: uid.split('@').next().unwrap_or(uid).into(),
+        calendar_id: "cal".into(),
+        calendar_title: "Work".into(),
+        account: "iCloud".into(),
+        color_hex: None,
+        title: title.into(),
+        start_at: start_at.into(),
+        end_at: start_at.into(),
+        all_day: false,
+        location: None,
+        url: None,
+        notes: None,
+        status: CalendarEventStatus::Confirmed,
+        linked_page: None,
+    };
+    let events = vec![
+        make_event(
+            "ev-1@2026-12-21T15:00:00Z",
+            "Design Review",
+            "2026-12-21T15:00:00Z",
+        ),
+        make_event(
+            "ev-2@2026-12-22T15:00:00Z",
+            "Fallback Check",
+            "2026-12-22T15:00:00Z",
+        ),
+    ];
+    vault.replace_calendar_cache(&sources, &events).unwrap();
+
+    let note = vault
+        .create_or_open_event_note("ev-1@2026-12-21T15:00:00Z")
+        .unwrap();
+    assert_eq!(note.title, "Design Review");
+    assert_eq!(
+        note.frontmatter
+            .extra
+            .get("calendar_event_uid")
+            .map(String::as_str),
+        Some("ev-1@2026-12-21T15:00:00Z")
+    );
+    assert!(
+        note.frontmatter
+            .extra
+            .get("tags")
+            .unwrap()
+            .contains("meeting")
+    );
+    assert_eq!(
+        note.frontmatter.extra.get("status").map(String::as_str),
+        Some("planned")
+    );
+    let local_date = chrono::DateTime::parse_from_rfc3339("2026-12-21T15:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    let event_disk = fs::read_to_string(tmp.path().join(note.path.as_str())).unwrap();
+    assert!(
+        event_disk.contains(&format!("Event on {local_date}")),
+        "{event_disk}"
+    );
+    assert!(!event_disk.contains("stale-uid"), "{event_disk}");
+    let linked = vault
+        .list_calendar_events(None, None, false)
+        .unwrap()
+        .into_iter()
+        .find(|event| event.uid == "ev-1@2026-12-21T15:00:00Z")
+        .unwrap();
+    assert_eq!(linked.linked_page, Some(note.path.clone()));
+
+    // Deleting the configured templates falls back to the normal built-in notes.
+    fs::remove_file(templates_dir.join("Daily.md")).unwrap();
+    fs::remove_file(templates_dir.join("Event.md")).unwrap();
+    let next_date = parse_daily_date("2026-12-31").unwrap();
+    let (fallback_daily, _) = vault.open_or_create_daily_note(next_date).unwrap();
+    assert_eq!(fallback_daily.title, "2026-12-31");
+    let fallback_disk = fs::read_to_string(tmp.path().join("Daily/2026-12-31.md")).unwrap();
+    assert!(!fallback_disk.contains("Weekday:"), "{fallback_disk}");
+    let fallback_event = vault
+        .create_or_open_event_note("ev-2@2026-12-22T15:00:00Z")
+        .unwrap();
+    assert_eq!(fallback_event.title, "Fallback Check");
+    let fallback_event_disk =
+        fs::read_to_string(tmp.path().join(fallback_event.path.as_str())).unwrap();
+    assert!(
+        fallback_event_disk.contains("**When:**"),
+        "{fallback_event_disk}"
+    );
+    assert!(
+        fallback_event_disk.contains("calendar_event_uid: ev-2@2026-12-22T15:00:00Z"),
+        "{fallback_event_disk}"
     );
 }

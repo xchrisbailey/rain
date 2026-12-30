@@ -2557,6 +2557,233 @@ async fn cli_daily_remote_uses_server_preferences_and_events() {
 }
 
 #[test]
+fn cli_template_offline_list_apply_config_and_json() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    fs::create_dir_all(tmp.path().join("Templates")).unwrap();
+    fs::write(
+        tmp.path().join("Templates/Meeting Note.md"),
+        "---\nstatus: active\ntags: [meeting]\n---\n\n# {{title}}\n\nOn {{date}} ({{weekday}}).\n",
+    )
+    .unwrap();
+
+    let (ok, val) = run_json(&["--vault", v, "--json", "template", "list"], None);
+    assert!(ok && val["ok"] == true, "{val}");
+    let templates = val["data"]["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0]["name"], "Meeting Note");
+    assert_eq!(templates[0]["path"], "Templates/Meeting Note.md");
+    assert_eq!(val["data"]["preferences"]["folder"], "Templates");
+
+    // Apply resolves by template name, appends .md, and substitutes variables.
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "template",
+            "apply",
+            "Meeting Note",
+            "Meetings/Kickoff",
+            "--title",
+            "Kickoff",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["path"], "Meetings/Kickoff.md");
+    assert_eq!(val["data"]["title"], "Kickoff");
+    assert_eq!(val["data"]["frontmatter"]["extra"]["status"], "active");
+    let disk = fs::read_to_string(tmp.path().join("Meetings/Kickoff.md")).unwrap();
+    assert!(disk.contains("# Kickoff"), "{disk}");
+    assert!(disk.contains("On "), "{disk}");
+    assert!(!disk.contains("{{"), "{disk}");
+
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "template",
+            "apply",
+            "Templates/Meeting Note.md",
+            "Meetings/Kickoff",
+        ],
+        None,
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "template",
+            "config",
+            "--daily",
+            "Templates/Meeting Note.md",
+            "--event",
+            "none",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["folder"], "Templates");
+    assert_eq!(val["data"]["daily_template"], "Templates/Meeting Note.md");
+    assert!(val["data"]["event_template"].is_null());
+
+    // The daily template is used for new daily notes.
+    let (ok, val) = run_json(&["--vault", v, "--json", "daily", "2026-12-30"], None);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["created"], true);
+    let daily = fs::read_to_string(tmp.path().join("Daily/2026-12-30.md")).unwrap();
+    assert!(daily.contains("On 2026-12-30 (Wednesday)."), "{daily}");
+    assert!(daily.contains("status: active"), "{daily}");
+
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "template",
+            "config",
+            "--folder",
+            "Custom/Templates",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["folder"], "Custom/Templates");
+
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "template", "config", "--daily", "none",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert!(val["data"]["daily_template"].is_null());
+
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "template", "config", "--folder", "../bad",
+        ],
+        None,
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+}
+
+#[tokio::test]
+async fn cli_template_remote_uses_server_endpoints_and_preferences() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    fs::create_dir_all(vault.join("Templates")).unwrap();
+    fs::write(
+        vault.join("Templates/Meeting Note.md"),
+        "---\nstatus: active\n---\n\n# {{title}}\n\n{{date}} {{weekday}}\n",
+    )
+    .unwrap();
+    let mut cfg = ServerConfig::new(vault.clone());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &["--server", &u, "--token", &t, "--json", "template", "list"],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["templates"].as_array().unwrap().len(), 1);
+
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "template",
+                "config",
+                "--daily",
+                "Templates/Meeting Note.md",
+                "--event",
+                "none",
+            ],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["daily_template"], "Templates/Meeting Note.md");
+    assert!(val["data"]["event_template"].is_null());
+    let client = RainClient::new(&url, &tok);
+    let bundle = client.list_templates().await.unwrap();
+    assert_eq!(
+        bundle.preferences.daily_template.as_deref(),
+        Some("Templates/Meeting Note.md")
+    );
+    assert_eq!(bundle.preferences.event_template, None);
+
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "template",
+                "apply",
+                "Meeting Note",
+                "Meetings/Remote",
+                "--title",
+                "Remote Kickoff",
+            ],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["path"], "Meetings/Remote.md");
+    assert_eq!(val["data"]["title"], "Remote Kickoff");
+    let disk = fs::read_to_string(vault.join("Meetings/Remote.md")).unwrap();
+    assert!(disk.contains("# Remote Kickoff"), "{disk}");
+    assert!(disk.contains("status: active"), "{disk}");
+
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server", &u, "--token", &t, "--json", "template", "config", "--daily", "none",
+            ],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert!(val["data"]["daily_template"].is_null());
+
+    handle.shutdown().await;
+}
+
+#[test]
 fn cli_trash_offline_json_list_restore_conflict_delete_and_empty() {
     let tmp = TempDir::new().unwrap();
     let v = tmp.path().to_str().unwrap();

@@ -75,6 +75,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         |s| s.create_untitled_page(),
     ));
     items.push(menu_item(
+        "file.new_from_template",
+        "File",
+        "New Page from Template...",
+        None,
+        |s| s.open_template_modal(),
+    ));
+    items.push(menu_item(
         "file.new_spreadsheet",
         "File",
         "New Spreadsheet",

@@ -6,7 +6,8 @@ use rain_core::{
     AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
     PageRevision, PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef,
-    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TodoItem, TrashItem,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences,
+    TemplateSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -507,4 +508,25 @@ pub struct DailyNoteResponse {
 pub struct UpdateDailyPreferencesRequest {
     /// Vault-relative folder for daily notes (`""` for vault root).
     pub folder: String,
+}
+
+/// Response for `GET /v1/templates`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateListResponse {
+    /// Templates discovered under the configured templates folder.
+    pub templates: Vec<TemplateSummary>,
+    /// Persisted template preferences.
+    pub preferences: TemplatePreferences,
+}
+
+/// Request body for `POST /v1/templates/apply`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyTemplateRequest {
+    /// Vault-relative path of the template Page.
+    pub template: PagePath,
+    /// Destination vault-relative Page path.
+    pub path: PagePath,
+    /// Optional explicit page title.
+    #[serde(default)]
+    pub title: Option<String>,
 }

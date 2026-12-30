@@ -32,7 +32,7 @@ use crate::editor::ops::{
 use crate::spreadsheet_edit::{
     DateOrder, DecimalMark, EditMode, SHEET_FORMULA_INPUT_KEY, SheetRegion,
 };
-use crate::ui::palette;
+use crate::ui::palette::{self, PaletteAction, PaletteEntry};
 
 const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
 const TIMEOUT: Duration = Duration::from_secs(4);
@@ -184,6 +184,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 27: rain:// URL scheme deep links (page, sheet, daily, pair confirmation, invalid).
     scenario_22_deep_links(&mut rt)?;
+
+    // Scenario 28: New Page from Template modal, starter template, substitution, and themes.
+    scenario_21_page_templates(&mut rt, tmp.path())?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -3776,6 +3779,109 @@ fn scenario_15_daily_notes(
         app.set_theme_preset(ThemePreset::Atelier);
     });
     rt.frame(1.0 / 60.0);
+    Ok(())
+}
+
+fn scenario_21_page_templates(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+    });
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::NewFromTemplate));
+    });
+    pump_until(
+        rt,
+        "scenario 26: template modal opens with no templates",
+        |app| {
+            app.template_modal
+                .as_ref()
+                .is_some_and(|modal| !modal.loading)
+        },
+    )?;
+    if !rt.state.templates.is_empty() {
+        return Err("scenario 26: expected an empty templates folder on first run".into());
+    }
+    if rt.find("template-create-starter").is_none() {
+        return Err("scenario 26: empty template modal missing Create Starter Template".into());
+    }
+    assert_no_overflows(rt, "scenario 26 (empty template modal)")?;
+
+    rt.click("template-create-starter");
+    pump_until(rt, "scenario 26: starter template appears", |app| {
+        app.templates.iter().any(|t| t.name == "Meeting Note")
+            && app
+                .template_modal
+                .as_ref()
+                .is_some_and(|modal| !modal.loading)
+    })?;
+    if !vault.join("Templates/Meeting Note.md").is_file() {
+        return Err("scenario 26: starter template was not written to Templates/".into());
+    }
+
+    // Modal with templates fits across every theme preset.
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| {
+            app.set_theme_preset(preset);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        if rt.find("template-option-0").is_none() || rt.find("template-dest-input").is_none() {
+            return Err(format!(
+                "scenario 26: template modal controls missing for {preset:?}"
+            ));
+        }
+        assert_no_overflows(rt, &format!("scenario 26 (template modal {preset:?})"))?;
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| {
+        app.template_modal
+            .as_mut()
+            .unwrap()
+            .dest
+            .replace_text("Meetings/Board Sync.md");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("template-modal-create");
+    pump_until(rt, "scenario 26: template page opens", |app| {
+        app.template_modal.is_none()
+            && app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Meetings/Board Sync.md")
+    })?;
+    pump_until(rt, "scenario 26: template page listed", |app| {
+        app.pages
+            .iter()
+            .any(|page| page.path.as_str() == "Meetings/Board Sync.md")
+    })?;
+    assert_no_overflows(rt, "scenario 26 (template page)")?;
+
+    let disk = fs::read_to_string(vault.join("Meetings/Board Sync.md"))
+        .map_err(|e| format!("scenario 26: read template page: {e}"))?;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    if !disk.contains("# Board Sync") {
+        return Err(format!("scenario 26: title not substituted:\n{disk}"));
+    }
+    if !disk.contains(&today) {
+        return Err(format!("scenario 26: date not substituted:\n{disk}"));
+    }
+    if disk.contains("{{") {
+        return Err(format!("scenario 26: unresolved template marker:\n{disk}"));
+    }
+    if disk.contains("<!--") {
+        return Err("scenario 26: template page contains HTML comment block IDs".into());
+    }
+    if rt.state.doc.as_ref().map(|doc| doc.path.as_str()) != Some("Meetings/Board Sync.md") {
+        return Err("scenario 26: template page is not open in the editor".into());
+    }
     Ok(())
 }
 

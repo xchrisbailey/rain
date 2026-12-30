@@ -54,6 +54,9 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain cal status|sources|today|week|sync|note <event-uid> --json`
 - `rain daily [YYYY-MM-DD] [--folder <dir>] --json` (opens or creates the Daily Note for a date, defaulting to today)
 - `rain daily config [--folder <dir>] --json` (shows or updates the Daily Notes folder; `""` puts daily notes at the vault root)
+- `rain template list --json` (lists plain Markdown templates under the configured templates folder with preferences)
+- `rain template apply <template> <dest-path> [--title <t>] --json` (creates a page from a template, substituting `{{title}}`, `{{date}}`, `{{time}}`, `{{datetime}}`, `{{weekday}}` while preserving custom frontmatter keys with fresh id/created/updated)
+- `rain template config [--folder <dir>] [--daily <path|none>] [--event <path|none>] --json` (shows or updates the templates folder and optional Daily Note / Calendar Event templates)
 - `rain trash list --json` (deleted Pages and Spreadsheets, newest first)
 - `rain trash restore <id> [--to <path>] [--rename-on-conflict] --json` (never overwrites; refuses with an existing-destination error unless `--rename-on-conflict` picks a ` (restored)` name)
 - `rain trash delete <id> --json` (permanently deletes one Trash item)

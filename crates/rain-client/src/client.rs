@@ -6,7 +6,7 @@ use rain_core::{
     ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet, FolderPath, FolderSummary,
     Frontmatter, Page, PagePath, PageRevision, PageSummary, RestoreOutcome, SearchHit,
     SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary,
-    TagSummary, TodoFilter, TodoItem, TrashItem,
+    TagSummary, TemplatePreferences, TodoFilter, TodoItem, TrashItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -16,16 +16,17 @@ use url::Url;
 use crate::error::ClientError;
 use crate::pairing::parse_pairing_uri;
 use crate::types::{
-    AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, AttachmentListEnvelope,
-    BacklinksBundle, CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle,
-    ConflictEnvelope, CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
-    DailyNoteResponse, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope, ErrorEnvelope,
-    FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageListEnvelope,
-    PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
-    RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
-    SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope, TodoListEnvelope,
-    ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody, UpdateCalendarPreferencesBody,
-    UpdateDailyPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
+    AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, ApplyTemplateBody,
+    AttachmentListEnvelope, BacklinksBundle, CalendarEventsBundle, CalendarSourcesEnvelope,
+    CalendarStatusBundle, ConflictEnvelope, CreateEventNoteBody, CreateFolderBody, CreatePageBody,
+    CreateSpreadsheetBody, DailyNoteResponse, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope,
+    ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody,
+    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody,
+    RenamePageBody, RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope,
+    SearchResults, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope,
+    TemplatesBundle, TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
+    UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody, UpdateFolderMetaBody,
+    UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -1006,6 +1007,51 @@ impl RainClient {
             .put(url)
             .bearer_auth(&self.token)
             .json(&UpdateDailyPreferencesBody { folder })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/templates`
+    pub async fn list_templates(&self) -> Result<TemplatesBundle, ClientError> {
+        let url = self.endpoint(&["v1", "templates"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `PUT /v1/templates/preferences`
+    pub async fn update_template_preferences(
+        &self,
+        prefs: &TemplatePreferences,
+    ) -> Result<TemplatePreferences, ClientError> {
+        let url = self.endpoint(&["v1", "templates", "preferences"])?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .json(prefs)
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/templates/apply`
+    pub async fn create_page_from_template(
+        &self,
+        dest: &PagePath,
+        template: &PagePath,
+        title: Option<&str>,
+    ) -> Result<Page, ClientError> {
+        let url = self.endpoint(&["v1", "templates", "apply"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&ApplyTemplateBody {
+                template,
+                path: dest,
+                title,
+            })
             .send()
             .await?;
         decode_response(resp).await

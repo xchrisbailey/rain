@@ -450,6 +450,12 @@ impl RainServer {
                 "/v1/daily/preferences",
                 get(routes::daily_preferences).put(routes::update_daily_preferences),
             )
+            .route("/v1/templates", get(routes::list_templates))
+            .route(
+                "/v1/templates/preferences",
+                put(routes::update_template_preferences),
+            )
+            .route("/v1/templates/apply", post(routes::apply_template))
             .route("/v1/events", get(routes::ws_events))
             .route("/v1/pair/start", post(routes::pair_start))
             .route("/v1/devices", get(routes::list_devices))

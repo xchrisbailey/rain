@@ -16,9 +16,9 @@ use rain_core::{
     CreateSpreadsheetResponse, ExportedSpreadsheet, FolderPath, FolderSummary, ImportPlan, Page,
     PagePath, PageRevision, PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells,
     SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
-    SpreadsheetSummary, TagSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem,
-    VaultEvent, VaultItemPath, default_settings_path, resolve_attachment_path,
-    resolve_vault_path_from_env,
+    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset,
+    TodoFilter, TodoItem, TrashItem, VaultEvent, VaultItemPath, default_settings_path,
+    resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -108,6 +108,7 @@ use crate::ui::home_view::{self, CaptureKind, HomeViewState};
 use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
 use crate::ui::quit_modal::QuitConfirmState;
+use crate::ui::template_modal::TemplateModalState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
 
 /// What a deferred close, quit or server switch is waiting for.
@@ -143,8 +144,8 @@ use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
-    folder_modal, pair_modal, palette, quit_modal, sidebar, spreadsheet_view, todos_view,
-    trash_view,
+    folder_modal, pair_modal, palette, quit_modal, sidebar, spreadsheet_view, template_modal,
+    todos_view, trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -354,6 +355,13 @@ pub enum AppMsg {
         page: Page,
         created: bool,
     },
+    TemplatesLoaded {
+        templates: Vec<TemplateSummary>,
+        preferences: TemplatePreferences,
+    },
+    TemplatesLoadFailed(String),
+    StarterTemplateCreated(Page),
+    TemplateApplied(Page),
     TrashLoaded(Vec<TrashItem>),
     TrashRestored(RestoreOutcome),
     TrashRestoreConflict {
@@ -458,6 +466,9 @@ pub struct RainApp {
     pub drag_over_target: Option<DropTarget>,
     pub file_transfer: FileTransferState,
     pub palette: PaletteState,
+    pub templates: Vec<TemplateSummary>,
+    pub template_preferences: TemplatePreferences,
+    pub template_modal: Option<TemplateModalState>,
     pub home: HomeViewState,
     pub todos: TodosViewState,
     pub spreadsheet: SpreadsheetState,
@@ -585,6 +596,10 @@ impl RainApp {
         let folders = rt.block_on(client.list_folders()).unwrap_or_default();
         let trash_items = rt.block_on(client.list_trash()).unwrap_or_default();
         let tags = rt.block_on(client.list_tags()).unwrap_or_default();
+        let (templates, template_preferences) = match rt.block_on(client.list_templates()) {
+            Ok(bundle) => (bundle.templates, bundle.preferences),
+            Err(_) => (Vec::new(), TemplatePreferences::default()),
+        };
         let open_todos = rt
             .block_on(client.list_todos(TodoFilter::Open, None))
             .unwrap_or_default();
@@ -713,6 +728,9 @@ impl RainApp {
             drag_over_target: None,
             file_transfer: FileTransferState::default(),
             palette: PaletteState::default(),
+            templates,
+            template_preferences,
+            template_modal: None,
             home,
             todos: TodosViewState::default(),
             spreadsheet: SpreadsheetState::default(),
@@ -1918,6 +1936,7 @@ impl RainApp {
     /// Opens the `Cmd+K` Quick Switcher and kicks off an FTS5 search refresh.
     pub fn open_palette(&mut self) {
         self.pair_modal_open = false;
+        self.template_modal = None;
         self.palette_open = true;
         self.palette.query.clear();
         self.palette.hits.clear();
@@ -2371,6 +2390,7 @@ impl RainApp {
         self.pair_modal_open = false;
         self.folder_modal = None;
         self.move_modal = None;
+        self.template_modal = None;
         self.calendar.events_folder_edit = TextEdit::new(&self.calendar.preferences.events_folder);
         self.calendar.modal_open = true;
         self.refresh_calendar();
@@ -2598,6 +2618,135 @@ impl RainApp {
                 }
                 Err(e) => {
                     let _ = tx.send(AppMsg::Notice(format!("daily note failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens the New Page from Template modal and refreshes available templates.
+    pub fn open_template_modal(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.delete_modal = None;
+        self.calendar.modal_open = false;
+        self.template_modal = Some(TemplateModalState::new(&self.templates));
+        self.refresh_templates();
+    }
+
+    /// Fetches available templates and preferences from the server.
+    pub fn refresh_templates(&mut self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.list_templates().await {
+                Ok(bundle) => {
+                    let _ = tx.send(AppMsg::TemplatesLoaded {
+                        templates: bundle.templates,
+                        preferences: bundle.preferences,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::TemplatesLoadFailed(e.to_string()));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Selects a template in the modal and fills the default destination name.
+    pub fn select_template(&mut self, index: usize) {
+        let Some(template) = self.templates.get(index).cloned() else {
+            return;
+        };
+        if let Some(modal) = self.template_modal.as_mut() {
+            modal.selected = index;
+            modal
+                .dest
+                .replace_text(template_modal::default_template_dest(&template));
+            modal.error = None;
+        }
+    }
+
+    /// Creates a page from a template on the server, then opens it.
+    pub fn create_page_from_template(
+        &mut self,
+        dest: PagePath,
+        template: PagePath,
+        title: Option<String>,
+    ) {
+        self.flush_save_if_dirty();
+        self.template_modal = None;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .create_page_from_template(&dest, &template, title.as_deref())
+                .await
+            {
+                Ok(page) => {
+                    let _ = tx.send(AppMsg::TemplateApplied(page));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("create from template failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Creates the starter Meeting Note template inside the configured templates folder.
+    pub fn create_starter_template(&mut self) {
+        let folder = self
+            .template_preferences
+            .folder
+            .trim()
+            .trim_matches('/')
+            .to_owned();
+        let folder_name = if folder.is_empty() {
+            "Templates".to_owned()
+        } else {
+            folder
+        };
+        let Ok(template_path) = PagePath::new(format!("{folder_name}/Meeting Note.md")) else {
+            if let Some(modal) = self.template_modal.as_mut() {
+                modal.error = Some("Invalid templates folder".to_owned());
+            }
+            return;
+        };
+        if let Some(modal) = self.template_modal.as_mut() {
+            modal.loading = true;
+            modal.error = None;
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(folder_path) = FolderPath::new(&folder_name) {
+                let _ = client.create_folder(&folder_path, None, None).await;
+            }
+            let body = template_modal::STARTER_TEMPLATE_BODY;
+            match client
+                .create_page(&template_path, Some("Meeting Note"), Some(body))
+                .await
+            {
+                Ok(page) => {
+                    let _ = tx.send(AppMsg::StarterTemplateCreated(page));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::TemplatesLoadFailed(format!(
+                        "create starter template failed: {e}"
+                    )));
                 }
             }
             if let Some(w) = waker {
@@ -3157,6 +3306,7 @@ impl RainApp {
             || self.pair_modal_open
             || self.folder_modal.is_some()
             || self.move_modal.is_some()
+            || self.template_modal.is_some()
             || self.delete_modal.is_some()
             || self.calendar.modal_open
             || self.renaming_item.is_some()
@@ -3170,6 +3320,7 @@ impl RainApp {
         self.pair_modal_open = false;
         self.folder_modal = None;
         self.move_modal = None;
+        self.template_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
         if !self.trash.confirm_busy {
@@ -3755,6 +3906,71 @@ impl RainApp {
                     self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
                     self.record_nav(NavLocation::Page(nav_path));
+                    self.refresh_home_todos();
+                    if self.backlinks_open {
+                        self.refresh_backlinks();
+                    }
+                }
+                AppMsg::TemplatesLoaded {
+                    templates,
+                    preferences,
+                } => {
+                    self.templates = templates;
+                    self.template_preferences = preferences;
+                    let mut pending_select = None;
+                    if let Some(modal) = self.template_modal.as_mut() {
+                        modal.loading = false;
+                        modal.error = None;
+                        if modal.selected >= self.templates.len() {
+                            modal.selected = 0;
+                        }
+                        pending_select = modal.pending_select.take();
+                    }
+                    if let Some(pending) = pending_select {
+                        if let Some(idx) = self.templates.iter().position(|t| t.path == pending)
+                            && let Some(template) = self.templates.get(idx).cloned()
+                            && let Some(modal) = self.template_modal.as_mut()
+                        {
+                            modal.selected = idx;
+                            modal
+                                .dest
+                                .replace_text(template_modal::default_template_dest(&template));
+                        }
+                    } else if let Some(modal) = self.template_modal.as_mut()
+                        && modal.dest.text.trim().is_empty()
+                        && let Some(template) = self.templates.get(modal.selected)
+                    {
+                        modal
+                            .dest
+                            .replace_text(template_modal::default_template_dest(template));
+                    }
+                }
+                AppMsg::TemplatesLoadFailed(message) => {
+                    if let Some(modal) = self.template_modal.as_mut() {
+                        modal.loading = false;
+                        modal.error = Some(message);
+                    }
+                }
+                AppMsg::StarterTemplateCreated(page) => {
+                    if let Some(modal) = self.template_modal.as_mut() {
+                        modal.pending_select = Some(page.path.clone());
+                        modal.loading = true;
+                        modal.error = None;
+                    }
+                    self.refresh_pages();
+                    self.refresh_folders();
+                    self.refresh_templates();
+                }
+                AppMsg::TemplateApplied(page) => {
+                    self.bump_pages_mutation();
+                    self.pending_sheet_target = None;
+                    self.set_last_open(page.path.as_str());
+                    self.record_recent(page.path.as_str());
+                    self.install_page_doc(page);
+                    self.active_view = ActiveView::Editor;
+                    self.refresh_pages();
+                    self.refresh_folders();
+                    self.refresh_tags();
                     self.refresh_home_todos();
                     if self.backlinks_open {
                         self.refresh_backlinks();
@@ -4462,6 +4678,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(folder_modal::view_folder_modal(state, &palette));
     } else if state.move_modal.is_some() {
         root = root.child(folder_modal::view_move_modal(state, &palette));
+    } else if state.template_modal.is_some() {
+        root = root.child(template_modal::view(state, &palette));
     } else if state.delete_modal.is_some() {
         root = root.child(delete_modal::view(state, &palette));
     } else if state.trash.pending_confirm.is_some() {
