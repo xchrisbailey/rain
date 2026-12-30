@@ -2636,6 +2636,7 @@ fn editor_table_insert_edit_save_reopen_and_undo() {
     // Reload the page from the server and verify the table round-trips.
     let reopened = PagePath::new("Tables.md").unwrap();
     rt.update(move |app, _tx| {
+        app.doc = None;
         app.open_page(reopened.as_str());
     });
     pump_until(&mut rt, |app| {
