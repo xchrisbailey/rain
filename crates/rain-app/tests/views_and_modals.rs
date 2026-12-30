@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
 use rain_client::{ClientError, RainClient};
-use rain_core::{AppSettings, ConnectionMode, PagePath, ThemeMode, ThemePreset, TodoFilter};
+use rain_core::{
+    AppSettings, ConnectionMode, PagePath, ThemeMode, ThemePreset, TodoFilter, parse_frontmatter,
+};
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Env, Runtime};
 use tempfile::TempDir;
@@ -2684,6 +2686,329 @@ fn code_block_language_picker_copy_and_highlighting() {
             );
         }
     }
+}
+
+#[test]
+fn editor_frontmatter_free_page_saves_without_synthesizing_frontmatter() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    let path = PagePath::new("External.md").unwrap();
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&path, "# External\n\nOriginal paragraph.\n", None))
+        .unwrap();
+
+    rt.update(|app, _tx| app.open_page("External.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "External.md" && !doc.save_in_flight && !doc.dirty
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert!(doc.frontmatter.is_empty());
+        assert!(!doc.properties.expanded);
+        assert!(doc.properties.editors.is_empty());
+    }
+    assert!(rt.find("editor-properties-toggle").is_some());
+    assert!(rt.find("editor-properties-panel").is_none());
+
+    // Editing a body paragraph must not synthesize a YAML frontmatter block.
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().unwrap();
+        let block = doc
+            .blocks
+            .iter_mut()
+            .find(|b| {
+                matches!(b.kind, EditorBlockKind::Paragraph) && b.edit.text.contains("Original")
+            })
+            .expect("paragraph block");
+        block.edit.replace_text("Edited paragraph.");
+        doc.mark_dirty();
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("External.md")).unwrap();
+    assert!(
+        !disk.starts_with("---"),
+        "frontmatter-free file grew a frontmatter header: {disk:?}"
+    );
+    assert!(!disk.contains("---\n"), "{disk:?}");
+    assert!(disk.contains("Edited paragraph."), "{disk:?}");
+    let (fm, _) = parse_frontmatter(&disk);
+    assert!(fm.is_empty(), "unexpected frontmatter: {fm:?}");
+    assert!(rt.overflow_warnings().is_empty());
+}
+
+#[test]
+fn editor_properties_inspector_adds_edits_removes_undoes_and_preserves_yaml_comments() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    let path = PagePath::new("Project.md").unwrap();
+    let original = "---\n# keep me\ntitle: Project\ntags:\n  - work\n  - rain\nauthor: Sam\nreviewed: no\n---\n\n# Project\n\nBody.\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&path, original, None))
+        .unwrap();
+
+    rt.update(|app, _tx| app.open_page("Project.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Project.md" && !doc.save_in_flight && !doc.dirty
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert!(!doc.properties.expanded);
+        assert_eq!(
+            doc.frontmatter.extra.get("author").map(String::as_str),
+            Some("Sam")
+        );
+        assert_eq!(
+            doc.frontmatter.extra.get("reviewed").map(String::as_str),
+            Some("no")
+        );
+        assert!(
+            doc.frontmatter
+                .source
+                .as_deref()
+                .is_some_and(|source| source.contains("# keep me"))
+        );
+    }
+    assert!(rt.find("editor-properties-toggle").is_some());
+    assert!(rt.find("editor-properties-panel").is_none());
+
+    rt.click("editor-properties-toggle");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.doc.as_ref().unwrap().properties.expanded);
+    assert!(rt.find("editor-properties-panel").is_some());
+    assert!(rt.find("prop-val-author").is_some());
+    assert!(rt.find("prop-del-reviewed").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "properties panel overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Expanded panel must render cleanly across all theme presets in Light and Dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+                app.sidebar_open = true;
+                app.backlinks_open = false;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "properties panel overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Edit an existing property inline; Cmd+Z / Cmd+Shift+Z undo and redo it cleanly.
+    fill_input(&mut rt, "prop-val-author", "Alex");
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    assert_eq!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .frontmatter
+            .extra
+            .get("author")
+            .map(String::as_str),
+        Some("Alex")
+    );
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(
+            doc.frontmatter.extra.get("author").map(String::as_str),
+            Some("Sam"),
+            "Cmd+Z should restore the original property value"
+        );
+        assert_eq!(
+            doc.properties
+                .editors
+                .get("author")
+                .map(|editor| editor.text.as_str()),
+            Some("Sam"),
+            "the property editor should resync after undo"
+        );
+    }
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    assert_eq!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .frontmatter
+            .extra
+            .get("author")
+            .map(String::as_str),
+        Some("Alex"),
+        "Cmd+Shift+Z should redo the property edit"
+    );
+
+    // Add a custom property through the inline form.
+    rt.click("prop-add-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.doc.as_ref().unwrap().properties.adding);
+    assert!(rt.find("prop-new-key").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "add-property form overflows: {:?}",
+        rt.overflow_warnings()
+    );
+    fill_input(&mut rt, "prop-new-key", "status");
+    fill_input(&mut rt, "prop-new-val", "active");
+    rt.click("prop-new-submit");
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert!(!doc.properties.adding);
+        assert_eq!(
+            doc.frontmatter.extra.get("status").map(String::as_str),
+            Some("active")
+        );
+    }
+    assert!(rt.find("prop-val-status").is_some());
+
+    // Remove an existing property.
+    rt.click("prop-del-reviewed");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .frontmatter
+            .extra
+            .contains_key("reviewed")
+    );
+
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    assert!(disk.contains("# keep me"), "YAML comment lost:\n{disk}");
+    assert!(
+        !disk.contains("reviewed"),
+        "removed property stayed:\n{disk}"
+    );
+    let (fm, _) = parse_frontmatter(&disk);
+    assert_eq!(fm.title.as_deref(), Some("Project"));
+    assert_eq!(fm.extra.get("author").map(String::as_str), Some("Alex"));
+    assert_eq!(fm.extra.get("status").map(String::as_str), Some("active"));
+    assert!(!fm.extra.contains_key("reviewed"));
+    assert_eq!(
+        fm.extra.get("tags").map(String::as_str),
+        Some("\n  - work\n  - rain")
+    );
+    assert!(
+        fm.source
+            .as_deref()
+            .is_some_and(|source| source.contains("# keep me")),
+        "comment not preserved in source: {fm:?}"
+    );
+
+    // Reload from the server and round-trip another body edit; comments and properties survive.
+    rt.update(|app, _tx| app.open_page("Project.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Project.md" && !doc.save_in_flight && !doc.dirty
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(
+            doc.frontmatter.extra.get("author").map(String::as_str),
+            Some("Alex")
+        );
+        assert_eq!(
+            doc.frontmatter.extra.get("status").map(String::as_str),
+            Some("active")
+        );
+        assert!(!doc.frontmatter.extra.contains_key("reviewed"));
+        assert!(
+            doc.frontmatter
+                .source
+                .as_deref()
+                .is_some_and(|source| source.contains("# keep me"))
+        );
+    }
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().unwrap();
+        let block = doc
+            .blocks
+            .iter_mut()
+            .find(|b| matches!(b.kind, EditorBlockKind::Paragraph) && b.edit.text == "Body.")
+            .expect("body paragraph");
+        block.edit.replace_text("Body edited.");
+        doc.mark_dirty();
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    assert!(disk.contains("# keep me"), "{disk}");
+    let (fm, _) = parse_frontmatter(&disk);
+    assert_eq!(fm.extra.get("author").map(String::as_str), Some("Alex"));
+    assert_eq!(fm.extra.get("status").map(String::as_str), Some("active"));
+    assert_eq!(
+        fm.extra.get("tags").map(String::as_str),
+        Some("\n  - work\n  - rain")
+    );
+    assert!(rt.overflow_warnings().is_empty());
 }
 
 fn type_text(rt: &mut Runtime<RainApp>, text: &str) {

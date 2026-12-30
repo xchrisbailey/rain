@@ -24,6 +24,10 @@ use rain_app::editor::ops::{
     table_cycle_alignment, table_remove_column, table_remove_row, toggle_raw_edit,
     toggle_todo_block, undo_doc,
 };
+use rain_app::editor::properties::{
+    add_page_tag, format_frontmatter_tags, parse_frontmatter_tags, remove_page_property,
+    remove_page_tag, set_page_property, validate_property_key,
+};
 use rain_app::editor::table::{EditableTable, TableAlign};
 use rain_app::smoke::traffic_light_overlaps;
 use rain_client::RainClient;
@@ -1345,6 +1349,166 @@ fn cross_block_selection_copy_delete_and_indent_undo_in_one_step() {
     assert!(doc.blocks[0].edit.text.is_empty());
     assert!(undo_doc(&mut doc));
     assert_eq!(doc.blocks.len(), 4);
+}
+
+#[test]
+fn property_key_validation_accepts_and_rejects_expected_keys() {
+    for valid in ["status", "author", "due_date", "custom-key"] {
+        assert_eq!(validate_property_key(valid).as_deref(), Ok(valid));
+    }
+    assert_eq!(validate_property_key("  status  ").as_deref(), Ok("status"));
+    for reserved in ["id", "title", "created", "updated", "ID", "Title"] {
+        assert!(
+            validate_property_key(reserved).is_err(),
+            "reserved key {reserved:?} must be rejected"
+        );
+    }
+    for malformed in [
+        "",
+        "   ",
+        "bad:key",
+        "a\nb",
+        "has space",
+        "#hash",
+        "-leading",
+        "é",
+    ] {
+        assert!(
+            validate_property_key(malformed).is_err(),
+            "malformed key {malformed:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn set_and_remove_page_property_update_extra_dirty_and_undo() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph {
+            text: "Body".into(),
+        },
+    }]);
+    assert!(!doc.dirty);
+    assert!(doc.frontmatter.extra.is_empty());
+
+    set_page_property(&mut doc, "status", "active").unwrap();
+    assert_eq!(
+        doc.frontmatter.extra.get("status").map(String::as_str),
+        Some("active")
+    );
+    assert!(doc.dirty);
+    assert_eq!(
+        doc.properties
+            .editors
+            .get("status")
+            .map(|e| e.text.as_str()),
+        Some("active")
+    );
+
+    set_page_property(&mut doc, "status", "paused\r").unwrap();
+    assert_eq!(
+        doc.frontmatter.extra.get("status").map(String::as_str),
+        Some("paused")
+    );
+
+    assert!(remove_page_property(&mut doc, "status"));
+    assert!(!doc.frontmatter.extra.contains_key("status"));
+    assert!(!remove_page_property(&mut doc, "status"));
+
+    // Undo restores the previous value, then the original empty state.
+    assert!(undo_doc(&mut doc));
+    assert_eq!(
+        doc.frontmatter.extra.get("status").map(String::as_str),
+        Some("paused")
+    );
+    assert!(undo_doc(&mut doc));
+    assert_eq!(
+        doc.frontmatter.extra.get("status").map(String::as_str),
+        Some("active")
+    );
+    assert!(undo_doc(&mut doc));
+    assert!(doc.frontmatter.extra.is_empty());
+}
+
+#[test]
+fn frontmatter_free_page_stays_frontmatter_free_for_body_edits() {
+    let mut doc = EditorDoc::from_page(Page {
+        path: PagePath::new("External.md").unwrap(),
+        title: "External".into(),
+        rev: PageRevision::new(1),
+        frontmatter: Frontmatter::default(),
+        blocks: vec![Block {
+            id: "b0".into(),
+            indent: 0,
+            kind: BlockKind::Paragraph {
+                text: "Before".into(),
+            },
+        }],
+    });
+    doc.blocks[0].edit.replace_text("After body edit");
+    doc.mark_dirty();
+    assert!(doc.build_frontmatter().is_empty());
+
+    // Adding a property synthesizes frontmatter and keeps the derived title.
+    set_page_property(&mut doc, "status", "active").unwrap();
+    let fm = doc.build_frontmatter();
+    assert!(!fm.is_empty());
+    assert_eq!(fm.extra.get("status").map(String::as_str), Some("active"));
+    assert_eq!(fm.title.as_deref(), Some("External"));
+
+    // Editing the title on a fresh frontmatter-free page also synthesizes frontmatter.
+    let mut renamed = EditorDoc::from_page(Page {
+        path: PagePath::new("External.md").unwrap(),
+        title: "External".into(),
+        rev: PageRevision::new(1),
+        frontmatter: Frontmatter::default(),
+        blocks: vec![],
+    });
+    renamed.title_edit.replace_text("Renamed");
+    let fm = renamed.build_frontmatter();
+    assert_eq!(fm.title.as_deref(), Some("Renamed"));
+    assert!(fm.extra.is_empty());
+}
+
+#[test]
+fn frontmatter_tag_helpers_parse_and_format_inline_and_block_lists() {
+    let mut extra = std::collections::BTreeMap::new();
+    extra.insert(
+        "tags".to_owned(),
+        "[Work, rain/app, \"planning\"]".to_owned(),
+    );
+    assert_eq!(
+        parse_frontmatter_tags(&extra),
+        vec!["planning", "rain/app", "work"]
+    );
+    extra.insert("tags".to_owned(), "\n  - work\n  - rain".to_owned());
+    assert_eq!(parse_frontmatter_tags(&extra), vec!["rain", "work"]);
+    assert_eq!(
+        format_frontmatter_tags(&["Work".into(), "rain/app".into()]),
+        "[work, rain/app]"
+    );
+
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph {
+            text: "Body".into(),
+        },
+    }]);
+    add_page_tag(&mut doc, "#Work").unwrap();
+    add_page_tag(&mut doc, "rain").unwrap();
+    assert_eq!(
+        doc.frontmatter.extra.get("tags").map(String::as_str),
+        Some("[work, rain]")
+    );
+    assert!(remove_page_tag(&mut doc, "work"));
+    assert_eq!(
+        doc.frontmatter.extra.get("tags").map(String::as_str),
+        Some("[rain]")
+    );
+    assert!(remove_page_tag(&mut doc, "rain"));
+    assert!(!doc.frontmatter.extra.contains_key("tags"));
 }
 
 #[test]

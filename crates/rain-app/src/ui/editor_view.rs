@@ -21,6 +21,7 @@ use crate::editor::ops::{
     table_cycle_alignment, table_remove_column, table_remove_row, toggle_raw_edit,
     toggle_todo_block,
 };
+use crate::editor::properties::{parse_frontmatter_tags, remove_page_property, remove_page_tag};
 use crate::editor::table::{EditableTable, TableAlign};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
@@ -327,6 +328,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 }
             }),
     );
+
+    // Collapsible Page Properties / frontmatter inspector beneath the title.
+    column = column.child(render_properties_inspector(doc, palette));
 
     // Block rows
     let ordinals = compute_numbered_ordinals(&doc.blocks);
@@ -685,6 +689,506 @@ fn conflict_banner(server_rev: u64, palette: &ThemePalette) -> El {
                         .child(text("Save Copy").font(btn_style).color(palette.fg)),
                 ),
         )
+}
+
+fn render_properties_inspector(doc: &EditorDoc, palette: &ThemePalette) -> El {
+    let label_style = palette.ui_font(12.0, 550.0);
+    let muted_style = palette.ui_font(12.0, 450.0);
+    let meta_label = TextStyle::new(11.0, 550.0).family(Family::Mono);
+    let key_style = TextStyle::new(12.0, 550.0).family(Family::Mono);
+    let input_style = palette.ui_font(12.5, 450.0);
+    let small_button = palette.ui_font(11.5, 550.0);
+
+    let tags = parse_frontmatter_tags(&doc.frontmatter.extra);
+    let custom_count = doc
+        .frontmatter
+        .extra
+        .keys()
+        .filter(|key| key.as_str() != "tags")
+        .count();
+    let count = custom_count + tags.len();
+    let expanded = doc.properties.expanded;
+
+    let header = row()
+        .key("editor-properties-toggle")
+        .role("button")
+        .label("Toggle Page Properties")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .px(4.0)
+        .py(3.0)
+        .radius(5.0)
+        .hover(palette.surface_hover)
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.toggle_properties_inspector();
+        })
+        .child(
+            text(if expanded { "▾" } else { "▸" })
+                .font(TextStyle::new(10.0, 600.0).family(Family::Sans))
+                .color(palette.fg_subtle),
+        )
+        .child(text("Properties").font(label_style).color(palette.fg_muted));
+    let header = if count > 0 {
+        header.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(palette.badge_radius)
+                .fill(palette.well)
+                .border(1.0, palette.border)
+                .child(
+                    text(format!("· {count}"))
+                        .font(TextStyle::new(10.5, 550.0).family(Family::Sans))
+                        .color(palette.fg_subtle),
+                ),
+        )
+    } else {
+        header
+    };
+
+    let mut root = col()
+        .key("editor-properties")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(header);
+    if !expanded {
+        return root;
+    }
+
+    let mut panel = palette.style_well(
+        col()
+            .key("editor-properties-panel")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .px(10.0)
+            .py(8.0),
+    );
+
+    for (label, value, key) in [
+        (
+            "Created",
+            doc.frontmatter.created.as_deref(),
+            "prop-created",
+        ),
+        (
+            "Updated",
+            doc.frontmatter.updated.as_deref(),
+            "prop-updated",
+        ),
+    ] {
+        let Some(value) = value else {
+            continue;
+        };
+        panel = panel.child(
+            row()
+                .key(key)
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().w(92.0).min_w(0.0).clip_x().child(
+                        text(label)
+                            .font(meta_label)
+                            .color(palette.fg_subtle)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    el().grow(1.0).min_w(0.0).clip_x().child(
+                        text(value)
+                            .font(muted_style)
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    ),
+                ),
+        );
+    }
+
+    // Tags row: pills with inline remove controls plus a quick add field.
+    let mut tags_section = col().key("prop-tags-section").w_full().min_w(0.0).gap(4.0);
+    if !tags.is_empty() {
+        let mut pills = row()
+            .key("prop-tags-list")
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .gap(4.0);
+        for tag in &tags {
+            let tag_owned = tag.clone();
+            let pill = row()
+                .key(format!("prop-tag-{tag}"))
+                .px(6.0)
+                .py(2.0)
+                .gap(4.0)
+                .radius(5.0)
+                .fill(palette.well)
+                .border(1.0, palette.border)
+                .center_y()
+                .child(
+                    el().max_w(140.0).clip_x().child(
+                        text(format!("#{tag}"))
+                            .font(TextStyle::new(11.0, 520.0).family(Family::Sans))
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    el().key(format!("prop-tag-del-{tag}"))
+                        .role("button")
+                        .label(format!("Remove tag {tag}"))
+                        .px(2.0)
+                        .radius(3.0)
+                        .hover(palette.surface_hover)
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            if let Some(doc) = app.doc.as_mut() {
+                                remove_page_tag(doc, &tag_owned);
+                                doc.properties.error = None;
+                            }
+                        })
+                        .child(
+                            text("×")
+                                .font(TextStyle::new(11.0, 600.0).family(Family::Sans))
+                                .color(palette.fg_subtle),
+                        ),
+                );
+            pills = pills.child(pill);
+        }
+        tags_section = tags_section.child(pills);
+    }
+    let tag_add_row = row()
+        .key("prop-tag-add-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            el().w(92.0).min_w(0.0).clip_x().child(
+                text("Tags")
+                    .font(meta_label)
+                    .color(palette.fg_subtle)
+                    .truncate(),
+            ),
+        )
+        .child(
+            text_input(&doc.properties.tag_input, input_style)
+                .key("prop-tag-input")
+                .label("Add tag")
+                .grow(1.0)
+                .min_w(0.0)
+                .px(6.0)
+                .py(3.0)
+                .color(palette.fg)
+                .placeholder("Add tag...", palette.fg_subtle)
+                .caret(palette.accent, palette.sel)
+                .single_line()
+                .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
+                    app.doc.as_mut().map(|d| &mut d.properties.tag_input)
+                }))
+                .on_input_change(|app: &mut RainApp, _tx| {
+                    if let Some(doc) = app.doc.as_mut() {
+                        doc.properties.error = None;
+                    }
+                })
+                .on_submit(|app: &mut RainApp, _tx| {
+                    app.submit_new_tag();
+                }),
+        )
+        .child(
+            palette
+                .style_control(
+                    el().key("prop-tag-add-btn")
+                        .role("button")
+                        .label("Add tag")
+                        .px(8.0)
+                        .py(3.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.submit_new_tag();
+                })
+                .child(text("Add").font(small_button).color(palette.fg_muted)),
+        );
+    tags_section = tags_section.child(tag_add_row);
+    panel = panel.child(tags_section);
+
+    // Custom frontmatter properties (BTreeMap gives deterministic sorted keys).
+    let custom_keys: Vec<String> = doc
+        .frontmatter
+        .extra
+        .keys()
+        .filter(|key| key.as_str() != "tags")
+        .cloned()
+        .collect();
+    for key in custom_keys {
+        let value = doc.frontmatter.extra.get(&key).cloned().unwrap_or_default();
+        let dotted_style = TextStyle::new(11.0, 550.0).family(Family::Mono);
+        let mut r = row()
+            .key(format!("prop-row-{key}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                el().key(format!("prop-key-{key}"))
+                    .w(120.0)
+                    .min_w(0.0)
+                    .clip_x()
+                    .child(
+                        text(key.clone())
+                            .font(key_style)
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    ),
+            );
+        let value_key = key.clone();
+        if value.contains('\n') {
+            r = r.child(
+                el().key(format!("prop-val-{key}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_x()
+                    .child(
+                        text("multi-line value · read-only")
+                            .font(muted_style)
+                            .color(palette.fg_subtle)
+                            .truncate(),
+                    ),
+            );
+        } else if let Some(editor) = doc.properties.editors.get(&key) {
+            let id_edit = key.clone();
+            let id_chg = key.clone();
+            let focus_token = format!("prop-{key}");
+            let change_token = focus_token.clone();
+            let input = text_input(editor, input_style)
+                .key(format!("prop-val-{key}"))
+                .label(format!("Property {key}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .px(6.0)
+                .py(3.0)
+                .color(palette.fg)
+                .caret(palette.accent, palette.sel)
+                .single_line()
+                .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                    app.doc
+                        .as_mut()
+                        .and_then(|d| d.properties.editors.get_mut(&id_edit))
+                }))
+                .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+                    if focused {
+                        app.code_lang_picker = None;
+                        if let Some(doc) = app.doc.as_mut() {
+                            doc.begin_interactive_edit(&focus_token);
+                        }
+                    }
+                })
+                .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                    handle_property_input_key(app, ev, tx)
+                })
+                .on_input_change(move |app: &mut RainApp, _tx| {
+                    if let Some(doc) = app.doc.as_mut() {
+                        let Some(new_value) = doc
+                            .properties
+                            .editors
+                            .get(&id_chg)
+                            .map(|editor| editor.text.clone())
+                        else {
+                            return;
+                        };
+                        doc.commit_interactive_edit(&change_token);
+                        if doc.frontmatter.extra.get(&id_chg).map(String::as_str)
+                            != Some(new_value.as_str())
+                        {
+                            doc.frontmatter.extra.insert(id_chg.clone(), new_value);
+                            doc.mark_dirty();
+                        }
+                        doc.properties.error = None;
+                    }
+                });
+            r = r.child(input);
+        } else {
+            r = r.child(
+                el().key(format!("prop-val-{key}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .clip_x()
+                    .child(
+                        text(value)
+                            .font(dotted_style)
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+        let delete_key = value_key;
+        r = r.child(
+            el().key(format!("prop-del-{key}"))
+                .role("button")
+                .label(format!("Delete property {key}"))
+                .w(22.0)
+                .h(22.0)
+                .radius(4.0)
+                .hover(palette.surface_hover)
+                .center()
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    if let Some(doc) = app.doc.as_mut() {
+                        remove_page_property(doc, &delete_key);
+                        doc.properties.error = None;
+                    }
+                })
+                .child(
+                    text("×")
+                        .font(TextStyle::new(12.0, 600.0).family(Family::Sans))
+                        .color(palette.fg_subtle),
+                ),
+        );
+        panel = panel.child(r);
+    }
+
+    // Inline "+ Add property" form.
+    if doc.properties.adding {
+        let add_row = row()
+            .key("prop-add-row")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text_input(&doc.properties.new_key, input_style)
+                    .key("prop-new-key")
+                    .label("Property key")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(6.0)
+                    .py(3.0)
+                    .color(palette.fg)
+                    .placeholder("key", palette.fg_subtle)
+                    .caret(palette.accent, palette.sel)
+                    .single_line()
+                    .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
+                        app.doc.as_mut().map(|d| &mut d.properties.new_key)
+                    }))
+                    .on_input_change(|app: &mut RainApp, _tx| {
+                        if let Some(doc) = app.doc.as_mut() {
+                            doc.properties.error = None;
+                        }
+                    })
+                    .on_submit(|app: &mut RainApp, _tx| {
+                        app.submit_new_property();
+                    }),
+            )
+            .child(
+                text_input(&doc.properties.new_value, input_style)
+                    .key("prop-new-val")
+                    .label("Property value")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(6.0)
+                    .py(3.0)
+                    .color(palette.fg)
+                    .placeholder("value", palette.fg_subtle)
+                    .caret(palette.accent, palette.sel)
+                    .single_line()
+                    .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
+                        app.doc.as_mut().map(|d| &mut d.properties.new_value)
+                    }))
+                    .on_input_change(|app: &mut RainApp, _tx| {
+                        if let Some(doc) = app.doc.as_mut() {
+                            doc.properties.error = None;
+                        }
+                    })
+                    .on_submit(|app: &mut RainApp, _tx| {
+                        app.submit_new_property();
+                    }),
+            )
+            .child(
+                palette
+                    .style_control(
+                        el().key("prop-new-submit")
+                            .role("button")
+                            .label("Add property")
+                            .px(8.0)
+                            .py(3.0)
+                            .fill(palette.accent_soft)
+                            .border(1.0, palette.border)
+                            .hover(palette.surface_hover),
+                    )
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.submit_new_property();
+                    })
+                    .child(text("Add").font(small_button).color(palette.accent)),
+            )
+            .child(
+                el().key("prop-new-cancel")
+                    .role("button")
+                    .label("Cancel adding property")
+                    .px(6.0)
+                    .py(3.0)
+                    .radius(4.0)
+                    .hover(palette.surface_hover)
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        if let Some(doc) = app.doc.as_mut() {
+                            doc.properties.adding = false;
+                            doc.properties.error = None;
+                        }
+                    })
+                    .child(text("Cancel").font(small_button).color(palette.fg_subtle)),
+            );
+        panel = panel.child(add_row);
+    } else {
+        panel = panel.child(
+            el().key("prop-add-btn")
+                .role("button")
+                .label("Add property")
+                .px(4.0)
+                .py(3.0)
+                .radius(4.0)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    if let Some(doc) = app.doc.as_mut() {
+                        doc.properties.adding = true;
+                        doc.properties.error = None;
+                    }
+                })
+                .child(
+                    text("+ Add property")
+                        .font(small_button)
+                        .color(palette.fg_muted),
+                ),
+        );
+    }
+
+    if let Some(err) = &doc.properties.error {
+        panel = panel.child(
+            el().key("prop-error")
+                .w_full()
+                .min_w(0.0)
+                .child(text(err).font(muted_style).color(palette.danger).wrap()),
+        );
+    }
+
+    root = root.child(panel);
+    root
+}
+
+fn handle_property_input_key(app: &mut RainApp, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Command('z') => {
+            if ev.mods.shift {
+                app.redo_active_doc();
+            } else {
+                app.undo_active_doc();
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn render_block_row(

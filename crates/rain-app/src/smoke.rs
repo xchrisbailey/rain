@@ -188,6 +188,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 28: New Page from Template modal, starter template, substitution, and themes.
     scenario_21_page_templates(&mut rt, tmp.path())?;
 
+    // Scenario 29: Page Properties inspector, frontmatter-free preservation, and theme layout.
+    scenario_23_properties(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -5519,6 +5522,116 @@ fn scenario_22_deep_links(rt: &mut Runtime<RainApp>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn scenario_23_properties(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+    client: &RainClient,
+) -> Result<(), String> {
+    let path =
+        PagePath::new("External Props.md").map_err(|e| format!("scenario 28: bad path: {e}"))?;
+    tokio_rt
+        .block_on(client.update_page_markdown(&path, "# External Props\n\nOriginal body.\n", None))
+        .map_err(|e| format!("scenario 28: seed raw page failed: {e}"))?;
+    rt.update(|app, _tx| app.open_page("External Props.md"));
+    pump_until(rt, "scenario 28: open External Props", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "External Props.md" && !doc.save_in_flight)
+    })?;
+    if !rt
+        .state
+        .doc
+        .as_ref()
+        .is_some_and(|doc| doc.frontmatter.is_empty())
+    {
+        return Err("scenario 28: expected frontmatter-free external page".into());
+    }
+
+    // Editing the body of a frontmatter-free page must not add a YAML header.
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().expect("doc loaded");
+        if let Some(block) = doc
+            .blocks
+            .iter_mut()
+            .find(|b| matches!(b.kind, EditorBlockKind::Paragraph))
+        {
+            block.edit.replace_text("Edited body.");
+        }
+        doc.mark_dirty();
+    });
+    pump_until(rt, "scenario 28: body save", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let disk = fs::read_to_string(vault.join("External Props.md"))
+        .map_err(|e| format!("scenario 28: read raw page: {e}"))?;
+    if disk.starts_with("---") || disk.contains("---\n") {
+        return Err(format!(
+            "scenario 28: frontmatter-free page gained a header:\n{disk}"
+        ));
+    }
+    if !disk.contains("Edited body.") {
+        return Err(format!("scenario 28: body edit not saved:\n{disk}"));
+    }
+
+    // Open the inspector, add a property through the UI, and verify it saves.
+    rt.click("editor-properties-toggle");
+    rt.frame(1.0 / 60.0);
+    if rt.find("editor-properties-panel").is_none() {
+        return Err("scenario 28: properties panel did not open".into());
+    }
+    rt.click("prop-add-btn");
+    rt.frame(1.0 / 60.0);
+    if rt.find("prop-new-key").is_none() || rt.find("prop-new-val").is_none() {
+        return Err("scenario 28: add-property form did not render".into());
+    }
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().expect("doc loaded");
+        doc.properties.new_key.replace_text("status");
+        doc.properties.new_value.replace_text("active");
+    });
+    rt.click("prop-new-submit");
+    rt.frame(1.0 / 60.0);
+    if !rt.state.doc.as_ref().is_some_and(|doc| {
+        doc.frontmatter.extra.get("status").map(String::as_str) == Some("active")
+    }) {
+        return Err("scenario 28: property was not added".into());
+    }
+    pump_until(rt, "scenario 28: property save", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let disk = fs::read_to_string(vault.join("External Props.md"))
+        .map_err(|e| format!("scenario 28: read saved page: {e}"))?;
+    if !disk.starts_with("---") || !disk.contains("status: active") {
+        return Err(format!(
+            "scenario 28: added property missing from disk:\n{disk}"
+        ));
+    }
+
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 28 (properties {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| app.open_page("External Props.md"));
+    pump_until(rt, "scenario 28: reload with property", |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "External Props.md"
+                && !doc.save_in_flight
+                && doc.frontmatter.extra.get("status").map(String::as_str) == Some("active")
+        })
+    })?;
+    assert_no_overflows(rt, "scenario 28 (properties reloaded)")
 }
 
 fn move_caret_to_end(edit: &mut TextEdit) {

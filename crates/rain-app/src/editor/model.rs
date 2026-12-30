@@ -1,5 +1,6 @@
 //! Block editor document model, slash commands, autocomplete menus, and page undo stack.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use rain_core::{Block, BlockKind, Frontmatter, Page, PagePath, PageRevision};
@@ -397,6 +398,7 @@ pub struct ConflictBanner {
 #[derive(Clone, Debug)]
 pub struct EditorSnapshot {
     pub title: String,
+    pub frontmatter: Frontmatter,
     pub blocks: Vec<Block>,
     pub focused_block: usize,
     pub caret: usize,
@@ -440,11 +442,80 @@ impl PageUndoStack {
     }
 }
 
+/// UI state for the collapsible Page Properties / frontmatter inspector.
+#[derive(Clone, Debug)]
+pub struct PropertiesInspectorState {
+    pub expanded: bool,
+    /// Single-line property value editors keyed by frontmatter property name.
+    pub editors: BTreeMap<String, TextEdit>,
+    pub tag_input: TextEdit,
+    pub new_key: TextEdit,
+    pub new_value: TextEdit,
+    pub error: Option<String>,
+    pub adding: bool,
+}
+
+impl Default for PropertiesInspectorState {
+    fn default() -> Self {
+        Self {
+            expanded: false,
+            editors: BTreeMap::new(),
+            tag_input: TextEdit::new(""),
+            new_key: TextEdit::new(""),
+            new_value: TextEdit::new(""),
+            error: None,
+            adding: false,
+        }
+    }
+}
+
+impl PropertiesInspectorState {
+    /// Refreshes inline value editors so every single-line frontmatter property has one.
+    ///
+    /// Existing editors keep their identity and caret when their value is unchanged so a save
+    /// round-trip never steals focus while a person is editing a property.
+    pub fn sync_editors_from(&mut self, extra: &BTreeMap<String, String>) {
+        self.editors
+            .retain(|key, _| extra.get(key).is_some_and(|value| !value.contains('\n')));
+        for (key, value) in extra {
+            if value.contains('\n') {
+                continue;
+            }
+            match self.editors.get_mut(key) {
+                Some(editor) if editor.text == *value => {}
+                Some(editor) => editor.replace_text(value.clone()),
+                None => {
+                    self.editors
+                        .insert(key.clone(), TextEdit::new(value.clone()));
+                }
+            }
+        }
+    }
+
+    /// Updates (or creates) the editor for one property after a programmatic mutation.
+    pub fn set_editor_value(&mut self, key: &str, value: &str) {
+        if value.contains('\n') {
+            self.editors.remove(key);
+            return;
+        }
+        match self.editors.get_mut(key) {
+            Some(editor) if editor.text == value => {}
+            Some(editor) => editor.replace_text(value.to_owned()),
+            None => {
+                self.editors
+                    .insert(key.to_owned(), TextEdit::new(value.to_owned()));
+            }
+        }
+    }
+}
+
 /// Active editable page loaded into the block editor.
 pub struct EditorDoc {
     pub path: PagePath,
     pub rev: PageRevision,
     pub frontmatter: Frontmatter,
+    /// Page title as last loaded from or saved by the server.
+    pub initial_title: String,
     pub title_edit: TextEdit,
     pub blocks: Vec<EditorBlock>,
     pub focused_block: usize,
@@ -463,6 +534,8 @@ pub struct EditorDoc {
     /// Baseline snapshot captured when an interactive input gains focus, pushed lazily on the
     /// first actual edit so one focus session undoes as a single step.
     pub edit_baseline: Option<(String, EditorSnapshot)>,
+    /// Collapsible Page Properties inspector state.
+    pub properties: PropertiesInspectorState,
 }
 
 impl EditorDoc {
@@ -479,10 +552,13 @@ impl EditorDoc {
             });
         }
         let next_seq = blocks.len() as u64;
+        let mut properties = PropertiesInspectorState::default();
+        properties.sync_editors_from(&page.frontmatter.extra);
         let mut doc = Self {
             path: page.path,
             rev: page.rev,
             frontmatter: page.frontmatter,
+            initial_title: page.title.clone(),
             title_edit: TextEdit::new(page.title),
             blocks,
             focused_block: 0,
@@ -497,6 +573,7 @@ impl EditorDoc {
             conflict: None,
             highlight_dark: None,
             edit_baseline: None,
+            properties,
         };
         apply_code_highlights(&mut doc, false);
         doc
@@ -557,10 +634,16 @@ impl EditorDoc {
     }
 
     /// Builds frontmatter preserving unknown `extra` keys while updating `title`.
+    ///
+    /// Frontmatter-free external files stay frontmatter-free for unrelated body edits: a block
+    /// is only synthesized once a property is added or the title differs from the loaded title.
     #[must_use]
     pub fn build_frontmatter(&self) -> Frontmatter {
         let mut fm = self.frontmatter.clone();
         let trimmed = self.title_edit.text.trim();
+        if fm.is_empty() && trimmed == self.initial_title.trim() {
+            return fm;
+        }
         if !trimmed.is_empty() || fm.title.is_some() {
             fm.title = Some(trimmed.to_owned());
         }
@@ -576,6 +659,7 @@ impl EditorDoc {
             .map_or(0, |b| b.edit.focus);
         EditorSnapshot {
             title: self.title_edit.text.clone(),
+            frontmatter: self.frontmatter.clone(),
             blocks: self.to_core_blocks(),
             focused_block: self.focused_block,
             caret,
@@ -586,6 +670,9 @@ impl EditorDoc {
     pub fn restore_snapshot(&mut self, snap: EditorSnapshot) {
         let highlight_dark = self.highlight_dark.unwrap_or(false);
         self.title_edit = TextEdit::new(snap.title);
+        self.frontmatter = snap.frontmatter;
+        self.properties.sync_editors_from(&self.frontmatter.extra);
+        self.properties.error = None;
         self.blocks = snap.blocks.iter().map(EditorBlock::from_core).collect();
         if self.blocks.is_empty() {
             let id = self.fresh_block_id();

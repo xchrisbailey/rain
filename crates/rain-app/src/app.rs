@@ -94,6 +94,7 @@ use crate::editor::ops::{
     indent_selected_blocks, paste_markdown_blocks, redo_doc, remove_inline_link, select_all_blocks,
     set_code_block_language, undo_doc,
 };
+use crate::editor::properties::{add_page_tag, set_page_property};
 use crate::history::{NavHistory, NavLocation};
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
@@ -3096,6 +3097,55 @@ impl RainApp {
         self.set_theme_preset(self.settings.theme_preset.next());
     }
 
+    /// Toggles the collapsible Page Properties inspector on the active page.
+    pub fn toggle_properties_inspector(&mut self) {
+        if let Some(doc) = self.doc.as_mut() {
+            doc.properties.expanded = !doc.properties.expanded;
+            doc.properties.error = None;
+            if doc.properties.expanded {
+                let extra = doc.frontmatter.extra.clone();
+                doc.properties.sync_editors_from(&extra);
+            }
+        }
+    }
+
+    /// Validates and commits the inline "Add property" form.
+    pub fn submit_new_property(&mut self) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let key = doc.properties.new_key.text.clone();
+        let value = doc.properties.new_value.text.clone();
+        match set_page_property(doc, &key, &value) {
+            Ok(()) => {
+                doc.properties.new_key.clear();
+                doc.properties.new_value.clear();
+                doc.properties.adding = false;
+                doc.properties.error = None;
+            }
+            Err(err) => {
+                doc.properties.error = Some(err);
+            }
+        }
+    }
+
+    /// Validates and adds the tag typed in the Properties inspector.
+    pub fn submit_new_tag(&mut self) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let raw = doc.properties.tag_input.text.clone();
+        match add_page_tag(doc, &raw) {
+            Ok(()) => {
+                doc.properties.tag_input.clear();
+                doc.properties.error = None;
+            }
+            Err(err) => {
+                doc.properties.error = Some(err);
+            }
+        }
+    }
+
     fn install_page_doc(&mut self, page: Page) {
         self.link_popover = None;
         self.doc = Some(EditorDoc::from_page(page));
@@ -3604,6 +3654,15 @@ impl RainApp {
                         doc.rev = page.rev;
                         doc.save_in_flight = false;
                         doc.conflict = None;
+                        let old_initial = doc.initial_title.clone();
+                        doc.initial_title = page.title.clone();
+                        if doc.title_edit.text == old_initial && page.title != old_initial {
+                            doc.title_edit.replace_text(page.title.clone());
+                        }
+                        if !doc.dirty || doc.frontmatter.is_empty() {
+                            doc.frontmatter = page.frontmatter.clone();
+                            doc.properties.sync_editors_from(&doc.frontmatter.extra);
+                        }
                     }
                     self.refresh_pages();
                     self.refresh_tags();
