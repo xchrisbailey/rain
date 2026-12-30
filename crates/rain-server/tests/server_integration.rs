@@ -3285,7 +3285,7 @@ async fn git_endpoints_init_commit_sync_and_rescan_on_pull() {
     assert_eq!(clean.summary, "Nothing to commit — working tree clean");
 
     let remote = TempDir::new().unwrap();
-    run_git(remote.path(), &["init", "--bare"]);
+    run_git(remote.path(), &["init", "--bare", "--initial-branch=main"]);
     run_git(
         tmp.path(),
         &["remote", "add", "origin", remote.path().to_str().unwrap()],

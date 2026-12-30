@@ -4729,7 +4729,7 @@ async fn client_git_status_init_commit_and_sync() {
     assert_eq!(status.untracked_count, 0);
 
     let remote = TempDir::new().unwrap();
-    run_git(remote.path(), &["init", "--bare"]);
+    run_git(remote.path(), &["init", "--bare", "--initial-branch=main"]);
     run_git(
         tmp.path(),
         &["remote", "add", "origin", remote.path().to_str().unwrap()],

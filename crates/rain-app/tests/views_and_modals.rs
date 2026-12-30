@@ -8283,7 +8283,7 @@ fn settings_git_backups_init_snapshot_sync_and_theme_layout() {
     assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
 
     let remote = TempDir::new().unwrap();
-    run_git(remote.path(), &["init", "--bare"]);
+    run_git(remote.path(), &["init", "--bare", "--initial-branch=main"]);
     run_git(
         tmp.path(),
         &["remote", "add", "origin", remote.path().to_str().unwrap()],

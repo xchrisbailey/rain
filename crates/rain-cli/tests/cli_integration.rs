@@ -4095,7 +4095,7 @@ fn cli_git_init_commit_and_status_offline() {
 async fn cli_git_init_status_commit_and_sync_against_live_server() {
     let tmp = TempDir::new().unwrap();
     let remote = TempDir::new().unwrap();
-    run_git(remote.path(), &["init", "--bare"]);
+    run_git(remote.path(), &["init", "--bare", "--initial-branch=main"]);
     let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
     cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     cfg.enable_watcher = false;

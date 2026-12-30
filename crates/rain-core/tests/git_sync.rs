@@ -144,7 +144,7 @@ fn git_sync_pushes_pulls_and_creates_snapshot_before_sync() {
     let remote = base.path().join("remote.git");
     fs::create_dir_all(&vault).unwrap();
     fs::create_dir_all(&remote).unwrap();
-    git(&remote, &["init", "--bare"]);
+    git(&remote, &["init", "--bare", "--initial-branch=main"]);
 
     fs::write(vault.join("Note.md"), "# Note\n\nLocal.\n").unwrap();
     fs::create_dir_all(vault.join(".rain")).unwrap();
@@ -168,7 +168,13 @@ fn git_sync_pushes_pulls_and_creates_snapshot_before_sync() {
 
     let remote_log = git(
         &remote,
-        &["--git-dir", remote.to_str().unwrap(), "log", "--format=%s"],
+        &[
+            "--git-dir",
+            remote.to_str().unwrap(),
+            "log",
+            "main",
+            "--format=%s",
+        ],
     );
     assert!(remote_log.contains("Rain snapshot:"), "{remote_log}");
     let remote_files = git(
