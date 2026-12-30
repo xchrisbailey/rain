@@ -154,6 +154,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 18: Delete to Trash, restore back to editor & sidebar, confirm permanent delete.
     scenario_16_trash(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
+    // Scenario 19: Tags (#tag + frontmatter), sidebar & Todos filtering.
+    scenario_16_tags(&mut rt, &tokio_rt, &client)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -3915,6 +3918,118 @@ fn scenario_16_trash(
         return Err("scenario 15: permanently deleted item still on disk".into());
     }
     assert_no_overflows(rt, "scenario 15 (after permanent delete)")
+}
+
+fn scenario_16_tags(
+    rt: &mut Runtime<RainApp>,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    let tagged_path = PagePath::new("Tags Scenario.md").map_err(|e| e.to_string())?;
+    tokio_rt
+        .block_on(client.create_page(
+            &tagged_path,
+            Some("Tags Scenario"),
+            Some(
+                "---\ntags: [work, scenario/alpha]\n---\n\n# Tags Scenario\n\nTagged with #work/smoke and #urgent.\n\n- [ ] Smoke tagged todo #release\n",
+            ),
+        ))
+        .map_err(|e| format!("scenario 16: create tagged page: {e}"))?;
+
+    rt.update(|app, _tx| {
+        app.refresh_tags();
+        app.set_sidebar_open(true);
+        app.open_home_view();
+    });
+    pump_until(rt, "scenario 16: tags loaded", |app| {
+        app.tags.iter().any(|t| t.tag == "work" && t.count == 1)
+            && app.tags.iter().any(|t| t.tag == "work/smoke")
+            && app.tags.iter().any(|t| t.tag == "scenario/alpha")
+    })?;
+    rt.update(|_app, tx| {
+        tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 0.0);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 16 (Home with tags)")?;
+    if rt.find("sidebar-tag-work").is_none() {
+        return Err("scenario 16: sidebar tag chip missing".into());
+    }
+
+    // All four presets stay overflow-free with the TAGS section populated.
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 16 (Home tags {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    rt.click("sidebar-tag-work");
+    pump_until(rt, "scenario 16: sidebar tag filter applied", |app| {
+        app.active_tag_filter.as_deref() == Some("work")
+            && app
+                .tag_filtered_pages
+                .iter()
+                .any(|p| p.path.as_str() == "Tags Scenario.md")
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("sidebar-clear-tag-filter").is_none() {
+        return Err("scenario 16: clear tag filter pill missing".into());
+    }
+    if rt.find("sidebar-page-Tags Scenario.md").is_none() {
+        return Err("scenario 16: tagged page missing from filtered sidebar".into());
+    }
+    if rt.find("sidebar-page-Inbox.md").is_some() {
+        return Err("scenario 16: untagged page leaked through tag filter".into());
+    }
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 16 (tag filtered {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-clear-tag-filter");
+    pump_until(rt, "scenario 16: sidebar tag filter cleared", |app| {
+        app.active_tag_filter.is_none() && app.tag_filtered_pages.is_empty()
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("sidebar-clear-tag-filter").is_some() {
+        return Err("scenario 16: clear tag filter pill lingered".into());
+    }
+
+    // Todos view filters by tag.
+    rt.update(|app, _tx| app.open_todos_view());
+    pump_until(rt, "scenario 16: todos loaded", |app| {
+        !app.todos.items.is_empty() && !app.tags.is_empty()
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("todos-tag-filter-all").is_none() || rt.find("todos-tag-filter-work").is_none() {
+        return Err("scenario 16: todos tag filter controls missing".into());
+    }
+    rt.click("todos-tag-filter-work");
+    pump_until(rt, "scenario 16: todos tag filter applied", |app| {
+        app.todos_tag_filter.as_deref() == Some("work")
+            && app.todos.items.len() == 1
+            && app.todos.items[0].text.contains("Smoke tagged todo")
+    })?;
+    rt.frame(1.0 / 60.0);
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 16 (todos tags {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+    rt.click("todos-tag-filter-all");
+    pump_until(rt, "scenario 16: todos tag filter cleared", |app| {
+        app.todos_tag_filter.is_none() && app.todos.items.len() > 1
+    })?;
+    assert_no_overflows(rt, "scenario 16 (todos tags cleared)")?;
+    Ok(())
 }
 
 fn move_caret_to_end(edit: &mut TextEdit) {

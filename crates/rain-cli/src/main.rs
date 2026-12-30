@@ -33,7 +33,7 @@ use crate::backend::{
 };
 use crate::cli::{
     CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd, SheetCmd,
-    SheetReadView, TodoCmd, TrashCmd, VaultCmd,
+    SheetReadView, TagCmd, TodoCmd, TrashCmd, VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -302,6 +302,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Trash { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_trash_cmd(&mut backend, cmd, json_out).await
+        }
+        Command::Tag { cmd } => {
+            let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_tag_cmd(backend, cmd, json_out).await
         }
         Command::Search { query, limit } => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
@@ -1449,14 +1453,22 @@ async fn handle_page_cmd(
     json_out: bool,
 ) -> Result<(), String> {
     match cmd {
-        PageCmd::List { folder } => {
+        PageCmd::List { folder, tag } => {
             let (pages, spreadsheets) = match backend {
-                Backend::Remote(c) => c
-                    .list_pages_and_spreadsheets(folder.as_deref())
-                    .await
-                    .map_err(|e| e.to_string())?,
+                Backend::Remote(c) => {
+                    let pages = c
+                        .list_pages_by_tag(folder.as_deref(), tag.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let (_, spreadsheets) = c
+                        .list_pages_and_spreadsheets(folder.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    (pages, spreadsheets)
+                }
                 Backend::Local(v) => (
-                    v.list_pages(folder.as_deref()).map_err(|e| e.to_string())?,
+                    v.list_pages_filtered(folder.as_deref(), tag.as_deref())
+                        .map_err(|e| e.to_string())?,
                     v.list_spreadsheets_in(folder.as_deref())
                         .map_err(|e| e.to_string())?,
                 ),
@@ -1717,6 +1729,27 @@ async fn handle_trash_cmd(
     }
 }
 
+async fn handle_tag_cmd(backend: Backend, cmd: TagCmd, json_out: bool) -> Result<(), String> {
+    match cmd {
+        TagCmd::List => {
+            let tags = match backend {
+                Backend::Remote(client) => client.list_tags().await.map_err(|e| e.to_string())?,
+                Backend::Local(v) => v.list_tags().map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "tags": tags }));
+            } else if tags.is_empty() {
+                println!("No tags.");
+            } else {
+                for t in tags {
+                    println!("#{}  ({})", t.tag, t.count);
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 async fn handle_todo_cmd(
     backend: &mut Backend,
     cmd: TodoCmd,
@@ -1728,6 +1761,7 @@ async fn handle_todo_cmd(
             done,
             all,
             page,
+            tag,
         } => {
             let filter = if all || (open && done) {
                 TodoFilter::All
@@ -1744,11 +1778,11 @@ async fn handle_todo_cmd(
             };
             let todos = match backend {
                 Backend::Remote(c) => c
-                    .list_todos(filter, page_filter.as_ref())
+                    .list_todos_by_tag(filter, page_filter.as_ref(), tag.as_deref())
                     .await
                     .map_err(|e| e.to_string())?,
                 Backend::Local(v) => v
-                    .list_todos(filter, page_filter.as_ref())
+                    .list_todos_filtered(filter, page_filter.as_ref(), tag.as_deref())
                     .map_err(|e| e.to_string())?,
             };
             if json_out {

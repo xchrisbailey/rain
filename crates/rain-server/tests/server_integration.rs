@@ -446,7 +446,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 25);
     for expected in [
         "list_pages",
         "read_page",
@@ -1536,4 +1536,136 @@ async fn trash_rest_routes_validate_conflicts_restore_and_permanent_delete() {
                 name.starts_with('.') || !(name.ends_with(".md") || name.ends_with(".sheet"))
             })
     );
+}
+
+#[tokio::test]
+async fn tags_rest_mcp_and_filtered_listings() {
+    use rain_server::protocol::TagListResponse;
+    use serde_json::Value;
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    for (path, body) in [
+        (
+            "Work/Plan.md",
+            "---\ntags: [work, rain/app]\n---\n\n# Plan\n\nShip #work/rain.\n\n- [ ] Review #release\n- [ ] Write docs\n",
+        ),
+        (
+            "Work/Other.md",
+            "---\ntag: work\n---\n\n- [ ] Call vendor\n",
+        ),
+        (
+            "Untagged.md",
+            "Just a note with a URL https://example.com/#section.\n",
+        ),
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/pages"))
+            .bearer_auth(tok)
+            .json(&json!({ "path": path, "title": path, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            resp.status().is_success(),
+            "create {path}: {}",
+            resp.status()
+        );
+    }
+
+    let tags: TagListResponse = client
+        .get(format!("{base}/v1/tags"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let names: Vec<&str> = tags.tags.iter().map(|t| t.tag.as_str()).collect();
+    assert_eq!(names, vec!["work", "rain/app", "release", "work/rain"]);
+    assert_eq!(tags.tags[0].count, 2);
+    assert_eq!(tags.tags[1].count, 1);
+
+    let pages: PageListResponse = client
+        .get(format!("{base}/v1/pages?tag=work"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pages.pages.len(), 2);
+    assert_eq!(pages.pages[0].path.as_str(), "Work/Other.md");
+    assert_eq!(pages.pages[1].path.as_str(), "Work/Plan.md");
+
+    let nested: PageListResponse = client
+        .get(format!("{base}/v1/pages?folder=Work&tag=work/rain"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(nested.pages.len(), 1);
+    assert_eq!(nested.pages[0].path.as_str(), "Work/Plan.md");
+
+    let todos: TodoListResponse = client
+        .get(format!("{base}/v1/todos?filter=all&tag=work"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(todos.todos.len(), 3);
+
+    let mcp_url = format!("{}/mcp", handle.base_url());
+    let mcp_call = |id: u64, name: &'static str, arguments: Value| {
+        let url = mcp_url.clone();
+        let client = &client;
+        async move {
+            let resp: JsonRpcResponse = client
+                .post(url)
+                .bearer_auth(tok)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let result = resp.result.unwrap();
+            assert_eq!(result["isError"], false, "{result}");
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        }
+    };
+
+    let mcp_tags = mcp_call(1, "list_tags", json!({})).await;
+    assert_eq!(mcp_tags["tags"][0]["tag"], "work");
+    assert_eq!(mcp_tags["tags"][0]["count"], 2);
+
+    let mcp_pages = mcp_call(2, "list_pages", json!({ "tag": "work" })).await;
+    assert_eq!(mcp_pages["pages"].as_array().unwrap().len(), 2);
+
+    let mcp_todos = mcp_call(
+        3,
+        "list_todos",
+        json!({ "filter": "all", "tag": "work/rain" }),
+    )
+    .await;
+    assert_eq!(mcp_todos["todos"].as_array().unwrap().len(), 2);
+
+    handle.shutdown().await;
 }

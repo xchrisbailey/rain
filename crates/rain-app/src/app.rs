@@ -14,8 +14,8 @@ use rain_core::{
     CalendarSyncStatus, ConnectionMode, CreateSpreadsheetResponse, ExportedSpreadsheet, FolderPath,
     FolderSummary, ImportPlan, Page, PagePath, PageRevision, PageSummary, RestoreOutcome,
     SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetStats, SpreadsheetSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem,
-    VaultEvent, VaultItemPath, default_settings_path, resolve_vault_path_from_env,
+    SpreadsheetStats, SpreadsheetSummary, TagSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem,
+    TrashItem, VaultEvent, VaultItemPath, default_settings_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -299,6 +299,11 @@ pub enum AppMsg {
     },
     TodosLoaded(Vec<TodoItem>),
     HomeTodosLoaded(Vec<TodoItem>),
+    TagsLoaded(Vec<TagSummary>),
+    TagPagesLoaded {
+        tag: String,
+        pages: Vec<PageSummary>,
+    },
     InboxCaptured {
         page: Page,
         summary: String,
@@ -372,6 +377,10 @@ pub struct RainApp {
     pub pages: Vec<PageSummary>,
     pub spreadsheets: Vec<SpreadsheetSummary>,
     pub folders: Vec<FolderSummary>,
+    pub tags: Vec<TagSummary>,
+    pub active_tag_filter: Option<String>,
+    pub todos_tag_filter: Option<String>,
+    pub tag_filtered_pages: Vec<PageSummary>,
     pub doc: Option<EditorDoc>,
     pub active_view: ActiveView,
     pub sidebar_open: bool,
@@ -513,6 +522,7 @@ impl RainApp {
         let spreadsheets = rt.block_on(client.list_spreadsheets()).unwrap_or_default();
         let folders = rt.block_on(client.list_folders()).unwrap_or_default();
         let trash_items = rt.block_on(client.list_trash()).unwrap_or_default();
+        let tags = rt.block_on(client.list_tags()).unwrap_or_default();
         let open_todos = rt
             .block_on(client.list_todos(TodoFilter::Open, None))
             .unwrap_or_default();
@@ -599,6 +609,10 @@ impl RainApp {
             pages,
             spreadsheets,
             folders,
+            tags,
+            active_tag_filter: None,
+            todos_tag_filter: None,
+            tag_filtered_pages: Vec::new(),
             doc,
             active_view: initial_view,
             sidebar_open,
@@ -658,6 +672,7 @@ impl RainApp {
             app.refresh_backlinks();
         }
         app.start_ws_forwarder();
+        app.refresh_tags();
         Ok(app)
     }
 
@@ -1169,6 +1184,67 @@ impl RainApp {
                 }
             }
         });
+        self.refresh_tag_filtered_pages();
+    }
+
+    /// Triggers an async refresh of all vault tags and their page counts.
+    pub fn refresh_tags(&mut self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(tags) = client.list_tags().await {
+                let _ = tx.send(AppMsg::TagsLoaded(tags));
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Refreshes the pages matching the active sidebar tag filter.
+    pub fn refresh_tag_filtered_pages(&mut self) {
+        let Some(tag) = self.active_tag_filter.clone() else {
+            self.tag_filtered_pages.clear();
+            return;
+        };
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            if let Ok(pages) = client.list_pages_by_tag(None, Some(&tag)).await {
+                let _ = tx.send(AppMsg::TagPagesLoaded { tag, pages });
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    /// Sets or clears the sidebar tag filter and reloads matching pages.
+    pub fn set_tag_filter(&mut self, tag: Option<String>) {
+        self.active_tag_filter = tag;
+        self.refresh_tag_filtered_pages();
+    }
+
+    /// Toggles the sidebar tag filter for `tag`.
+    pub fn toggle_tag_filter(&mut self, tag: &str) {
+        if self.active_tag_filter.as_deref() == Some(tag) {
+            self.set_tag_filter(None);
+        } else {
+            self.set_tag_filter(Some(tag.to_owned()));
+        }
+    }
+
+    /// Clears the sidebar tag filter.
+    pub fn clear_tag_filter(&mut self) {
+        self.set_tag_filter(None);
+    }
+
+    /// Sets or clears the Todos view tag filter and reloads todos.
+    pub fn set_todos_tag_filter(&mut self, tag: Option<String>) {
+        self.todos_tag_filter = tag;
+        self.refresh_todos();
     }
 
     /// Opens the `Cmd+K` Quick Switcher and kicks off an FTS5 search refresh.
@@ -1788,14 +1864,15 @@ impl RainApp {
         }
     }
 
-    /// Fetches cross-page todos matching the active filter.
+    /// Fetches cross-page todos matching the active filter and tag.
     pub fn refresh_todos(&self) {
         let filter = self.todos.filter;
+        let tag = self.todos_tag_filter.clone();
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
-            if let Ok(items) = client.list_todos(filter, None).await {
+            if let Ok(items) = client.list_todos_by_tag(filter, None, tag.as_deref()).await {
                 let _ = tx.send(AppMsg::TodosLoaded(items));
                 if let Some(w) = waker {
                     w();
@@ -2333,6 +2410,7 @@ impl RainApp {
                     self.doc = Some(EditorDoc::from_page(page));
                     self.active_view = ActiveView::Editor;
                     self.refresh_pages();
+                    self.refresh_tags();
                     self.refresh_home_todos();
                     if self.backlinks_open {
                         self.refresh_backlinks();
@@ -2347,7 +2425,11 @@ impl RainApp {
                         doc.conflict = None;
                     }
                     self.refresh_pages();
+                    self.refresh_tags();
                     self.refresh_home_todos();
+                    if self.active_view == ActiveView::Todos {
+                        self.refresh_todos();
+                    }
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
@@ -2370,6 +2452,7 @@ impl RainApp {
                 AppMsg::PageDeleted(path) => {
                     self.bump_pages_mutation();
                     self.refresh_pages();
+                    self.refresh_tags();
                     self.pages.retain(|p| p.path != path);
                     self.remove_pin_exact(path.as_str());
                     self.remove_recent_exact(path.as_str());
@@ -2393,6 +2476,7 @@ impl RainApp {
                 AppMsg::PageRenamed { from, page } => {
                     self.bump_pages_mutation();
                     self.refresh_pages();
+                    self.refresh_tags();
                     self.remap_pins_exact(from.as_str(), page.path.as_str());
                     self.remap_recent_exact(from.as_str(), page.path.as_str());
                     if self.doc.as_ref().is_some_and(|d| d.path == from) {
@@ -2416,6 +2500,7 @@ impl RainApp {
                         _ => {}
                     }
                     self.refresh_pages();
+                    self.refresh_tags();
                     self.refresh_home_todos();
                     if self.active_view == ActiveView::Todos {
                         self.refresh_todos();
@@ -2554,6 +2639,14 @@ impl RainApp {
                 AppMsg::HomeTodosLoaded(items) => {
                     self.home.open_todos = items;
                 }
+                AppMsg::TagsLoaded(tags) => {
+                    self.tags = tags;
+                }
+                AppMsg::TagPagesLoaded { tag, pages } => {
+                    if self.active_tag_filter.as_deref() == Some(tag.as_str()) {
+                        self.tag_filtered_pages = pages;
+                    }
+                }
                 AppMsg::InboxCaptured { page, summary } => {
                     self.bump_pages_mutation();
                     if let Some(doc) = self.doc.as_mut()
@@ -2577,6 +2670,7 @@ impl RainApp {
                         self.doc = Some(EditorDoc::from_page(updated));
                     }
                     self.refresh_pages();
+                    self.refresh_tags();
                     self.refresh_todos();
                     self.refresh_home_todos();
                 }
@@ -2610,7 +2704,10 @@ impl RainApp {
                     if created {
                         self.bump_pages_mutation();
                         self.refresh_pages();
+                        self.refresh_tags();
                         self.refresh_folders();
+                    } else {
+                        self.refresh_tags();
                     }
                     if request != self.page_request {
                         continue;
@@ -2648,6 +2745,7 @@ impl RainApp {
                     }
                     self.refresh_trash();
                     self.refresh_pages();
+                    self.refresh_tags();
                     self.refresh_spreadsheets();
                     self.refresh_folders();
                     self.refresh_home_todos();

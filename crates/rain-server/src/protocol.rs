@@ -6,7 +6,7 @@ use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
     PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetSummary, TodoItem, TrashItem,
+    SpreadsheetRevision, SpreadsheetSummary, TagSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,13 @@ pub struct PageListResponse {
     /// Spreadsheet summaries in the same folder scope.
     #[serde(default)]
     pub spreadsheets: Vec<SpreadsheetSummary>,
+}
+
+/// Response for `GET /v1/tags`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagListResponse {
+    /// Tags with Page counts.
+    pub tags: Vec<TagSummary>,
 }
 
 /// Response for `GET /v1/spreadsheets`.

@@ -1212,3 +1212,151 @@ fn trash_view_restores_conflict_copy_and_confirms_permanent_deletes() {
         rt.overflow_warnings()
     );
 }
+
+#[test]
+fn sidebar_todos_and_palette_tag_filters_stay_overflow_free() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+
+    let create_client = client.clone();
+    rt.state.rt.block_on(async move {
+        create_client
+            .create_page(
+                &PagePath::new("Work/Plan.md").unwrap(),
+                Some("Plan"),
+                Some(
+                    "---\ntags: [work, rain/app]\n---\n\n# Plan\n\nShip #work/rain.\n\n- [ ] Review #release\n- [ ] Write docs\n",
+                ),
+            )
+            .await
+            .unwrap();
+        create_client
+            .create_page(
+                &PagePath::new("Work/Other.md").unwrap(),
+                Some("Other"),
+                Some("---\ntag: work\n---\n\n- [ ] Call vendor\n"),
+            )
+            .await
+            .unwrap();
+        create_client
+            .create_page(
+                &PagePath::new("Untagged.md").unwrap(),
+                Some("Untagged"),
+                Some("Plain note.\n"),
+            )
+            .await
+            .unwrap();
+    });
+
+    rt.update(|app, _tx| app.refresh_tags());
+    pump_until(&mut rt, |app| {
+        app.tags.iter().any(|t| t.tag == "work" && t.count == 2)
+    });
+    assert!(rt.state.tags.iter().any(|t| t.tag == "work/rain"));
+
+    rt.update(|app, _tx| app.open_home_view());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sidebar-tag-work").is_some());
+    assert!(rt.find("sidebar-clear-tag-filter").is_none());
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "overflows in sidebar with tags ({preset:?}): {:?}",
+            rt.overflow_warnings()
+        );
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    rt.click("sidebar-tag-work");
+    pump_until(&mut rt, |app| {
+        app.active_tag_filter.as_deref() == Some("work") && app.tag_filtered_pages.len() == 2
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sidebar-clear-tag-filter").is_some());
+    assert!(rt.find("sidebar-page-Work/Plan.md").is_some());
+    assert!(rt.find("sidebar-page-Work/Other.md").is_some());
+    assert!(rt.find("sidebar-page-Untagged.md").is_none());
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "overflows in sidebar with active tag filter ({preset:?}): {:?}",
+            rt.overflow_warnings()
+        );
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    rt.click("sidebar-clear-tag-filter");
+    pump_until(&mut rt, |app| {
+        app.active_tag_filter.is_none() && app.tag_filtered_pages.is_empty()
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sidebar-clear-tag-filter").is_none());
+    assert!(rt.find("sidebar-page-Untagged.md").is_some());
+
+    rt.update(|app, _tx| app.open_todos_view());
+    pump_until(&mut rt, |app| !app.todos.items.is_empty());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("todos-tag-filter-all").is_some());
+    assert!(rt.find("todos-tag-filter-work").is_some());
+    rt.click("todos-tag-filter-work");
+    pump_until(&mut rt, |app| {
+        app.todos_tag_filter.as_deref() == Some("work")
+            && app.todos.items.len() == 3
+            && app
+                .todos
+                .items
+                .iter()
+                .any(|i| i.page_path.as_str() == "Work/Plan.md")
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .todos
+            .items
+            .iter()
+            .all(|i| i.page_path.as_str().starts_with("Work/"))
+    );
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "overflows in todos tag filter ({preset:?}): {:?}",
+            rt.overflow_warnings()
+        );
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+    rt.click("todos-tag-filter-all");
+    pump_until(&mut rt, |app| {
+        app.todos_tag_filter.is_none() && app.todos.items.len() > 3
+    });
+
+    rt.update(|app, _tx| {
+        app.open_palette();
+        app.palette.query.replace_text("#work");
+    });
+    let entries = palette::build_entries(&rt.state);
+    assert_eq!(
+        entries.first(),
+        Some(&PaletteEntry::TagFilter("work".into()))
+    );
+    rt.update(|app, _tx| {
+        assert!(palette::execute_selected(app));
+    });
+    pump_until(&mut rt, |app| {
+        app.active_tag_filter.as_deref() == Some("work") && app.tag_filtered_pages.len() == 2
+    });
+    assert!(!rt.state.palette_open);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.overflow_warnings().is_empty());
+}

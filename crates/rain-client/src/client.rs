@@ -5,7 +5,7 @@ use rain_core::{
     EditBatch, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport,
     ExportedSpreadsheet, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
     PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetStats, SpreadsheetSummary, TodoFilter, TodoItem, TrashItem,
+    SpreadsheetStats, SpreadsheetSummary, TagSummary, TodoFilter, TodoItem, TrashItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -22,9 +22,9 @@ use crate::types::{
     FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageListEnvelope,
     PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
     RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
-    SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody,
-    TrashListEnvelope, UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody,
-    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
+    SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope, TodoListEnvelope,
+    ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody, UpdateCalendarPreferencesBody,
+    UpdateDailyPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -123,6 +123,35 @@ impl RainClient {
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         let env: PageListEnvelope = decode_response(resp).await?;
         Ok((env.pages, env.spreadsheets))
+    }
+
+    /// `GET /v1/pages` filtered by optional folder and tag.
+    pub async fn list_pages_by_tag(
+        &self,
+        folder: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Vec<PageSummary>, ClientError> {
+        let mut url = self.endpoint(&["v1", "pages"])?;
+        {
+            let mut q = url.query_pairs_mut();
+            if let Some(f) = folder {
+                q.append_pair("folder", f);
+            }
+            if let Some(t) = tag {
+                q.append_pair("tag", t);
+            }
+        }
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: PageListEnvelope = decode_response(resp).await?;
+        Ok(env.pages)
+    }
+
+    /// `GET /v1/tags`
+    pub async fn list_tags(&self) -> Result<Vec<TagSummary>, ClientError> {
+        let url = self.endpoint(&["v1", "tags"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: TagListEnvelope = decode_response(resp).await?;
+        Ok(env.tags)
     }
 
     /// `GET /v1/pages/{*path}`
@@ -644,6 +673,16 @@ impl RainClient {
         filter: TodoFilter,
         page: Option<&PagePath>,
     ) -> Result<Vec<TodoItem>, ClientError> {
+        self.list_todos_by_tag(filter, page, None).await
+    }
+
+    /// `GET /v1/todos` filtered by optional tag.
+    pub async fn list_todos_by_tag(
+        &self,
+        filter: TodoFilter,
+        page: Option<&PagePath>,
+        tag: Option<&str>,
+    ) -> Result<Vec<TodoItem>, ClientError> {
         let mut url = self.endpoint(&["v1", "todos"])?;
         let filter_str = match filter {
             TodoFilter::Open => "open",
@@ -655,6 +694,9 @@ impl RainClient {
             q.append_pair("filter", filter_str);
             if let Some(p) = page {
                 q.append_pair("page", p.as_str());
+            }
+            if let Some(t) = tag {
+                q.append_pair("tag", t);
             }
         }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;

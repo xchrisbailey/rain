@@ -16,7 +16,7 @@ use crate::domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource,
     DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
     OutgoingLink, Page, PagePath, PageRevision, RestoreOutcome, SearchHit, SpreadsheetPath,
-    SpreadsheetRevision, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath,
+    SpreadsheetRevision, TagSummary, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath,
 };
 use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
@@ -2707,6 +2707,20 @@ impl Vault {
         self.index.list_pages(folder)
     }
 
+    /// Lists indexed pages filtered by optional folder prefix and tag.
+    pub fn list_pages_filtered(
+        &self,
+        folder: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Vec<PageSummary>, VaultError> {
+        self.index.list_pages_filtered(folder, tag)
+    }
+
+    /// Lists all indexed tags with Page counts.
+    pub fn list_tags(&self) -> Result<Vec<TagSummary>, VaultError> {
+        self.index.list_tags()
+    }
+
     /// Reads a page by exact path, path without `.md`, title, or filename stem without modifying disk.
     pub fn read_page(&self, target: &str) -> Result<Page, VaultError> {
         let Some(path) = self.resolve_wikilink(target)? else {
@@ -4142,6 +4156,16 @@ impl Vault {
         page: Option<&PagePath>,
     ) -> Result<Vec<TodoItem>, VaultError> {
         self.index.list_todos(filter, page)
+    }
+
+    /// Lists todos filtered by completion state, optional page, and optional tag.
+    pub fn list_todos_filtered(
+        &self,
+        filter: TodoFilter,
+        page: Option<&PagePath>,
+        tag: Option<&str>,
+    ) -> Result<Vec<TodoItem>, VaultError> {
+        self.index.list_todos_filtered(filter, page, tag)
     }
 
     /// Lists incoming backlinks pointing to `target`.

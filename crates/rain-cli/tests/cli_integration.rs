@@ -357,7 +357,7 @@ fn verify_mcp_stdio_session(args: &[&str]) {
     assert!(responses[0]["result"]["protocolVersion"].is_string());
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        24
+        25
     );
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(
@@ -2613,5 +2613,139 @@ async fn cli_trash_live_server_json_list_restore_delete_and_empty() {
             .iter()
             .any(|f| f.path.as_str() == "Archive")
     );
+    handle.shutdown().await;
+}
+
+#[test]
+fn cli_tags_offline_filters_pages_and_todos() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+
+    let (ok, _) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "page",
+            "write",
+            "Work/Plan.md",
+            "--stdin",
+        ],
+        Some(
+            "---\ntags: [work, rain/app]\n---\n\n# Plan\n\nShip #work/rain.\n\n- [ ] Review #release\n- [ ] Write docs\n",
+        ),
+    );
+    assert!(ok);
+    let (ok, _) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "page",
+            "write",
+            "Work/Other.md",
+            "--stdin",
+        ],
+        Some("---\ntag: work\n---\n\n- [ ] Call vendor\n"),
+    );
+    assert!(ok);
+
+    let (ok, tags) = run_json(&["--vault", v, "--json", "tag", "list"], None);
+    assert!(ok && tags["ok"] == true);
+    let tags = tags["data"]["tags"].as_array().unwrap();
+    assert_eq!(tags[0]["tag"], "work");
+    assert_eq!(tags[0]["count"], 2);
+    assert!(tags.iter().any(|t| t["tag"] == "work/rain"));
+
+    let (ok, pages) = run_json(
+        &["--vault", v, "--json", "page", "list", "--tag", "work"],
+        None,
+    );
+    assert!(ok);
+    assert_eq!(pages["data"]["pages"].as_array().unwrap().len(), 2);
+
+    let (ok, nested) = run_json(
+        &["--vault", v, "--json", "page", "list", "--tag", "work/rain"],
+        None,
+    );
+    assert!(ok);
+    let nested = nested["data"]["pages"].as_array().unwrap();
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0]["path"], "Work/Plan.md");
+
+    let (ok, todos) = run_json(
+        &[
+            "--vault", v, "--json", "todo", "list", "--all", "--tag", "work",
+        ],
+        None,
+    );
+    assert!(ok);
+    assert_eq!(todos["data"]["todos"].as_array().unwrap().len(), 3);
+
+    let out = rain_cmd()
+        .args(["--vault", v, "tag", "list"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("#work"), "{stdout}");
+}
+
+#[tokio::test]
+async fn cli_tags_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        let (ok, _) = run_json(
+            &[
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "page",
+                "write",
+                "Work/Plan.md",
+                "--stdin",
+            ],
+            Some("---\ntags: [work, rain/app]\n---\n\n# Plan\n\n- [ ] Review #release\n"),
+        );
+        assert!(ok);
+
+        let (ok, tags) = run_json(
+            &["--server", &url, "--token", &tok, "--json", "tag", "list"],
+            None,
+        );
+        assert!(ok && tags["ok"] == true);
+        let tags = tags["data"]["tags"].as_array().unwrap();
+        assert!(tags.iter().any(|t| t["tag"] == "work" && t["count"] == 1));
+
+        let (ok, pages) = run_json(
+            &[
+                "--server", &url, "--token", &tok, "--json", "page", "list", "--tag", "work",
+            ],
+            None,
+        );
+        assert!(ok);
+        assert_eq!(pages["data"]["pages"].as_array().unwrap().len(), 1);
+
+        let (ok, todos) = run_json(
+            &[
+                "--server", &url, "--token", &tok, "--json", "todo", "list", "--all", "--tag",
+                "work",
+            ],
+            None,
+        );
+        assert!(ok);
+        assert_eq!(todos["data"]["todos"].as_array().unwrap().len(), 1);
+    })
+    .await
+    .unwrap();
+
     handle.shutdown().await;
 }

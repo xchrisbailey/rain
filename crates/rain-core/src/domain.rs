@@ -793,6 +793,15 @@ pub struct RestoreOutcome {
     pub spreadsheet: Option<crate::spreadsheet::SpreadsheetSummary>,
 }
 
+/// A tag aggregated across indexed Pages.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagSummary {
+    /// Normalized tag name without a leading `#`.
+    pub tag: String,
+    /// Number of Pages carrying this tag.
+    pub count: usize,
+}
+
 /// Full-text search match returned from the derived FTS5 index.
 ///
 /// Serializes untagged so Page hits keep their original JSON shape exactly and

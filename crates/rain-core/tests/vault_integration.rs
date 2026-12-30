@@ -1004,3 +1004,183 @@ fn folder_delete_records_manifest_entries_for_pages_and_spreadsheets() {
     assert!(tmp.path().join("Team/Deep/Two.md").is_file());
     assert_eq!(vault.list_trash().unwrap().len(), 2);
 }
+
+#[test]
+fn tags_index_filters_todos_and_rebuilds() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let plan = PagePath::new("Work/Plan.md").unwrap();
+    let other = PagePath::new("Work/Other.md").unwrap();
+    let workshop = PagePath::new("Workshop.md").unwrap();
+
+    vault
+        .create_page(
+            plan.clone(),
+            Some("Plan".into()),
+            Some(
+                "---\ntags:\n- work\n- rain/app\n---\n\n# Plan\n\nShip #work/rain and #urgent.\n\n- [ ] Review #release\n- [ ] Write docs\n".into(),
+            ),
+        )
+        .unwrap();
+    vault
+        .create_page(
+            other.clone(),
+            Some("Other".into()),
+            Some("---\ntag: work\n---\n\n- [ ] Call vendor\n".into()),
+        )
+        .unwrap();
+    vault
+        .create_page(
+            workshop.clone(),
+            Some("Workshop".into()),
+            Some("Body #workshop\n\n- [ ] Book room\n".into()),
+        )
+        .unwrap();
+
+    let tags = vault.list_tags().unwrap();
+    assert_eq!(tags[0].tag, "work");
+    assert_eq!(tags[0].count, 2);
+    let names: Vec<&str> = tags.iter().map(|t| t.tag.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "work",
+            "rain/app",
+            "release",
+            "urgent",
+            "work/rain",
+            "workshop"
+        ]
+    );
+    assert_eq!(tags[1].count, 1);
+
+    let work_pages: Vec<String> = vault
+        .list_pages_filtered(None, Some("work"))
+        .unwrap()
+        .into_iter()
+        .map(|p| p.path.as_str().to_owned())
+        .collect();
+    assert_eq!(work_pages, vec!["Work/Other.md", "Work/Plan.md"]);
+    assert_eq!(
+        vault
+            .list_pages_filtered(None, Some("#WORK"))
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        vault
+            .list_pages_filtered(None, Some("workshop"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.path.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        vec!["Workshop.md"]
+    );
+    let nested = vault
+        .list_pages_filtered(Some("Work"), Some("work/rain"))
+        .unwrap();
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].path, plan);
+    assert!(
+        vault
+            .list_pages_filtered(None, Some("work/rain"))
+            .unwrap()
+            .iter()
+            .all(|p| p.path == plan)
+    );
+    assert!(
+        vault
+            .list_pages_filtered(None, Some("missing"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        vault
+            .list_pages_filtered(None, Some("bad//tag"))
+            .unwrap()
+            .is_empty()
+    );
+
+    let open_work = vault
+        .list_todos_filtered(TodoFilter::Open, None, Some("work"))
+        .unwrap();
+    assert_eq!(open_work.len(), 3);
+    assert!(open_work.iter().all(|t| t.page_path != workshop));
+    let nested_todos = vault
+        .list_todos_filtered(TodoFilter::All, None, Some("work/rain"))
+        .unwrap();
+    assert_eq!(nested_todos.len(), 2);
+    assert!(nested_todos.iter().all(|t| t.page_path == plan));
+    assert!(
+        vault
+            .list_todos_filtered(TodoFilter::All, None, Some("missing"))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Rewriting clears old tags for that page.
+    vault
+        .write_raw_markdown(&other, "# Other\n\nNow #ops only.\n", None)
+        .unwrap();
+    let work_after_rewrite = vault.list_pages_filtered(None, Some("work")).unwrap();
+    assert_eq!(work_after_rewrite.len(), 1);
+    assert_eq!(work_after_rewrite[0].path, plan);
+    assert!(vault.list_tags().unwrap().iter().any(|t| t.tag == "ops"));
+
+    // Deleting removes its tags from the index.
+    vault.delete_page(&plan, true).unwrap();
+    let tag_names: Vec<String> = vault
+        .list_tags()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.tag)
+        .collect();
+    assert!(!tag_names.contains(&"rain/app".to_owned()));
+    assert!(!tag_names.contains(&"work/rain".to_owned()));
+    assert_eq!(
+        tag_names,
+        vec!["ops", "workshop"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    );
+
+    // Removing the disposable index and reopening rebuilds identical tags.
+    let before = vault.list_tags().unwrap();
+    let pages_before: Vec<String> = vault
+        .list_pages_filtered(None, Some("work"))
+        .unwrap()
+        .into_iter()
+        .map(|p| p.path.as_str().to_owned())
+        .collect();
+    drop(vault);
+    fs::remove_dir_all(tmp.path().join(".rain")).unwrap();
+    let mut reopened = Vault::open(tmp.path()).unwrap();
+    assert_eq!(reopened.list_tags().unwrap(), before);
+    assert_eq!(
+        reopened
+            .list_pages_filtered(None, Some("work"))
+            .unwrap()
+            .into_iter()
+            .map(|p| p.path.as_str().to_owned())
+            .collect::<Vec<_>>(),
+        pages_before
+    );
+    // Re-adding the deleted page restores its tags after rebuild.
+    reopened
+        .create_page(
+            plan,
+            Some("Plan".into()),
+            Some("---\ntags: [work, rain/app]\n---\n\nShip #work/rain.\n".into()),
+        )
+        .unwrap();
+    assert!(
+        reopened
+            .list_tags()
+            .unwrap()
+            .iter()
+            .any(|t| t.tag == "rain/app")
+    );
+}

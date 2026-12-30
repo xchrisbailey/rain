@@ -79,6 +79,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: TrashCmd,
     },
+    /// List tags across the vault.
+    Tag {
+        #[command(subcommand)]
+        cmd: TagCmd,
+    },
     /// Full-text search across the vault via SQLite FTS5.
     Search {
         /// Search query string.
@@ -127,6 +132,9 @@ pub enum PageCmd {
         /// Optional vault-relative folder prefix.
         #[arg(long)]
         folder: Option<String>,
+        /// Optional tag filter (matches nested tags like work/rain).
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Read a page by path, path without .md, or title.
     Read {
@@ -410,6 +418,9 @@ pub enum TodoCmd {
         /// Restrict results to a single page path.
         #[arg(long)]
         page: Option<String>,
+        /// Restrict results to a tag (tagged pages or todo text).
+        #[arg(long)]
+        tag: Option<String>,
     },
     /// Add a new unchecked todo (defaults to Inbox).
     Add {
@@ -429,6 +440,12 @@ pub enum TodoCmd {
         #[arg(long)]
         checked: Option<bool>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum TagCmd {
+    /// List all tags with page counts.
+    List,
 }
 
 /// Arguments for `rain daily`.

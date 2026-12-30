@@ -3941,3 +3941,70 @@ async fn client_trash_list_restore_conflict_delete_empty_and_events() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_lists_tags_and_filters_pages_and_todos() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let plan = PagePath::new("Work/Plan.md").unwrap();
+    client
+        .create_page(
+            &plan,
+            Some("Plan"),
+            Some(
+                "---\ntags: [work, rain/app]\n---\n\nShip #work/rain.\n\n- [ ] Review #release\n- [ ] Write docs\n",
+            ),
+        )
+        .await
+        .unwrap();
+    let other = PagePath::new("Work/Other.md").unwrap();
+    client
+        .create_page(
+            &other,
+            Some("Other"),
+            Some("---\ntag: work\n---\n\n- [ ] Call vendor\n"),
+        )
+        .await
+        .unwrap();
+    client
+        .create_page(
+            &PagePath::new("Untagged.md").unwrap(),
+            Some("Untagged"),
+            Some("URL https://example.com/#section\n"),
+        )
+        .await
+        .unwrap();
+
+    let tags = client.list_tags().await.unwrap();
+    let names: Vec<&str> = tags.iter().map(|t| t.tag.as_str()).collect();
+    assert_eq!(names, vec!["work", "rain/app", "release", "work/rain"]);
+    assert_eq!(tags[0].count, 2);
+
+    let work_pages = client.list_pages_by_tag(None, Some("work")).await.unwrap();
+    assert_eq!(work_pages.len(), 2);
+    assert!(work_pages.iter().any(|p| p.path == plan));
+    assert!(work_pages.iter().any(|p| p.path == other));
+
+    let nested = client
+        .list_pages_by_tag(Some("Work"), Some("work/rain"))
+        .await
+        .unwrap();
+    assert_eq!(nested.len(), 1);
+    assert_eq!(nested[0].path, plan);
+
+    let work_todos = client
+        .list_todos_by_tag(TodoFilter::All, None, Some("work"))
+        .await
+        .unwrap();
+    assert_eq!(work_todos.len(), 3);
+    let nested_todos = client
+        .list_todos_by_tag(TodoFilter::All, None, Some("work/rain"))
+        .await
+        .unwrap();
+    assert_eq!(nested_todos.len(), 2);
+    assert!(nested_todos.iter().all(|t| t.page_path == plan));
+
+    handle.shutdown().await;
+}

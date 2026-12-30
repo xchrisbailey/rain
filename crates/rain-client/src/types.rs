@@ -6,7 +6,7 @@ use rain_core::{
     Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
     FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
     PageSummary, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetSummary, TodoItem, TrashItem,
+    SpreadsheetSummary, TagSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -193,6 +193,11 @@ pub(crate) struct RestoreTrashBody<'a> {
 #[derive(Deserialize)]
 pub(crate) struct EmptyTrashEnvelope {
     pub(crate) deleted: usize,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TagListEnvelope {
+    pub(crate) tags: Vec<TagSummary>,
 }
 
 /// Search hits plus whether more Spreadsheet indexing is still in progress.

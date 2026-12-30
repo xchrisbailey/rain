@@ -570,8 +570,123 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     });
 
     let mut tree = col().key("sidebar-tree").w_full().gap(2.0);
+    let filtering_tag = state.active_tag_filter.is_some();
+    let visible_pages: &[PageSummary] = if filtering_tag {
+        &state.tag_filtered_pages
+    } else {
+        &state.pages
+    };
+    let visible_sheets: &[SpreadsheetSummary] = if filtering_tag {
+        &[]
+    } else {
+        &state.spreadsheets
+    };
     let (root_pages, root_sheets, folder_tree) =
-        build_folder_tree(&state.folders, &state.pages, &state.spreadsheets);
+        build_folder_tree(&state.folders, visible_pages, visible_sheets);
+
+    if !state.tags.is_empty() || state.active_tag_filter.is_some() {
+        let mut tags_col = col().key("sidebar-tags-section").w_full().pt(10.0).gap(4.0);
+        tags_col = tags_col.child(
+            row()
+                .key("sidebar-tags-header")
+                .w_full()
+                .px(8.0)
+                .pb(2.0)
+                .justify_between()
+                .center_y()
+                .child(text("TAGS").font(section_style).color(palette.fg_subtle))
+                .child(
+                    text(state.tags.len().to_string())
+                        .key("sidebar-tags-count")
+                        .font(count_style)
+                        .color(palette.fg_subtle),
+                ),
+        );
+        if let Some(active) = state.active_tag_filter.as_deref() {
+            tags_col = tags_col.child(
+                row()
+                    .key("sidebar-clear-tag-filter")
+                    .role("button")
+                    .label(format!("Clear tag filter #{active}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .fill(palette.accent_soft)
+                    .border(1.0, palette.accent)
+                    .justify_between()
+                    .center_y()
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.clear_tag_filter();
+                    })
+                    .child(
+                        el().grow(1.0).min_w(0.0).clip_x().child(
+                            text(format!("#{active}"))
+                                .font(TextStyle::new(11.5, 560.0).family(Family::Sans))
+                                .color(palette.accent)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        text("Clear")
+                            .font(TextStyle::new(10.5, 560.0).family(Family::Sans))
+                            .color(palette.accent),
+                    ),
+            );
+        }
+        let mut chips = row().key("sidebar-tags-list").w_full().flex_wrap().gap(4.0);
+        for t in &state.tags {
+            let active = state.active_tag_filter.as_deref() == Some(t.tag.as_str());
+            let tag_owned = t.tag.clone();
+            let chip = row()
+                .key(format!("sidebar-tag-{}", t.tag))
+                .role("button")
+                .label(format!("Filter by tag #{}, {} pages", t.tag, t.count))
+                .px(6.0)
+                .py(2.5)
+                .gap(4.0)
+                .radius(5.0)
+                .fill(if active {
+                    palette.accent_soft
+                } else {
+                    palette.well
+                })
+                .border(
+                    1.0,
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                )
+                .hover(palette.surface_hover)
+                .center_y()
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.toggle_tag_filter(&tag_owned);
+                })
+                .child(
+                    el().max_w(150.0).clip_x().child(
+                        text(format!("#{}", t.tag))
+                            .font(TextStyle::new(11.0, 520.0).family(Family::Sans))
+                            .color(if active {
+                                palette.accent
+                            } else {
+                                palette.fg_muted
+                            })
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    text(t.count.to_string())
+                        .font(count_style)
+                        .color(palette.fg_subtle),
+                );
+            chips = chips.child(chip);
+        }
+        tags_col = tags_col.child(chips);
+        tree = tree.child(tags_col);
+    }
 
     // PAGES section header — doubles as drop target to move pages back to vault root.
     let root_drop_active = state.drag_over_target == Some(DropTarget::Root);

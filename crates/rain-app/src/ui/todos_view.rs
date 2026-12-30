@@ -211,9 +211,96 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .w_full()
         .max_w(740.0)
         .gap(12.0)
-        .child(header)
-        .child(quick_add)
-        .child(search_input);
+        .child(header);
+
+    if !state.tags.is_empty() {
+        let all_active = state.todos_tag_filter.is_none();
+        let mut tag_filters = row()
+            .key("todos-tag-filters")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .center_y()
+            .child(
+                palette
+                    .style_control(
+                        el().key("todos-tag-filter-all")
+                            .role("tab")
+                            .label("All tags")
+                            .px(9.0)
+                            .py(4.0)
+                            .fill(if all_active {
+                                palette.surface_active
+                            } else {
+                                palette.well
+                            })
+                            .border(
+                                1.0,
+                                if all_active {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                },
+                            ),
+                    )
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.set_todos_tag_filter(None);
+                    })
+                    .child(text("All tags").font(small_style).color(if all_active {
+                        palette.fg
+                    } else {
+                        palette.fg_muted
+                    })),
+            );
+        for t in &state.tags {
+            let active = state.todos_tag_filter.as_deref() == Some(t.tag.as_str());
+            let tag_owned = t.tag.clone();
+            let pill = palette
+                .style_control(
+                    row()
+                        .key(format!("todos-tag-filter-{}", t.tag))
+                        .role("tab")
+                        .label(format!("#{}, {} pages", t.tag, t.count))
+                        .px(9.0)
+                        .py(4.0)
+                        .gap(4.0)
+                        .center_y()
+                        .fill(if active {
+                            palette.surface_active
+                        } else {
+                            palette.well
+                        })
+                        .border(
+                            1.0,
+                            if active {
+                                palette.accent
+                            } else {
+                                palette.border
+                            },
+                        ),
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.set_todos_tag_filter(Some(tag_owned.clone()));
+                })
+                .child(
+                    el().max_w(160.0).clip_x().child(
+                        text(format!("#{}", t.tag))
+                            .font(small_style)
+                            .color(if active { palette.fg } else { palette.fg_muted })
+                            .truncate(),
+                    ),
+                )
+                .child(
+                    text(t.count.to_string())
+                        .font(TextStyle::new(11.0, 500.0).family(Family::Sans))
+                        .color(palette.fg_subtle),
+                );
+            tag_filters = tag_filters.child(pill);
+        }
+        column = column.child(tag_filters);
+    }
+
+    column = column.child(quick_add).child(search_input);
 
     if grouped.is_empty() {
         column = column.child(

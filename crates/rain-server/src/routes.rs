@@ -32,8 +32,8 @@ use crate::protocol::{
     ImportSpreadsheetRequest, OpenDailyNoteRequest, PageListResponse, PairClaimRequest,
     PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
     RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
-    SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse, TodoListResponse,
-    ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
+    SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse,
+    TodoListResponse, ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
     UpdateDailyPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
 };
 
@@ -247,6 +247,7 @@ pub(crate) async fn vault_info(State(state): State<Arc<AppState>>) -> Response {
 #[derive(Deserialize)]
 pub(crate) struct ListPagesQuery {
     folder: Option<String>,
+    tag: Option<String>,
 }
 
 pub(crate) async fn list_pages(
@@ -254,7 +255,7 @@ pub(crate) async fn list_pages(
     Query(query): Query<ListPagesQuery>,
 ) -> Response {
     let vault = state.vault.lock().await;
-    let pages = match vault.list_pages(query.folder.as_deref()) {
+    let pages = match vault.list_pages_filtered(query.folder.as_deref(), query.tag.as_deref()) {
         Ok(pages) => pages,
         Err(e) => return map_vault_error(e),
     };
@@ -1087,6 +1088,7 @@ pub(crate) async fn empty_trash(State(state): State<Arc<AppState>>) -> Response 
 pub(crate) struct ListTodosQuery {
     filter: Option<String>,
     page: Option<String>,
+    tag: Option<String>,
 }
 
 pub(crate) async fn list_todos(
@@ -1106,8 +1108,16 @@ pub(crate) async fn list_todos(
         None => None,
     };
     let vault = state.vault.lock().await;
-    match vault.list_todos(filter, page.as_ref()) {
+    match vault.list_todos_filtered(filter, page.as_ref(), query.tag.as_deref()) {
         Ok(todos) => Json(TodoListResponse { todos }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn list_tags(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.list_tags() {
+        Ok(tags) => Json(TagListResponse { tags }).into_response(),
         Err(e) => map_vault_error(e),
     }
 }

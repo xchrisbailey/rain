@@ -33,7 +33,7 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 ### Vault, Pages, Todos, Search, Backlinks
 
 - `rain vault info --json`
-- `rain page list [--folder <dir>] --json`
+- `rain page list [--folder <dir>] [--tag <tag>] --json`
 - `rain page read <target> [--blocks] --json`
 - `rain page create <path> [--title <t>] [--body <md> | --stdin] --json`
 - `rain page write <path> [--body <md> | --stdin] --json`
@@ -45,7 +45,8 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain folder update <path> [--icon <slug>] [--color <slug>] --json`
 - `rain folder rename <from> <to> [--update-links] --json`
 - `rain folder delete <path> [--permanent] --json` (moves contained Pages and Spreadsheets to `.rain/trash/` unless `--permanent`)
-- `rain todo list [--open | --done | --all] [--page <path>] --json`
+- `rain todo list [--open | --done | --all] [--page <path>] [--tag <tag>] --json`
+- `rain tag list --json` (all tags with Page counts, ordered by count then name)
 - `rain todo add <text> [--page <path>] --json` (defaults to `Inbox.md` / `inbox.md`)
 - `rain todo toggle <page> <block-index> [--checked true|false] --json`
 - `rain search <query> [--limit <n>] --json` (Pages and Spreadsheets; Spreadsheet hits have `kind:"spreadsheet"`, `sheet`, `cell`)
@@ -79,7 +80,9 @@ Edit Batch operations: `set_cells`, `clear_cells`, `format`, `set_column_widths`
 
 ### MCP
 
-- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 24 tools: `list_pages`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`, `list_calendars`, `list_calendar_events`, `create_event_note`, `open_daily_note`, `list_spreadsheets`, `read_spreadsheet`, `read_cells`, `create_spreadsheet`, `edit_spreadsheet`, plus `rain://page/<path>` resources.
+- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 25 tools: `list_pages`, `list_tags`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`, `list_calendars`, `list_calendar_events`, `create_event_note`, `open_daily_note`, `list_spreadsheets`, `read_spreadsheet`, `read_cells`, `create_spreadsheet`, `edit_spreadsheet`, plus `rain://page/<path>` resources.
+- `list_tags {}`: returns `{"tags":[{"tag":"work","count":3},...]}` ordered by count descending then tag. Tags come from frontmatter `tags:`/`tag:` and inline `#tag` tokens (including nested `#work/rain`; code spans/blocks, URLs and hex colors are ignored).
+- `list_pages {folder?, tag?}` and `list_todos {filter?, page?, tag?}`: optional `tag` filters Pages carrying the tag (nested tags match too) and Todos on tagged Pages or whose text carries `#tag`.
 - `open_daily_note {date?}`: opens or idempotently creates the Daily Note for a `YYYY-MM-DD` date (defaults to today) and returns the page JSON with a `created` boolean.
 - `POST /mcp`: Streamable HTTP MCP endpoint on `rain-server` with the same tools and resources.
 
@@ -165,10 +168,21 @@ JSON
 
 With a running server the reply is `{"ok":false,"error":"revision conflict: current revision is N ..."}`; offline it says the `base_rev` is from before a restart and names the current revision. Over MCP the error text is JSON with `kind:"conflict"`, `current_rev`, `cells` (such as `["Items!A6"]`), `reason` explaining what changed, and `next`. Read the Spreadsheet again (`info` / `read_spreadsheet`) to see what changed, then retry with the current revision: `--base-rev <current-rev>` (or `base_rev` over MCP). A result-check refusal (`kind:"result_change"`) lists old and new results and the reason each would change (for example `INDEX depends on where cells are in its range`); retry with `--allow-changed-results` / `allow_changed_results:true` if those changes are intended. For unknown or nested extra fields over MCP, fix the arguments to the documented schema (`kind:"invalid_edit"` names the field or operation) and retry with the same base revision.
 
+### 4. Tags across pages and todos
+
+```sh
+rain page write Work/Plan.md --body $'---\ntags: [work, project/alpha]\n---\n\n# Plan\n\nShip #work/rain\n\n- [ ] Review #release\n'
+rain tag list --json
+rain page list --tag work --json
+rain todo list --tag work --all --json
+```
+
+Filtering by `work` also matches nested tags like `work/rain`. Code spans, fenced code blocks, URL fragments (`https://example.com/#section`), and numeric tokens like `#123` are not tags.
+
 ## Vault Conventions
 
 - Plain GFM `.md` Pages and plain-text `.sheet` Spreadsheets are the source of truth. Never write HTML-comment block IDs into pages.
-- Minimal YAML frontmatter (`id`, `title`, `created`, `updated`); unknown keys are preserved verbatim.
+- Minimal YAML frontmatter (`id`, `title`, `created`, `updated`); unknown keys such as `tags:` are preserved verbatim. Tags also come from inline `#tag` tokens in text blocks.
 - External frontmatter-free `.md` files are valid and never rewritten on read.
 - Connect notes with `[[Target]]` or `[[Target|Alias]]` outside code spans and fenced code blocks. `[[Name]]` tries Pages first, then Spreadsheets; `[[Name.sheet]]` always means the Spreadsheet.
 - Deleting a page or Spreadsheet moves it to `.rain/trash/<timestamp>-<name>` by default (metadata in `.rain/trash.json`), so `rain trash list` can show its title and original path and `rain trash restore` can put it back; pass `--permanent` only when explicitly requested.

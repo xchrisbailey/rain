@@ -1012,12 +1012,21 @@ pub fn tool_specs() -> Vec<Value> {
     vec![
         json!({
             "name": "list_pages",
-            "description": "List pages and spreadsheets in the Rain vault, optionally filtered by folder.",
+            "description": "List pages and spreadsheets in the Rain vault, optionally filtered by folder and/or tag.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "folder": { "type": "string", "description": "Optional vault-relative folder prefix" }
+                    "folder": { "type": "string", "description": "Optional vault-relative folder prefix" },
+                    "tag": { "type": "string", "description": "Optional tag name (matches nested tags like work/rain)" }
                 }
+            }
+        }),
+        json!({
+            "name": "list_tags",
+            "description": "List all tags in the Rain vault with the number of pages carrying each tag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         }),
         json!({
@@ -1084,12 +1093,13 @@ pub fn tool_specs() -> Vec<Value> {
         }),
         json!({
             "name": "list_todos",
-            "description": "List todos across the vault.",
+            "description": "List todos across the vault, optionally filtered by tag.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "filter": { "type": "string", "enum": ["open", "done", "all"] },
-                    "page": { "type": "string" }
+                    "page": { "type": "string" },
+                    "tag": { "type": "string", "description": "Optional tag name (matches tagged pages or todo text)" }
                 }
             }
         }),
@@ -2297,11 +2307,18 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
     let res: Result<Value, String> = (|| match name {
         "list_pages" => {
             let folder = args.get("folder").and_then(Value::as_str);
-            let pages = vault.list_pages(folder).map_err(|e| e.to_string())?;
+            let tag = args.get("tag").and_then(Value::as_str);
+            let pages = vault
+                .list_pages_filtered(folder, tag)
+                .map_err(|e| e.to_string())?;
             let spreadsheets = vault
                 .list_spreadsheets_in(folder)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "pages": pages, "spreadsheets": spreadsheets }))
+        }
+        "list_tags" => {
+            let tags = vault.list_tags().map_err(|e| e.to_string())?;
+            Ok(json!({ "tags": tags }))
         }
         "read_page" => {
             let target = args
@@ -2394,8 +2411,9 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
                 Some(p) => Some(PagePath::normalize_with_extension(p).map_err(|e| e.to_string())?),
                 None => None,
             };
+            let tag = args.get("tag").and_then(Value::as_str);
             let todos = vault
-                .list_todos(filter, page.as_ref())
+                .list_todos_filtered(filter, page.as_ref(), tag)
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "todos": todos }))
         }

@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use rain_core::{
     Block, BlockKind, DomainError, Frontmatter, PagePath, PageRevision, Wikilink,
-    extract_wikilinks, extract_wikilinks_from_blocks, inline_to_plain, parse_frontmatter,
+    extract_frontmatter_tags, extract_page_tags, extract_tags, extract_wikilinks,
+    extract_wikilinks_from_blocks, inline_to_plain, normalize_tag, parse_frontmatter,
     parse_markdown, serialize_markdown, serialize_page,
 };
 
@@ -285,4 +286,145 @@ fn frontmatter_with_only_extra_keys_is_not_empty() {
     assert!(!fm.is_empty());
     let md = serialize_markdown(&fm, &[]);
     assert_eq!(md, "---\ntag: focus\n---\n");
+}
+
+#[test]
+fn tag_normalization_validates_and_lowercases() {
+    assert_eq!(normalize_tag("  #Work/Rain "), Some("work/rain".into()));
+    assert_eq!(normalize_tag("my-tag_2"), Some("my-tag_2".into()));
+    assert_eq!(normalize_tag("_hidden"), Some("_hidden".into()));
+    assert_eq!(normalize_tag("#MixedCase"), Some("mixedcase".into()));
+    assert_eq!(normalize_tag(&"a".repeat(64)), Some("a".repeat(64)));
+
+    for invalid in [
+        "",
+        "#",
+        "123",
+        "#123",
+        "-dash",
+        "a//b",
+        "a/",
+        "/a",
+        "has space",
+        "has.dot",
+        "über",
+    ] {
+        assert_eq!(
+            normalize_tag(invalid),
+            None,
+            "expected {invalid:?} to be rejected"
+        );
+    }
+    assert_eq!(normalize_tag(&"a".repeat(65)), None);
+}
+
+#[test]
+fn extract_tags_respects_boundaries_code_and_fences() {
+    let md = "\
+# Heading
+## Sub Heading
+Paragraph #Work and #work/rain, (#nested) [#bracket] #under_score #hyphen-1.
+URL https://example.com/#section and color:#fff and ?#query and &#amp and ##double.
+Code `#notatag` and ``#also `not` `` stay out.
+#123 numeric and #--bad.
+```rust
+#fenced
+```
+~~~text
+#tilde
+~~~
+[link](page.md#anchor)
+#last
+";
+    assert_eq!(
+        extract_tags(md),
+        vec![
+            "bracket",
+            "hyphen-1",
+            "last",
+            "nested",
+            "under_score",
+            "work",
+            "work/rain",
+        ]
+    );
+}
+
+#[test]
+fn extract_frontmatter_tags_supports_inline_block_and_scalar_forms() {
+    let inline = "---\ntags: [work, rain/app, \"my-tag\", MixedCase]\n---\n\nBody.\n";
+    let (fm, _) = parse_frontmatter(inline);
+    let before = fm.clone();
+    assert_eq!(
+        extract_frontmatter_tags(&fm),
+        vec!["mixedcase", "my-tag", "rain/app", "work"]
+    );
+    assert_eq!(fm, before);
+    let page = parse_markdown(
+        PagePath::new("Inline.md").unwrap(),
+        PageRevision::new(1),
+        inline,
+    );
+    assert_eq!(serialize_page(&page), inline);
+
+    let block = "---\ntags:\n- work\n- \"rain/app\"\ntag: urgent, ops\n---\n\nBody.\n";
+    let (fm, _) = parse_frontmatter(block);
+    assert_eq!(
+        extract_frontmatter_tags(&fm),
+        vec!["ops", "rain/app", "urgent", "work"]
+    );
+
+    let scalar = "---\ntag: work rain/app, Home\n---\n\nBody.\n";
+    let (fm, _) = parse_frontmatter(scalar);
+    assert_eq!(
+        extract_frontmatter_tags(&fm),
+        vec!["home", "rain/app", "work"]
+    );
+}
+
+#[test]
+fn extract_page_tags_merges_frontmatter_and_text_blocks_only() {
+    let input = "\
+---
+tags: [fm-tag]
+---
+
+# Heading #heading-tag
+
+Paragraph with #para.
+
+- Bullet #bullet
+
+1. Numbered #num
+
+> Quote #quote
+
+- [ ] Todo #todo
+
+```rust
+fn code() {} // #code
+```
+
+| Name | Note |
+| --- | --- |
+| A | #raw |
+";
+    let page = parse_markdown(
+        PagePath::new("Tagged.md").unwrap(),
+        PageRevision::new(1),
+        input,
+    );
+    assert_eq!(
+        extract_page_tags(&page),
+        vec![
+            "bullet",
+            "fm-tag",
+            "heading-tag",
+            "num",
+            "para",
+            "quote",
+            "todo",
+        ]
+    );
+    assert_eq!(serialize_page(&page), input);
 }

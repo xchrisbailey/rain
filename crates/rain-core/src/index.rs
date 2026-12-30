@@ -11,14 +11,17 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{
     Backlink, BlockKind, CalendarEvent, CalendarEventStatus, CalendarProviderKind, CalendarSource,
     OutgoingLink, Page, PagePath, PageRevision, PageSearchHit, SearchHit, SpreadsheetPath,
-    SpreadsheetSearchHit, TodoItem, VaultItemPath,
+    SpreadsheetSearchHit, TagSummary, TodoItem, VaultItemPath,
 };
-use crate::markdown::{extract_wikilinks_from_blocks, inline_to_plain, parse_markdown};
+use crate::markdown::{
+    extract_page_tags, extract_tags, extract_wikilinks_from_blocks, inline_to_plain, normalize_tag,
+    parse_markdown,
+};
 use crate::spreadsheet::{CellRef, CellValue, ChangedRange, Sheet, SheetCellRef, Spreadsheet};
 use crate::vault::VaultError;
 
 /// Schema version stored in SQLite `PRAGMA user_version`.
-pub const INDEX_USER_VERSION: u32 = 5;
+pub const INDEX_USER_VERSION: u32 = 6;
 
 /// Maximum hits returned for one Spreadsheet so its many rows cannot crowd out Pages.
 pub const MAX_HITS_PER_SPREADSHEET: usize = 5;
@@ -52,6 +55,13 @@ CREATE TABLE todos (
     PRIMARY KEY (page_path, block_index)
 );
 CREATE INDEX idx_todos_checked ON todos(checked);
+
+CREATE TABLE page_tags (
+    page_path TEXT NOT NULL REFERENCES pages(path) ON DELETE CASCADE,
+    tag       TEXT NOT NULL,
+    PRIMARY KEY (page_path, tag)
+);
+CREATE INDEX idx_page_tags_tag ON page_tags(tag);
 
 CREATE TABLE links (
     source_path TEXT NOT NULL REFERENCES pages(path) ON DELETE CASCADE,
@@ -491,10 +501,28 @@ impl VaultIndex {
 
     /// Lists indexed pages, optionally filtered to a vault-relative folder prefix.
     pub fn list_pages(&self, folder: Option<&str>) -> Result<Vec<PageSummary>, VaultError> {
+        self.list_pages_filtered(folder, None)
+    }
+
+    /// Lists indexed pages filtered by optional folder prefix and tag.
+    ///
+    /// Matching a tag also matches nested tags such as `work/rain` for `work`.
+    pub fn list_pages_filtered(
+        &self,
+        folder: Option<&str>,
+        tag: Option<&str>,
+    ) -> Result<Vec<PageSummary>, VaultError> {
         let folder_prefix = folder.and_then(|f| {
             let trimmed = f.trim().trim_matches('/');
             (!trimmed.is_empty()).then(|| format!("{trimmed}/"))
         });
+        let tag_pages = match tag {
+            Some(raw) => match normalize_tag(raw) {
+                Some(normalized) => Some(self.page_paths_with_tag(&normalized)?),
+                None => Some(HashSet::new()),
+            },
+            None => None,
+        };
 
         let sql = "
             SELECT
@@ -529,6 +557,11 @@ impl VaultIndex {
             {
                 continue;
             }
+            if let Some(ref paths) = tag_pages
+                && !paths.contains(path_str.as_str())
+            {
+                continue;
+            }
             if let Ok(path) = PagePath::new(path_str) {
                 out.push(PageSummary {
                     path,
@@ -539,6 +572,41 @@ impl VaultIndex {
                     total_todos: total_todos.max(0) as usize,
                 });
             }
+        }
+        Ok(out)
+    }
+
+    fn page_paths_with_tag(&self, tag: &str) -> Result<HashSet<String>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT page_path FROM page_tags
+             WHERE tag = ?1
+                OR (length(tag) > length(?1) AND substr(tag, 1, length(?1) + 1) = ?1 || '/')",
+        )?;
+        let rows = stmt.query_map(params![tag], |row| row.get::<_, String>(0))?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all distinct tags with counts of Pages carrying them, ordered by count descending then tag.
+    pub fn list_tags(&self) -> Result<Vec<TagSummary>, VaultError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT tag, COUNT(*) AS count
+             FROM page_tags
+             GROUP BY tag
+             ORDER BY count DESC, tag ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(TagSummary {
+                tag: row.get::<_, String>(0)?,
+                count: row.get::<_, i64>(1)?.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -875,6 +943,19 @@ impl VaultIndex {
         filter: TodoFilter,
         page: Option<&PagePath>,
     ) -> Result<Vec<TodoItem>, VaultError> {
+        self.list_todos_filtered(filter, page, None)
+    }
+
+    /// Lists todos filtered by completion state, optional page, and optional tag.
+    ///
+    /// Matches todos on Pages carrying the tag (including nested tags) as well as
+    /// todos whose own text carries `#tag`.
+    pub fn list_todos_filtered(
+        &self,
+        filter: TodoFilter,
+        page: Option<&PagePath>,
+        tag: Option<&str>,
+    ) -> Result<Vec<TodoItem>, VaultError> {
         let mut sql = String::from(
             "SELECT t.page_path, p.title, t.block_index, t.indent, t.checked, t.text
              FROM todos t
@@ -911,8 +992,28 @@ impl VaultIndex {
                 .collect::<Result<Vec<_>, _>>()?
         };
 
+        let tag_filter = tag.map(normalize_tag);
+        let page_tag_paths = match &tag_filter {
+            Some(Some(normalized)) => Some(self.page_paths_with_tag(normalized)?),
+            Some(None) => Some(HashSet::new()),
+            None => None,
+        };
+
         let mut out = Vec::with_capacity(collected.len());
         for (page_path, page_title, block_index, indent, checked, text) in collected {
+            if let Some(Some(normalized)) = &tag_filter {
+                let on_tagged_page = page_tag_paths
+                    .as_ref()
+                    .is_some_and(|paths| paths.contains(page_path.as_str()));
+                let in_todo_text = extract_tags(&text)
+                    .iter()
+                    .any(|candidate| tag_matches(candidate, normalized));
+                if !on_tagged_page && !in_todo_text {
+                    continue;
+                }
+            } else if matches!(tag_filter, Some(None)) {
+                continue;
+            }
             if let Ok(path) = PagePath::new(page_path) {
                 out.push(TodoItem {
                     page_path: path,
@@ -1095,6 +1196,17 @@ impl VaultIndex {
                     normalize_link_target(&link.target),
                     snippet,
                 ],
+            )?;
+        }
+
+        tx.execute(
+            "DELETE FROM page_tags WHERE page_path = ?1",
+            params![page.path.as_str()],
+        )?;
+        for tag in extract_page_tags(page) {
+            tx.execute(
+                "INSERT OR IGNORE INTO page_tags (page_path, tag) VALUES (?1, ?2)",
+                params![page.path.as_str(), tag],
             )?;
         }
 
@@ -2250,6 +2362,13 @@ fn try_open_and_verify(db_path: &Path) -> Result<Connection, rusqlite::Error> {
         }
     }
     Ok(conn)
+}
+
+fn tag_matches(candidate: &str, filter: &str) -> bool {
+    candidate == filter
+        || candidate
+            .strip_prefix(filter)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn configure_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {

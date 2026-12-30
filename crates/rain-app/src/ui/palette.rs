@@ -157,6 +157,7 @@ impl PaletteAction {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PaletteEntry {
     Hit(SearchHit),
+    TagFilter(String),
     CreatePage(String),
     CreateSpreadsheet(String),
     Action(PaletteAction),
@@ -186,33 +187,56 @@ pub fn build_entries(state: &RainApp) -> Vec<PaletteEntry> {
     let mut out = Vec::new();
     let mut seen_sheets = HashSet::new();
 
-    for hit in &state.palette.hits {
-        if let SearchHit::Spreadsheet(sheet) = hit
-            && !seen_sheets.insert((sheet.path.clone(), sheet.sheet.clone(), sheet.cell.clone()))
-        {
-            continue;
+    let tag_prefix = query.strip_prefix('#').map(str::to_ascii_lowercase);
+    let tag_mode = tag_prefix.is_some();
+    for tag in &state.tags {
+        let name_lower = tag.tag.to_ascii_lowercase();
+        let matches = match &tag_prefix {
+            Some(prefix) => {
+                prefix.is_empty() || name_lower.starts_with(prefix) || name_lower.contains(prefix)
+            }
+            None => {
+                !q_lower.is_empty() && (name_lower == q_lower || name_lower.starts_with(&q_lower))
+            }
+        };
+        if matches {
+            out.push(PaletteEntry::TagFilter(tag.tag.clone()));
         }
-        out.push(PaletteEntry::Hit(hit.clone()));
     }
 
-    if !query.is_empty() {
-        let exact_page = state.pages.iter().any(|p| {
-            p.title.to_ascii_lowercase() == q_lower
-                || p.path.file_stem().eq_ignore_ascii_case(query)
-                || p.path.as_str().eq_ignore_ascii_case(query)
-        });
-        let exact_sheet = state.spreadsheets.iter().any(|s| {
-            s.path.file_stem().eq_ignore_ascii_case(query)
-                || s.path.as_str().eq_ignore_ascii_case(query)
-                || s.path
-                    .as_str()
-                    .eq_ignore_ascii_case(&format!("{query}.sheet"))
-        });
-        if !exact_page && !exact_sheet {
-            if q_lower.ends_with(".sheet") {
-                out.push(PaletteEntry::CreateSpreadsheet(query.to_owned()));
-            } else {
-                out.push(PaletteEntry::CreatePage(query.to_owned()));
+    if !tag_mode {
+        for hit in &state.palette.hits {
+            if let SearchHit::Spreadsheet(sheet) = hit
+                && !seen_sheets.insert((
+                    sheet.path.clone(),
+                    sheet.sheet.clone(),
+                    sheet.cell.clone(),
+                ))
+            {
+                continue;
+            }
+            out.push(PaletteEntry::Hit(hit.clone()));
+        }
+
+        if !query.is_empty() {
+            let exact_page = state.pages.iter().any(|p| {
+                p.title.to_ascii_lowercase() == q_lower
+                    || p.path.file_stem().eq_ignore_ascii_case(query)
+                    || p.path.as_str().eq_ignore_ascii_case(query)
+            });
+            let exact_sheet = state.spreadsheets.iter().any(|s| {
+                s.path.file_stem().eq_ignore_ascii_case(query)
+                    || s.path.as_str().eq_ignore_ascii_case(query)
+                    || s.path
+                        .as_str()
+                        .eq_ignore_ascii_case(&format!("{query}.sheet"))
+            });
+            if !exact_page && !exact_sheet {
+                if q_lower.ends_with(".sheet") {
+                    out.push(PaletteEntry::CreateSpreadsheet(query.to_owned()));
+                } else {
+                    out.push(PaletteEntry::CreatePage(query.to_owned()));
+                }
             }
         }
     }
@@ -259,6 +283,9 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
                 app.open_spreadsheet_at(hit.path, Some(&hit.sheet), cell);
             }
         },
+        PaletteEntry::TagFilter(tag) => {
+            app.set_tag_filter(Some(tag));
+        }
         PaletteEntry::CreatePage(title) => {
             if let Ok(path) = PagePath::normalize_with_extension(&title) {
                 app.create_page(path, Some(title), None);
@@ -516,6 +543,30 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                             );
                     }
                 },
+                PaletteEntry::TagFilter(tag) => {
+                    item_row = item_row
+                        .child(
+                            el().w(24.0)
+                                .center()
+                                .child(text("#").font(title_style).color(palette.accent)),
+                        )
+                        .child(
+                            el().grow(1.0).min_w(0.0).clip_x().child(
+                                text(format!("Filter pages by #{tag}"))
+                                    .font(if is_sel { title_style } else { body_style })
+                                    .color(palette.fg)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(4.0)
+                                .fill(palette.accent_soft)
+                                .shrink()
+                                .child(text("Tag").font(kbd_style).color(palette.accent)),
+                        );
+                }
                 PaletteEntry::CreatePage(name) => {
                     item_row = item_row
                         .child(icon(&icons::FILE_TEXT, 13.0).color(palette.accent))

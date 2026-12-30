@@ -105,6 +105,7 @@ async fn mcp_spreadsheet_tool_list_is_exact() {
             "list_folders",
             "list_pages",
             "list_spreadsheets",
+            "list_tags",
             "list_todos",
             "open_daily_note",
             "read_cells",

@@ -19,12 +19,13 @@ pub use domain::{
     CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus,
     DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
     OutgoingLink, Page, PagePath, PageRevision, PageSearchHit, RestoreOutcome, SearchHit,
-    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit, TodoItem, TrashItem, TrashItemKind,
-    VaultEvent, VaultItemPath, Wikilink,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit, TagSummary, TodoItem, TrashItem,
+    TrashItemKind, VaultEvent, VaultItemPath, Wikilink,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{
-    extract_wikilinks, extract_wikilinks_from_blocks, inline_to_plain, parse_frontmatter,
+    extract_frontmatter_tags, extract_page_tags, extract_tags, extract_wikilinks,
+    extract_wikilinks_from_blocks, inline_to_plain, normalize_tag, parse_frontmatter,
     parse_markdown, serialize_markdown, serialize_page,
 };
 pub use paths::{

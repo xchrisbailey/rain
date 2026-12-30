@@ -1,5 +1,6 @@
 //! Bidirectional Markdown <-> Block codec backed by `rune-markdown`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use rune_markdown::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -1017,6 +1018,251 @@ pub fn extract_wikilinks_from_blocks(blocks: &[Block]) -> Vec<(usize, Wikilink)>
         }
     }
     out
+}
+
+/// Normalizes a raw tag token (with or without a leading `#`).
+///
+/// Tags are lowercase ASCII slugs that start with a letter or `_`, contain only
+/// ASCII alphanumerics, `_`, `-`, and `/`, have no empty segments, and are at most
+/// 64 characters long.
+#[must_use]
+pub fn normalize_tag(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let without_hash = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if without_hash.is_empty() {
+        return None;
+    }
+    let lower = without_hash.to_ascii_lowercase();
+    if lower.len() > 64 {
+        return None;
+    }
+    let first = lower.chars().next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !lower
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/'))
+    {
+        return None;
+    }
+    if lower.split('/').any(str::is_empty) {
+        return None;
+    }
+    Some(lower)
+}
+
+/// Extracts inline `#tag` tokens from Markdown text, ignoring inline backtick code
+/// spans and fenced code blocks. Returns sorted, deduplicated normalized tags.
+#[must_use]
+pub fn extract_tags(input: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    let mut fence: Option<(u8, usize)> = None;
+
+    for line in input.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = fence {
+            let count = count_leading(trimmed.as_bytes(), fence_ch);
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+
+        if let Some((ch, len)) = detect_fence_open(trimmed) {
+            fence = Some((ch, len));
+            continue;
+        }
+
+        scan_line_tags(line, &mut out);
+    }
+
+    out.into_iter().collect()
+}
+
+fn scan_line_tags(line: &str, out: &mut BTreeSet<String>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let ticks = count_leading(&bytes[i..], b'`');
+            let mut j = i + ticks;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let close_ticks = count_leading(&bytes[j..], b'`');
+                    if close_ticks == ticks {
+                        i = j + close_ticks;
+                        closed = true;
+                        break;
+                    }
+                    j += close_ticks;
+                } else {
+                    j += 1;
+                }
+            }
+            if !closed {
+                i += ticks;
+            }
+            continue;
+        }
+
+        if bytes[i] == b'#' {
+            let boundary_ok = i == 0 || {
+                let prev = bytes[i - 1];
+                prev.is_ascii_whitespace() || matches!(prev, b'(' | b'[' | b'{' | b',' | b';')
+            };
+            if boundary_ok {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    let b = bytes[end];
+                    if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/') {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end > start
+                    && let Some(tag) = normalize_tag(&line[start..end])
+                {
+                    out.insert(tag);
+                }
+                i = end.max(i + 1);
+                continue;
+            }
+        }
+
+        i += 1;
+    }
+}
+
+/// Extracts tags from frontmatter `tags` and `tag` keys without mutating the frontmatter.
+///
+/// Supports YAML inline lists (`[work, rain/app, "my-tag"]`), block sequences
+/// (`\n- work\n- rain`), and comma- or whitespace-separated scalars.
+#[must_use]
+pub fn extract_frontmatter_tags(fm: &Frontmatter) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for key in ["tags", "tag"] {
+        if let Some(raw) = fm.extra.get(key) {
+            for tag in parse_frontmatter_tag_value(raw) {
+                out.insert(tag);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn parse_frontmatter_tag_value(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tags = Vec::new();
+    if trimmed.starts_with('[') {
+        let inner = trimmed
+            .strip_prefix('[')
+            .unwrap_or(trimmed)
+            .strip_suffix(']')
+            .unwrap_or(trimmed.strip_prefix('[').unwrap_or(trimmed));
+        for item in split_yaml_tag_list(inner) {
+            push_normalized_tag(&mut tags, &item);
+        }
+        return tags;
+    }
+
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-')
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            push_normalized_tag(&mut tags, rest);
+            continue;
+        }
+        for token in line.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+            push_normalized_tag(&mut tags, token);
+        }
+    }
+    tags
+}
+
+fn split_yaml_tag_list(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if quote == Some('"') && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            ',' => {
+                out.push(current.trim().to_owned());
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.trim().is_empty() || !out.is_empty() {
+        out.push(current.trim().to_owned());
+    }
+    out
+}
+
+fn push_normalized_tag(out: &mut Vec<String>, raw: &str) {
+    let cleaned = unquote_yaml(raw.trim());
+    if let Some(tag) = normalize_tag(&cleaned) {
+        out.push(tag);
+    }
+}
+
+/// Extracts sorted, deduplicated tags from a Page's frontmatter and text-bearing blocks.
+#[must_use]
+pub fn extract_page_tags(page: &Page) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for tag in extract_frontmatter_tags(&page.frontmatter) {
+        out.insert(tag);
+    }
+    for block in &page.blocks {
+        let text = match &block.kind {
+            BlockKind::Paragraph { text }
+            | BlockKind::Heading { text, .. }
+            | BlockKind::Todo { text, .. }
+            | BlockKind::Bullet { text }
+            | BlockKind::Numbered { text, .. }
+            | BlockKind::Quote { text } => text.as_str(),
+            BlockKind::Code { .. } | BlockKind::Divider | BlockKind::RawExtension { .. } => {
+                continue;
+            }
+        };
+        for tag in extract_tags(text) {
+            out.insert(tag);
+        }
+    }
+    out.into_iter().collect()
 }
 
 fn count_leading(bytes: &[u8], ch: u8) -> usize {
