@@ -309,6 +309,7 @@ pub enum AppMsg {
     },
     EventNoteOpened(Page),
     DailyNoteOpened {
+        request: u64,
         page: Page,
         created: bool,
     },
@@ -1573,6 +1574,8 @@ impl RainApp {
     /// Opens or creates the Daily Note for `date` (or today) through the thin client.
     pub fn open_daily_note(&mut self, date: Option<NaiveDate>) {
         self.flush_save_if_dirty();
+        self.page_request += 1;
+        let request = self.page_request;
         let date = date.map(|d| d.format("%Y-%m-%d").to_string());
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
@@ -1581,6 +1584,7 @@ impl RainApp {
             match client.open_or_create_daily_note(date.as_deref()).await {
                 Ok(resp) => {
                     let _ = tx.send(AppMsg::DailyNoteOpened {
+                        request,
                         page: resp.page,
                         created: resp.created,
                     });
@@ -2412,17 +2416,24 @@ impl RainApp {
                     self.refresh_folders();
                     self.refresh_calendar();
                 }
-                AppMsg::DailyNoteOpened { page, created } => {
-                    self.pending_sheet_target = None;
-                    self.set_last_open(page.path.as_str());
-                    self.record_recent(page.path.as_str());
-                    self.doc = Some(EditorDoc::from_page(page));
-                    self.active_view = ActiveView::Editor;
+                AppMsg::DailyNoteOpened {
+                    request,
+                    page,
+                    created,
+                } => {
                     if created {
                         self.bump_pages_mutation();
                         self.refresh_pages();
                         self.refresh_folders();
                     }
+                    if request != self.page_request {
+                        continue;
+                    }
+                    self.pending_sheet_target = None;
+                    self.set_last_open(page.path.as_str());
+                    self.record_recent(page.path.as_str());
+                    self.doc = Some(EditorDoc::from_page(page));
+                    self.active_view = ActiveView::Editor;
                     self.refresh_home_todos();
                     if self.backlinks_open {
                         self.refresh_backlinks();
