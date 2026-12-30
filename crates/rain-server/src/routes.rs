@@ -14,9 +14,9 @@ use rain_core::{
     AttachmentPath, CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch,
     ExportFormat, ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES,
     MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageQuery,
-    PageRevision, PreparedSpreadsheetExportOutcome, SpreadsheetPath, TemplatePreferences,
-    TodoFilter, TrashItemKind, VaultError, VaultEvent, VaultItemPath, parse_daily_date,
-    parse_markdown,
+    PageRevision, PreparedSpreadsheetExportOutcome, SavedView, SpreadsheetPath,
+    TemplatePreferences, TodoFilter, TrashItemKind, VaultError, VaultEvent, VaultItemPath,
+    parse_daily_date, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -29,15 +29,15 @@ use crate::protocol::{
     AttachmentListResponse, BacklinksResponse, CalendarEventsResponse, CalendarSourcesResponse,
     CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest, CreateFolderRequest,
     CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse, DeleteFolderResponse,
-    DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse, DeviceListResponse,
-    EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
+    DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse, DeleteViewResponse,
+    DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
     ImportSpreadsheetRequest, OpenDailyNoteRequest, PageListResponse, PairClaimRequest,
     PairClaimResponse, PairStartRequest, QueryResponse, RenameFolderRequest, RenamePageRequest,
     RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
-    SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse,
-    TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
+    SearchResponse, SetPagePropertyRequest, SpreadsheetConflictResponse, SpreadsheetListResponse,
+    TagListResponse, TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
     UpdateCalendarPreferencesRequest, UpdateDailyPreferencesRequest, UpdateFolderMetaRequest,
-    UpdatePageRequest, VaultInfoResponse,
+    UpdatePageRequest, VaultInfoResponse, ViewListResponse,
 };
 
 fn percent_encode(bytes: &[u8]) -> String {
@@ -270,6 +270,36 @@ pub(crate) async fn query_pages(
     let vault = state.vault.lock().await;
     match vault.query_pages(&query) {
         Ok(rows) => Json(QueryResponse { rows }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn list_views(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    Json(ViewListResponse {
+        views: vault.list_views(),
+    })
+    .into_response()
+}
+
+pub(crate) async fn upsert_view(
+    State(state): State<Arc<AppState>>,
+    Json(view): Json<SavedView>,
+) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.upsert_view(view) {
+        Ok(saved) => Json(saved).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn delete_view(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.delete_view(&id) {
+        Ok(deleted) => Json(DeleteViewResponse { deleted }).into_response(),
         Err(e) => map_vault_error(e),
     }
 }
@@ -845,6 +875,34 @@ pub(crate) async fn update_page(
         Ok(page) => {
             let _ = state.events_tx.send(VaultEvent::PageUpdated {
                 path: page_path,
+                rev: page.rev,
+            });
+            Json(page).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn patch_page_property(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+    Json(req): Json<SetPagePropertyRequest>,
+) -> Response {
+    let Some(page_raw) = raw_path.strip_suffix("/property") else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!("unknown page patch: {raw_path}"),
+        );
+    };
+    let page_path = match PagePath::new(page_raw) {
+        Ok(p) => p,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let mut vault = state.vault.lock().await;
+    match vault.set_page_property(&page_path, &req.key, req.value) {
+        Ok(page) => {
+            let _ = state.events_tx.send(VaultEvent::PageUpdated {
+                path: page.path.clone(),
                 rev: page.rev,
             });
             Json(page).into_response()

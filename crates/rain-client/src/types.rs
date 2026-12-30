@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rain_core::{
     AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageQueryRow, PageRevision, PageSummary, ResultChange, SearchHit, SheetCellRef,
+    PageQueryRow, PageRevision, PageSummary, ResultChange, SavedView, SearchHit, SheetCellRef,
     SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences,
     TemplateSummary, TodoItem, TrashItem,
 };
@@ -209,6 +209,23 @@ pub(crate) struct QueryResponseEnvelope {
 #[derive(Deserialize)]
 pub(crate) struct TagListEnvelope {
     pub(crate) tags: Vec<TagSummary>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ViewListEnvelope {
+    pub(crate) views: Vec<SavedView>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeleteViewEnvelope {
+    pub(crate) deleted: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SetPagePropertyBody<'a> {
+    pub(crate) key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) value: Option<&'a str>,
 }
 
 /// Search hits plus whether more Spreadsheet indexing is still in progress.

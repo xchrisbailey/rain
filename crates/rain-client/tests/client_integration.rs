@@ -4293,3 +4293,75 @@ async fn client_get_graph_round_trip() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_saved_views_and_page_property_round_trip() {
+    use rain_core::{SavedView, SavedViewLayout};
+
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    assert!(client.list_views().await.unwrap().is_empty());
+    let view = SavedView {
+        id: "projects".into(),
+        name: "Projects".into(),
+        layout: SavedViewLayout::Board,
+        folder: Some("Work".into()),
+        tag: None,
+        columns: vec!["priority".into()],
+        group_by: "status".into(),
+        sort_by: Some("title".into()),
+        sort_desc: true,
+    };
+    let saved = client.upsert_view(&view).await.unwrap();
+    assert_eq!(saved, view);
+    assert_eq!(client.list_views().await.unwrap(), vec![view.clone()]);
+    let query = view.to_page_query();
+    assert_eq!(query.columns, vec!["priority", "status"]);
+    assert_eq!(query.limit, Some(rain_core::MAX_QUERY_LIMIT));
+
+    let path = PagePath::new("Work/Rain.md").unwrap();
+    let original = "---\n# keep comment\ntitle: Rain\nstatus: active\n---\n\n# Rain\n\nBody.\n";
+    client
+        .update_page_markdown(&path, original, None)
+        .await
+        .unwrap();
+    let page = client
+        .set_page_property(&path, "priority", Some("high"))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.frontmatter.extra.get("priority").map(String::as_str),
+        Some("high")
+    );
+    let page = client
+        .set_page_property(&path, "status", Some("done"))
+        .await
+        .unwrap();
+    assert_eq!(
+        page.frontmatter.extra.get("status").map(String::as_str),
+        Some("done")
+    );
+    let disk = std::fs::read_to_string(tmp.path().join("Work/Rain.md")).unwrap();
+    assert!(disk.contains("# keep comment"), "{disk}");
+    assert!(disk.contains("priority: high"), "{disk}");
+    assert!(disk.ends_with("\n# Rain\n\nBody.\n"), "{disk}");
+
+    let page = client
+        .set_page_property(&path, "priority", None)
+        .await
+        .unwrap();
+    assert!(!page.frontmatter.extra.contains_key("priority"));
+    let err = client
+        .set_page_property(&path, "id", Some("nope"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ClientError::BadRequest(_)));
+
+    assert!(client.delete_view("projects").await.unwrap());
+    assert!(!client.delete_view("projects").await.unwrap());
+    assert!(client.list_views().await.unwrap().is_empty());
+
+    handle.shutdown().await;
+}

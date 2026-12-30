@@ -273,8 +273,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .key("sidebar-home-btn")
                 .role("button")
                 .label("Home")
-                .w_full()
-                .px(9.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(7.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
@@ -319,8 +320,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .key("sidebar-today-btn")
                 .role("button")
                 .label("Today")
-                .w_full()
-                .px(9.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(7.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
@@ -544,8 +546,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .key("sidebar-nav-graph")
                 .role("button")
                 .label("Graph")
-                .w_full()
-                .px(9.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .px(7.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
@@ -556,7 +559,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         })
         .child(
             row()
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
                 .child(icon(&icons::GRAPH, 14.0).color(if graph_active {
                     palette.fg
@@ -571,6 +574,48 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                             body_style
                         })
                         .color(if graph_active {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        }),
+                ),
+        );
+
+    let views_active = state.active_view == ActiveView::Views;
+    let views_row = palette
+        .style_nav_item(
+            row()
+                .key("sidebar-nav-views")
+                .role("button")
+                .label("Views")
+                .grow(1.0)
+                .min_w(0.0)
+                .px(7.0)
+                .py(5.0)
+                .justify_between()
+                .center_y(),
+            views_active,
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_database_views();
+        })
+        .child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .child(icon(&icons::LAYERS, 14.0).color(if views_active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                }))
+                .child(
+                    text("Views")
+                        .font(if views_active {
+                            active_style
+                        } else {
+                            body_style
+                        })
+                        .color(if views_active {
                             palette.fg
                         } else {
                             palette.fg_muted
@@ -1014,13 +1059,26 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             col()
                 .w_full()
                 .pt(2.0)
-                .gap(1.0)
-                .child(home_row)
-                .child(today_row)
+                .gap(2.0)
+                .child(
+                    row()
+                        .key("sidebar-nav-home-today")
+                        .w_full()
+                        .gap(2.0)
+                        .child(home_row)
+                        .child(today_row),
+                )
                 .child(inbox_row)
                 .child(todos_row)
                 .child(calendar_row)
-                .child(graph_row),
+                .child(
+                    row()
+                        .key("sidebar-nav-graph-views")
+                        .w_full()
+                        .gap(2.0)
+                        .child(graph_row)
+                        .child(views_row),
+                ),
         );
     if state.file_transfer.file_drop_target == Some(DropTarget::Root) {
         top_controls = top_controls.child(

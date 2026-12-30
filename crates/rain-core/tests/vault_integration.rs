@@ -4,13 +4,195 @@ use std::time::{Duration, Instant};
 
 use rain_core::{
     AppSettings, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarSource,
-    ConnectionMode, DailyNotesPreferences, FolderPath, PagePath, PageRevision, SpreadsheetPath,
-    TemplatePreferences, TemplateVars, ThemeMode, ThemePreset, TodoFilter, TrashItemKind, Vault,
-    VaultError, VaultWatchEvent, VaultWatcher, parse_daily_date, render_template,
-    resolve_vault_path, seed_starter_vault,
+    ConnectionMode, DailyNotesPreferences, FolderPath, PagePath, PageRevision, SavedView,
+    SavedViewLayout, SpreadsheetPath, TemplatePreferences, TemplateVars, ThemeMode, ThemePreset,
+    TodoFilter, TrashItemKind, Vault, VaultError, VaultWatchEvent, VaultWatcher, parse_daily_date,
+    parse_frontmatter, render_template, resolve_vault_path, seed_starter_vault,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
+
+#[test]
+fn saved_views_crud_and_atomic_0600_persistence() {
+    let tmp = TempDir::new().unwrap();
+    let vault = Vault::open(tmp.path()).unwrap();
+    assert!(vault.list_views().is_empty());
+
+    let view = SavedView {
+        id: "projects".into(),
+        name: "Projects".into(),
+        layout: SavedViewLayout::Board,
+        folder: Some("Work".into()),
+        tag: Some("#project".into()),
+        columns: vec!["status".into(), "priority".into(), "status".into()],
+        group_by: "status".into(),
+        sort_by: Some("title".into()),
+        sort_desc: false,
+    };
+    let saved = vault.upsert_view(view.clone()).unwrap();
+    assert_eq!(saved.id, "projects");
+    assert_eq!(saved.name, "Projects");
+    assert_eq!(saved.tag.as_deref(), Some("project"));
+    assert_eq!(saved.columns, vec!["status", "priority"]);
+    assert_eq!(vault.list_views(), vec![saved.clone()]);
+
+    let file = tmp.path().join(".rain/views.json");
+    assert!(file.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let raw = fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("Projects"), "{raw}");
+
+    // Upsert by id replaces in place instead of appending a duplicate.
+    let mut updated = saved.clone();
+    updated.name = "Work Projects".into();
+    updated.layout = SavedViewLayout::Table;
+    let saved = vault.upsert_view(updated).unwrap();
+    assert_eq!(saved.name, "Work Projects");
+    assert_eq!(saved.layout, SavedViewLayout::Table);
+    assert_eq!(vault.list_views().len(), 1);
+    assert_eq!(vault.list_views()[0], saved);
+
+    // A second view appends; invalid views are rejected before touching disk.
+    let mut second = saved.clone();
+    second.id = "tasks".into();
+    second.name = "Tasks Board".into();
+    vault.upsert_view(second).unwrap();
+    assert_eq!(vault.list_views().len(), 2);
+    let before = fs::read_to_string(&file).unwrap();
+    let mut invalid = saved.clone();
+    invalid.id = "   ".into();
+    assert!(vault.upsert_view(invalid).is_err());
+    let mut invalid_name = saved.clone();
+    invalid_name.name = "".into();
+    assert!(vault.upsert_view(invalid_name).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+
+    // Persists across reopen; delete reports whether the id existed.
+    drop(vault);
+    let vault = Vault::open(tmp.path()).unwrap();
+    let ids: Vec<_> = vault.list_views().into_iter().map(|view| view.id).collect();
+    assert_eq!(ids, vec!["projects", "tasks"]);
+    assert!(vault.delete_view("projects").unwrap());
+    assert!(!vault.delete_view("projects").unwrap());
+    assert_eq!(vault.list_views().len(), 1);
+    assert_eq!(vault.list_views()[0].id, "tasks");
+}
+
+#[test]
+fn set_page_property_preserves_yaml_comments_order_and_body() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+    let path = PagePath::new("Project.md").unwrap();
+    let original = "---\n# keep comment\ntitle: Project\nstatus: active\n---\n\n# Project\n\nBody stays verbatim.\n\n- [ ] Ship it\n";
+    vault.write_raw_markdown(&path, original, None).unwrap();
+
+    let updated = vault
+        .set_page_property(&path, "priority", Some("  high  ".into()))
+        .unwrap();
+    assert_eq!(
+        updated
+            .frontmatter
+            .extra
+            .get("priority")
+            .map(String::as_str),
+        Some("high")
+    );
+    let disk = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    assert!(disk.contains("# keep comment"), "{disk}");
+    assert!(disk.contains("priority: high"), "{disk}");
+    let (fm, body) = parse_frontmatter(&disk);
+    assert_eq!(fm.title.as_deref(), Some("Project"));
+    assert_eq!(fm.extra.get("status").map(String::as_str), Some("active"));
+    let status_pos = disk.find("status: active").unwrap();
+    let priority_pos = disk.find("priority: high").unwrap();
+    assert!(
+        status_pos < priority_pos,
+        "existing key order kept:\n{disk}"
+    );
+    assert_eq!(
+        body, "\n# Project\n\nBody stays verbatim.\n\n- [ ] Ship it\n",
+        "body must stay verbatim:\n{disk}"
+    );
+
+    // Updating an existing property changes only that line and keeps the comment/body.
+    vault
+        .set_page_property(&path, "status", Some("done".into()))
+        .unwrap();
+    let disk = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    assert!(disk.contains("# keep comment"), "{disk}");
+    assert!(disk.contains("status: done"), "{disk}");
+    assert!(!disk.contains("status: active"), "{disk}");
+    assert!(disk.contains("priority: high"), "{disk}");
+    let (_, body) = parse_frontmatter(&disk);
+    assert_eq!(
+        body,
+        "\n# Project\n\nBody stays verbatim.\n\n- [ ] Ship it\n"
+    );
+
+    // None or empty removes the property while preserving everything else.
+    vault.set_page_property(&path, "priority", None).unwrap();
+    let disk = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    assert!(!disk.contains("priority"), "{disk}");
+    assert!(disk.contains("# keep comment"), "{disk}");
+    vault
+        .set_page_property(&path, "status", Some("   ".into()))
+        .unwrap();
+    let disk = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    assert!(!disk.contains("status:"), "{disk}");
+    let (_, body) = parse_frontmatter(&disk);
+    assert_eq!(
+        body,
+        "\n# Project\n\nBody stays verbatim.\n\n- [ ] Ship it\n"
+    );
+
+    // Reserved and malformed keys are rejected without changing the file.
+    let before = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    for bad in [
+        "",
+        "id",
+        "Title",
+        "created",
+        "updated",
+        "bad:key",
+        "bad#key",
+        "line\nbreak",
+        "has space",
+    ] {
+        assert!(
+            vault
+                .set_page_property(&path, bad, Some("x".into()))
+                .is_err(),
+            "expected key {bad:?} to be rejected"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Project.md")).unwrap(),
+        before
+    );
+    let missing = PagePath::new("Missing.md").unwrap();
+    assert!(matches!(
+        vault.set_page_property(&missing, "status", Some("x".into())),
+        Err(VaultError::NotFound(_))
+    ));
+
+    // Adding a property to a frontmatter-free external page keeps its body intact.
+    let raw_path = PagePath::new("Raw.md").unwrap();
+    vault
+        .write_raw_markdown(&raw_path, "# Raw\n\nPlain body.\n", None)
+        .unwrap();
+    vault
+        .set_page_property(&raw_path, "status", Some("open".into()))
+        .unwrap();
+    let disk = fs::read_to_string(tmp.path().join("Raw.md")).unwrap();
+    let (fm, body) = parse_frontmatter(&disk);
+    assert_eq!(fm.extra.get("status").map(String::as_str), Some("open"));
+    assert_eq!(body, "\n# Raw\n\nPlain body.\n");
+}
 
 #[test]
 fn crud_todos_append_and_read_variants() {

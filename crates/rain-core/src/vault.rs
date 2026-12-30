@@ -26,7 +26,7 @@ use crate::index::{
     resolve_link_against,
 };
 use crate::markdown::extract_page_tags;
-use crate::query::{FilterOp, PageQuery, PageQueryRow, PropertyFilter};
+use crate::query::{FilterOp, PageQuery, PageQueryRow, PropertyFilter, SavedView};
 use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ClipboardBlock,
@@ -802,6 +802,13 @@ pub enum VaultError {
     /// An attachment name or path was invalid.
     #[error("invalid attachment: {0}")]
     InvalidAttachment(String),
+}
+
+/// On-disk envelope for saved database views in `.rain/views.json`.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ViewsFile {
+    #[serde(default)]
+    views: Vec<SavedView>,
 }
 
 /// Metadata recorded for one item in `.rain/trash.json`.
@@ -2978,6 +2985,143 @@ impl Vault {
         Ok(candidates.into_iter().map(|(row, _)| row).collect())
     }
 
+    /// Sets, updates, or removes one custom frontmatter property while preserving the
+    /// rest of the YAML source (comments, key order, quoting) and the Markdown body verbatim.
+    pub fn set_page_property(
+        &mut self,
+        path: &PagePath,
+        key: &str,
+        value: Option<String>,
+    ) -> Result<Page, VaultError> {
+        let key = validate_property_key(key)?;
+        let _lock = self.acquire_lock()?;
+        let abs = self.abs_path(path);
+        if !abs.exists() {
+            return Err(VaultError::NotFound(path.to_string()));
+        }
+        let next_rev = self.check_base_rev_existing(path, None)?;
+        let raw = fs::read_to_string(&abs)?;
+        let (mut frontmatter, body) = parse_frontmatter(&raw);
+        let had_frontmatter = !frontmatter.is_empty();
+        match value {
+            Some(raw_value) if !raw_value.trim().is_empty() => {
+                frontmatter.extra.insert(key, raw_value.trim().to_owned());
+            }
+            _ => {
+                frontmatter.extra.remove(&key);
+            }
+        }
+        if !frontmatter.is_empty() {
+            frontmatter.updated = Some(Utc::now().to_rfc3339());
+        }
+        let mut out = String::new();
+        if !frontmatter.is_empty() {
+            out.push_str(&serialize_markdown(&frontmatter, &[]));
+            if !had_frontmatter && !body.is_empty() && !body.starts_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(body);
+        } else {
+            out.push_str(body.strip_prefix('\n').unwrap_or(body));
+        }
+        self.write_atomic(path, out.as_bytes())?;
+        self.index.reindex_file(&self.root, path, Some(next_rev))
+    }
+
+    /// Lists saved database views from `.rain/views.json` (empty when absent).
+    #[must_use]
+    pub fn list_views(&self) -> Vec<SavedView> {
+        let path = self.views_path();
+        if !path.exists() {
+            return Vec::new();
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Vec::new();
+        };
+        if let Ok(file) = serde_json::from_str::<ViewsFile>(&raw) {
+            return file.views;
+        }
+        serde_json::from_str::<Vec<SavedView>>(&raw).unwrap_or_default()
+    }
+
+    /// Validates and inserts or replaces a saved view by `id`, persisting `.rain/views.json`.
+    pub fn upsert_view(&self, mut view: SavedView) -> Result<SavedView, VaultError> {
+        let _lock = self.acquire_lock()?;
+        view.id = view.id.trim().to_owned();
+        view.name = view.name.trim().to_owned();
+        if view.id.is_empty() {
+            return Err(VaultError::InvalidEdit(
+                "saved view id cannot be empty".to_owned(),
+            ));
+        }
+        if view.name.is_empty() {
+            return Err(VaultError::InvalidEdit(
+                "saved view name cannot be empty".to_owned(),
+            ));
+        }
+        if view.id.contains('/') || view.id.contains('\\') {
+            return Err(VaultError::InvalidEdit(
+                "saved view id cannot contain path separators".to_owned(),
+            ));
+        }
+        view.group_by = view.group_by.trim().to_owned();
+        if view.group_by.is_empty() {
+            view.group_by = "status".to_owned();
+        }
+        view.folder = view
+            .folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty())
+            .map(str::to_owned);
+        view.tag = view
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(|tag| tag.trim_start_matches('#').to_ascii_lowercase());
+        let mut columns = Vec::with_capacity(view.columns.len());
+        for column in &view.columns {
+            let name = column.trim();
+            if !name.is_empty()
+                && !columns
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+            {
+                columns.push(name.to_owned());
+            }
+        }
+        view.columns = columns;
+        view.sort_by = view
+            .sort_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+
+        let mut views = self.list_views();
+        if let Some(existing) = views.iter_mut().find(|existing| existing.id == view.id) {
+            *existing = view.clone();
+        } else {
+            views.push(view.clone());
+        }
+        self.save_views(&views)?;
+        Ok(view)
+    }
+
+    /// Deletes a saved view by `id`; returns `false` when no such view existed.
+    pub fn delete_view(&self, id: &str) -> Result<bool, VaultError> {
+        let _lock = self.acquire_lock()?;
+        let mut views = self.list_views();
+        let before = views.len();
+        views.retain(|view| view.id != id);
+        if views.len() == before {
+            return Ok(false);
+        }
+        self.save_views(&views)?;
+        Ok(true)
+    }
+
     /// Lists all indexed tags with Page counts.
     pub fn list_tags(&self) -> Result<Vec<TagSummary>, VaultError> {
         self.index.list_tags()
@@ -4090,6 +4234,21 @@ impl Vault {
         self.root.join(".rain").join("folders.json")
     }
 
+    fn views_path(&self) -> PathBuf {
+        self.root.join(".rain").join("views.json")
+    }
+
+    fn save_views(&self, views: &[SavedView]) -> Result<(), VaultError> {
+        let path = self.views_path();
+        let parent = path.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(&ViewsFile {
+            views: views.to_vec(),
+        })?;
+        crate::atomic::write_atomic(&path, &json, ".rain-views-tmp", Some(0o600))?;
+        Ok(())
+    }
+
     fn load_folder_meta(&self) -> BTreeMap<FolderPath, FolderMeta> {
         let path = self.folder_meta_path();
         if !path.exists() {
@@ -4957,6 +5116,35 @@ pub fn parse_daily_date(raw: &str) -> Result<NaiveDate, VaultError> {
         return Err(VaultError::InvalidDate(raw.to_owned()));
     }
     NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| VaultError::InvalidDate(raw.to_owned()))
+}
+
+fn validate_property_key(raw: &str) -> Result<String, VaultError> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err(VaultError::InvalidEdit(
+            "property key cannot be empty".to_owned(),
+        ));
+    }
+    let lower = key.to_ascii_lowercase();
+    if matches!(lower.as_str(), "id" | "title" | "created" | "updated") {
+        return Err(VaultError::InvalidEdit(format!(
+            "property key '{key}' is reserved"
+        )));
+    }
+    if key.starts_with('-')
+        || key.contains(':')
+        || key.contains('#')
+        || key.contains('\n')
+        || key.contains('\r')
+        || !key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+    {
+        return Err(VaultError::InvalidEdit(format!(
+            "invalid property key '{key}'"
+        )));
+    }
+    Ok(key.to_owned())
 }
 
 fn normalize_meta_opt(raw: Option<String>) -> Option<String> {

@@ -15,12 +15,12 @@ use rain_core::{
     CalendarPreferences, CalendarSource, CalendarSyncStatus, CellRange, ConnectionMode,
     CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet, FolderPath,
     FolderSummary, Frontmatter, ImportPlan, Page, PageExportFormat, PagePath, PageQueryRow,
-    PageRevision, PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview,
-    SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary,
-    TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem,
-    VaultEvent, VaultGraph, VaultItemPath, column_letters, default_settings_path,
-    parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
-    resolve_vault_path_from_env,
+    PageRevision, PageSummary, RestoreOutcome, SavedView, SavedViewLayout, SearchHit,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
+    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset,
+    TodoFilter, TodoItem, TrashItem, VaultEvent, VaultGraph, VaultItemPath, column_letters,
+    default_settings_path, normalize_tag, parse_rain_query_spec, parse_rain_sheet_spec,
+    resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -147,12 +147,13 @@ pub struct PendingLeave {
     pub started: Instant,
     pub started_flush: bool,
 }
+use crate::ui::database_view::DatabaseViewState;
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
-    backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
-    folder_modal, graph_view, pair_modal, palette, quit_modal, settings_modal, sidebar, split_view,
-    spreadsheet_view, tabs_bar, template_modal, todos_view, trash_view,
+    backlinks, calendar_modal, calendar_view, database_view, delete_modal, editor_view,
+    file_transfer, folder_modal, graph_view, pair_modal, palette, quit_modal, settings_modal,
+    sidebar, split_view, spreadsheet_view, tabs_bar, template_modal, todos_view, trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -172,6 +173,7 @@ pub enum ActiveView {
     Calendar,
     Trash,
     Graph,
+    Views,
     Spreadsheet,
 }
 
@@ -491,6 +493,17 @@ pub enum AppMsg {
         target: DeleteTarget,
         message: String,
     },
+    ViewsLoaded(Result<Vec<SavedView>, String>),
+    ViewRowsLoaded {
+        request: u64,
+        result: Result<Vec<PageQueryRow>, String>,
+    },
+    ViewSaved(Result<SavedView, String>),
+    ViewDeleted {
+        id: String,
+        result: Result<bool, String>,
+    },
+    ViewPropertySaved(Result<Page, String>),
     TodosLoaded(Vec<TodoItem>),
     HomeTodosLoaded(Vec<TodoItem>),
     TagsLoaded(Vec<TagSummary>),
@@ -682,6 +695,8 @@ pub struct RainApp {
     pub template_modal: Option<TemplateModalState>,
     pub home: HomeViewState,
     pub todos: TodosViewState,
+    pub views: DatabaseViewState,
+    pub(crate) views_rows_request: u64,
     pub spreadsheet: SpreadsheetState,
     pub sheet_region: SheetRegion,
     pub calendar: CalendarAppState,
@@ -957,6 +972,8 @@ impl RainApp {
             template_modal: None,
             home,
             todos: TodosViewState::default(),
+            views: DatabaseViewState::default(),
+            views_rows_request: 0,
             spreadsheet: SpreadsheetState::default(),
             sheet_region: SheetRegion::from_system(),
             calendar,
@@ -2775,7 +2792,8 @@ impl RainApp {
             | NavLocation::Todos
             | NavLocation::Calendar
             | NavLocation::Trash
-            | NavLocation::Graph => true,
+            | NavLocation::Graph
+            | NavLocation::Views => true,
         }
     }
 
@@ -2797,6 +2815,7 @@ impl RainApp {
             NavLocation::Calendar => self.open_calendar_view(),
             NavLocation::Trash => self.open_trash_view(),
             NavLocation::Graph => self.open_graph_view(false),
+            NavLocation::Views => self.open_database_views(),
         }
         self.nav_suppress_record = false;
     }
@@ -3199,6 +3218,333 @@ impl RainApp {
         } else if node.unresolved {
             self.open_or_create_wikilink(&node.title);
         }
+    }
+
+    /// Switches to the Database Views workspace (`Cmd+Shift+V`) and loads saved views and rows.
+    pub fn open_database_views(&mut self) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Views;
+        self.record_nav(NavLocation::Views);
+        self.views.editing_cell = None;
+        self.views.creating = false;
+        self.views.error = None;
+        if let Some(id) = self.views.active_view_id.clone()
+            && let Some(view) = self
+                .views
+                .saved_views
+                .iter()
+                .find(|view| view.id == id)
+                .cloned()
+        {
+            self.views.active_spec = view;
+        }
+        self.refresh_views();
+        self.refresh_view_rows();
+    }
+
+    /// Fetches persisted saved views from `.rain/views.json` via the server.
+    pub fn refresh_views(&self) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client.list_views().await.map_err(|e| e.to_string());
+            let _ = tx.send(AppMsg::ViewsLoaded(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Runs the active saved view query and loads its rows asynchronously.
+    pub fn refresh_view_rows(&mut self) {
+        self.views.loading = true;
+        self.views_rows_request = self.views_rows_request.wrapping_add(1);
+        let request = self.views_rows_request;
+        let query = self.views.active_spec.to_page_query();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client.query_pages(&query).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppMsg::ViewRowsLoaded { request, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Selects a saved view (or the default All Pages view when `id` is `None`).
+    pub fn select_saved_view(&mut self, id: Option<String>) {
+        self.views.editing_cell = None;
+        self.views.error = None;
+        if let Some(view) = id
+            .as_deref()
+            .and_then(|id| self.views.saved_views.iter().find(|v| v.id == id))
+            .cloned()
+        {
+            self.views.active_view_id = Some(view.id.clone());
+            self.views.active_spec = view;
+        } else {
+            self.views.active_view_id = None;
+            self.views.active_spec = database_view::default_saved_view();
+        }
+        self.refresh_view_rows();
+    }
+
+    /// Switches the active view between Table and Board layouts, persisting saved views.
+    pub fn set_views_layout(&mut self, layout: SavedViewLayout) {
+        self.views.active_spec.layout = layout;
+        self.views.editing_cell = None;
+        self.persist_active_view();
+    }
+
+    /// Deletes the currently selected saved view (the default All Pages view is not deletable).
+    pub fn delete_active_view(&mut self) {
+        let Some(id) = self.views.active_view_id.clone() else {
+            return;
+        };
+        self.views.error = None;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client.delete_view(&id).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppMsg::ViewDeleted { id, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Opens the inline quick-create form for a new saved view.
+    pub fn open_new_view_form(&mut self) {
+        self.views.creating = true;
+        self.views.error = None;
+        let columns = self.views.active_spec.columns.join(", ");
+        let folder = self.views.active_spec.folder.clone().unwrap_or_default();
+        let tag = self.views.active_spec.tag.clone().unwrap_or_default();
+        let group_by = if self.views.active_spec.group_by.trim().is_empty() {
+            "status".to_owned()
+        } else {
+            self.views.active_spec.group_by.clone()
+        };
+        self.views.name_input.replace_text("");
+        self.views.folder_input.replace_text(&folder);
+        self.views.tag_input.replace_text(&tag);
+        self.views.columns_input.replace_text(&columns);
+        self.views.group_by_input.replace_text(&group_by);
+    }
+
+    /// Closes the quick-create form without saving.
+    pub fn cancel_new_view_form(&mut self) {
+        self.views.creating = false;
+        self.views.error = None;
+    }
+
+    /// Validates the quick-create form and upserts the new saved view asynchronously.
+    pub fn submit_new_view_form(&mut self) {
+        let name = self.views.name_input.text.trim().to_owned();
+        if name.is_empty() {
+            self.views.error = Some("View name cannot be empty".to_owned());
+            return;
+        }
+        let id = database_view::slugify(&name);
+        if id.is_empty() {
+            self.views.error = Some("View name must include letters or digits".to_owned());
+            return;
+        }
+        let folder = match self.views.folder_input.text.trim() {
+            "" => None,
+            raw => match FolderPath::new(raw) {
+                Ok(folder) => Some(folder.as_str().to_owned()),
+                Err(e) => {
+                    self.views.error = Some(format!("Invalid folder: {e}"));
+                    return;
+                }
+            },
+        };
+        let tag = match self.views.tag_input.text.trim() {
+            "" => None,
+            raw => match normalize_tag(raw.trim_start_matches('#')) {
+                Some(tag) => Some(tag),
+                None => {
+                    self.views.error = Some("Invalid tag filter".to_owned());
+                    return;
+                }
+            },
+        };
+        let mut columns: Vec<String> = Vec::new();
+        let columns_raw = self.views.columns_input.text.trim();
+        for part in columns_raw.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+            let column = part.trim();
+            if !column.is_empty()
+                && !columns
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(column))
+            {
+                columns.push(column.to_owned());
+            }
+        }
+        let group_by = match self.views.group_by_input.text.trim() {
+            "" => "status".to_owned(),
+            raw => raw.to_owned(),
+        };
+        let existing = self
+            .views
+            .saved_views
+            .iter()
+            .find(|view| view.id == id)
+            .cloned();
+        let view = SavedView {
+            id: id.clone(),
+            name,
+            layout: existing
+                .as_ref()
+                .map_or(SavedViewLayout::Table, |v| v.layout),
+            folder,
+            tag,
+            columns,
+            group_by,
+            sort_by: existing.and_then(|v| v.sort_by),
+            sort_desc: false,
+        };
+        self.views.creating = false;
+        self.views.error = None;
+        self.views.active_view_id = Some(id.clone());
+        self.views.active_spec = view.clone();
+        if let Some(existing) = self
+            .views
+            .saved_views
+            .iter_mut()
+            .find(|existing| existing.id == id)
+        {
+            *existing = view.clone();
+        } else {
+            self.views.saved_views.push(view.clone());
+        }
+        self.refresh_view_rows();
+        self.spawn_upsert_view(view);
+    }
+
+    fn spawn_upsert_view(&self, view: SavedView) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client.upsert_view(&view).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppMsg::ViewSaved(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    fn persist_active_view(&mut self) {
+        let Some(id) = self.views.active_view_id.clone() else {
+            return;
+        };
+        if self.views.active_spec.id != id {
+            self.views.active_spec.id = id;
+        }
+        let view = self.views.active_spec.clone();
+        if let Some(existing) = self
+            .views
+            .saved_views
+            .iter_mut()
+            .find(|existing| existing.id == view.id)
+        {
+            *existing = view.clone();
+        }
+        self.spawn_upsert_view(view);
+    }
+
+    /// Sets a folder filter on the active view and reloads its rows.
+    pub fn set_view_folder_filter(&mut self, folder: Option<String>) {
+        self.views.active_spec.folder = folder;
+        self.views.editing_cell = None;
+        self.persist_active_view();
+        self.refresh_view_rows();
+    }
+
+    /// Sets a tag filter on the active view and reloads its rows.
+    pub fn set_view_tag_filter(&mut self, tag: Option<String>) {
+        self.views.active_spec.tag = tag;
+        self.views.editing_cell = None;
+        self.persist_active_view();
+        self.refresh_view_rows();
+    }
+
+    /// Toggles sorting on a Table column (ascending first, then descending).
+    pub fn toggle_view_sort(&mut self, column: &str) {
+        let column = column.trim();
+        if column.is_empty() {
+            return;
+        }
+        let is_current = self
+            .views
+            .active_spec
+            .sort_by
+            .as_deref()
+            .is_some_and(|current| current.eq_ignore_ascii_case(column));
+        if is_current {
+            self.views.active_spec.sort_desc = !self.views.active_spec.sort_desc;
+        } else {
+            self.views.active_spec.sort_by = Some(column.to_owned());
+            self.views.active_spec.sort_desc = false;
+        }
+        self.persist_active_view();
+        self.refresh_view_rows();
+    }
+
+    /// Commits the inline Table cell edit by saving the frontmatter property via the server.
+    pub fn commit_views_cell_edit(&mut self) {
+        let Some((path, key, edit)) = self.views.editing_cell.take() else {
+            return;
+        };
+        let value = edit.text.trim().to_owned();
+        let value = (!value.is_empty()).then_some(value);
+        self.apply_page_property(path, key, value);
+    }
+
+    /// Moves a Board card to a different group column by updating its `group_by` property.
+    pub fn move_view_card(&mut self, row_idx: usize, target: Option<String>) {
+        let Some(row) = self.views.rows.get(row_idx) else {
+            return;
+        };
+        let path = row.path.clone();
+        let key = self.views.active_spec.group_by.clone();
+        let value = target
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty());
+        self.apply_page_property(path, key, value);
+    }
+
+    /// Saves one frontmatter property through the server and refreshes view rows.
+    pub fn apply_page_property(&mut self, path: PagePath, key: String, value: Option<String>) {
+        if let Some(row) = self.views.rows.iter_mut().find(|row| row.path == path) {
+            match &value {
+                Some(new_value) if !new_value.is_empty() => {
+                    row.properties.insert(key.clone(), new_value.clone());
+                }
+                _ => {
+                    row.properties.remove(&key);
+                }
+            }
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .set_page_property(&path, &key, value.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppMsg::ViewPropertySaved(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     /// Fetches the current Trash list from the server.
@@ -4253,6 +4599,8 @@ impl RainApp {
         self.calendar = CalendarAppState::default();
         self.home = HomeViewState::default();
         self.todos = TodosViewState::default();
+        self.views = DatabaseViewState::default();
+        self.views_rows_request = 0;
         self.templates.clear();
         self.template_preferences = TemplatePreferences::default();
         self.trash = TrashViewState::default();
@@ -5356,6 +5704,9 @@ impl RainApp {
                     if self.active_view == ActiveView::Graph && refresh_queries {
                         self.refresh_graph();
                     }
+                    if self.active_view == ActiveView::Views && refresh_queries {
+                        self.refresh_view_rows();
+                    }
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
@@ -5522,6 +5873,111 @@ impl RainApp {
                 AppMsg::SearchFailed { generation } => {
                     self.apply_search_failed(generation);
                 }
+                AppMsg::ViewsLoaded(result) => match result {
+                    Ok(views) => {
+                        let was_empty = self.views.saved_views.is_empty();
+                        self.views.saved_views = views;
+                        if let Some(id) = self.views.active_view_id.clone() {
+                            if let Some(view) = self
+                                .views
+                                .saved_views
+                                .iter()
+                                .find(|view| view.id == id)
+                                .cloned()
+                            {
+                                self.views.active_spec = view;
+                            } else if let Some(first) = self.views.saved_views.first().cloned() {
+                                self.views.active_view_id = Some(first.id.clone());
+                                self.views.active_spec = first;
+                            } else {
+                                self.views.active_view_id = None;
+                                self.views.active_spec = database_view::default_saved_view();
+                            }
+                        } else if was_empty
+                            && let Some(first) = self.views.saved_views.first().cloned()
+                        {
+                            self.views.active_view_id = Some(first.id.clone());
+                            self.views.active_spec = first;
+                        }
+                        if self.active_view == ActiveView::Views {
+                            self.refresh_view_rows();
+                        }
+                    }
+                    Err(message) => {
+                        self.views.error = Some(format!("Could not load views: {message}"));
+                    }
+                },
+                AppMsg::ViewRowsLoaded { request, result } => {
+                    if request == self.views_rows_request {
+                        self.views.loading = false;
+                        match result {
+                            Ok(rows) => {
+                                self.views.rows = rows;
+                                self.views.error = None;
+                            }
+                            Err(message) => {
+                                self.views.rows.clear();
+                                self.views.error =
+                                    Some(format!("Could not query view rows: {message}"));
+                            }
+                        }
+                    }
+                }
+                AppMsg::ViewSaved(result) => match result {
+                    Ok(saved) => {
+                        if let Some(existing) = self
+                            .views
+                            .saved_views
+                            .iter_mut()
+                            .find(|view| view.id == saved.id)
+                        {
+                            *existing = saved;
+                        } else {
+                            self.views.saved_views.push(saved);
+                        }
+                    }
+                    Err(message) => {
+                        self.views.error = Some(format!("Could not save view: {message}"));
+                    }
+                },
+                AppMsg::ViewDeleted { id, result } => match result {
+                    Ok(_) => {
+                        self.views.saved_views.retain(|view| view.id != id);
+                        if self.views.active_view_id.as_deref() == Some(id.as_str()) {
+                            self.views.editing_cell = None;
+                            if let Some(first) = self.views.saved_views.first().cloned() {
+                                self.views.active_view_id = Some(first.id.clone());
+                                self.views.active_spec = first;
+                            } else {
+                                self.views.active_view_id = None;
+                                self.views.active_spec = database_view::default_saved_view();
+                            }
+                            self.refresh_view_rows();
+                        }
+                    }
+                    Err(message) => {
+                        self.views.error = Some(format!("Could not delete view: {message}"));
+                    }
+                },
+                AppMsg::ViewPropertySaved(result) => match result {
+                    Ok(page) => {
+                        let reload_doc = self.doc.as_ref().is_some_and(|doc| {
+                            doc.path == page.path && !doc.dirty && !doc.save_in_flight
+                        });
+                        if reload_doc {
+                            self.install_page_doc(page);
+                        }
+                        if self.active_view == ActiveView::Views {
+                            self.refresh_view_rows();
+                        }
+                    }
+                    Err(message) => {
+                        self.views.error = Some(format!("Could not update property: {message}"));
+                        if self.active_view == ActiveView::Views {
+                            self.refresh_view_rows();
+                        }
+                    }
+                },
                 AppMsg::TodosLoaded(items) => {
                     self.todos.items = items;
                 }
@@ -6309,6 +6765,10 @@ impl RainApp {
                 self.open_trash_view();
                 true
             }
+            ('v', true) => {
+                self.open_database_views();
+                true
+            }
             ('p', true) => {
                 if self.pair_modal_open {
                     self.pair_modal_open = false;
@@ -6602,6 +7062,7 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         ActiveView::Calendar => calendar_view::view(state, &palette, chrome),
         ActiveView::Trash => trash_view::view(state, &palette, chrome),
         ActiveView::Graph => graph_view::view(state, &palette, chrome),
+        ActiveView::Views => database_view::view(state, &palette, chrome),
         ActiveView::Spreadsheet => spreadsheet_view::view(state, &palette, chrome),
     };
     let main_pane = if state.split_pane.open

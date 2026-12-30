@@ -83,6 +83,110 @@ pub struct PageQueryRow {
     pub properties: BTreeMap<String, String>,
 }
 
+/// Presentation layout for a saved database view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SavedViewLayout {
+    /// Tabular rows with frontmatter property columns.
+    #[default]
+    Table,
+    /// Kanban columns grouped by a frontmatter property.
+    Board,
+}
+
+/// Persisted workspace database view over Page frontmatter, stored in `.rain/views.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedView {
+    /// Stable slug or UUID identifying the view.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Table or Kanban Board presentation.
+    pub layout: SavedViewLayout,
+    /// Optional folder prefix filter.
+    pub folder: Option<String>,
+    /// Optional normalized lowercase tag filter.
+    pub tag: Option<String>,
+    /// Frontmatter property keys displayed as columns in Table view.
+    pub columns: Vec<String>,
+    /// Frontmatter property key used for Kanban columns in Board view.
+    pub group_by: String,
+    /// Sort key: `title`, `updated`, `created`, or any frontmatter property key.
+    pub sort_by: Option<String>,
+    /// Sort descending when `true` (default ascending).
+    pub sort_desc: bool,
+}
+
+impl Default for SavedView {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            layout: SavedViewLayout::Table,
+            folder: None,
+            tag: None,
+            columns: Vec::new(),
+            group_by: "status".to_owned(),
+            sort_by: None,
+            sort_desc: false,
+        }
+    }
+}
+
+impl SavedView {
+    /// Builds the underlying [`PageQuery`], projecting `columns` and `group_by`.
+    #[must_use]
+    pub fn to_page_query(&self) -> PageQuery {
+        let mut columns: Vec<String> = Vec::new();
+        for column in &self.columns {
+            let name = column.trim();
+            if !name.is_empty()
+                && !columns
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                columns.push(name.to_owned());
+            }
+        }
+        let group = self.group_by.trim();
+        if !group.is_empty()
+            && !columns
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(group))
+        {
+            columns.push(group.to_owned());
+        }
+        let folder = self
+            .folder
+            .as_deref()
+            .map(str::trim)
+            .filter(|folder| !folder.is_empty())
+            .map(str::to_owned);
+        let tag = self
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(str::to_owned);
+        let sort_by = self
+            .sort_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        PageQuery {
+            folder,
+            tag,
+            filters: Vec::new(),
+            columns,
+            sort_by,
+            sort_desc: self.sort_desc,
+            limit: Some(MAX_QUERY_LIMIT),
+        }
+    }
+}
+
 /// Parsed ```rain-sheet embedded block specification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RainSheetEmbedSpec {

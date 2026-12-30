@@ -15,6 +15,7 @@ pub enum NavLocation {
     Calendar,
     Trash,
     Graph,
+    Views,
 }
 
 /// Linear navigation stack with a cursor pointing at the active location.

@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use rain_core::{
     AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageQueryRow, PageRevision, PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef,
-    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences,
-    TemplateSummary, TodoItem, TrashItem,
+    PageQueryRow, PageRevision, PageSummary, RestoreOutcome, ResultChange, SavedView, SearchHit,
+    SheetCellRef, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary,
+    TemplatePreferences, TemplateSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +63,30 @@ pub struct PageListResponse {
 pub struct QueryResponse {
     /// Matching Pages projected with requested properties.
     pub rows: Vec<PageQueryRow>,
+}
+
+/// Response for `GET /v1/views`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewListResponse {
+    /// Saved database views.
+    pub views: Vec<SavedView>,
+}
+
+/// Response for `DELETE /v1/views/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteViewResponse {
+    /// Whether a saved view with the requested id was removed.
+    pub deleted: bool,
+}
+
+/// Request body for `PATCH /v1/pages/{*path}/property`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPagePropertyRequest {
+    /// Custom frontmatter property key.
+    pub key: String,
+    /// New trimmed value, or `None` / empty to remove the property.
+    #[serde(default)]
+    pub value: Option<String>,
 }
 
 /// Response for `GET /v1/tags`.

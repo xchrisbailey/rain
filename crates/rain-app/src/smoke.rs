@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue, ConnectionMode,
-    EditBatch, EditOp, FolderPath, PagePath, SearchHit, SpreadsheetPath, ThemePreset, TodoFilter,
+    EditBatch, EditOp, FolderPath, PagePath, SavedViewLayout, SearchHit, SpreadsheetPath,
+    ThemePreset, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{
@@ -212,6 +213,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 35: Knowledge Graph global/local views, filtering, inspector, and live refresh.
     scenario_34_knowledge_graph(&mut rt, tmp.path(), &tokio_rt)?;
+
+    // Scenario 36: Structured Database Views (Table inline edit, Board move, themes, open page).
+    scenario_32_database_views(&mut rt, tmp.path(), &tokio_rt)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -6272,6 +6276,180 @@ fn scenario_31_page_export(
     }
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 33 (PDF exported)")
+}
+
+fn scenario_32_database_views(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    let client = rt.state.client.clone();
+    let client = &client;
+    let alpha = PagePath::new("ViewsSmoke/View Alpha.md").map_err(|e| e.to_string())?;
+    let beta = PagePath::new("ViewsSmoke/View Beta.md").map_err(|e| e.to_string())?;
+    let alpha_md = "---\n# keep comment\ntitle: View Alpha\nstatus: active\n---\n\n# View Alpha\n\nAlpha body verbatim.\n";
+    tokio_rt
+        .block_on(client.update_page_markdown(&alpha, alpha_md, None))
+        .map_err(|e| format!("scenario 35: seed alpha: {e}"))?;
+    tokio_rt
+        .block_on(client.update_page_markdown(
+            &beta,
+            "---\ntitle: View Beta\nstatus: done\n---\n\n# View Beta\n",
+            None,
+        ))
+        .map_err(|e| format!("scenario 35: seed beta: {e}"))?;
+
+    send_cmd(rt, 'v', true);
+    pump_until(rt, "scenario 35: views open", |app| {
+        app.active_view == ActiveView::Views
+            && !app.views.loading
+            && app.views.rows.iter().any(|row| row.path == alpha)
+            && app.views.rows.iter().any(|row| row.path == beta)
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("views-topbar").is_none()
+        || rt.find("views-table").is_none()
+        || rt.find("views-new-btn").is_none()
+    {
+        return Err("scenario 35: views chrome missing".into());
+    }
+    assert_no_overflows(rt, "scenario 35 (views table)")?;
+
+    rt.click("views-new-btn");
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        app.views.name_input.replace_text("Projects");
+        app.views.folder_input.replace_text("ViewsSmoke");
+        app.views.columns_input.replace_text("status, priority");
+        app.views.group_by_input.replace_text("status");
+    });
+    rt.click("views-create-submit");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 35: saved view", |app| {
+        app.views.active_view_id.as_deref() == Some("projects")
+            && app
+                .views
+                .saved_views
+                .iter()
+                .any(|view| view.name == "Projects")
+            && !app.views.loading
+    })?;
+    if !vault.join(".rain/views.json").is_file()
+        || !fs::read_to_string(vault.join(".rain/views.json"))
+            .map(|raw| raw.contains("Projects"))
+            .unwrap_or(false)
+    {
+        return Err("scenario 35: saved view missing from .rain/views.json".into());
+    }
+
+    let alpha_idx = rt
+        .state
+        .views
+        .rows
+        .iter()
+        .position(|row| row.path == alpha)
+        .ok_or("scenario 35: alpha row missing")?;
+    rt.click(&format!("views-cell-{alpha_idx}-priority"));
+    rt.frame(1.0 / 60.0);
+    if rt.find("views-cell-input").is_none() || rt.find("views-cell-save").is_none() {
+        return Err("scenario 35: inline cell editor missing".into());
+    }
+    fill_text_input(rt, "views-cell-input", "high");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let disk = fs::read_to_string(vault.join("ViewsSmoke/View Alpha.md")).unwrap_or_default();
+        if disk.contains("priority: high") {
+            if !disk.contains("# keep comment") || !disk.ends_with("Alpha body verbatim.\n") {
+                return Err(format!("scenario 35: comment/body lost:\n{disk}"));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("scenario 35: inline edit did not save:\n{disk}"));
+        }
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    rt.click("views-layout-board");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find("views-board").is_none()
+        || rt.find("views-board-col-active").is_none()
+        || rt.find("views-board-col-done").is_none()
+    {
+        return Err("scenario 35: board columns missing".into());
+    }
+    rt.click(&format!("views-card-move-{alpha_idx}-done"));
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 35: board move", |app| {
+        app.views
+            .rows
+            .iter()
+            .find(|row| row.path == alpha)
+            .and_then(|row| row.properties.get("status"))
+            .map(String::as_str)
+            == Some("done")
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let disk = fs::read_to_string(vault.join("ViewsSmoke/View Alpha.md")).unwrap_or_default();
+        if disk.contains("status: done") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("scenario 35: board move did not save:\n{disk}"));
+        }
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            for layout in [SavedViewLayout::Table, SavedViewLayout::Board] {
+                rt.update(move |app, _tx| {
+                    app.set_theme_preset(preset);
+                    app.settings.theme = mode;
+                    app.sidebar_open = true;
+                    app.backlinks_open = false;
+                    app.views.active_spec.layout = layout;
+                });
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                assert_no_overflows(
+                    rt,
+                    &format!("scenario 35 (views {layout:?}, {preset:?}, {mode:?})"),
+                )?;
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = rain_core::ThemeMode::Light;
+        app.views.active_spec.layout = SavedViewLayout::Board;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    rt.click(&format!("views-card-open-{alpha_idx}"));
+    pump_until(rt, "scenario 35: card opens page", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == alpha)
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 35 (opened page)")?;
+    Ok(())
 }
 
 fn move_caret_to_end(edit: &mut TextEdit) {

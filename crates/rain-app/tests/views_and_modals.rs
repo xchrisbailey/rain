@@ -19,8 +19,8 @@ use rain_app::updater::AvailableUpdate;
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp,
-    PageExportFormat, PagePath, SpreadsheetPath, ThemeMode, ThemePreset, TodoFilter,
-    parse_frontmatter,
+    PageExportFormat, PagePath, SavedViewLayout, SpreadsheetPath, ThemeMode, ThemePreset,
+    TodoFilter, parse_frontmatter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Env, Runtime};
@@ -3069,6 +3069,259 @@ fn editor_properties_inspector_adds_edits_removes_undoes_and_preserves_yaml_comm
         Some("\n  - work\n  - rain")
     );
     assert!(rt.overflow_warnings().is_empty());
+}
+
+#[test]
+fn views_create_table_inline_edit_board_move_themes_and_open() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+
+    let alpha = PagePath::new("Alpha.md").unwrap();
+    let beta = PagePath::new("Beta.md").unwrap();
+    let alpha_md = "---
+# keep comment
+title: Alpha
+status: active
+---
+
+# Alpha
+
+Alpha body verbatim.
+";
+    let beta_md = "---
+title: Beta
+status: done
+---
+
+# Beta
+
+Beta body.
+";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&alpha, alpha_md, None))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&beta, beta_md, None))
+        .unwrap();
+
+    // Cmd+Shift+V opens the Database Views workspace.
+    send_cmd(&mut rt, 'v', true);
+    pump_until(&mut rt, |app| app.active_view == ActiveView::Views);
+    pump_until(&mut rt, |app| {
+        !app.views.loading
+            && app.views.rows.iter().any(|row| row.path == alpha)
+            && app.views.rows.iter().any(|row| row.path == beta)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("views-topbar").is_some());
+    assert!(rt.find("views-tab-all").is_some());
+    assert!(rt.find("views-new-btn").is_some());
+    assert!(rt.find("views-layout-table").is_some());
+    assert!(rt.find("views-layout-board").is_some());
+    assert!(rt.find("views-filter-bar").is_some());
+    assert!(rt.find("views-table").is_some());
+    assert!(rt.find("views-sort-title").is_some());
+    assert!(rt.find("views-sort-tags").is_some());
+    assert!(rt.find("sidebar-nav-views").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "views default overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Create and save a named view through the inline form.
+    rt.click("views-new-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("views-create-form").is_some());
+    assert!(rt.find("views-create-name").is_some());
+    rt.update(|app, _tx| {
+        app.views.name_input.replace_text("Projects");
+        app.views.folder_input.replace_text("");
+        app.views.tag_input.replace_text("");
+        app.views.columns_input.replace_text("status, priority");
+        app.views.group_by_input.replace_text("status");
+    });
+    rt.click("views-create-submit");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.views.active_view_id.as_deref() == Some("projects")
+            && app.views.saved_views.iter().any(|view| {
+                view.id == "projects"
+                    && view.name == "Projects"
+                    && view.columns == vec!["status", "priority"]
+                    && view.group_by == "status"
+            })
+            && !app.views.loading
+    });
+    pump_until(&mut rt, |app| {
+        app.views
+            .saved_views
+            .iter()
+            .any(|view| view.name == "Projects")
+            && tmp.path().join(".rain/views.json").is_file()
+    });
+    let persisted = fs::read_to_string(tmp.path().join(".rain/views.json")).unwrap();
+    assert!(persisted.contains("Projects"), "{persisted}");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("views-tab-projects").is_some());
+    assert!(rt.find("views-delete-btn").is_some());
+    assert!(rt.find("views-sort-status").is_some());
+    assert!(rt.find("views-sort-priority").is_some());
+    assert!(rt.find("views-sort-tags").is_some());
+    assert_eq!(rt.state.views.active_spec.layout, SavedViewLayout::Table);
+
+    // Inline Table cell edit updates the file while preserving YAML comment and body.
+    let alpha_idx = rt
+        .state
+        .views
+        .rows
+        .iter()
+        .position(|row| row.path == alpha)
+        .expect("alpha row");
+    rt.click(&format!("views-cell-{alpha_idx}-priority"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("views-cell-input").is_some());
+    assert!(rt.find("views-cell-save").is_some());
+    fill_input(&mut rt, "views-cell-input", "high");
+    rt.click("views-cell-save");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.views
+            .rows
+            .iter()
+            .find(|row| row.path == alpha)
+            .and_then(|row| row.properties.get("priority"))
+            .map(String::as_str)
+            == Some("high")
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let disk = fs::read_to_string(tmp.path().join("Alpha.md")).unwrap();
+        if disk.contains("priority: high") {
+            assert!(disk.contains("# keep comment"), "{disk}");
+            let (fm, body) = parse_frontmatter(&disk);
+            assert_eq!(fm.extra.get("priority").map(String::as_str), Some("high"));
+            assert_eq!(
+                body,
+                "
+# Alpha
+
+Alpha body verbatim.
+"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "property update did not save:\n{disk}"
+        );
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Switching to Board groups cards by status and moving a card updates frontmatter.
+    rt.click("views-layout-board");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.active_spec.layout, SavedViewLayout::Board);
+    assert!(rt.find("views-board").is_some());
+    assert!(rt.find("views-board-col-active").is_some());
+    assert!(rt.find("views-board-col-done").is_some());
+    assert!(rt.find("views-board-col-no-status").is_some());
+    assert!(rt.find(&format!("views-card-{alpha_idx}")).is_some());
+    assert!(
+        rt.find(&format!("views-card-move-{alpha_idx}-done"))
+            .is_some()
+    );
+    rt.click(&format!("views-card-move-{alpha_idx}-done"));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.views
+            .rows
+            .iter()
+            .find(|row| row.path == alpha)
+            .and_then(|row| row.properties.get("status"))
+            .map(String::as_str)
+            == Some("done")
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let disk = fs::read_to_string(tmp.path().join("Alpha.md")).unwrap();
+        if disk.contains("status: done") {
+            assert!(disk.contains("# keep comment"), "{disk}");
+            assert!(disk.contains("priority: high"), "{disk}");
+            assert!(
+                disk.ends_with(
+                    "
+# Alpha
+
+Alpha body verbatim.
+"
+                ),
+                "{disk}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "status move did not save:\n{disk}"
+        );
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Zero overflow warnings across all theme presets in both Table and Board layouts.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for layout in [SavedViewLayout::Table, SavedViewLayout::Board] {
+                rt.update(move |app, _tx| {
+                    app.set_theme_preset(preset);
+                    app.settings.theme = mode;
+                    app.sidebar_open = true;
+                    app.backlinks_open = false;
+                    app.views.active_spec.layout = layout;
+                });
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                assert!(
+                    rt.overflow_warnings().is_empty(),
+                    "overflows in Views ({layout:?}, {preset:?}, {mode:?}): {:?}",
+                    rt.overflow_warnings()
+                );
+                assert!(
+                    rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                    "traffic overlaps in Views ({layout:?}, {preset:?}, {mode:?})"
+                );
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+        app.views.active_spec.layout = SavedViewLayout::Board;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Clicking a Board card opens the Page in the Editor.
+    rt.click(&format!("views-card-open-{alpha_idx}"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path == alpha && !doc.save_in_flight)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("editor-view").is_some() || rt.state.doc.is_some());
 }
 
 fn type_text(rt: &mut Runtime<RainApp>, text: &str) {

@@ -2186,3 +2186,187 @@ async fn graph_endpoint_returns_pages_tags_and_unresolved_edges() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn views_crud_and_patch_page_property_broadcast() {
+    use rain_core::{SavedView, SavedViewLayout};
+    use rain_server::protocol::ViewListResponse;
+    use serde_json::Value;
+
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/views"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let invalid = client
+        .put(format!("{base}/v1/views"))
+        .bearer_auth(tok)
+        .json(&json!({
+            "id": "bad",
+            "name": "",
+            "layout": "table",
+            "group_by": "status"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let view = SavedView {
+        id: "projects".into(),
+        name: "Projects".into(),
+        layout: SavedViewLayout::Board,
+        folder: Some("Work".into()),
+        tag: None,
+        columns: vec!["status".into(), "priority".into()],
+        group_by: "status".into(),
+        sort_by: Some("title".into()),
+        sort_desc: false,
+    };
+    let saved: SavedView = client
+        .put(format!("{base}/v1/views"))
+        .bearer_auth(tok)
+        .json(&view)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved, view);
+    assert!(tmp.path().join(".rain/views.json").is_file());
+
+    let listed: ViewListResponse = client
+        .get(format!("{base}/v1/views"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.views, vec![view.clone()]);
+
+    let mut updated = view.clone();
+    updated.name = "Work Projects".into();
+    updated.layout = SavedViewLayout::Table;
+    let saved: SavedView = client
+        .put(format!("{base}/v1/views"))
+        .bearer_auth(tok)
+        .json(&updated)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(saved, updated);
+
+    // Seed a page with YAML comments and body, then PATCH one property and verify broadcast.
+    let original = "---\n# keep comment\ntitle: Project\nstatus: active\n---\n\n# Project\n\nBody stays verbatim.\n";
+    let create = client
+        .put(format!("{base}/v1/pages/Project.md"))
+        .bearer_auth(tok)
+        .json(&json!({ "markdown": original }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::OK);
+
+    let mut events = handle.subscribe_events();
+    let patched: Page = client
+        .patch(format!("{base}/v1/pages/Project.md/property"))
+        .bearer_auth(tok)
+        .json(&json!({ "key": "priority", "value": "high" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        patched
+            .frontmatter
+            .extra
+            .get("priority")
+            .map(String::as_str),
+        Some("high")
+    );
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match event {
+        VaultEvent::PageUpdated { path, rev } => {
+            assert_eq!(path.as_str(), "Project.md");
+            assert_eq!(rev, patched.rev);
+        }
+        other => panic!("expected PageUpdated, got {other:?}"),
+    }
+    let disk = fs::read_to_string(tmp.path().join("Project.md")).unwrap();
+    assert!(disk.contains("# keep comment"), "{disk}");
+    assert!(disk.contains("priority: high"), "{disk}");
+    assert!(
+        disk.ends_with("\n# Project\n\nBody stays verbatim.\n"),
+        "{disk}"
+    );
+
+    let reserved = client
+        .patch(format!("{base}/v1/pages/Project.md/property"))
+        .bearer_auth(tok)
+        .json(&json!({ "key": "title", "value": "Nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserved.status(), StatusCode::BAD_REQUEST);
+
+    let deleted: Value = client
+        .delete(format!("{base}/v1/views/projects"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"], true);
+    let again: Value = client
+        .delete(format!("{base}/v1/views/projects"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(again["deleted"], false);
+    let listed: ViewListResponse = client
+        .get(format!("{base}/v1/views"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(listed.views.is_empty());
+
+    handle.shutdown().await;
+}

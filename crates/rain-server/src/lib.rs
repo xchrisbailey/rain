@@ -392,7 +392,8 @@ impl RainServer {
                 get(routes::get_page)
                     .put(routes::update_page)
                     .delete(routes::delete_page)
-                    .post(routes::post_page_action),
+                    .post(routes::post_page_action)
+                    .patch(routes::patch_page_property),
             )
             .route(
                 "/v1/spreadsheets",
@@ -426,6 +427,11 @@ impl RainServer {
             .route("/v1/todos/toggle", post(routes::toggle_todo))
             .route("/v1/search", get(routes::search))
             .route("/v1/query", post(routes::query_pages))
+            .route(
+                "/v1/views",
+                get(routes::list_views).put(routes::upsert_view),
+            )
+            .route("/v1/views/{id}", delete(routes::delete_view))
             .route("/v1/backlinks/{*path}", get(routes::backlinks))
             .route(
                 "/v1/attachments",

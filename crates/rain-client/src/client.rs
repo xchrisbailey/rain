@@ -5,7 +5,7 @@ use rain_core::{
     CreateSpreadsheetResponse, DailyNotesPreferences, EditBatch, EditSpreadsheetResponse,
     ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet, FolderPath, FolderSummary,
     Frontmatter, Page, PagePath, PageQuery, PageQueryRow, PageRevision, PageSummary,
-    RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    RestoreOutcome, SavedView, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
     SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TodoFilter, TodoItem,
     TrashItem, VaultGraph,
 };
@@ -20,15 +20,15 @@ use crate::types::{
     AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, ApplyTemplateBody,
     AttachmentListEnvelope, BacklinksBundle, CalendarEventsBundle, CalendarSourcesEnvelope,
     CalendarStatusBundle, ConflictEnvelope, CreateEventNoteBody, CreateFolderBody, CreatePageBody,
-    CreateSpreadsheetBody, DailyNoteResponse, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope,
-    ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody,
-    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo,
-    QueryResponseEnvelope, RenameFolderBody, RenamePageBody, RenameSpreadsheetBody,
-    RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
+    CreateSpreadsheetBody, DailyNoteResponse, DeleteViewEnvelope, DeviceInfo, DeviceListEnvelope,
+    EmptyTrashEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody,
+    OpenDailyNoteBody, PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody,
+    PairStartInfo, QueryResponseEnvelope, RenameFolderBody, RenamePageBody, RenameSpreadsheetBody,
+    RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults, SetPagePropertyBody,
     SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope, TemplatesBundle,
     TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
     UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody, UpdateFolderMetaBody,
-    UpdateMarkdownBody, VaultInfo,
+    UpdateMarkdownBody, VaultInfo, ViewListEnvelope,
 };
 use crate::ws::EventSubscription;
 
@@ -322,6 +322,58 @@ impl RainClient {
             .await?;
         let env: QueryResponseEnvelope = decode_response(resp).await?;
         Ok(env.rows)
+    }
+
+    /// `GET /v1/views` lists saved database views.
+    pub async fn list_views(&self) -> Result<Vec<SavedView>, ClientError> {
+        let url = self.endpoint(&["v1", "views"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: ViewListEnvelope = decode_response(resp).await?;
+        Ok(env.views)
+    }
+
+    /// `PUT /v1/views` inserts or updates a saved database view.
+    pub async fn upsert_view(&self, view: &SavedView) -> Result<SavedView, ClientError> {
+        let url = self.endpoint(&["v1", "views"])?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .json(view)
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `DELETE /v1/views/{id}` removes a saved view, returning whether it existed.
+    pub async fn delete_view(&self, id: &str) -> Result<bool, ClientError> {
+        let url = self.endpoint(&["v1", "views", id])?;
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        let env: DeleteViewEnvelope = decode_response(resp).await?;
+        Ok(env.deleted)
+    }
+
+    /// `PATCH /v1/pages/{*path}/property` sets or removes a custom frontmatter property.
+    pub async fn set_page_property(
+        &self,
+        path: &PagePath,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<Page, ClientError> {
+        let url = self.path_endpoint(&["v1", "pages"], path.as_str(), Some("property"))?;
+        let resp = self
+            .http
+            .patch(url)
+            .bearer_auth(&self.token)
+            .json(&SetPagePropertyBody { key, value })
+            .send()
+            .await?;
+        decode_response(resp).await
     }
 
     /// `GET /v1/spreadsheets/{*path}/stats` sum, average and filled count for a range.

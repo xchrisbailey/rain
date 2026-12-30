@@ -40,7 +40,7 @@ pub use paths::{
 };
 pub use query::{
     DEFAULT_QUERY_LIMIT, FilterOp, MAX_QUERY_LIMIT, PageQuery, PageQueryRow, PropertyFilter,
-    RainSheetEmbedSpec, parse_rain_query_spec, parse_rain_sheet_spec,
+    RainSheetEmbedSpec, SavedView, SavedViewLayout, parse_rain_query_spec, parse_rain_sheet_spec,
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::export::{
