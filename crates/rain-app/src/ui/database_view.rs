@@ -1,9 +1,9 @@
 //! Structured Database Views workspace (`Cmd+Shift+V`): Table and Kanban Board over Frontmatter.
 
-use rain_core::{PageQueryRow, SavedView, SavedViewLayout, compute_rollups};
+use rain_core::{PagePath, PageQueryRow, SavedView, SavedViewLayout, compute_rollups};
 use rune::{
-    Color, El, Family, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, edit_access_opt, el, icon,
-    row, text, text_input,
+    Color, El, Family, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx, col,
+    edit_access_opt, el, icon, row, text, text_input,
 };
 
 use crate::app::{RainApp, WindowChrome};
@@ -11,6 +11,10 @@ use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
 const TABULAR: &str = "'tnum' 1";
+
+/// In-app drag payload carrying a Board card's Page path onto another column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraggedCard(pub PagePath);
 
 /// State for the Database Views workspace surface.
 #[derive(Clone, Debug)]
@@ -28,6 +32,8 @@ pub struct DatabaseViewState {
     pub columns_input: TextEdit,
     pub group_by_input: TextEdit,
     pub error: Option<String>,
+    pub dragging_card: Option<PagePath>,
+    pub drag_over_column: Option<String>,
 }
 
 impl Default for DatabaseViewState {
@@ -46,6 +52,8 @@ impl Default for DatabaseViewState {
             columns_input: TextEdit::new(""),
             group_by_input: TextEdit::new("status"),
             error: None,
+            dragging_card: None,
+            drag_over_column: None,
         }
     }
 }
@@ -1178,6 +1186,9 @@ fn board_view(
         }
         for (row_idx, row_data) in matching {
             let open_path = row_data.path.clone();
+            let is_dragging = state.views.dragging_card.as_ref() == Some(&row_data.path);
+            let card_drag_path = row_data.path.clone();
+            let card_drag_title = row_data.title.clone();
             let mut card = col()
                 .key(format!("views-card-{row_idx}"))
                 .w_full()
@@ -1187,6 +1198,18 @@ fn board_view(
                 .radius(palette.control_radius)
                 .fill(palette.well)
                 .border(1.0, palette.border)
+                .opacity(if is_dragging { 0.55 } else { 1.0 })
+                .drag_payload(DraggedCard(card_drag_path))
+                .drag_preview_label(card_drag_title)
+                .on_payload_drag_start(|app: &mut RainApp, payload, _tx| {
+                    if let Some(dragged) = payload.downcast_ref::<DraggedCard>() {
+                        app.views.dragging_card = Some(dragged.0.clone());
+                    }
+                })
+                .on_payload_drag_end(|app: &mut RainApp, _outcome, _tx| {
+                    app.views.dragging_card = None;
+                    app.views.drag_over_column = None;
+                })
                 .child(
                     palette
                         .style_control(
@@ -1201,6 +1224,17 @@ fn board_view(
                                 .fill(Color::TRANSPARENT)
                                 .hover(palette.surface_hover),
                         )
+                        .drag_payload(DraggedCard(row_data.path.clone()))
+                        .drag_preview_label(row_data.title.clone())
+                        .on_payload_drag_start(|app: &mut RainApp, payload, _tx| {
+                            if let Some(dragged) = payload.downcast_ref::<DraggedCard>() {
+                                app.views.dragging_card = Some(dragged.0.clone());
+                            }
+                        })
+                        .on_payload_drag_end(|app: &mut RainApp, _outcome, _tx| {
+                            app.views.dragging_card = None;
+                            app.views.drag_over_column = None;
+                        })
                         .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
                             app.open_page(open_path.as_str());
                         })
@@ -1292,6 +1326,10 @@ fn board_view(
             cards = cards.child(card);
         }
 
+        let drag_over = state.views.drag_over_column.as_deref() == Some(column.slug.as_str());
+        let hover_slug = column.slug.clone();
+        let leave_slug = column.slug.clone();
+        let drop_value = column.value.clone();
         let column_el = col()
             .key(format!("views-board-col-{}", column.slug))
             .w(240.0)
@@ -1301,8 +1339,34 @@ fn board_view(
             .padding(10.0)
             .gap(8.0)
             .radius(palette.card_radius)
-            .fill(palette.surface)
-            .border(palette.card_border_width, palette.border)
+            .fill(if drag_over {
+                palette.accent_soft
+            } else {
+                palette.surface
+            })
+            .border(
+                palette.card_border_width,
+                if drag_over {
+                    palette.accent
+                } else {
+                    palette.border
+                },
+            )
+            .accepts_payload(|_app: &RainApp, payload| payload.is::<DraggedCard>())
+            .on_payload_hover(move |app: &mut RainApp, hover, _tx| match hover.phase() {
+                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                    app.views.drag_over_column = Some(hover_slug.clone());
+                }
+                PayloadHoverPhase::Leave => {
+                    if app.views.drag_over_column.as_deref() == Some(leave_slug.as_str()) {
+                        app.views.drag_over_column = None;
+                    }
+                }
+            })
+            .on_payload_drop_as::<RainApp, DraggedCard>(move |app, dragged, _pt, _tx| {
+                let key = app.views.active_spec.group_by.clone();
+                app.set_view_cell_property(dragged.0.clone(), key, drop_value.clone());
+            })
             .child(column_header)
             .child(cards);
         board_row = board_row.child(column_el);

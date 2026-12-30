@@ -305,3 +305,38 @@ pub fn folder_icon_by_slug(slug: Option<&str>) -> &'static Icon {
         .find(|(k, _, _)| *k == s)
         .map_or(&FOLDER, |(_, _, ic)| *ic)
 }
+
+/// Info glyph for Note callouts.
+pub static INFO: Icon = Icon {
+    name: "rain-info",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 7.3V11.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/><circle cx="8" cy="5.1" r="0.75" fill="currentColor"/>"#,
+};
+
+/// Lightbulb glyph for Tip callouts.
+pub static LIGHTBULB: Icon = Icon {
+    name: "rain-lightbulb",
+    view: 16.0,
+    body: r#"<path d="M6.2 9.7C5.1 8.8 4.5 7.7 4.5 6.3A3.5 3.5 0 0 1 11.5 6.3C11.5 7.7 10.9 8.8 9.8 9.7L9.4 11.1H6.6L6.2 9.7Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M6.8 13H9.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Four-point sparkle glyph for Important callouts.
+pub static SPARK: Icon = Icon {
+    name: "rain-spark",
+    view: 16.0,
+    body: r#"<path d="M8 2.4L9.35 6.65L13.6 8L9.35 9.35L8 13.6L6.65 9.35L2.4 8L6.65 6.65L8 2.4Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#,
+};
+
+/// Warning triangle glyph for Warning callouts.
+pub static WARNING_TRIANGLE: Icon = Icon {
+    name: "rain-warning-triangle",
+    view: 16.0,
+    body: r#"<path d="M8 2.8L13.5 12.5H2.5L8 2.8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M8 6.3V9.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/><circle cx="8" cy="11.1" r="0.7" fill="currentColor"/>"#,
+};
+
+/// Octagon alert glyph for Caution callouts.
+pub static STOP_OCTAGON: Icon = Icon {
+    name: "rain-stop-octagon",
+    view: 16.0,
+    body: r#"<path d="M5.5 2.5H10.5L13.5 5.5V10.5L10.5 13.5H5.5L2.5 10.5V5.5L5.5 2.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><path d="M8 5.3V8.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/><circle cx="8" cy="10.6" r="0.7" fill="currentColor"/>"#,
+};

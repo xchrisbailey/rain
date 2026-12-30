@@ -11,6 +11,7 @@ use crate::app::{
     AttachmentImageState, COPY_FEEDBACK_DURATION, QueryEmbedState, RainApp, SheetEmbedState,
     WindowChrome,
 };
+use crate::editor::callout::{CalloutInfo, callout_style, parse_callout_prefix};
 use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::apply_inline_shortcut;
 use crate::editor::model::{
@@ -1461,6 +1462,11 @@ fn render_block_row(
             )
         }
         _ => {
+            let callout_info = if matches!(block.kind, EditorBlockKind::Quote) {
+                parse_callout_prefix(&block.edit.text)
+            } else {
+                None
+            };
             let (style, placeholder) = match &block.kind {
                 EditorBlockKind::Heading { level: 1 } => {
                     (palette.display_font(22.0, 700.0), "Heading 1")
@@ -1468,7 +1474,13 @@ fn render_block_row(
                 EditorBlockKind::Heading { level: 2 } => {
                     (palette.display_font(18.0, 650.0), "Heading 2")
                 }
-                EditorBlockKind::Heading { .. } => (palette.ui_font(15.5, 650.0), "Heading 3"),
+                EditorBlockKind::Heading { level: 3 } => {
+                    (palette.ui_font(15.5, 650.0), "Heading 3")
+                }
+                EditorBlockKind::Heading { .. } => (palette.ui_font(14.0, 650.0), "Heading"),
+                EditorBlockKind::Quote if callout_info.is_some() => {
+                    (palette.ui_font(14.0, 420.0), "Callout")
+                }
                 _ => (
                     palette.ui_font(14.5, 400.0),
                     if idx == 0 {
@@ -1488,7 +1500,7 @@ fn render_block_row(
 
             let text_color = match &block.kind {
                 EditorBlockKind::Todo { checked: true } => palette.fg_subtle,
-                EditorBlockKind::Quote => palette.fg_muted,
+                EditorBlockKind::Quote if callout_info.is_none() => palette.fg_muted,
                 _ => palette.fg,
             };
 
@@ -1553,6 +1565,10 @@ fn render_block_row(
                     }
                     app.sync_find_matches_after_edit();
                 });
+
+            if let Some(info) = callout_info {
+                return render_callout_block(&id, &info, input, palette, indent_px, selected);
+            }
 
             let mut r = row()
                 .key(format!("editor-row-{id}"))
@@ -1648,6 +1664,85 @@ fn render_block_row(
             r.child(input)
         }
     }
+}
+
+fn render_callout_block(
+    id: &str,
+    info: &CalloutInfo,
+    input: El,
+    palette: &ThemePalette,
+    indent_px: f32,
+    selected: bool,
+) -> El {
+    let style = callout_style(info.kind, palette);
+    let badge_style = TextStyle::new(10.5, 700.0).family(Family::Sans);
+    let title_style = palette.ui_font(11.5, 500.0);
+    let custom_title = !info.title.trim().is_empty()
+        && !info.title.eq_ignore_ascii_case(info.kind.default_title());
+
+    let mut header = row()
+        .key(format!("editor-callout-header-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(icon(info.kind.icon(), 12.0).color(style.bar))
+        .child(text(info.kind.label()).font(badge_style).color(style.bar));
+    if custom_title {
+        header = header.child(
+            el().grow(1.0).min_w(0.0).clip_x().child(
+                text(info.title.clone())
+                    .font(title_style)
+                    .color(palette.fg_muted)
+                    .truncate(),
+            ),
+        );
+    } else {
+        header = header.child(
+            el().key(format!("editor-callout-spacer-{id}"))
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    }
+
+    let body = row()
+        .key(format!("editor-callout-body-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(input);
+
+    let container = row()
+        .key(format!("editor-callout-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .radius(palette.well_radius)
+        .fill(style.bg)
+        .border(
+            if selected { 1.5 } else { 1.0 },
+            if selected {
+                palette.accent
+            } else {
+                style.border
+            },
+        )
+        .child(el().w(3.0).min_h(28.0).shrink().fill(style.bar))
+        .child(
+            col()
+                .key(format!("editor-callout-content-{id}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(5.0)
+                .child(header)
+                .child(body),
+        );
+
+    el().key(format!("editor-callout-wrap-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .pl(indent_px)
+        .child(container)
 }
 
 struct EmbedRenderCtx<'a> {

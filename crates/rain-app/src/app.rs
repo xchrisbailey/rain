@@ -694,6 +694,14 @@ pub enum AppMsg {
     Notice(String),
 }
 
+/// Active tab in the collapsible right-hand inspector panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightPanelTab {
+    #[default]
+    Backlinks,
+    Outline,
+}
+
 /// Top-level Rune application state for Rain desktop.
 pub struct RainApp {
     pub rt: Arc<Runtime>,
@@ -733,6 +741,7 @@ pub struct RainApp {
     pub nav_suppress_record: bool,
     pub sidebar_open: bool,
     pub backlinks_open: bool,
+    pub right_panel_tab: RightPanelTab,
     pub palette_open: bool,
     pub pair_modal_open: bool,
     pub clip_modal: Option<ClipModalState>,
@@ -1016,6 +1025,7 @@ impl RainApp {
             nav_suppress_record: false,
             sidebar_open,
             backlinks_open,
+            right_panel_tab: RightPanelTab::Backlinks,
             palette_open: false,
             pair_modal_open: false,
             clip_modal: None,
@@ -3658,7 +3668,46 @@ impl RainApp {
         let value = target
             .map(|raw| raw.trim().to_owned())
             .filter(|raw| !raw.is_empty());
-        self.apply_page_property(path, key, value);
+        self.set_view_cell_property(path, key, value);
+    }
+
+    /// Sets one page frontmatter cell from the Views workspace (Table edit, Board move or drop).
+    ///
+    /// Skips the round-trip when the value already matches the row so a drop onto the card's
+    /// current column stays a no-op.
+    pub fn set_view_cell_property(&mut self, path: PagePath, key: String, value: Option<String>) {
+        self.views.dragging_card = None;
+        self.views.drag_over_column = None;
+        let key = if key.trim().is_empty() {
+            "status".to_owned()
+        } else {
+            key
+        };
+        let target = value
+            .map(|raw| raw.trim().to_owned())
+            .filter(|raw| !raw.is_empty());
+        if let Some(row) = self.views.rows.iter().find(|row| row.path == path) {
+            let current = row
+                .properties
+                .get(&key)
+                .or_else(|| {
+                    row.properties
+                        .iter()
+                        .find(|(existing, _)| existing.eq_ignore_ascii_case(&key))
+                        .map(|(_, value)| value)
+                })
+                .map(|raw| raw.trim().to_owned())
+                .filter(|raw| !raw.is_empty());
+            let same = match (&current, &target) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            if same {
+                return;
+            }
+        }
+        self.apply_page_property(path, key, target);
     }
 
     /// Saves one frontmatter property through the server and refreshes view rows.
@@ -4829,6 +4878,12 @@ impl RainApp {
         if next {
             self.refresh_backlinks();
         }
+    }
+
+    /// Opens the right-hand inspector directly on the Page Outline tab.
+    pub fn open_outline_panel(&mut self) {
+        self.set_backlinks_open(true);
+        self.right_panel_tab = RightPanelTab::Outline;
     }
 
     /// Fetches incoming backlinks and outgoing links for the active Page or Spreadsheet.

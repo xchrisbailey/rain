@@ -1,6 +1,6 @@
 use rain_app::app::AttachmentImageState;
 use rain_app::editor::highlight::CodeSyntaxPalette;
-use rain_app::editor::model::{EditorBlockKind, EditorDoc};
+use rain_app::editor::model::{EditorBlockKind, EditorDoc, extract_page_outline};
 use rain_app::editor::table::TableAlign;
 use rain_app::history::NavLocation;
 use rain_app::tabs::{SplitContent, TabTarget};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use rain_app::app::{
     ActiveView, AppMsg, CaptureDestination, ConnectionInfo, HistoryModalTab, QueryEmbedState,
-    RainApp, SheetEmbedState, app_spec, app_titlebar,
+    RainApp, RightPanelTab, SheetEmbedState, app_spec, app_titlebar,
 };
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
 use rain_app::updater::AvailableUpdate;
@@ -3322,6 +3322,320 @@ Alpha body verbatim.
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.find("editor-view").is_some() || rt.state.doc.is_some());
+}
+
+#[test]
+fn editor_outline_tabs_callout_cards_round_trip_and_theme_matrix() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    let page = PagePath::new("Editor Polish.md").unwrap();
+    let markdown = "---\ntitle: Editor Polish\n---\n\n# Chapter One\n\nIntro paragraph.\n\n## Section **Two**\n\n> [!tip] Fast workflow\n\n> [!warning] Watch out\n\n### Deep Dive\n\n> Ordinary quote\n\n## Section Three\n\nEnd.\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&page, markdown, None))
+        .unwrap();
+
+    rt.update(|app, _tx| app.open_page("Editor Polish.md"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path == page && !doc.save_in_flight)
+    });
+    rt.frame(1.0 / 60.0);
+    rt.enable_key_warnings();
+
+    let outline = extract_page_outline(rt.state.doc.as_ref().unwrap());
+    assert_eq!(outline.len(), 4);
+    assert_eq!(
+        outline.iter().map(|item| item.level).collect::<Vec<_>>(),
+        vec![1, 2, 3, 2]
+    );
+    assert_eq!(
+        outline
+            .iter()
+            .map(|item| item.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Chapter One", "Section Two", "Deep Dive", "Section Three"]
+    );
+    let h2 = outline[1].clone();
+    let h3 = outline[2].clone();
+
+    // Opening the inspector lands on Backlinks with both tabs visible.
+    rt.click("editor-backlinks-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.backlinks_open);
+    assert_eq!(rt.state.right_panel_tab, RightPanelTab::Backlinks);
+    assert!(rt.find("inspector-tab-backlinks").is_some());
+    assert!(rt.find("inspector-tab-outline").is_some());
+
+    // Switching to Outline lists every heading in order and clicking H2 focuses it.
+    rt.click("inspector-tab-outline");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_panel_tab, RightPanelTab::Outline);
+    assert!(rt.find("inspector-outline-content").is_some());
+    for item in &outline {
+        assert!(
+            rt.find(&format!("outline-item-{}", item.block_id))
+                .is_some(),
+            "missing outline item {}",
+            item.title
+        );
+    }
+    rt.click(&format!("outline-item-{}", h2.block_id));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.doc.as_ref().unwrap().focused_block, h2.block_index);
+    assert_ne!(h2.block_index, h3.block_index);
+
+    // Callout quote blocks render as semantic callout cards while staying editable GFM quotes.
+    let doc = rt.state.doc.as_ref().unwrap();
+    let tip_id = doc
+        .blocks
+        .iter()
+        .find(|block| block.edit.text.starts_with("[!tip]"))
+        .expect("tip callout block")
+        .id
+        .clone();
+    let warning_id = doc
+        .blocks
+        .iter()
+        .find(|block| block.edit.text.starts_with("[!warning]"))
+        .expect("warning callout block")
+        .id
+        .clone();
+    let ordinary_quote = doc
+        .blocks
+        .iter()
+        .find(|block| block.edit.text == "Ordinary quote")
+        .expect("ordinary quote block");
+    assert!(
+        !rt.find(&format!("editor-callout-{}", ordinary_quote.id))
+            .is_some()
+    );
+    assert!(rt.find(&format!("editor-callout-{tip_id}")).is_some());
+    assert!(rt.find(&format!("editor-callout-{warning_id}")).is_some());
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for expected in ["TIP", "Fast workflow", "WARNING", "Watch out"] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "missing callout text {expected}: {texts:?}"
+        );
+    }
+
+    // Editing a callout saves back as plain GFM blockquote Markdown on disk.
+    rt.update(|app, _tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            if let Some(block) = doc
+                .blocks
+                .iter_mut()
+                .find(|block| block.edit.text.starts_with("[!tip]"))
+            {
+                block.edit.replace_text("[!tip] Fast workflow saved");
+            }
+            doc.mark_dirty();
+            app.flush_save(false);
+        }
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let disk = fs::read_to_string(tmp.path().join("Editor Polish.md")).unwrap_or_default();
+        if disk.contains("> [!tip] Fast workflow saved") {
+            assert!(disk.contains("> [!warning] Watch out"), "{disk}");
+            assert!(disk.contains("> Ordinary quote"), "{disk}");
+            assert!(disk.contains("# Chapter One"), "{disk}");
+            assert!(disk.contains("## Section **Two**"), "{disk}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "callout edit did not save:\n{disk}"
+        );
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Zero overflow, key, and a11y issues for the inspector callouts across all themes.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Editor Outline ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in Editor Outline ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic overlaps in Editor Outline ({preset:?}, {mode:?})"
+            );
+            let a11y_issues: Vec<_> = rt
+                .a11y_audit()
+                .into_iter()
+                .filter(|issue| {
+                    issue.key.as_deref().is_some_and(|key| {
+                        key.starts_with("inspector-")
+                            || key.starts_with("outline-item-")
+                            || key.starts_with("editor-callout-")
+                    })
+                })
+                .collect();
+            assert!(
+                a11y_issues.is_empty(),
+                "a11y issues in Editor Outline ({preset:?}, {mode:?}): {a11y_issues:?}"
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn views_board_drag_drop_updates_frontmatter_and_themes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    let alpha = PagePath::new("Drag Alpha.md").unwrap();
+    let beta = PagePath::new("Drag Beta.md").unwrap();
+    let alpha_md = "---\n# keep comment\ntitle: Drag Alpha\nstatus: active\n---\n\n# Drag Alpha\n\nAlpha body verbatim.\n";
+    let beta_md = "---\ntitle: Drag Beta\nstatus: done\n---\n\n# Drag Beta\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&alpha, alpha_md, None))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&beta, beta_md, None))
+        .unwrap();
+
+    send_cmd(&mut rt, 'v', true);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Views
+            && !app.views.loading
+            && app.views.rows.iter().any(|row| row.path == alpha)
+            && app.views.rows.iter().any(|row| row.path == beta)
+    });
+    rt.enable_key_warnings();
+    rt.click("views-layout-board");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("views-board-col-active").is_some());
+    assert!(rt.find("views-board-col-done").is_some());
+    let alpha_idx = rt
+        .state
+        .views
+        .rows
+        .iter()
+        .position(|row| row.path == alpha)
+        .expect("alpha row");
+    let card_key = format!("views-card-{alpha_idx}");
+    let card_rect = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(card_key.as_str()))
+        .expect("card rect")
+        .rect;
+    let (sx, sy) = (card_rect[0] + 5.0, card_rect[1] + card_rect[3] * 0.5);
+    let (tx, ty) = rt.find("views-board-col-done").expect("done column");
+
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx + 12.0, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.dragging_card.as_ref(), Some(&alpha));
+    rt.pointer_move(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.drag_over_column.as_deref(), Some("done"));
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows while dragging card: {:?}",
+        rt.overflow_warnings()
+    );
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.views.dragging_card.is_none());
+    assert!(rt.state.views.drag_over_column.is_none());
+
+    pump_until(&mut rt, |app| {
+        app.views
+            .rows
+            .iter()
+            .find(|row| row.path == alpha)
+            .and_then(|row| row.properties.get("status"))
+            .map(String::as_str)
+            == Some("done")
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let disk = fs::read_to_string(tmp.path().join("Drag Alpha.md")).unwrap_or_default();
+        if disk.contains("status: done") {
+            assert!(disk.contains("# keep comment"), "{disk}");
+            assert!(disk.contains("title: Drag Alpha"), "{disk}");
+            assert!(disk.ends_with("Alpha body verbatim.\n"), "{disk}");
+            let (fm, body) = parse_frontmatter(&disk);
+            assert_eq!(fm.extra.get("status").map(String::as_str), Some("done"));
+            assert_eq!(body, "\n# Drag Alpha\n\nAlpha body verbatim.\n");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "drag-drop status update did not save:\n{disk}"
+        );
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Board drag ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in Board drag ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
 }
 
 fn type_text(rt: &mut Runtime<RainApp>, text: &str) {

@@ -545,7 +545,7 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
         SlashCommand::Todo => EditorBlockKind::Todo { checked: false },
         SlashCommand::Bullet => EditorBlockKind::Bullet,
         SlashCommand::Numbered => EditorBlockKind::Numbered,
-        SlashCommand::Quote => EditorBlockKind::Quote,
+        SlashCommand::Quote | SlashCommand::Callout => EditorBlockKind::Quote,
         SlashCommand::Code => EditorBlockKind::Code { language: None },
         SlashCommand::Divider => EditorBlockKind::Divider,
         SlashCommand::Image => EditorBlockKind::Image {
@@ -566,6 +566,13 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
     };
 
     let edit = match &kind {
+        EditorBlockKind::Quote if matches!(cmd, SlashCommand::Callout) => {
+            let mut edit = TextEdit::new("[!note] ").rich();
+            let end = edit.text.len();
+            edit.anchor = end;
+            edit.focus = end;
+            edit
+        }
         EditorBlockKind::Code { .. } => TextEdit::new("").allow_color(true),
         EditorBlockKind::RawExtension {
             body,

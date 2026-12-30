@@ -10,6 +10,8 @@ use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::{markdown_to_text_edit, text_edit_to_markdown};
 use crate::editor::table::EditableTable;
 
+pub use crate::editor::callout::{CalloutInfo, CalloutKind, parse_callout_prefix};
+
 const MAX_UNDO_ENTRIES: usize = 100;
 
 /// Curated language options offered by the code block language picker.
@@ -42,6 +44,40 @@ pub fn filter_code_languages(query: &str) -> Vec<&'static str> {
         .iter()
         .copied()
         .filter(|lang| lang.contains(&q))
+        .collect()
+}
+
+/// One heading entry in the right-panel Page Outline (TOC).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineItem {
+    pub block_index: usize,
+    pub block_id: String,
+    pub level: u8,
+    pub title: String,
+}
+
+/// Collects every non-empty heading block in document order for the Page Outline.
+#[must_use]
+pub fn extract_page_outline(doc: &EditorDoc) -> Vec<OutlineItem> {
+    doc.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(block_index, block)| {
+            let EditorBlockKind::Heading { level } = &block.kind else {
+                return None;
+            };
+            let title = rain_core::inline_to_plain(&block.edit.text);
+            let title = title.trim().to_owned();
+            if title.is_empty() {
+                return None;
+            }
+            Some(OutlineItem {
+                block_index,
+                block_id: block.id.clone(),
+                level: *level,
+                title,
+            })
+        })
         .collect()
 }
 
@@ -112,7 +148,7 @@ impl EditorBlock {
             }
             BlockKind::Heading { level, text } => (
                 EditorBlockKind::Heading {
-                    level: (*level).clamp(1, 3),
+                    level: (*level).clamp(1, 6),
                 },
                 markdown_to_text_edit(text),
             ),
@@ -291,6 +327,7 @@ pub enum SlashCommand {
     Bullet,
     Numbered,
     Quote,
+    Callout,
     Code,
     Divider,
     Image,
@@ -310,6 +347,7 @@ impl SlashCommand {
         Self::Bullet,
         Self::Numbered,
         Self::Quote,
+        Self::Callout,
         Self::Code,
         Self::Divider,
         Self::Image,
@@ -330,6 +368,7 @@ impl SlashCommand {
             Self::Bullet => "Bullet list",
             Self::Numbered => "Numbered list",
             Self::Quote => "Quote",
+            Self::Callout => "Callout",
             Self::Code => "Code block",
             Self::Divider => "Divider",
             Self::Image => "Image",
@@ -351,6 +390,7 @@ impl SlashCommand {
             Self::Bullet => "- ",
             Self::Numbered => "1. ",
             Self::Quote => "> ",
+            Self::Callout => "[!note]",
             Self::Code => "```",
             Self::Divider => "---",
             Self::Image => "![]",
@@ -363,6 +403,7 @@ impl SlashCommand {
     /// Extra slash-menu search aliases for commands with multiple names.
     const fn aliases(self) -> &'static [&'static str] {
         match self {
+            Self::Callout => &["note", "tip", "warning", "callout-block"],
             Self::EmbedSheet => &["sheet-embed", "embed-sheet", "rain-sheet"],
             Self::EmbedQuery => &["query", "rain-query"],
             _ => &[],

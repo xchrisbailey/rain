@@ -25,9 +25,10 @@ use tempfile::TempDir;
 use tokio::runtime::Builder;
 
 use crate::app::{
-    ActiveView, ConnectionInfo, QueryEmbedState, RainApp, SheetEmbedState, app_spec,
+    ActiveView, ConnectionInfo, QueryEmbedState, RainApp, RightPanelTab, SheetEmbedState, app_spec,
     titlebar_for_state,
 };
+use crate::editor::model::parse_callout_prefix;
 use crate::editor::model::{EditorBlockKind, EditorDoc, SlashCommand};
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
@@ -37,6 +38,7 @@ use crate::spreadsheet_edit::{
     DateOrder, DecimalMark, EditMode, SHEET_FORMULA_INPUT_KEY, SheetRegion,
 };
 use crate::tabs::{SplitContent, TabTarget};
+use crate::ui::backlinks::extract_page_outline;
 use crate::ui::palette::{self, PaletteAction, PaletteEntry};
 
 const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
@@ -241,6 +243,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 44: Summary rollups and CSV/TSV paste into Markdown tables.
     scenario_43_rollups_and_tabular_paste(&mut rt, tmp.path(), &tokio_rt, &clipboard)?;
+
+    // Scenario 45: Page Outline, GFM callout cards, and Board drag-and-drop across themes.
+    scenario_44_editor_and_views_polish(&mut rt, tmp.path(), &tokio_rt)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -7339,6 +7344,257 @@ fn scenario_43_rollups_and_tabular_paste(
             rt.key_warnings()
         ));
     }
+    Ok(())
+}
+
+fn scenario_44_editor_and_views_polish(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    rt.enable_key_warnings();
+    let client = rt.state.client.clone();
+    let page = PagePath::new("PolishSmoke.md").map_err(|e| e.to_string())?;
+    let markdown = "---\n# keep comment\ntitle: Polish Smoke\nstatus: active\n---\n\n# Chapter One\n\nIntro paragraph.\n\n## Section Two\n\n> [!tip] Fast workflow\n\n> [!warning] Watch out\n\n### Deep Dive\n\nEnd.\n";
+    tokio_rt
+        .block_on(client.update_page_markdown(&page, markdown, None))
+        .map_err(|e| format!("scenario 44: seed page: {e}"))?;
+    rt.update(|app, _tx| app.open_page("PolishSmoke.md"));
+    pump_until(rt, "scenario 44: page open", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path == page && !doc.save_in_flight)
+    })?;
+    rt.frame(1.0 / 60.0);
+
+    let outline = rt
+        .state
+        .doc
+        .as_ref()
+        .map(extract_page_outline)
+        .ok_or("scenario 44: page doc missing")?;
+    let levels: Vec<u8> = outline.iter().map(|item| item.level).collect();
+    if levels != vec![1, 2, 3] {
+        return Err(format!("scenario 44: unexpected outline levels {levels:?}"));
+    }
+
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::OpenOutline));
+    });
+    rt.frame(1.0 / 60.0);
+    if !rt.state.backlinks_open || rt.state.right_panel_tab != RightPanelTab::Outline {
+        return Err("scenario 44: OpenOutline palette action failed".into());
+    }
+    if rt.find("inspector-tab-outline").is_none() {
+        return Err("scenario 44: outline tab missing".into());
+    }
+    let h2 = outline[1].clone();
+    let h2_key = format!("outline-item-{}", h2.block_id);
+    if rt.find(&h2_key).is_none() {
+        return Err(format!("scenario 44: outline item {h2_key} missing"));
+    }
+    rt.click(&h2_key);
+    rt.frame(1.0 / 60.0);
+    if rt
+        .state
+        .doc
+        .as_ref()
+        .is_none_or(|doc| doc.focused_block != h2.block_index)
+    {
+        return Err("scenario 44: outline click did not focus heading".into());
+    }
+
+    let (tip_id, warning_id) = {
+        let doc = rt.state.doc.as_ref().ok_or("scenario 44: doc missing")?;
+        let tip = doc
+            .blocks
+            .iter()
+            .find(|block| block.edit.text.starts_with("[!tip]"))
+            .ok_or("scenario 44: tip callout block missing")?;
+        if parse_callout_prefix(&tip.edit.text)
+            .map(|info| info.kind)
+            .is_none()
+        {
+            return Err("scenario 44: tip callout prefix not recognized".into());
+        }
+        let warning = doc
+            .blocks
+            .iter()
+            .find(|block| block.edit.text.starts_with("[!warning]"))
+            .ok_or("scenario 44: warning callout block missing")?;
+        (tip.id.clone(), warning.id.clone())
+    };
+    if rt.find(&format!("editor-callout-{tip_id}")).is_none()
+        || rt.find(&format!("editor-callout-{warning_id}")).is_none()
+    {
+        return Err("scenario 44: callout cards missing".into());
+    }
+    assert_no_overflows(rt, "scenario 44 (outline + callouts)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 44: key warnings in outline/callouts: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    rt.update(|app, _tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            if let Some(block) = doc
+                .blocks
+                .iter_mut()
+                .find(|block| block.edit.text.starts_with("[!tip]"))
+            {
+                block.edit.replace_text("[!tip] Fast workflow saved");
+            }
+            doc.mark_dirty();
+            app.flush_save(false);
+        }
+    });
+    pump_until(rt, "scenario 44: callout saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let disk = fs::read_to_string(vault.join("PolishSmoke.md")).unwrap_or_default();
+        if disk.contains("> [!tip] Fast workflow saved") {
+            if !disk.contains("> [!warning] Watch out") || !disk.contains("## Section Two") {
+                return Err(format!(
+                    "scenario 44: callout round-trip lost markdown:\n{disk}"
+                ));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("scenario 44: callout edit did not save:\n{disk}"));
+        }
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Kanban Board drag-and-drop updates frontmatter while preserving YAML comments and body.
+    let board_page = PagePath::new("Polish Board.md").map_err(|e| e.to_string())?;
+    let board_md = "---\n# keep comment\ntitle: Polish Board\nstatus: active\n---\n\n# Polish Board\n\nBoard body.\n";
+    tokio_rt
+        .block_on(client.update_page_markdown(&board_page, board_md, None))
+        .map_err(|e| format!("scenario 44: seed board page: {e}"))?;
+    send_cmd(rt, 'v', true);
+    rt.update(|app, _tx| app.select_saved_view(None));
+    pump_until(rt, "scenario 44: views rows", |app| {
+        app.active_view == ActiveView::Views
+            && !app.views.loading
+            && app.views.rows.iter().any(|row| row.path == board_page)
+    })?;
+    rt.click("views-layout-board");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find("views-board-col-done").is_none() {
+        return Err("scenario 44: board done column missing".into());
+    }
+    let board_idx = rt
+        .state
+        .views
+        .rows
+        .iter()
+        .position(|row| row.path == board_page)
+        .ok_or("scenario 44: board card missing")?;
+    let card_key = format!("views-card-{board_idx}");
+    let card_rect = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(card_key.as_str()))
+        .map(|element| element.rect)
+        .ok_or("scenario 44: board card rect missing")?;
+    let (sx, sy) = (card_rect[0] + 5.0, card_rect[1] + card_rect[3] * 0.5);
+    let (tx, ty) = rt
+        .find("views-board-col-done")
+        .ok_or("scenario 44: board done column point missing")?;
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_move(sx + 12.0, sy);
+    rt.frame(1.0 / 60.0);
+    if rt.state.views.dragging_card.as_ref() != Some(&board_page) {
+        return Err("scenario 44: card drag did not start".into());
+    }
+    rt.pointer_move(tx, ty);
+    rt.frame(1.0 / 60.0);
+    if rt.state.views.drag_over_column.as_deref() != Some("done") {
+        return Err("scenario 44: done column did not highlight on hover".into());
+    }
+    rt.pointer_up(tx, ty);
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 44: board drop saved", |app| {
+        app.views
+            .rows
+            .iter()
+            .find(|row| row.path == board_page)
+            .and_then(|row| row.properties.get("status"))
+            .map(String::as_str)
+            == Some("done")
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let disk = fs::read_to_string(vault.join("Polish Board.md")).unwrap_or_default();
+        if disk.contains("status: done") {
+            if !disk.contains("# keep comment") || !disk.ends_with("Board body.\n") {
+                return Err(format!(
+                    "scenario 44: board drop lost comment/body:\n{disk}"
+                ));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("scenario 44: board drop did not save:\n{disk}"));
+        }
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    rt.update(|app, _tx| app.open_page("PolishSmoke.md"));
+    pump_until(rt, "scenario 44: reopen polish page", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path == page && !doc.save_in_flight)
+    })?;
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+                app.sidebar_open = true;
+                app.backlinks_open = true;
+                app.right_panel_tab = RightPanelTab::Outline;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 44 (polish {preset:?} {mode:?})"))?;
+            if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                return Err(format!(
+                    "scenario 44: key warnings in polish ({preset:?} {mode:?}): {:?}",
+                    rt.key_warnings()
+                ));
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+        app.backlinks_open = false;
+        app.right_panel_tab = RightPanelTab::Backlinks;
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 44 (done)")?;
     Ok(())
 }
 

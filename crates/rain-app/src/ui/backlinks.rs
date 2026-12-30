@@ -1,9 +1,11 @@
-//! Collapsible right-hand Backlinks and Outgoing Links panel (`Cmd+Shift+B`).
+//! Collapsible right-hand inspector panel: Backlinks, Outgoing Links, and Page Outline.
 
 use rain_core::{Backlink, OutgoingLink, PagePath, VaultItemPath};
-use rune::{El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
 
-use crate::app::{RainApp, TITLEBAR_HEIGHT, WindowChrome};
+use crate::app::{RainApp, RightPanelTab, TITLEBAR_HEIGHT, WindowChrome};
+use crate::editor::model::EditorDoc;
+pub use crate::editor::model::{OutlineItem, extract_page_outline};
 use crate::ui::theme::ThemePalette;
 
 /// Cached backlinks and outgoing links for the active page.
@@ -15,20 +17,76 @@ pub struct BacklinksState {
     pub outgoing: Vec<OutgoingLink>,
 }
 
-/// Renders the 270 px right-hand Backlinks panel aligned to the unified top bar.
-pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
+fn tab_button(
+    palette: &ThemePalette,
+    key: &'static str,
+    label: String,
+    active: bool,
+    tab: RightPanelTab,
+) -> El {
+    let font = palette.ui_font(12.0, if active { 620.0 } else { 540.0 });
+    palette
+        .style_control(
+            el().key(key)
+                .role("tab")
+                .label(label.clone())
+                .focusable(true)
+                .press_on_return()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .min_h(26.0)
+                .fill(if active {
+                    palette.surface_active
+                } else {
+                    palette.well
+                })
+                .border(
+                    1.0,
+                    if active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                )
+                .hover(palette.surface_hover),
+        )
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            app.right_panel_tab = tab;
+        })
+        .child(
+            el().w_full().min_w(0.0).clip_x().center().child(
+                text(label)
+                    .font(font)
+                    .color(if active { palette.fg } else { palette.fg_muted })
+                    .truncate(),
+            ),
+        )
+}
+
+fn backlinks_content(state: &RainApp, palette: &ThemePalette) -> El {
     let header_style = palette.ui_font(12.0, 650.0);
     let title_style = palette.ui_font(13.0, 550.0);
     let snippet_style = palette.ui_font(11.5, 400.0);
 
-    let mut content = col().w_full().gap(14.0);
+    let mut content = col()
+        .key("inspector-backlinks-content")
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0);
 
     // Incoming Backlinks
-    let mut incoming_col = col().w_full().gap(6.0).child(
-        text(format!("Backlinks ({})", state.backlinks.backlinks.len()))
-            .font(header_style)
-            .color(palette.fg_muted),
-    );
+    let mut incoming_col = col()
+        .key("backlinks-incoming")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text(format!("Backlinks ({})", state.backlinks.backlinks.len()))
+                .font(header_style)
+                .color(palette.fg_muted),
+        );
     if state.backlinks.backlinks.is_empty() {
         incoming_col = incoming_col.child(
             text("No incoming backlinks.")
@@ -45,7 +103,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         col()
                             .key(format!("backlink-item-{i}"))
                             .role("button")
+                            .label(bl.source_title.clone())
                             .w_full()
+                            .min_w(0.0)
                             .padding(8.0)
                             .gap(3.0),
                     )
@@ -69,11 +129,16 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     }
 
     // Outgoing Links
-    let mut outgoing_col = col().w_full().gap(6.0).child(
-        text(format!("Outgoing ({})", state.backlinks.outgoing.len()))
-            .font(header_style)
-            .color(palette.fg_muted),
-    );
+    let mut outgoing_col = col()
+        .key("backlinks-outgoing")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(
+            text(format!("Outgoing ({})", state.backlinks.outgoing.len()))
+                .font(header_style)
+                .color(palette.fg_muted),
+        );
     if state.backlinks.outgoing.is_empty() {
         outgoing_col = outgoing_col.child(
             text("No outgoing links.")
@@ -92,6 +157,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         row()
                             .key(format!("outgoing-item-{i}"))
                             .role("button")
+                            .label(format!("[[{}]]", link.target_raw))
                             .w_full()
                             .min_w(0.0)
                             .padding(7.0)
@@ -134,6 +200,132 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     }
 
     content = content.child(incoming_col).child(outgoing_col);
+    content
+}
+
+fn outline_content(state: &RainApp, palette: &ThemePalette, items: &[OutlineItem]) -> El {
+    let snippet_style = palette.ui_font(11.5, 400.0);
+    let mut outline_col = col()
+        .key("inspector-outline-content")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0);
+
+    let Some(doc) = state.doc.as_ref() else {
+        return outline_col.child(
+            el().key("outline-empty").w_full().py(16.0).center().child(
+                text("No headings in this page yet")
+                    .font(snippet_style)
+                    .color(palette.fg_subtle),
+            ),
+        );
+    };
+    if items.is_empty() {
+        return outline_col.child(
+            el().key("outline-empty").w_full().py(16.0).center().child(
+                text("No headings in this page yet")
+                    .font(snippet_style)
+                    .color(palette.fg_subtle),
+            ),
+        );
+    }
+
+    for item in items {
+        let active = doc.focused_block == item.block_index;
+        let indent = f32::from(item.level.saturating_sub(1)) * 10.0;
+        let title_style = palette.ui_font(12.5, if active { 620.0 } else { 500.0 });
+        let block_id = item.block_id.clone();
+        let block_index = item.block_index;
+        let label = format!("{} (heading {})", item.title, item.level);
+        outline_col = outline_col.child(
+            el().key(format!("outline-item-{}", item.block_id))
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .press_on_return()
+                .w_full()
+                .min_w(0.0)
+                .pl(6.0 + indent)
+                .pr(6.0)
+                .py(4.0)
+                .min_h(26.0)
+                .gap(4.0)
+                .center_y()
+                .radius(palette.control_radius)
+                .fill(if active {
+                    palette.accent_soft
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(palette.surface_hover)
+                .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                    let block_id = block_id.clone();
+                    if let Some(doc) = app.doc.as_mut() {
+                        if block_index < doc.blocks.len() && doc.blocks[block_index].id == block_id
+                        {
+                            doc.focused_block = block_index;
+                        } else if let Some(pos) =
+                            doc.blocks.iter().position(|block| block.id == block_id)
+                        {
+                            doc.focused_block = pos;
+                        }
+                    }
+                    let key = EditorDoc::block_key(&block_id);
+                    tx.focus(key.clone(), false);
+                    tx.scroll_into_view_in("editor-pane", key);
+                })
+                .child(
+                    el().grow(1.0).min_w(0.0).clip_x().child(
+                        text(item.title.clone())
+                            .font(title_style)
+                            .color(if active {
+                                palette.accent
+                            } else {
+                                palette.fg_muted
+                            })
+                            .truncate(),
+                    ),
+                ),
+        );
+    }
+    outline_col
+}
+
+/// Renders the 270 px right-hand inspector panel aligned to the unified top bar.
+pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
+    let header_style = palette.ui_font(12.0, 650.0);
+    let outline_items = state
+        .doc
+        .as_ref()
+        .map(extract_page_outline)
+        .unwrap_or_default();
+    let outline_count = outline_items.len();
+    let outline_label = if outline_count == 0 {
+        "Outline".to_owned()
+    } else {
+        format!("Outline ({outline_count})")
+    };
+    let tab = state.right_panel_tab;
+
+    let backlinks_tab = tab_button(
+        palette,
+        "inspector-tab-backlinks",
+        "Backlinks".to_owned(),
+        tab == RightPanelTab::Backlinks,
+        RightPanelTab::Backlinks,
+    );
+    let outline_tab = tab_button(
+        palette,
+        "inspector-tab-outline",
+        outline_label,
+        tab == RightPanelTab::Outline,
+        RightPanelTab::Outline,
+    );
+
+    let content = match tab {
+        RightPanelTab::Backlinks => backlinks_content(state, palette),
+        RightPanelTab::Outline => outline_content(state, palette, &outline_items),
+    };
 
     let inset = if palette.floating_sidebar {
         palette.sidebar_inset
@@ -146,7 +338,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         chrome.bar_height
     };
     let panel = palette
-        .style_sidebar(col().key("backlinks-panel").w_full().h_full())
+        .style_sidebar(col().key("backlinks-panel").w_full().h_full().min_w(0.0))
         .child(
             row()
                 .key("backlinks-topbar")
@@ -172,9 +364,22 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         )
         .child(el().w_full().h(1.0).fill(palette.border))
         .child(
+            row()
+                .key("inspector-tabs")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .padding(8.0)
+                .child(backlinks_tab)
+                .child(outline_tab),
+        )
+        .child(el().w_full().h(1.0).fill(palette.border))
+        .child(
             col()
+                .key("inspector-body")
                 .grow(1.0)
                 .min_h(0.0)
+                .min_w(0.0)
                 .w_full()
                 .padding(12.0)
                 .scroll(ScrollSpec::default())

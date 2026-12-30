@@ -13,7 +13,8 @@ use rain_app::editor::inline::{
     WIKILINK_PILL_PREFIX, apply_inline_shortcut, markdown_to_text_edit, text_edit_to_markdown,
 };
 use rain_app::editor::model::{
-    EditorBlockKind, EditorDoc, SlashCommand, compute_numbered_ordinals,
+    CalloutKind, EditorBlockKind, EditorDoc, SlashCommand, compute_numbered_ordinals,
+    extract_page_outline, parse_callout_prefix,
 };
 use rain_app::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
@@ -1728,4 +1729,192 @@ fn slash_commands_insert_live_embed_blocks_in_edit_mode() {
         }
         other => panic!("expected rain-query raw extension, got {other:?}"),
     }
+}
+
+#[test]
+fn extract_page_outline_returns_exact_h1_to_h6_hierarchy_in_order() {
+    let doc = sample_doc(vec![
+        Block {
+            id: "b0".into(),
+            indent: 0,
+            kind: BlockKind::Heading {
+                level: 1,
+                text: "Chapter One".into(),
+            },
+        },
+        Block {
+            id: "b1".into(),
+            indent: 0,
+            kind: BlockKind::Paragraph {
+                text: "Intro paragraph.".into(),
+            },
+        },
+        Block {
+            id: "b2".into(),
+            indent: 0,
+            kind: BlockKind::Heading {
+                level: 2,
+                text: "Section **Two**".into(),
+            },
+        },
+        Block {
+            id: "b3".into(),
+            indent: 0,
+            kind: BlockKind::Heading {
+                level: 3,
+                text: "Sub *three*".into(),
+            },
+        },
+        Block {
+            id: "b4".into(),
+            indent: 0,
+            kind: BlockKind::Heading {
+                level: 4,
+                text: "Fourth".into(),
+            },
+        },
+        Block {
+            id: "b5".into(),
+            indent: 0,
+            kind: BlockKind::Heading {
+                level: 5,
+                text: "Fifth".into(),
+            },
+        },
+        Block {
+            id: "b6".into(),
+            indent: 0,
+            kind: BlockKind::Heading {
+                level: 6,
+                text: "Sixth".into(),
+            },
+        },
+        Block {
+            id: "b7".into(),
+            indent: 0,
+            kind: BlockKind::Heading {
+                level: 2,
+                text: "   ".into(),
+            },
+        },
+    ]);
+
+    let outline = extract_page_outline(&doc);
+    assert_eq!(outline.len(), 6);
+    let levels: Vec<u8> = outline.iter().map(|item| item.level).collect();
+    assert_eq!(levels, vec![1, 2, 3, 4, 5, 6]);
+    let titles: Vec<&str> = outline.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "Chapter One",
+            "Section Two",
+            "Sub three",
+            "Fourth",
+            "Fifth",
+            "Sixth",
+        ]
+    );
+    assert_eq!(outline[0].block_id, "b0");
+    assert_eq!(outline[0].block_index, 0);
+    assert_eq!(outline[1].block_id, "b2");
+    assert_eq!(outline[1].block_index, 2);
+    assert_eq!(outline[5].block_id, "b6");
+    assert_eq!(outline[5].block_index, 6);
+
+    // H4-H6 levels survive serialization instead of clamping to H3.
+    let core = doc.to_core_blocks();
+    assert!(matches!(core[4].kind, BlockKind::Heading { level: 4, .. }));
+    assert!(matches!(core[6].kind, BlockKind::Heading { level: 6, .. }));
+    assert!(matches!(core[7].kind, BlockKind::Heading { level: 2, .. }));
+}
+
+#[test]
+fn parse_callout_prefix_parses_all_five_kinds_case_insensitively_and_ignores_quotes() {
+    let cases = [
+        (
+            "[!note] Optional title\nBody text",
+            CalloutKind::Note,
+            "NOTE",
+            "Optional title",
+        ),
+        (
+            "[!TIP] Fast shortcut",
+            CalloutKind::Tip,
+            "TIP",
+            "Fast shortcut",
+        ),
+        (
+            "[!Important]\nKey detail",
+            CalloutKind::Important,
+            "IMPORTANT",
+            "Important",
+        ),
+        (
+            "[!wArNiNg] Careful",
+            CalloutKind::Warning,
+            "WARNING",
+            "Careful",
+        ),
+        (
+            "[!caution]\nStop",
+            CalloutKind::Caution,
+            "CAUTION",
+            "Caution",
+        ),
+    ];
+    for (text, kind, label, title) in cases {
+        let info = parse_callout_prefix(text).expect(text);
+        assert_eq!(info.kind, kind);
+        assert_eq!(info.kind.label(), label);
+        assert_eq!(info.title, title);
+        assert!(info.body_start <= text.len());
+    }
+
+    let multi = parse_callout_prefix("[!note] Optional title\nBody text").unwrap();
+    assert_eq!(multi.body_start, "[!note] Optional title\n".len());
+    let single = parse_callout_prefix("[!tip] Great shortcut").unwrap();
+    assert_eq!(single.body_start, "[!tip] Great shortcut".len());
+
+    for ordinary in [
+        "Ordinary quote",
+        "> not stripped by parser",
+        "[!unknown] nope",
+        "[!note",
+        "[]",
+        "",
+        "Some [!note] mid-quote",
+    ] {
+        assert!(parse_callout_prefix(ordinary).is_none(), "{ordinary}");
+    }
+}
+
+#[test]
+fn slash_callout_converts_paragraph_to_note_quote_with_ready_caret() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph { text: "".into() },
+    }]);
+    doc.blocks[0].edit = TextEdit::new("/callout").rich();
+    sync_slash_menu(&mut doc, 0);
+    assert!(doc.slash_menu.is_some());
+    assert!(SlashCommand::filter("callout").contains(&SlashCommand::Callout));
+    assert_eq!(SlashCommand::Callout.label(), "Callout");
+    assert_eq!(SlashCommand::Callout.hint(), "[!note]");
+    assert!(apply_slash_command(&mut doc, SlashCommand::Callout));
+    assert_eq!(doc.blocks[0].kind, EditorBlockKind::Quote);
+    assert_eq!(doc.blocks[0].edit.text, "[!note] ");
+    assert_eq!(doc.blocks[0].edit.anchor, "[!note] ".len());
+    assert_eq!(doc.blocks[0].edit.focus, "[!note] ".len());
+    assert!(doc.dirty);
+    assert_eq!(doc.focused_block, 0);
+    assert_eq!(
+        parse_callout_prefix(&doc.blocks[0].edit.text).unwrap().kind,
+        CalloutKind::Note
+    );
+    assert!(matches!(
+        &doc.to_core_blocks()[0].kind,
+        BlockKind::Quote { text } if text == "[!note] "
+    ));
 }
