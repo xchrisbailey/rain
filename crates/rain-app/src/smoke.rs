@@ -210,6 +210,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 34: Export the open Page as standalone HTML and pure-Rust PDF.
     scenario_31_page_export(&mut rt, tmp.path())?;
 
+    // Scenario 35: Knowledge Graph global/local views, filtering, inspector, and live refresh.
+    scenario_34_knowledge_graph(&mut rt, tmp.path(), &tokio_rt)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -6360,4 +6363,173 @@ fn assert_no_overflows(rt: &Runtime<RainApp>, label: &str) -> Result<(), String>
         return Err(format!("traffic-light overlaps in {label}: {overlaps:?}"));
     }
     Ok(())
+}
+
+fn scenario_34_knowledge_graph(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    // Cmd+Shift+G opens the global Knowledge Graph with seeded pages and wikilink edges.
+    send_cmd(rt, 'g', true);
+    pump_until(rt, "scenario 34: global graph loaded", |app| {
+        app.active_view == ActiveView::Graph
+            && !app.graph.loading
+            && app.graph.graph.nodes.iter().any(|n| n.id == "Welcome.md")
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("graph-canvas").is_none() || rt.find("graph-stats").is_none() {
+        return Err("scenario 34: graph canvas or stats badge missing".into());
+    }
+    for expected in ["Welcome.md", "Inbox.md", "Rain Guide.md"] {
+        if !rt
+            .state
+            .graph
+            .layout
+            .nodes
+            .iter()
+            .any(|n| n.node.id == expected)
+        {
+            return Err(format!(
+                "scenario 34: expected {expected} in global graph layout"
+            ));
+        }
+    }
+    if !rt.state.graph.layout.edges.iter().any(|(s, t, resolved)| {
+        *resolved
+            && rt.state.graph.layout.nodes[*s].node.id == "Welcome.md"
+            && rt.state.graph.layout.nodes[*t].node.id == "Inbox.md"
+    }) {
+        return Err("scenario 34: Welcome.md -> Inbox.md wikilink edge missing".into());
+    }
+    assert_no_overflows(rt, "scenario 34 (global graph)")?;
+
+    // Select Welcome and open it from the inspector.
+    let welcome_idx = rt
+        .state
+        .graph
+        .layout
+        .nodes
+        .iter()
+        .position(|n| n.node.id == "Welcome.md")
+        .ok_or("scenario 34: Welcome node index missing")?;
+    rt.click(&format!("graph-node-{welcome_idx}"));
+    rt.frame(1.0 / 60.0);
+    if rt.state.graph.selected_node.as_deref() != Some("Welcome.md") {
+        return Err("scenario 34: clicking graph node did not select it".into());
+    }
+    if rt.find("graph-selected-card").is_none() || rt.find("graph-open-selected").is_none() {
+        return Err("scenario 34: graph inspector or Open Page missing".into());
+    }
+    rt.click("graph-open-selected");
+    pump_until(rt, "scenario 34: open selected graph page", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Welcome.md")
+    })?;
+
+    // Local mode scopes to the active Page (Welcome.md) with 1-hop and 2-hop toggles.
+    rt.update(|app, _tx| app.open_graph_view(true));
+    pump_until(rt, "scenario 34: local graph loaded", |app| {
+        app.active_view == ActiveView::Graph
+            && !app.graph.loading
+            && app.graph.filter.local_center.as_ref().map(PagePath::as_str) == Some("Welcome.md")
+    })?;
+    rt.frame(1.0 / 60.0);
+    for expected in ["Welcome.md", "Inbox.md", "Rain Guide.md"] {
+        if !rt
+            .state
+            .graph
+            .layout
+            .nodes
+            .iter()
+            .any(|n| n.node.id == expected)
+        {
+            return Err(format!(
+                "scenario 34: expected {expected} in 1-hop local graph"
+            ));
+        }
+    }
+    if rt.find("graph-depth-1").is_none() || rt.find("graph-depth-2").is_none() {
+        return Err("scenario 34: local depth toggles missing".into());
+    }
+    rt.click("graph-depth-2");
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 34 (local graph)")?;
+
+    // Search filters nodes live.
+    rt.update(|app, _tx| {
+        app.graph.search_edit.replace_text("Inbox");
+    });
+    pump_until(rt, "scenario 34: graph search filter", |app| {
+        app.graph
+            .layout
+            .nodes
+            .iter()
+            .any(|n| n.node.id == "Inbox.md")
+            && app.graph.layout.nodes.iter().all(|n| {
+                n.node.id.to_ascii_lowercase().contains("inbox")
+                    || n.node.title.to_ascii_lowercase().contains("inbox")
+            })
+    })?;
+    rt.update(|app, _tx| {
+        app.graph.search_edit.replace_text("");
+    });
+    pump_until(rt, "scenario 34: graph search cleared", |app| {
+        app.graph.layout.nodes.len() >= 3
+    })?;
+
+    // Live WebSocket update refreshes the open graph when a new linked Page is created.
+    let live_path = PagePath::new("Graph Live.md").map_err(|e| format!("scenario 34: {e}"))?;
+    let current_client = rt.state.client.clone();
+    tokio_rt
+        .block_on(current_client.create_page(
+            &live_path,
+            Some("Graph Live"),
+            Some("# Graph Live\n\nLinks [[Welcome]].\n"),
+        ))
+        .map_err(|e| format!("scenario 34: create live page failed: {e}"))?;
+    pump_until(rt, "scenario 34: live graph refresh", |app| {
+        app.active_view == ActiveView::Graph
+            && !app.graph.loading
+            && app
+                .graph
+                .graph
+                .nodes
+                .iter()
+                .any(|n| n.id == "Graph Live.md")
+            && app
+                .graph
+                .layout
+                .nodes
+                .iter()
+                .any(|n| n.node.id == "Graph Live.md")
+    })?;
+    if !vault.join("Graph Live.md").is_file() {
+        return Err("scenario 34: live page file missing on disk".into());
+    }
+
+    // Zero layout overflows across all 4 theme presets in Light and Dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+                app.open_graph_view(false);
+            });
+            pump_until(rt, "scenario 34: themed graph loaded", |app| {
+                app.active_view == ActiveView::Graph && !app.graph.loading
+            })?;
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 34 (graph {preset:?} {mode:?})"))?;
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 34 (done)")
 }

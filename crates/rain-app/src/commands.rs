@@ -211,6 +211,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         |s| s.open_daily_note(None),
     ));
     items.push(menu_item(
+        "nav.graph",
+        "Navigate",
+        "Graph View",
+        Some("mod+shift+g"),
+        |s| s.open_graph_view(false),
+    ));
+    items.push(menu_item(
         "view.sidebar",
         "View",
         "Toggle Sidebar",

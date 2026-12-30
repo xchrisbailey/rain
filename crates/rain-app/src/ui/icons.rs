@@ -54,6 +54,13 @@ pub static CHECK_SQUARE: Icon = Icon {
     body: r#"<rect x="2.25" y="2.25" width="11.5" height="11.5" rx="2.5" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M5.2 8.2L7.1 10.1L10.9 5.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
 
+/// Knowledge Graph network icon: three connected nodes.
+pub static GRAPH: Icon = Icon {
+    name: "rain-graph",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="3.6" r="1.9" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="3.8" cy="11.7" r="1.9" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="12.2" cy="11.7" r="1.9" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M6.9 5.2L4.7 9.9M9.1 5.2L11.3 9.9M5.7 11.7H10.3" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" fill="none"/>"#,
+};
+
 /// Document page icon.
 pub static FILE_TEXT: Icon = Icon {
     name: "rain-file-text",

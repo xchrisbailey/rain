@@ -18,8 +18,9 @@ use rain_core::{
     PageRevision, PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview,
     SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary,
     TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem,
-    VaultEvent, VaultItemPath, column_letters, default_settings_path, parse_rain_query_spec,
-    parse_rain_sheet_spec, resolve_attachment_path, resolve_vault_path_from_env,
+    VaultEvent, VaultGraph, VaultItemPath, column_letters, default_settings_path,
+    parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
+    resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -96,6 +97,7 @@ use crate::editor::ops::{
     set_code_block_language, undo_doc,
 };
 use crate::editor::properties::{add_page_tag, set_page_property};
+use crate::graph::compute_graph_layout;
 use crate::history::{NavHistory, NavLocation};
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
@@ -107,6 +109,7 @@ use crate::tabs::{SplitContent, SplitPaneState, TabTarget, WorkspaceTabs};
 use crate::ui::backlinks::BacklinksState;
 use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
+use crate::ui::graph_view::{GRAPH_MAX_ZOOM, GRAPH_MIN_ZOOM, GraphViewState};
 use crate::ui::home_view::{self, CaptureKind, HomeViewState};
 use crate::ui::pair_modal::PairModalState;
 use crate::ui::palette::PaletteState;
@@ -148,7 +151,7 @@ use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
-    folder_modal, pair_modal, palette, quit_modal, settings_modal, sidebar, split_view,
+    folder_modal, graph_view, pair_modal, palette, quit_modal, settings_modal, sidebar, split_view,
     spreadsheet_view, tabs_bar, template_modal, todos_view, trash_view,
 };
 
@@ -168,6 +171,7 @@ pub enum ActiveView {
     Todos,
     Calendar,
     Trash,
+    Graph,
     Spreadsheet,
 }
 
@@ -531,6 +535,8 @@ pub enum AppMsg {
         item: VaultItemPath,
         bundle: BacklinksBundle,
     },
+    GraphLoaded(VaultGraph),
+    GraphLoadFailed(String),
     PairStarted(PairStartInfo),
     DevicesLoaded(Vec<DeviceInfo>),
     DeviceRevoked(String),
@@ -680,6 +686,7 @@ pub struct RainApp {
     pub sheet_region: SheetRegion,
     pub calendar: CalendarAppState,
     pub trash: TrashViewState,
+    pub graph: GraphViewState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
     pub settings_modal: Option<SettingsModalState>,
@@ -958,6 +965,7 @@ impl RainApp {
                 loaded: true,
                 ..TrashViewState::default()
             },
+            graph: GraphViewState::default(),
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
             settings_modal: None,
@@ -2763,9 +2771,11 @@ impl RainApp {
         match loc {
             NavLocation::Page(path) => self.pages.iter().any(|p| &p.path == path),
             NavLocation::Spreadsheet(path) => self.spreadsheets.iter().any(|s| &s.path == path),
-            NavLocation::Home | NavLocation::Todos | NavLocation::Calendar | NavLocation::Trash => {
-                true
-            }
+            NavLocation::Home
+            | NavLocation::Todos
+            | NavLocation::Calendar
+            | NavLocation::Trash
+            | NavLocation::Graph => true,
         }
     }
 
@@ -2786,6 +2796,7 @@ impl RainApp {
             NavLocation::Todos => self.open_todos_view(),
             NavLocation::Calendar => self.open_calendar_view(),
             NavLocation::Trash => self.open_trash_view(),
+            NavLocation::Graph => self.open_graph_view(false),
         }
         self.nav_suppress_record = false;
     }
@@ -3001,6 +3012,193 @@ impl RainApp {
         self.trash.error = None;
         self.record_nav(NavLocation::Trash);
         self.refresh_trash();
+    }
+
+    /// Switches to the Knowledge Graph view, optionally scoping to the active Page's local neighborhood.
+    pub fn open_graph_view(&mut self, local_for_current: bool) {
+        self.flush_save_if_dirty();
+        self.active_view = ActiveView::Graph;
+        self.record_nav(NavLocation::Graph);
+        if local_for_current {
+            self.graph.filter.local_center = self.graph_local_center();
+        } else {
+            self.graph.filter.local_center = None;
+        }
+        self.graph.selected_node = None;
+        self.graph.hovered_node = None;
+        self.recompute_graph_layout();
+        self.refresh_graph();
+    }
+
+    /// Returns the Page used as the local-graph center: the open Page or selected resolved node.
+    fn graph_local_center(&self) -> Option<PagePath> {
+        self.doc.as_ref().map(|doc| doc.path.clone()).or_else(|| {
+            self.graph
+                .selected_node
+                .as_deref()
+                .and_then(|id| PagePath::new(id).ok())
+        })
+    }
+
+    /// Fetches the current vault knowledge graph from the server.
+    pub fn refresh_graph(&mut self) {
+        self.graph.loading = true;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.get_graph().await {
+                Ok(graph) => {
+                    let _ = tx.send(AppMsg::GraphLoaded(graph));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::GraphLoadFailed(e.to_string()));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Recomputes the deterministic force layout from the cached graph and active filters.
+    pub fn recompute_graph_layout(&mut self) {
+        self.graph.layout = compute_graph_layout(&self.graph.graph, &self.graph.filter);
+        let selected_missing = self.graph.selected_node.as_ref().is_some_and(|id| {
+            !self
+                .graph
+                .layout
+                .nodes
+                .iter()
+                .any(|node| &node.node.id == id)
+        });
+        if selected_missing {
+            self.graph.selected_node = None;
+        }
+        let hovered_missing = self.graph.hovered_node.as_ref().is_some_and(|id| {
+            !self
+                .graph
+                .layout
+                .nodes
+                .iter()
+                .any(|node| &node.node.id == id)
+        });
+        if hovered_missing {
+            self.graph.hovered_node = None;
+        }
+    }
+
+    /// Syncs the graph search TextEdit into the filter; returns true when the layout was recomputed.
+    pub fn sync_graph_filter(&mut self) -> bool {
+        let query = self.graph.search_edit.text.trim().to_owned();
+        if self.graph.filter.query == query {
+            return false;
+        }
+        self.graph.filter.query = query;
+        self.recompute_graph_layout();
+        true
+    }
+
+    /// Shows the global graph.
+    pub fn set_graph_global(&mut self) {
+        self.graph.filter.local_center = None;
+        self.recompute_graph_layout();
+    }
+
+    /// Scopes the graph to the active Page's neighborhood.
+    pub fn set_graph_local(&mut self) {
+        let Some(center) = self.graph_local_center() else {
+            return;
+        };
+        self.graph.filter.local_center = Some(center);
+        self.recompute_graph_layout();
+    }
+
+    /// Sets the local-graph BFS hop depth (1 or 2).
+    pub fn set_graph_local_depth(&mut self, depth: u8) {
+        self.graph.filter.local_depth = depth.clamp(1, 2);
+        self.recompute_graph_layout();
+    }
+
+    /// Adjusts canvas zoom, clamped to the supported range.
+    pub fn zoom_graph_by(&mut self, delta: f32) {
+        self.graph.zoom = (self.graph.zoom + delta).clamp(GRAPH_MIN_ZOOM, GRAPH_MAX_ZOOM);
+    }
+
+    /// Resets canvas zoom and pan.
+    pub fn reset_graph_zoom(&mut self) {
+        self.graph.zoom = 1.0;
+        self.graph.pan = [0.0, 0.0];
+    }
+
+    /// Cycles the graph tag filter through All and each tag present in the graph.
+    pub fn cycle_graph_tag_filter(&mut self) {
+        let mut tags = BTreeSet::new();
+        for node in &self.graph.graph.nodes {
+            for tag in &node.tags {
+                tags.insert(tag.clone());
+            }
+        }
+        let options: Vec<Option<String>> = std::iter::once(None)
+            .chain(tags.into_iter().map(Some))
+            .collect();
+        let current = self.graph.filter.tag.clone();
+        let index = options.iter().position(|opt| *opt == current).unwrap_or(0);
+        let next = options.get((index + 1) % options.len()).cloned().flatten();
+        self.graph.filter.tag = next;
+        self.recompute_graph_layout();
+    }
+
+    /// Cycles the graph folder filter through All and each folder present in the graph.
+    pub fn cycle_graph_folder_filter(&mut self) {
+        let mut folders = BTreeSet::new();
+        for node in &self.graph.graph.nodes {
+            if let Some(folder) = &node.folder {
+                folders.insert(folder.clone());
+            }
+        }
+        let options: Vec<Option<String>> = std::iter::once(None)
+            .chain(folders.into_iter().map(Some))
+            .collect();
+        let current = self.graph.filter.folder.clone();
+        let index = options.iter().position(|opt| *opt == current).unwrap_or(0);
+        let next = options.get((index + 1) % options.len()).cloned().flatten();
+        self.graph.filter.folder = next;
+        self.recompute_graph_layout();
+    }
+
+    /// Toggles unresolved wikilink targets in the graph.
+    pub fn toggle_graph_unresolved(&mut self) {
+        self.graph.filter.show_unresolved = !self.graph.filter.show_unresolved;
+        self.recompute_graph_layout();
+    }
+
+    /// Selects a node in the graph inspector.
+    pub fn select_graph_node(&mut self, id: String) {
+        self.graph.selected_node = Some(id);
+        self.graph.hovered_node = None;
+    }
+
+    /// Opens the selected graph node's Page (creating a new Page for unresolved targets).
+    pub fn open_selected_graph_node(&mut self) {
+        let Some(id) = self.graph.selected_node.clone() else {
+            return;
+        };
+        let Some(node) = self
+            .graph
+            .graph
+            .nodes
+            .iter()
+            .find(|node| node.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(path) = node.path {
+            self.open_page(path.as_str());
+        } else if node.unresolved {
+            self.open_or_create_wikilink(&node.title);
+        }
     }
 
     /// Fetches the current Trash list from the server.
@@ -4058,6 +4256,7 @@ impl RainApp {
         self.templates.clear();
         self.template_preferences = TemplatePreferences::default();
         self.trash = TrashViewState::default();
+        self.graph = GraphViewState::default();
         self.backlinks = BacklinksState::default();
         self.reset_file_transfer_for_switch();
         self.status_notice = None;
@@ -5154,6 +5353,9 @@ impl RainApp {
                     if self.active_view == ActiveView::Todos {
                         self.refresh_todos();
                     }
+                    if self.active_view == ActiveView::Graph && refresh_queries {
+                        self.refresh_graph();
+                    }
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
@@ -5556,6 +5758,14 @@ impl RainApp {
                     } else {
                         self.trash.error = Some(message);
                     }
+                }
+                AppMsg::GraphLoaded(graph) => {
+                    self.graph.graph = graph;
+                    self.graph.loading = false;
+                    self.recompute_graph_layout();
+                }
+                AppMsg::GraphLoadFailed(_message) => {
+                    self.graph.loading = false;
                 }
                 AppMsg::BacklinksLoaded { item, bundle } => {
                     let matches = match &item {
@@ -6063,6 +6273,10 @@ impl RainApp {
                 self.toggle_backlinks();
                 true
             }
+            ('g', true) => {
+                self.open_graph_view(false);
+                true
+            }
             ('0', false) => {
                 self.open_home_view();
                 true
@@ -6234,6 +6448,9 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
     if app.drain_messages() {
         changed = true;
     }
+    if app.sync_graph_filter() {
+        changed = true;
+    }
     if (app.active_view != ActiveView::Editor || app.doc.is_none())
         && (app.find.open || !app.find.matches.is_empty())
     {
@@ -6384,6 +6601,7 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         ActiveView::Todos => todos_view::view(state, &palette, chrome),
         ActiveView::Calendar => calendar_view::view(state, &palette, chrome),
         ActiveView::Trash => trash_view::view(state, &palette, chrome),
+        ActiveView::Graph => graph_view::view(state, &palette, chrome),
         ActiveView::Spreadsheet => spreadsheet_view::view(state, &palette, chrome),
     };
     let main_pane = if state.split_pane.open

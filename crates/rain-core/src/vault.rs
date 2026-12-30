@@ -20,6 +20,7 @@ use crate::domain::{
     TemplateSummary, TemplateVars, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath,
     render_template,
 };
+use crate::graph::VaultGraph;
 use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
     resolve_link_against,
@@ -2980,6 +2981,11 @@ impl Vault {
     /// Lists all indexed tags with Page counts.
     pub fn list_tags(&self) -> Result<Vec<TagSummary>, VaultError> {
         self.index.list_tags()
+    }
+
+    /// Builds the deterministic vault-wide wikilink graph from the derived index.
+    pub fn build_graph(&self) -> Result<VaultGraph, VaultError> {
+        self.index.build_graph()
     }
 
     /// Reads a page by exact path, path without `.md`, title, or filename stem without modifying disk.

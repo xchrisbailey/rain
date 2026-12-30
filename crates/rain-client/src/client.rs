@@ -7,7 +7,7 @@ use rain_core::{
     Frontmatter, Page, PagePath, PageQuery, PageQueryRow, PageRevision, PageSummary,
     RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
     SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TodoFilter, TodoItem,
-    TrashItem,
+    TrashItem, VaultGraph,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -203,6 +203,13 @@ impl RainClient {
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         let env: TagListEnvelope = decode_response(resp).await?;
         Ok(env.tags)
+    }
+
+    /// `GET /v1/graph`
+    pub async fn get_graph(&self) -> Result<VaultGraph, ClientError> {
+        let url = self.endpoint(&["v1", "graph"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
     }
 
     /// `GET /v1/pages/{*path}`

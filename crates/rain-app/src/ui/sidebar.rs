@@ -275,7 +275,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .label("Home")
                 .w_full()
                 .px(9.0)
-                .py(6.0)
+                .py(5.0)
                 .justify_between()
                 .center_y(),
             home_active,
@@ -321,7 +321,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .label("Today")
                 .w_full()
                 .px(9.0)
-                .py(6.0)
+                .py(5.0)
                 .justify_between()
                 .center_y(),
             today_active,
@@ -370,7 +370,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .label("Inbox")
                 .w_full()
                 .px(9.0)
-                .py(6.0)
+                .py(5.0)
                 .justify_between()
                 .center_y(),
             inbox_active,
@@ -426,7 +426,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .label("Todos")
                 .w_full()
                 .px(9.0)
-                .py(6.0)
+                .py(5.0)
                 .justify_between()
                 .center_y(),
             todos_active,
@@ -490,7 +490,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .label("Calendar")
                 .w_full()
                 .px(9.0)
-                .py(6.0)
+                .py(5.0)
                 .justify_between()
                 .center_y(),
             calendar_active,
@@ -536,6 +536,47 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     }
+
+    let graph_active = state.active_view == ActiveView::Graph;
+    let graph_row = palette
+        .style_nav_item(
+            row()
+                .key("sidebar-nav-graph")
+                .role("button")
+                .label("Graph")
+                .w_full()
+                .px(9.0)
+                .py(5.0)
+                .justify_between()
+                .center_y(),
+            graph_active,
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_graph_view(false);
+        })
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::GRAPH, 14.0).color(if graph_active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                }))
+                .child(
+                    text("Graph")
+                        .font(if graph_active {
+                            active_style
+                        } else {
+                            body_style
+                        })
+                        .color(if graph_active {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        }),
+                ),
+        );
 
     // Inline rename bar when active
     let rename_bar = state.renaming_item.as_ref().map(|(target_path, edit)| {
@@ -965,7 +1006,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let mut top_controls = col()
         .w_full()
         .px(10.0)
-        .gap(7.0)
+        .gap(6.0)
         .child(new_page_btn)
         .child(secondary_btns)
         .child(search_btn)
@@ -973,12 +1014,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             col()
                 .w_full()
                 .pt(2.0)
-                .gap(2.0)
+                .gap(1.0)
                 .child(home_row)
                 .child(today_row)
                 .child(inbox_row)
                 .child(todos_row)
-                .child(calendar_row),
+                .child(calendar_row)
+                .child(graph_row),
         );
     if state.file_transfer.file_drop_target == Some(DropTarget::Root) {
         top_controls = top_controls.child(

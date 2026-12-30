@@ -5534,3 +5534,326 @@ fn wait_save_dialog(rt: &mut Runtime<RainApp>, expected_name: &str) -> rune::Fil
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+fn graph_fixture_vault() -> TempDir {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path();
+    fs::write(
+        vault.join("Alpha.md"),
+        "---\ntags: [project]\n---\n\n# Alpha\n\nLinks [[Beta]] and [[Ghost]].\n",
+    )
+    .unwrap();
+    fs::create_dir_all(vault.join("Work")).unwrap();
+    fs::write(
+        vault.join("Work/Beta.md"),
+        "---\ntags: [project/sub]\n---\n\n# Beta\n\nBack to [[Gamma]].\n",
+    )
+    .unwrap();
+    fs::write(
+        vault.join("Work/Gamma.md"),
+        "# Gamma\n\nNo outgoing links.\n",
+    )
+    .unwrap();
+    fs::write(vault.join("Isolated.md"), "# Isolated\n").unwrap();
+    tmp
+}
+
+#[test]
+fn graph_view_global_local_search_zoom_inspector_and_live_refresh() {
+    let tmp = graph_fixture_vault();
+    let (mut rt, client, _settings_path) =
+        make_runtime_unseeded(tmp.path(), AppSettings::default());
+    rt.enable_key_warnings();
+
+    // Cmd+Shift+G opens the global Knowledge Graph and records nav history.
+    send_cmd(&mut rt, 'g', true);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Graph
+            && !app.graph.loading
+            && app.graph.graph.nodes.iter().any(|n| n.id == "Alpha.md")
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nav_history.current(), Some(&NavLocation::Graph));
+    assert!(rt.find("graph-canvas").is_some());
+    assert!(rt.find("graph-stats").is_some());
+    assert!(rt.find("graph-mode-global").is_some());
+    assert!(rt.find("graph-mode-local").is_some());
+    assert!(rt.find("graph-zoom-out").is_some());
+    assert!(rt.find("graph-zoom-reset").is_some());
+    assert!(rt.find("graph-zoom-in").is_some());
+    assert!(rt.find("graph-search-input").is_some());
+    assert!(rt.find("graph-inspector").is_some());
+    assert!(rt.find("graph-node-list").is_some());
+    assert!(rt.find("graph-node-0").is_some());
+    assert!(
+        rt.state
+            .graph
+            .layout
+            .nodes
+            .iter()
+            .any(|n| n.node.id == "unresolved:ghost" && n.node.unresolved)
+    );
+    assert!(rt.state.graph.layout.edges.iter().any(|(s, t, resolved)| {
+        !*resolved
+            && rt.state.graph.layout.nodes[*s].node.id == "Alpha.md"
+            && rt.state.graph.layout.nodes[*t].node.id == "unresolved:ghost"
+    }));
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in global graph: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in global graph: {:?}",
+        rt.key_warnings()
+    );
+
+    // Select a node from the inspector list and inspect its links.
+    let beta_idx = rt
+        .state
+        .graph
+        .layout
+        .nodes
+        .iter()
+        .position(|n| n.node.id == "Work/Beta.md")
+        .unwrap();
+    rt.click(&format!("graph-node-{beta_idx}"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.graph.selected_node.as_deref(),
+        Some("Work/Beta.md")
+    );
+    assert!(rt.find("graph-selected-card").is_some());
+    assert!(rt.find("graph-open-selected").is_some());
+    assert!(rt.find("graph-selected-links").is_some());
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in graph inspector: {:?}",
+        rt.key_warnings()
+    );
+
+    // Zoom buttons clamp cleanly and reset to 100%.
+    rt.click("graph-zoom-in");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.zoom > 1.0);
+    rt.click("graph-zoom-reset");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.graph.zoom, 1.0);
+    rt.click("graph-zoom-out");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.graph.zoom < 1.0);
+    rt.click("graph-zoom-reset");
+    rt.frame(1.0 / 60.0);
+
+    // Search narrows the rendered layout to matching nodes.
+    rt.update(|app, _tx| {
+        app.graph.search_edit.replace_text("Gamma");
+    });
+    pump_until(&mut rt, |app| {
+        app.graph.layout.nodes.len() == 1 && app.graph.layout.nodes[0].node.id == "Work/Gamma.md"
+    });
+    assert!(rt.find("graph-list-empty").is_none());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in filtered graph: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in filtered graph: {:?}",
+        rt.key_warnings()
+    );
+
+    rt.update(|app, _tx| {
+        app.graph.search_edit.replace_text("");
+    });
+    pump_until(&mut rt, |app| app.graph.layout.nodes.len() >= 5);
+
+    // Local mode uses the active Page (Alpha.md) as its BFS center.
+    rt.click("graph-mode-local");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("graph-depth-1").is_some());
+    assert!(rt.find("graph-depth-2").is_some());
+    let local_ids = |rt: &Runtime<RainApp>| -> Vec<String> {
+        rt.state
+            .graph
+            .layout
+            .nodes
+            .iter()
+            .map(|n| n.node.id.clone())
+            .collect()
+    };
+    let one_hop = local_ids(&rt);
+    assert!(one_hop.contains(&"Alpha.md".to_owned()));
+    assert!(one_hop.contains(&"Work/Beta.md".to_owned()));
+    assert!(one_hop.contains(&"unresolved:ghost".to_owned()));
+    assert!(!one_hop.contains(&"Work/Gamma.md".to_owned()));
+    assert!(!one_hop.contains(&"Isolated.md".to_owned()));
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in local graph: {:?}",
+        rt.key_warnings()
+    );
+
+    rt.click("graph-depth-2");
+    rt.frame(1.0 / 60.0);
+    let two_hop = local_ids(&rt);
+    assert!(two_hop.contains(&"Work/Gamma.md".to_owned()));
+    assert!(!two_hop.contains(&"Isolated.md".to_owned()));
+    assert!(rt.overflow_warnings().is_empty());
+
+    // Selecting a node and pressing Open Page navigates to that Page in the Editor.
+    let gamma_idx = rt
+        .state
+        .graph
+        .layout
+        .nodes
+        .iter()
+        .position(|n| n.node.id == "Work/Gamma.md")
+        .unwrap();
+    rt.click(&format!("graph-node-{gamma_idx}"));
+    rt.frame(1.0 / 60.0);
+    rt.click("graph-open-selected");
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Work/Gamma.md")
+    });
+    assert!(rt.find("graph-canvas").is_none());
+
+    // Back in the graph, a live server update refreshes the graph automatically.
+    rt.update(|app, _tx| app.open_graph_view(false));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Graph
+            && !app.graph.loading
+            && app.graph.graph.nodes.iter().any(|n| n.id == "Alpha.md")
+    });
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime
+        .block_on(client.create_page(
+            &PagePath::new("Live.md").unwrap(),
+            Some("Live"),
+            Some("# Live\n\n[[Beta]]\n"),
+        ))
+        .unwrap();
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Graph
+            && !app.graph.loading
+            && app.graph.graph.nodes.iter().any(|n| n.id == "Live.md")
+    });
+    assert!(
+        rt.state
+            .graph
+            .layout
+            .nodes
+            .iter()
+            .any(|n| n.node.id == "Live.md")
+    );
+
+    // Sidebar nav and palette entries open the graph.
+    rt.update(|app, _tx| app.open_home_view());
+    pump_until(&mut rt, |app| app.active_view == ActiveView::Home);
+    rt.click("sidebar-nav-graph");
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Graph && !app.graph.loading
+    });
+    rt.update(|app, _tx| {
+        app.open_page("Work/Beta.md");
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Work/Beta.md")
+    });
+    rt.update(|app, _tx| {
+        palette::execute_entry(app, PaletteEntry::Action(PaletteAction::OpenLocalGraph));
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Graph
+            && !app.graph.loading
+            && app.graph.filter.local_center.as_ref().map(PagePath::as_str) == Some("Work/Beta.md")
+    });
+    let center_ids: Vec<&str> = rt
+        .state
+        .graph
+        .layout
+        .nodes
+        .iter()
+        .map(|n| n.node.id.as_str())
+        .collect();
+    assert!(center_ids.contains(&"Work/Beta.md"));
+    assert!(center_ids.contains(&"Alpha.md"));
+    assert!(center_ids.contains(&"Work/Gamma.md"));
+    assert!(!center_ids.contains(&"Isolated.md"));
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in local graph: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in palette local graph: {:?}",
+        rt.key_warnings()
+    );
+
+    // Palette exposes both Knowledge Graph actions.
+    assert!(
+        PaletteAction::ALL.contains(&PaletteAction::OpenGraph)
+            && PaletteAction::ALL.contains(&PaletteAction::OpenLocalGraph)
+    );
+    assert_eq!(PaletteAction::OpenGraph.label(), "Open Knowledge Graph");
+    assert_eq!(
+        PaletteAction::OpenLocalGraph.label(),
+        "Open Local Graph for Current Page"
+    );
+}
+
+#[test]
+fn graph_view_renders_without_overflows_across_all_theme_presets_and_modes() {
+    let tmp = graph_fixture_vault();
+    let (mut rt, _client, _settings_path) =
+        make_runtime_unseeded(tmp.path(), AppSettings::default());
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+                app.open_graph_view(false);
+            });
+            pump_until(&mut rt, |app| {
+                app.active_view == ActiveView::Graph
+                    && !app.graph.loading
+                    && app.graph.layout.nodes.len() >= 5
+            });
+            rt.frame(1.0 / 60.0);
+            let first_idx = 0usize;
+            rt.click(&format!("graph-node-{first_idx}"));
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Graph ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps in Graph ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+
+            rt.update(|app, _tx| app.set_graph_local());
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in Local Graph ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+}

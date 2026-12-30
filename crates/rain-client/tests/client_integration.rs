@@ -4240,3 +4240,56 @@ async fn client_query_pages_round_trip() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_get_graph_round_trip() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let alpha = PagePath::new("Alpha.md").unwrap();
+    client
+        .create_page(
+            &alpha,
+            Some("Alpha"),
+            Some("---\ntags: [project]\n---\n\n# Alpha\n\n[[Beta]] and [[Missing]].\n"),
+        )
+        .await
+        .unwrap();
+    let beta = PagePath::new("Work/Beta.md").unwrap();
+    client
+        .create_page(&beta, Some("Beta"), Some("# Beta\n\n[[Alpha]]\n"))
+        .await
+        .unwrap();
+
+    let graph = client.get_graph().await.unwrap();
+    let alpha_node = graph.nodes.iter().find(|n| n.id == "Alpha.md").unwrap();
+    assert_eq!(alpha_node.path, Some(alpha));
+    assert_eq!(alpha_node.tags, vec!["project"]);
+    assert_eq!(alpha_node.degree, 3);
+    let beta_node = graph.nodes.iter().find(|n| n.id == "Work/Beta.md").unwrap();
+    assert_eq!(beta_node.folder.as_deref(), Some("Work"));
+    assert_eq!(beta_node.degree, 2);
+    let missing = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == "unresolved:missing")
+        .unwrap();
+    assert!(missing.unresolved);
+    assert_eq!(missing.title, "Missing");
+    assert_eq!(missing.degree, 1);
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| { e.source == "Alpha.md" && e.target == "Work/Beta.md" && e.resolved })
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| { e.source == "Alpha.md" && e.target == "unresolved:missing" && !e.resolved })
+    );
+
+    handle.shutdown().await;
+}

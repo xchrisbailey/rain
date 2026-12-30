@@ -1200,6 +1200,14 @@ pub(crate) async fn list_tags(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+pub(crate) async fn graph(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.build_graph() {
+        Ok(graph) => Json(graph).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
 pub(crate) async fn add_todo(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddTodoRequest>,

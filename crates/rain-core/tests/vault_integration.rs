@@ -1775,3 +1775,83 @@ fn query_pages_filters_columns_sorts_and_limits() {
         vec!["Alpha", "Beta"]
     );
 }
+
+#[test]
+fn build_graph_nodes_edges_tags_degrees_and_unresolved_targets() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let alpha = PagePath::new("Alpha.md").unwrap();
+    vault
+        .create_page(
+            alpha.clone(),
+            Some("Alpha".into()),
+            Some(
+                "---\ntags: [project, work/rain]\n---\n\n# Alpha\n\n[[Beta]] and [[Beta|Alias]] plus [[Ghost]] and [[ghost]].\n"
+                    .to_owned(),
+            ),
+        )
+        .unwrap();
+
+    let beta = PagePath::new("Work/Beta.md").unwrap();
+    vault
+        .create_page(
+            beta.clone(),
+            Some("Beta".into()),
+            Some("---\ntags: [project/sub]\n---\n\n# Beta\n\nBack to [[Alpha]].\n".to_owned()),
+        )
+        .unwrap();
+
+    let graph = vault.build_graph().unwrap();
+    let node_ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(
+        node_ids,
+        vec!["Alpha.md", "Work/Beta.md", "unresolved:ghost"]
+    );
+
+    let alpha_node = graph.nodes.iter().find(|n| n.id == "Alpha.md").unwrap();
+    assert_eq!(alpha_node.path, Some(alpha.clone()));
+    assert_eq!(alpha_node.title, "Alpha");
+    assert_eq!(alpha_node.folder, None);
+    assert_eq!(alpha_node.tags, vec!["project", "work/rain"]);
+    assert!(!alpha_node.unresolved);
+    assert_eq!(alpha_node.degree, 3);
+
+    let beta_node = graph.nodes.iter().find(|n| n.id == "Work/Beta.md").unwrap();
+    assert_eq!(beta_node.folder.as_deref(), Some("Work"));
+    assert_eq!(beta_node.tags, vec!["project/sub"]);
+    assert_eq!(beta_node.degree, 2);
+
+    let ghost = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == "unresolved:ghost")
+        .unwrap();
+    assert!(ghost.unresolved);
+    assert_eq!(ghost.path, None);
+    assert_eq!(ghost.title, "Ghost");
+    assert_eq!(ghost.folder, None);
+    assert!(ghost.tags.is_empty());
+    assert_eq!(ghost.degree, 1);
+
+    let mut edges: Vec<(&str, &str, bool)> = graph
+        .edges
+        .iter()
+        .map(|e| (e.source.as_str(), e.target.as_str(), e.resolved))
+        .collect();
+    edges.sort();
+    assert_eq!(
+        edges,
+        vec![
+            ("Alpha.md", "Work/Beta.md", true),
+            ("Alpha.md", "unresolved:ghost", false),
+            ("Work/Beta.md", "Alpha.md", true),
+        ]
+    );
+
+    // Deterministic across repeated rebuilds and after reopening the index.
+    assert_eq!(vault.build_graph().unwrap(), graph);
+    drop(vault);
+    let reopened = Vault::open(tmp.path()).unwrap();
+    assert_eq!(reopened.build_graph().unwrap(), graph);
+}

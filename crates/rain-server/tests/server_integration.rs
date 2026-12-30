@@ -2113,3 +2113,76 @@ async fn templates_rest_preferences_list_apply_and_events() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn graph_endpoint_returns_pages_tags_and_unresolved_edges() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    for (path, body) in [
+        (
+            "Alpha.md",
+            "---\ntags: [project]\n---\n\n# Alpha\n\nLinks [[Beta]] and [[Ghost]].\n",
+        ),
+        (
+            "Work/Beta.md",
+            "---\ntags: [project/sub]\n---\n\n# Beta\n\nBack to [[Alpha|alias]].\n",
+        ),
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/pages"))
+            .bearer_auth(tok)
+            .json(&json!({ "path": path, "title": path, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+    }
+
+    let unauthorized = client.get(format!("{base}/v1/graph")).send().await.unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let graph: rain_core::VaultGraph = client
+        .get(format!("{base}/v1/graph"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(ids.contains(&"Alpha.md"));
+    assert!(ids.contains(&"Work/Beta.md"));
+    assert!(ids.contains(&"unresolved:ghost"));
+    let alpha_node = graph.nodes.iter().find(|n| n.id == "Alpha.md").unwrap();
+    assert_eq!(alpha_node.tags, vec!["project"]);
+    let beta_node = graph.nodes.iter().find(|n| n.id == "Work/Beta.md").unwrap();
+    assert_eq!(beta_node.folder.as_deref(), Some("Work"));
+    assert!(
+        graph
+            .nodes
+            .iter()
+            .any(|n| n.id == "unresolved:ghost" && n.unresolved)
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| { e.source == "Alpha.md" && e.target == "Work/Beta.md" && e.resolved })
+    );
+    assert!(
+        graph
+            .edges
+            .iter()
+            .any(|e| { e.source == "Alpha.md" && e.target == "unresolved:ghost" && !e.resolved })
+    );
+
+    handle.shutdown().await;
+}

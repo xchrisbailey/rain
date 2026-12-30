@@ -13,6 +13,7 @@ use crate::domain::{
     OutgoingLink, Page, PagePath, PageRevision, PageSearchHit, SearchHit, SpreadsheetPath,
     SpreadsheetSearchHit, TagSummary, TodoItem, VaultItemPath,
 };
+use crate::graph::{GraphEdge, GraphNode, VaultGraph};
 use crate::markdown::{
     extract_page_tags, extract_tags, extract_wikilinks_from_blocks, inline_to_plain, normalize_tag,
     parse_markdown,
@@ -1066,6 +1067,130 @@ impl VaultIndex {
             }
         }
         Ok(out)
+    }
+
+    /// Builds the deterministic vault-wide wikilink graph from indexed pages, tags, and links.
+    pub fn build_graph(&self) -> Result<VaultGraph, VaultError> {
+        let pages = self.list_pages(None)?;
+        let mut nodes: BTreeMap<String, GraphNode> = BTreeMap::new();
+        for page in pages {
+            let id = page.path.as_str().to_owned();
+            let folder = page.path.folder().map(str::to_owned);
+            nodes.insert(
+                id.clone(),
+                GraphNode {
+                    id,
+                    path: Some(page.path),
+                    title: page.title,
+                    folder,
+                    tags: Vec::new(),
+                    degree: 0,
+                    unresolved: false,
+                },
+            );
+        }
+
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT page_path, tag FROM page_tags ORDER BY page_path ASC, tag ASC")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (page_path, tag) = row?;
+                if let Some(node) = nodes.get_mut(&page_path) {
+                    node.tags.push(tag);
+                }
+            }
+        }
+
+        let mut edges: BTreeMap<(String, String), bool> = BTreeMap::new();
+        let mut unresolved_titles: BTreeMap<String, String> = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT source_path, target_raw, target_norm, target_path
+                 FROM links
+                 ORDER BY source_path ASC, block_index ASC, target_raw ASC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (source_path, target_raw, target_norm, target_path) = row?;
+                if !nodes.contains_key(&source_path) {
+                    continue;
+                }
+                if let Some(target_path) = target_path {
+                    if target_path.ends_with(".md")
+                        && target_path != source_path
+                        && nodes.contains_key(&target_path)
+                    {
+                        edges.insert((source_path, target_path), true);
+                    }
+                    continue;
+                }
+                let key = target_norm.trim();
+                let title = target_raw.trim();
+                if key.is_empty() || title.is_empty() {
+                    continue;
+                }
+                let id = format!("unresolved:{key}");
+                unresolved_titles
+                    .entry(id.clone())
+                    .and_modify(|existing| {
+                        if title < existing.as_str() {
+                            *existing = title.to_owned();
+                        }
+                    })
+                    .or_insert_with(|| title.to_owned());
+                edges.insert((source_path, id), false);
+            }
+        }
+
+        let mut degrees: BTreeMap<String, usize> = BTreeMap::new();
+        for (source, target) in edges.keys() {
+            *degrees.entry(source.clone()).or_insert(0) += 1;
+            *degrees.entry(target.clone()).or_insert(0) += 1;
+        }
+        for (id, title) in unresolved_titles {
+            let degree = degrees.get(&id).copied().unwrap_or(0);
+            nodes.insert(
+                id.clone(),
+                GraphNode {
+                    id,
+                    path: None,
+                    title,
+                    folder: None,
+                    tags: Vec::new(),
+                    degree,
+                    unresolved: true,
+                },
+            );
+        }
+        for node in nodes.values_mut() {
+            if !node.unresolved {
+                node.degree = degrees.get(&node.id).copied().unwrap_or(0);
+            }
+        }
+
+        let edge_vec = edges
+            .into_iter()
+            .map(|((source, target), resolved)| GraphEdge {
+                source,
+                target,
+                resolved,
+            })
+            .collect();
+        Ok(VaultGraph {
+            nodes: nodes.into_values().collect(),
+            edges: edge_vec,
+        })
     }
 
     /// Returns outgoing wikilinks extracted from `source`.
