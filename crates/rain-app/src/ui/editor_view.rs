@@ -16,9 +16,10 @@ use crate::editor::model::{
 };
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
-    indent_block, reorder_block, split_block_on_enter, sync_raw_extension_body, sync_slash_menu,
-    sync_wikilink_menu, table_add_column, table_add_row, table_cycle_alignment,
-    table_remove_column, table_remove_row, toggle_raw_edit, toggle_todo_block,
+    extend_block_selection, indent_block, reorder_block, select_all_blocks, split_block_on_enter,
+    sync_raw_extension_body, sync_slash_menu, sync_wikilink_menu, table_add_column, table_add_row,
+    table_cycle_alignment, table_remove_column, table_remove_row, toggle_raw_edit,
+    toggle_todo_block,
 };
 use crate::editor::table::{EditableTable, TableAlign};
 use crate::ui::icons;
@@ -693,23 +694,44 @@ fn render_block_row(
 ) -> El {
     let indent_px = f32::from(block.indent) * 24.0;
     let id = block.id.clone();
+    let selected = state
+        .doc
+        .as_ref()
+        .is_some_and(|doc| doc.is_block_selected(idx));
 
     match &block.kind {
-        EditorBlockKind::Image { .. } => render_image_block(state, block, palette, indent_px),
-        EditorBlockKind::Divider => el()
-            .key(format!("editor-row-{id}"))
-            .w_full()
-            .pl(indent_px)
-            .py(10.0)
-            .child(el().w_full().h(1.0).fill(palette.border_strong)),
+        EditorBlockKind::Image { .. } => {
+            render_image_block(state, block, palette, indent_px, selected)
+        }
+        EditorBlockKind::Divider => {
+            let mut divider = el()
+                .key(format!("editor-row-{id}"))
+                .w_full()
+                .pl(indent_px)
+                .py(10.0);
+            if selected {
+                divider = divider
+                    .radius(palette.well_radius)
+                    .fill(palette.accent_soft);
+            }
+            divider.child(el().w_full().h(1.0).fill(palette.border_strong))
+        }
         EditorBlockKind::Table(table) => {
-            render_table_block(state, block, table, palette, indent_px)
+            render_table_block(state, block, table, palette, indent_px, selected)
         }
         EditorBlockKind::RawExtension {
             kind,
             body,
             raw_edit_open,
-        } => render_raw_extension_block(block, kind, body, *raw_edit_open, palette, indent_px),
+        } => render_raw_extension_block(
+            block,
+            kind,
+            body,
+            *raw_edit_open,
+            palette,
+            indent_px,
+            selected,
+        ),
         EditorBlockKind::Code { language } => {
             let lang_label = language.as_deref().unwrap_or("plain");
             let id_edit = id.clone();
@@ -817,6 +839,9 @@ fn render_block_row(
                 )
                 .fill(palette.rich_style.code_block_bg)
                 .child(header);
+            if selected {
+                frame = frame.fill(palette.accent_soft).radius(palette.well_radius);
+            }
             if picker_open {
                 frame = frame.child(render_code_lang_picker(state, &id, palette));
             }
@@ -850,8 +875,8 @@ fn render_block_row(
                     }
                 })
                 .on_input_paste(
-                    move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
-                        app.handle_editor_paste(&id_paste, content)
+                    move |app: &mut RainApp, content: &ClipboardContent, tx: &mut Tx| {
+                        app.handle_editor_paste(&id_paste, content, tx)
                     },
                 )
                 .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
@@ -862,6 +887,7 @@ fn render_block_row(
                     if let Some(doc) = app.doc.as_mut()
                         && doc.blocks.iter().any(|b| b.id == id_chg)
                     {
+                        doc.clear_block_selection();
                         apply_code_highlights(doc, is_dark);
                         doc.mark_dirty();
                     }
@@ -940,8 +966,8 @@ fn render_block_row(
                     }
                 })
                 .on_input_paste(
-                    move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
-                        app.handle_editor_paste(&id_paste, content)
+                    move |app: &mut RainApp, content: &ClipboardContent, tx: &mut Tx| {
+                        app.handle_editor_paste(&id_paste, content, tx)
                     },
                 )
                 .on_link(move |app: &mut RainApp, url: &str, _tx: &mut Tx| {
@@ -954,6 +980,7 @@ fn render_block_row(
                     if let Some(doc) = app.doc.as_mut()
                         && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
                     {
+                        doc.clear_block_selection();
                         check_live_prefix(doc, pos);
                         sync_slash_menu(doc, pos);
                         sync_wikilink_menu(doc, pos);
@@ -1050,6 +1077,9 @@ fn render_block_row(
                 _ => {}
             }
 
+            if selected {
+                r = r.radius(palette.well_radius).fill(palette.accent_soft);
+            }
             r.child(input)
         }
     }
@@ -1062,6 +1092,7 @@ fn render_raw_extension_block(
     raw_edit_open: bool,
     palette: &ThemePalette,
     indent_px: f32,
+    selected: bool,
 ) -> El {
     let id = block.id.clone();
     let mono_label = TextStyle::new(11.0, 600.0).family(Family::Mono);
@@ -1154,6 +1185,9 @@ fn render_raw_extension_block(
             .py(8.0)
             .gap(6.0),
     );
+    if selected {
+        card = card.fill(palette.accent_soft).radius(palette.well_radius);
+    }
     card = card.child(header);
 
     if raw_edit_open {
@@ -1197,6 +1231,7 @@ fn render_raw_extension_block(
                 if let Some(doc) = app.doc.as_mut()
                     && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
                 {
+                    doc.clear_block_selection();
                     doc.commit_interactive_edit(&change_key);
                     sync_raw_extension_body(doc, pos);
                     doc.mark_dirty();
@@ -1223,6 +1258,7 @@ fn render_table_block(
     table: &EditableTable,
     palette: &ThemePalette,
     indent_px: f32,
+    selected: bool,
 ) -> El {
     let id = block.id.clone();
     let cols = table.headers.len().max(1);
@@ -1389,6 +1425,9 @@ fn render_table_block(
         .child(toolbar)
         .child(el().w_full().h(1.0).fill(palette.border))
         .child(header_row);
+    if selected {
+        card = card.fill(palette.accent_soft);
+    }
 
     if !table.rows.is_empty() {
         card = card.child(el().w_full().h(1.0).fill(palette.border));
@@ -1531,6 +1570,7 @@ fn table_cell_input(
         })
         .on_input_change(move |app: &mut RainApp, _tx| {
             if let Some(doc) = app.doc.as_mut() {
+                doc.clear_block_selection();
                 doc.commit_interactive_edit(&change_key);
                 doc.mark_dirty();
             }
@@ -1621,6 +1661,7 @@ fn render_image_block(
     block: &EditorBlock,
     palette: &ThemePalette,
     indent_px: f32,
+    selected: bool,
 ) -> El {
     let EditorBlockKind::Image { url, .. } = &block.kind else {
         return el();
@@ -1650,6 +1691,9 @@ fn render_image_block(
         .radius(palette.well_radius)
         .fill(palette.surface)
         .border(1.0, palette.border);
+    if selected {
+        frame = frame.fill(palette.accent_soft);
+    }
 
     let visual = match image_state {
         Some(AttachmentImageState::Ready(img)) => {
@@ -1742,8 +1786,8 @@ fn render_image_block(
             }
         })
         .on_input_paste(
-            move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
-                app.handle_editor_paste(&id_paste, content)
+            move |app: &mut RainApp, content: &ClipboardContent, tx: &mut Tx| {
+                app.handle_editor_paste(&id_paste, content, tx)
             },
         )
         .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
@@ -1753,6 +1797,7 @@ fn render_image_block(
             if let Some(doc) = app.doc.as_mut()
                 && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
             {
+                doc.clear_block_selection();
                 let text_value = doc.blocks[pos].edit.text.clone();
                 if let EditorBlockKind::Image { alt, .. } = &mut doc.blocks[pos].kind {
                     *alt = text_value;
@@ -2266,6 +2311,95 @@ fn handle_block_key(app: &mut RainApp, block_id: &str, ev: &KeyEvent, tx: &mut T
     else {
         return false;
     };
+
+    let cmd_char = match &ev.key {
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        Key::Text(t) if ev.mods.cmd && t.chars().count() == 1 => {
+            t.chars().next().map(|c| c.to_ascii_lowercase())
+        }
+        _ => None,
+    };
+
+    // 0. Cross-block selection shortcuts and extension.
+    if cmd_char == Some('a')
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && app.doc.as_mut().is_some_and(select_all_blocks)
+    {
+        return true;
+    }
+
+    let block_range = app.doc.as_ref().and_then(|doc| {
+        let block = doc.blocks.get(pos)?;
+        let (start, end) = block.edit.range();
+        Some((start, end, block.edit.text.len()))
+    });
+    let extend_up = ev.key == Key::Up
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && block_range.is_some_and(|(start, end, _)| ev.mods.cmd || (start == 0 && end == 0));
+    let extend_down = ev.key == Key::Down
+        && ev.mods.shift
+        && !ev.mods.alt
+        && !ev.mods.ctrl
+        && block_range.is_some_and(|(start, end, len)| ev.mods.cmd || (start == len && end == len));
+    if extend_up || extend_down {
+        let delta = if extend_up { -1 } else { 1 };
+        if let Some(doc) = app.doc.as_mut()
+            && let Some(next_idx) = extend_block_selection(doc, delta)
+        {
+            if let Some(block) = doc.blocks.get(next_idx)
+                && block.is_text_editable()
+            {
+                tx.focus(EditorDoc::block_key(&block.id), false);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if app
+        .doc
+        .as_ref()
+        .is_some_and(|doc| doc.selected_blocks.is_some())
+    {
+        if ev.key == Key::Escape && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl {
+            if let Some(doc) = app.doc.as_mut() {
+                doc.clear_block_selection();
+            }
+            return true;
+        }
+        if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl {
+            let delta = if ev.mods.shift { -1 } else { 1 };
+            app.indent_selected_editor_blocks(delta);
+            return true;
+        }
+        if ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !ev.mods.shift {
+            if cmd_char == Some('c') {
+                app.copy_selected_editor_blocks(tx);
+                return true;
+            }
+            if cmd_char == Some('x') {
+                app.copy_selected_editor_blocks(tx);
+                app.delete_selected_editor_blocks(tx);
+                return true;
+            }
+        }
+        if (ev.key == Key::Backspace || ev.key == Key::Delete)
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+        {
+            app.delete_selected_editor_blocks(tx);
+            return true;
+        }
+        // Any other edit or typing dismisses the block selection and edits normally.
+        if let Some(doc) = app.doc.as_mut() {
+            doc.clear_block_selection();
+        }
+    }
 
     // 1. Slash menu keyboard navigation
     if let Some(menu) = app

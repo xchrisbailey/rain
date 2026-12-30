@@ -455,6 +455,8 @@ pub struct EditorDoc {
     pub next_seq: u64,
     pub slash_menu: Option<SlashMenuState>,
     pub wikilink_menu: Option<WikilinkMenuState>,
+    /// Inclusive `(anchor, focus)` block range for cross-block selection.
+    pub selected_blocks: Option<(usize, usize)>,
     pub conflict: Option<ConflictBanner>,
     /// Light/dark scheme currently reflected by code block syntax marks.
     pub highlight_dark: Option<bool>,
@@ -491,6 +493,7 @@ impl EditorDoc {
             next_seq,
             slash_menu: None,
             wikilink_menu: None,
+            selected_blocks: None,
             conflict: None,
             highlight_dark: None,
             edit_baseline: None,
@@ -515,6 +518,31 @@ impl EditorDoc {
     #[must_use]
     pub fn block_key(block_id: &str) -> String {
         format!("editor-block-{block_id}")
+    }
+
+    /// Returns the inclusive selected block range clamped to the current blocks.
+    #[must_use]
+    pub fn selected_block_range(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let (a, b) = self.selected_blocks?;
+        if self.blocks.is_empty() {
+            return None;
+        }
+        let last = self.blocks.len() - 1;
+        let lo = a.min(b).min(last);
+        let hi = a.max(b).min(last);
+        Some(lo..=hi)
+    }
+
+    /// Returns `true` when block `idx` lies inside the active cross-block selection.
+    #[must_use]
+    pub fn is_block_selected(&self, idx: usize) -> bool {
+        self.selected_block_range()
+            .is_some_and(|range| range.contains(&idx))
+    }
+
+    /// Clears any active cross-block selection.
+    pub fn clear_block_selection(&mut self) {
+        self.selected_blocks = None;
     }
 
     /// Serializes current blocks into core domain [`Block`]s.
@@ -576,6 +604,7 @@ impl EditorDoc {
         }
         self.slash_menu = None;
         self.wikilink_menu = None;
+        self.selected_blocks = None;
         self.edit_baseline = None;
         apply_code_highlights(self, highlight_dark);
         self.mark_dirty();

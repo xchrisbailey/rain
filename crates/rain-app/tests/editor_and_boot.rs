@@ -17,10 +17,12 @@ use rain_app::editor::model::{
 };
 use rain_app::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
-    indent_block, normalize_code_language, redo_doc, reorder_block, set_code_block_language,
-    split_block_on_enter, sync_raw_extension_body, sync_slash_menu, sync_wikilink_menu,
-    table_add_column, table_add_row, table_cycle_alignment, table_remove_column, table_remove_row,
-    toggle_raw_edit, toggle_todo_block, undo_doc,
+    copy_selected_blocks_markdown, delete_selected_blocks, extend_block_selection, indent_block,
+    indent_selected_blocks, normalize_code_language, paste_markdown_blocks, redo_doc,
+    reorder_block, select_all_blocks, set_code_block_language, split_block_on_enter,
+    sync_raw_extension_body, sync_slash_menu, sync_wikilink_menu, table_add_column, table_add_row,
+    table_cycle_alignment, table_remove_column, table_remove_row, toggle_raw_edit,
+    toggle_todo_block, undo_doc,
 };
 use rain_app::editor::table::{EditableTable, TableAlign};
 use rain_app::smoke::traffic_light_overlaps;
@@ -1166,6 +1168,183 @@ fn inline_link_apply_remove_round_trip_and_undo() {
         text_edit_to_markdown(&doc.blocks[0].edit),
         "Visit [Rain](https://example.com) Docs"
     );
+}
+
+#[test]
+fn paste_markdown_blocks_splits_blocks_preserves_inline_and_undoes_once() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph { text: "".into() },
+    }]);
+    doc.blocks[0].edit = TextEdit::new("").rich();
+    let markdown = "# Title\n\nHello **bold** [[Inbox]]\n\n- [ ] Ship\n- Bullet\n\n```rust\nfn main() {}\n```\n";
+    let focus = paste_markdown_blocks(&mut doc, 0, markdown).expect("multi-block paste applies");
+    assert_eq!(focus, 4);
+    assert_eq!(doc.focused_block, 4);
+    assert_eq!(doc.blocks.len(), 5);
+    assert!(doc.dirty);
+    assert!(doc.selected_blocks.is_none());
+
+    assert_eq!(doc.blocks[0].kind, EditorBlockKind::Heading { level: 1 });
+    assert_eq!(doc.blocks[0].edit.text, "Title");
+    assert_eq!(doc.blocks[1].kind, EditorBlockKind::Paragraph);
+    assert_eq!(doc.blocks[1].edit.text, "Hello bold Inbox");
+    assert!(
+        doc.blocks[1]
+            .edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == Mark::Bold)
+    );
+    assert!(doc.blocks[1].edit.marks().iter().any(|m| {
+        matches!(&m.mark, Mark::Pill(id) if id == &format!("{WIKILINK_PILL_PREFIX}Inbox"))
+    }));
+    assert_eq!(
+        text_edit_to_markdown(&doc.blocks[1].edit),
+        "Hello **bold** [[Inbox]]"
+    );
+    assert_eq!(doc.blocks[2].kind, EditorBlockKind::Todo { checked: false });
+    assert_eq!(doc.blocks[2].edit.text, "Ship");
+    assert_eq!(doc.blocks[3].kind, EditorBlockKind::Bullet);
+    assert_eq!(doc.blocks[3].edit.text, "Bullet");
+    assert_eq!(
+        doc.blocks[4].kind,
+        EditorBlockKind::Code {
+            language: Some("rust".into())
+        }
+    );
+    assert!(doc.blocks[4].edit.text.contains("fn main() {}"));
+    // Every pasted block receives a fresh unique ID.
+    let ids: std::collections::HashSet<&str> = doc.blocks.iter().map(|b| b.id.as_str()).collect();
+    assert_eq!(ids.len(), doc.blocks.len());
+
+    // One undo restores the original single empty paragraph.
+    assert!(undo_doc(&mut doc));
+    assert_eq!(doc.blocks.len(), 1);
+    assert_eq!(doc.blocks[0].edit.text, "");
+
+    // Single-line plain text and structured pastes into non-empty prose are left to TextEdit.
+    let mut plain_doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph { text: "".into() },
+    }]);
+    plain_doc.blocks[0].edit = TextEdit::new("").rich();
+    assert_eq!(paste_markdown_blocks(&mut plain_doc, 0, "hello"), None);
+    // Single-line structured paste into an empty paragraph converts it.
+    let focus = paste_markdown_blocks(&mut plain_doc, 0, "# Heading");
+    assert_eq!(focus, Some(0));
+    assert_eq!(
+        plain_doc.blocks[0].kind,
+        EditorBlockKind::Heading { level: 1 }
+    );
+    // Never intercepts into code blocks.
+    let mut code_doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Code {
+            language: None,
+            code: String::new(),
+        },
+    }]);
+    assert_eq!(paste_markdown_blocks(&mut code_doc, 0, "# A\n\nB"), None);
+}
+
+#[test]
+fn cross_block_selection_copy_delete_and_indent_undo_in_one_step() {
+    let mut doc = sample_doc(vec![
+        Block {
+            id: "b0".into(),
+            indent: 0,
+            kind: BlockKind::Paragraph { text: "One".into() },
+        },
+        Block {
+            id: "b1".into(),
+            indent: 0,
+            kind: BlockKind::Numbered {
+                number: 1,
+                text: "First".into(),
+            },
+        },
+        Block {
+            id: "b2".into(),
+            indent: 0,
+            kind: BlockKind::Numbered {
+                number: 2,
+                text: "Second".into(),
+            },
+        },
+        Block {
+            id: "b3".into(),
+            indent: 0,
+            kind: BlockKind::Paragraph {
+                text: "Tail".into(),
+            },
+        },
+    ]);
+
+    doc.focused_block = 0;
+    assert_eq!(extend_block_selection(&mut doc, 1), Some(1));
+    assert_eq!(doc.selected_blocks, Some((0, 1)));
+    assert_eq!(doc.focused_block, 1);
+    assert!(doc.is_block_selected(1));
+    assert_eq!(doc.selected_block_range(), Some(0..=1));
+    assert!(select_all_blocks(&mut doc));
+    assert_eq!(doc.selected_block_range(), Some(0..=3));
+
+    // Copying the numbered range keeps its ordinals and round-trips through parse_markdown.
+    doc.selected_blocks = Some((1, 2));
+    let copied = copy_selected_blocks_markdown(&doc).expect("copy succeeds");
+    assert!(copied.contains("1. First"), "{copied}");
+    assert!(copied.contains("2. Second"), "{copied}");
+    let reparsed = rain_core::parse_markdown(
+        PagePath::new("copy.md").unwrap(),
+        PageRevision::new(1),
+        &copied,
+    );
+    assert_eq!(reparsed.blocks.len(), 2);
+    assert_eq!(
+        reparsed.blocks[0].kind,
+        BlockKind::Numbered {
+            number: 1,
+            text: "First".into()
+        }
+    );
+    assert_eq!(
+        reparsed.blocks[1].kind,
+        BlockKind::Numbered {
+            number: 2,
+            text: "Second".into()
+        }
+    );
+
+    // Delete removes the selected range and undoes in one step.
+    let focus = delete_selected_blocks(&mut doc).expect("delete succeeds");
+    assert_eq!(focus, 1);
+    assert_eq!(doc.blocks.len(), 2);
+    assert_eq!(doc.blocks[0].edit.text, "One");
+    assert_eq!(doc.blocks[1].edit.text, "Tail");
+    assert!(doc.selected_blocks.is_none());
+    assert!(undo_doc(&mut doc));
+    assert_eq!(doc.blocks.len(), 4);
+    assert_eq!(doc.blocks[2].edit.text, "Second");
+
+    // Indent applies to every selected block and undoes in one step.
+    assert!(select_all_blocks(&mut doc));
+    assert!(indent_selected_blocks(&mut doc, 1));
+    assert!(doc.blocks.iter().all(|b| b.indent == 1));
+    assert!(undo_doc(&mut doc));
+    assert!(doc.blocks.iter().all(|b| b.indent == 0));
+
+    // Deleting all blocks leaves a fresh empty paragraph and undoes in one step.
+    assert!(select_all_blocks(&mut doc));
+    assert!(delete_selected_blocks(&mut doc).is_some());
+    assert_eq!(doc.blocks.len(), 1);
+    assert!(matches!(doc.blocks[0].kind, EditorBlockKind::Paragraph));
+    assert!(doc.blocks[0].edit.text.is_empty());
+    assert!(undo_doc(&mut doc));
+    assert_eq!(doc.blocks.len(), 4);
 }
 
 #[test]

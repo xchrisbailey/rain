@@ -2948,3 +2948,237 @@ fn editor_raw_extension_edit_saves_and_preserves_surrounding_blocks() {
         }
     }
 }
+
+#[test]
+fn editor_multiblock_paste_and_cross_block_edit_shortcuts() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    let path = PagePath::new("Multi Block.md").unwrap();
+    let create_path = path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(create_path, Some("Multi Block".into()), Some(String::new()));
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Multi Block.md" && !doc.dirty && !doc.save_in_flight
+            })
+    });
+
+    // Paste a multi-block Markdown document into the empty first paragraph.
+    let block_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let block_key = EditorDoc::block_key(&block_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            doc.blocks[0].edit.set_caret(0);
+        }
+        tx.focus(block_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let markdown = "# Plan\n\nHello **bold** [[Inbox]]\n\n- [ ] Ship\n- Bullet\n\n```rust\nfn main() {}\n```\n";
+    clipboard.set_content(ClipboardContent::new(markdown));
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.blocks.len() == 5 && !doc.dirty && !doc.save_in_flight)
+    });
+
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(doc.blocks[0].kind, EditorBlockKind::Heading { level: 1 });
+        assert_eq!(doc.blocks[1].kind, EditorBlockKind::Paragraph);
+        assert_eq!(doc.blocks[1].edit.text, "Hello bold Inbox");
+        assert!(
+            doc.blocks[1]
+                .edit
+                .marks()
+                .iter()
+                .any(|m| m.mark == rune::Mark::Bold)
+        );
+        assert!(
+            doc.blocks[1]
+                .edit
+                .marks()
+                .iter()
+                .any(|m| { matches!(&m.mark, rune::Mark::Pill(id) if id == "wikilink:Inbox") })
+        );
+        assert_eq!(doc.blocks[2].kind, EditorBlockKind::Todo { checked: false });
+        assert_eq!(doc.blocks[3].kind, EditorBlockKind::Bullet);
+        assert_eq!(
+            doc.blocks[4].kind,
+            EditorBlockKind::Code {
+                language: Some("rust".into())
+            }
+        );
+    }
+    let disk = fs::read_to_string(tmp.path().join("Multi Block.md")).unwrap();
+    assert!(disk.contains("# Plan"), "{disk}");
+    assert!(disk.contains("**bold**"), "{disk}");
+    assert!(disk.contains("[[Inbox]]"), "{disk}");
+    assert!(disk.contains("- [ ] Ship"), "{disk}");
+    assert!(disk.contains("```rust"), "{disk}");
+    assert!(!disk.contains("<!--"), "{disk}");
+
+    // One Cmd+Z undoes the entire multi-block paste.
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].edit.text, "");
+    }
+
+    // Build a three-paragraph page for cross-block selection, copy, indent, delete, and undo.
+    let path2 = PagePath::new("Select Blocks.md").unwrap();
+    let create_path2 = path2.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path2,
+            Some("Select Blocks".into()),
+            Some("One\n\nTwo\n\nThree".into()),
+        );
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Select Blocks.md"
+                    && doc.blocks.len() == 3
+                    && !doc.dirty
+                    && !doc.save_in_flight
+            })
+    });
+    let first_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let first_key = EditorDoc::block_key(&first_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            let end = doc.blocks[0].edit.text.len();
+            doc.blocks[0].edit.set_caret(end);
+        }
+        tx.focus(first_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Extend cross-block selection down one block via Cmd+Shift+Down.
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.doc.as_ref().unwrap().selected_blocks, Some((0, 1)));
+    assert!(rt.state.doc.as_ref().unwrap().is_block_selected(0));
+    assert!(rt.state.doc.as_ref().unwrap().is_block_selected(1));
+    assert!(!rt.state.doc.as_ref().unwrap().is_block_selected(2));
+
+    // Cmd+C copies the selected blocks as clean canonical GFM.
+    clipboard.set_content(ClipboardContent::new(""));
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |_| {
+        clipboard.text().as_deref().map(String::as_str) == Some("One\n\nTwo\n")
+    });
+
+    // Tab indents every selected block.
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(doc.blocks[0].indent, 1);
+        assert_eq!(doc.blocks[1].indent, 1);
+        assert_eq!(doc.blocks[2].indent, 0);
+    }
+    assert_eq!(rt.state.doc.as_ref().unwrap().selected_blocks, Some((0, 1)));
+
+    // Selection highlight renders without overflow across every preset and color mode.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "selection overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Backspace deletes the selected blocks and focuses the remaining one.
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].edit.text, "Three");
+        assert!(doc.selected_blocks.is_none());
+    }
+
+    // Cmd+Z restores the whole deleted selection in one step.
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(doc.blocks.len(), 3);
+        assert_eq!(doc.blocks[0].edit.text, "One");
+        assert_eq!(doc.blocks[1].edit.text, "Two");
+        assert_eq!(doc.blocks[2].edit.text, "Three");
+        assert_eq!(doc.blocks[0].indent, 1);
+        assert_eq!(doc.blocks[1].indent, 1);
+    }
+}

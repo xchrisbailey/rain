@@ -17,7 +17,8 @@ use rain_core::{
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{
-    App, Chrome, Env, FileDialogKind, Ime, Key, KeyEvent, Mods, Runtime, SaveFileChoice, TextEdit,
+    App, Chrome, ClipboardContent, Env, FileDialogKind, Ime, Key, KeyEvent, Mods, Runtime,
+    SaveFileChoice, TextEdit,
 };
 use tempfile::TempDir;
 use tokio::runtime::Builder;
@@ -174,6 +175,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 24: External link insertion (Cmd+L), auto-link paste, and click-to-open.
     scenario_19_external_links(&mut rt, tmp.path())?;
+
+    // Scenario 25: Multi-block Markdown paste and cross-block selection editing.
+    scenario_20_multiblock_paste_and_selection(&mut rt, tmp.path(), &clipboard)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -4971,6 +4975,212 @@ fn scenario_19_external_links(
             })
     })?;
     assert_no_overflows(rt, "scenario 19 (link removed)")?;
+    Ok(())
+}
+
+fn scenario_20_multiblock_paste_and_selection(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    clipboard: &rune::clipboard::MemoryClipboard,
+) -> Result<(), String> {
+    let page = PagePath::new("Multiblock Smoke.md").unwrap();
+    let create_path = page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Multiblock Smoke".into()),
+            Some(String::new()),
+        );
+    });
+    pump_until(rt, "scenario 20: multiblock page created", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Multiblock Smoke.md"
+                    && doc.blocks.len() == 1
+                    && !doc.dirty
+                    && !doc.save_in_flight
+            })
+    })?;
+
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.first())
+        .map(|b| b.id.clone())
+        .ok_or_else(|| "scenario 20: missing paste target block".to_owned())?;
+    let block_key = EditorDoc::block_key(&block_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            doc.blocks[0].edit.set_caret(0);
+        }
+        tx.focus(block_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let markdown = "# Plan\n\nHello **bold** [[Inbox]]\n\n- [ ] Ship\n- Bullet\n\n```rust\nfn main() {}\n```\n";
+    clipboard.set_content(ClipboardContent::new(markdown));
+    send_key(rt, Key::Command('v'), Mods::CMD);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 20: multi-block paste saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.blocks.len() == 5 && !doc.dirty && !doc.save_in_flight)
+    })?;
+
+    {
+        let doc = rt
+            .state
+            .doc
+            .as_ref()
+            .ok_or_else(|| "scenario 20: missing doc after paste".to_owned())?;
+        if doc.blocks[0].kind != (EditorBlockKind::Heading { level: 1 }) {
+            return Err("scenario 20: first pasted block is not a heading".into());
+        }
+        if doc.blocks[1].edit.text != "Hello bold Inbox"
+            || !doc.blocks[1]
+                .edit
+                .marks()
+                .iter()
+                .any(|m| m.mark == rune::Mark::Bold)
+            || !doc.blocks[1]
+                .edit
+                .marks()
+                .iter()
+                .any(|m| matches!(&m.mark, rune::Mark::Pill(id) if id == "wikilink:Inbox"))
+        {
+            return Err("scenario 20: inline formatting or wikilink lost on paste".into());
+        }
+        if doc.blocks[2].kind != (EditorBlockKind::Todo { checked: false })
+            || doc.blocks[3].kind != EditorBlockKind::Bullet
+            || doc.blocks[4].kind
+                != (EditorBlockKind::Code {
+                    language: Some("rust".into()),
+                })
+        {
+            return Err("scenario 20: unexpected pasted block kinds".into());
+        }
+    }
+    let disk = fs::read_to_string(vault.join("Multiblock Smoke.md"))
+        .map_err(|e| format!("scenario 20: read page failed: {e}"))?;
+    for expected in ["# Plan", "**bold**", "[[Inbox]]", "- [ ] Ship", "```rust"] {
+        if !disk.contains(expected) {
+            return Err(format!(
+                "scenario 20: expected {expected:?} on disk:\n{disk}"
+            ));
+        }
+    }
+    if disk.contains("<!--") {
+        return Err("scenario 20: saved page contains HTML comment block IDs".into());
+    }
+
+    // A single Cmd+Z reverts the whole multi-block paste.
+    send_cmd(rt, 'z', false);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt
+        .state
+        .doc
+        .as_ref()
+        .is_none_or(|doc| doc.blocks.len() != 1 || !doc.blocks[0].edit.text.is_empty())
+    {
+        return Err("scenario 20: Cmd+Z did not undo the multi-block paste in one step".into());
+    }
+
+    // Second page: cross-block selection, copy, indent, delete, and undo.
+    let page2 = PagePath::new("Selection Smoke.md").unwrap();
+    let create_path2 = page2.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path2,
+            Some("Selection Smoke".into()),
+            Some("One\n\nTwo\n\nThree".into()),
+        );
+    });
+    pump_until(rt, "scenario 20: selection page created", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Selection Smoke.md"
+                    && doc.blocks.len() == 3
+                    && !doc.dirty
+                    && !doc.save_in_flight
+            })
+    })?;
+    let first_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.first())
+        .map(|b| b.id.clone())
+        .ok_or_else(|| "scenario 20: missing selection block".to_owned())?;
+    let first_key = EditorDoc::block_key(&first_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            let end = doc.blocks[0].edit.text.len();
+            doc.blocks[0].edit.set_caret(end);
+        }
+        tx.focus(first_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    send_key(rt, Key::Down, Mods::CMD | Mods::SHIFT);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.doc.as_ref().and_then(|doc| doc.selected_blocks) != Some((0, 1)) {
+        return Err("scenario 20: Cmd+Shift+Down did not extend block selection".into());
+    }
+
+    clipboard.set_content(ClipboardContent::new(""));
+    send_cmd(rt, 'c', false);
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 20: selected blocks copied", |_| {
+        clipboard.text().as_deref().map(String::as_str) == Some("One\n\nTwo\n")
+    })?;
+
+    send_key(rt, Key::Tab, Mods::default());
+    rt.frame(1.0 / 60.0);
+    if rt.state.doc.as_ref().is_none_or(|doc| {
+        doc.blocks[0].indent != 1 || doc.blocks[1].indent != 1 || doc.blocks[2].indent != 0
+    }) {
+        return Err("scenario 20: Tab did not indent every selected block".into());
+    }
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 20 (selection {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    send_key(rt, Key::Backspace, Mods::default());
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.doc.as_ref().is_none_or(|doc| {
+        doc.blocks.len() != 1 || doc.blocks[0].edit.text != "Three" || doc.selected_blocks.is_some()
+    }) {
+        return Err("scenario 20: Backspace did not delete the selected blocks".into());
+    }
+
+    send_cmd(rt, 'z', false);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt.state.doc.as_ref().is_none_or(|doc| {
+        doc.blocks.len() != 3
+            || doc.blocks[0].edit.text != "One"
+            || doc.blocks[1].edit.text != "Two"
+            || doc.blocks[2].edit.text != "Three"
+            || doc.blocks[0].indent != 1
+            || doc.blocks[1].indent != 1
+    }) {
+        return Err("scenario 20: Cmd+Z did not restore deleted selection in one step".into());
+    }
+    assert_no_overflows(rt, "scenario 20 (restored selection)")?;
     Ok(())
 }
 

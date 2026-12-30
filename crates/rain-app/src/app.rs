@@ -89,7 +89,9 @@ use crate::editor::model::{
     LinkPopoverState,
 };
 use crate::editor::ops::{
-    apply_inline_link, redo_doc, remove_inline_link, set_code_block_language, undo_doc,
+    apply_inline_link, copy_selected_blocks_markdown, delete_selected_blocks,
+    indent_selected_blocks, paste_markdown_blocks, redo_doc, remove_inline_link, select_all_blocks,
+    set_code_block_language, undo_doc,
 };
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
@@ -931,7 +933,12 @@ impl RainApp {
     }
 
     /// Handles clipboard paste on an editor block; returns `false` to keep default text paste.
-    pub fn handle_editor_paste(&mut self, block_id: &str, content: &ClipboardContent) -> bool {
+    pub fn handle_editor_paste(
+        &mut self,
+        block_id: &str,
+        content: &ClipboardContent,
+        tx: &mut Tx,
+    ) -> bool {
         if let Some(image) = content.image() {
             self.spawn_pasted_image_upload(Some(block_id.to_owned()), image.png().to_vec());
             return true;
@@ -958,7 +965,63 @@ impl RainApp {
                 return apply_inline_link(doc, idx, start, end, &label, &url);
             }
         }
+        let pasted = self.doc.as_mut().and_then(|doc| {
+            let idx = doc.blocks.iter().position(|b| b.id == block_id)?;
+            paste_markdown_blocks(doc, idx, content.text())
+        });
+        if let Some(focus_idx) = pasted {
+            self.refresh_code_highlights();
+            self.sync_find_matches_after_edit();
+            if let Some(block) = self.doc.as_ref().and_then(|doc| doc.blocks.get(focus_idx)) {
+                let key = if matches!(block.kind, EditorBlockKind::Table(_)) {
+                    format!("table-hdr-{}-0", block.id)
+                } else {
+                    EditorDoc::block_key(&block.id)
+                };
+                tx.focus(key, false);
+            }
+            return true;
+        }
         false
+    }
+
+    /// Deletes the active cross-block selection and focuses the remaining block.
+    pub fn delete_selected_editor_blocks(&mut self, tx: &mut Tx) -> bool {
+        let Some(focus_idx) = self.doc.as_mut().and_then(delete_selected_blocks) else {
+            return false;
+        };
+        self.refresh_code_highlights();
+        self.sync_find_matches_after_edit();
+        if let Some(block) = self.doc.as_ref().and_then(|doc| doc.blocks.get(focus_idx)) {
+            let key = if matches!(block.kind, EditorBlockKind::Table(_)) {
+                format!("table-hdr-{}-0", block.id)
+            } else {
+                EditorDoc::block_key(&block.id)
+            };
+            tx.focus(key, false);
+        }
+        true
+    }
+
+    /// Copies the selected block range as canonical GFM Markdown to the clipboard.
+    pub fn copy_selected_editor_blocks(&mut self, tx: &mut Tx) -> bool {
+        let Some(markdown) = self.doc.as_ref().and_then(copy_selected_blocks_markdown) else {
+            return false;
+        };
+        tx.copy(markdown);
+        true
+    }
+
+    /// Indents or outdents every block in the active cross-block selection.
+    pub fn indent_selected_editor_blocks(&mut self, delta: i8) -> bool {
+        let changed = self
+            .doc
+            .as_mut()
+            .is_some_and(|doc| indent_selected_blocks(doc, delta));
+        if changed {
+            self.sync_find_matches_after_edit();
+        }
+        changed
     }
 
     /// Effective light/dark appearance for the active theme mode.
@@ -3735,6 +3798,17 @@ impl RainApp {
             return true;
         }
         if ev.key == Key::Escape {
+            if self.active_view == ActiveView::Editor
+                && self
+                    .doc
+                    .as_ref()
+                    .is_some_and(|doc| doc.selected_blocks.is_some())
+            {
+                if let Some(doc) = self.doc.as_mut() {
+                    doc.clear_block_selection();
+                }
+                return true;
+            }
             if self.link_popover.is_some() && self.active_view == ActiveView::Editor {
                 self.cancel_link_popover(tx);
             } else if self.find.open
@@ -3747,6 +3821,25 @@ impl RainApp {
             }
             return true;
         }
+        if self.active_view == ActiveView::Editor
+            && !self.has_modal_overlay()
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.selected_blocks.is_some())
+        {
+            if ev.key == Key::Tab {
+                let delta = if ev.mods.shift { -1 } else { 1 };
+                self.indent_selected_editor_blocks(delta);
+                return true;
+            }
+            if matches!(ev.key, Key::Backspace | Key::Delete) {
+                return self.delete_selected_editor_blocks(tx);
+            }
+        }
         let ch = match &ev.key {
             Key::Command(c) => Some(c.to_ascii_lowercase()),
             Key::Text(t) if ev.mods.cmd && t.chars().count() == 1 => {
@@ -3757,6 +3850,32 @@ impl RainApp {
         let Some(c) = ch else {
             return false;
         };
+        if self.active_view == ActiveView::Editor
+            && !self.has_modal_overlay()
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+            && c == 'a'
+            && ev.mods.shift
+        {
+            return self.doc.as_mut().is_some_and(select_all_blocks);
+        }
+        if self.active_view == ActiveView::Editor
+            && !self.has_modal_overlay()
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+            && self
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.selected_blocks.is_some())
+        {
+            if c == 'c' && !ev.mods.shift {
+                return self.copy_selected_editor_blocks(tx);
+            }
+            if c == 'x' && !ev.mods.shift {
+                self.copy_selected_editor_blocks(tx);
+                return self.delete_selected_editor_blocks(tx);
+            }
+        }
         if c == 'f'
             && !ev.mods.shift
             && self.active_view == ActiveView::Editor
