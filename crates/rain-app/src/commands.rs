@@ -111,6 +111,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         s.flush_save(false)
     }));
     items.push(menu_item(
+        "file.close_tab",
+        "File",
+        "Close Tab",
+        Some("mod+w"),
+        |s| s.close_active_tab(),
+    ));
+    items.push(menu_item(
         "app.settings",
         "File",
         "Settings...",
@@ -189,11 +196,18 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         "view.sidebar",
         "View",
         "Toggle Sidebar",
-        Some("mod+backslash"),
+        None,
         |s| {
             let next = !s.sidebar_open;
             s.set_sidebar_open(next);
         },
+    ));
+    items.push(menu_item(
+        "view.split",
+        "View",
+        "Toggle Split View",
+        Some("mod+backslash"),
+        |s| s.toggle_split_view(),
     ));
     items.push(menu_item(
         "view.backlinks",
@@ -205,34 +219,18 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
     items.push(menu_item("view.home", "View", "Home", Some("mod+0"), |s| {
         s.open_home_view();
     }));
-    items.push(menu_item(
-        "view.editor",
-        "View",
-        "Editor",
-        Some("mod+1"),
-        |s| s.active_view = ActiveView::Editor,
-    ));
-    items.push(menu_item(
-        "view.todos",
-        "View",
-        "All Todos",
-        Some("mod+2"),
-        |s| s.open_todos_view(),
-    ));
-    items.push(menu_item(
-        "view.calendar",
-        "View",
-        "Calendar",
-        Some("mod+3"),
-        |s| s.open_calendar_view(),
-    ));
-    items.push(menu_item(
-        "view.trash",
-        "View",
-        "Trash",
-        Some("mod+4"),
-        |s| s.open_trash_view(),
-    ));
+    items.push(menu_item("view.editor", "View", "Editor", None, |s| {
+        s.active_view = ActiveView::Editor
+    }));
+    items.push(menu_item("view.todos", "View", "All Todos", None, |s| {
+        s.open_todos_view()
+    }));
+    items.push(menu_item("view.calendar", "View", "Calendar", None, |s| {
+        s.open_calendar_view()
+    }));
+    items.push(menu_item("view.trash", "View", "Trash", None, |s| {
+        s.open_trash_view()
+    }));
     items.push(menu_item(
         "view.theme",
         "View",

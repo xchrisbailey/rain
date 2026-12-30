@@ -2553,6 +2553,8 @@ impl RainApp {
             self.commit_sheet_edit_no_sync();
         }
         self.flush_save_if_dirty();
+        self.workspace_tabs
+            .open(crate::tabs::TabTarget::Spreadsheet(path.clone()));
         self.active_view = ActiveView::Spreadsheet;
         self.record_nav(crate::history::NavLocation::Spreadsheet(path.clone()));
         self.status_notice = None;

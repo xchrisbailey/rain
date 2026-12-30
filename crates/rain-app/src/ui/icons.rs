@@ -33,6 +33,13 @@ pub static PANEL_LEFT: Icon = Icon {
     body: r#"<rect x="2" y="2.5" width="12" height="11" rx="2" stroke="currentColor" stroke-width="1.35" fill="none"/><path d="M6 2.5V13.5" stroke="currentColor" stroke-width="1.35" fill="none"/>"#,
 };
 
+/// Split View glyph: two side-by-side panes.
+pub static SPLIT_VIEW: Icon = Icon {
+    name: "rain-split-view",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.25" width="12" height="11.5" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 2.25V13.75" stroke="currentColor" stroke-width="1.3" fill="none"/>"#,
+};
+
 /// Inbox tray glyph.
 pub static INBOX: Icon = Icon {
     name: "rain-inbox",

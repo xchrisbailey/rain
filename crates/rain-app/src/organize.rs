@@ -10,6 +10,7 @@ use rain_core::{
 };
 
 use crate::app::{ActiveView, AppMsg, RainApp};
+use crate::tabs::TabTarget;
 use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::MovePageModalState;
 use crate::ui::grid::GridSelection;
@@ -768,6 +769,8 @@ impl RainApp {
         self.remap_pins_exact(from.as_str(), to.as_str());
         self.remap_recent_exact(from.as_str(), to.as_str());
         self.nav_history.remap_spreadsheet(&from, &to);
+        self.workspace_tabs.remap_spreadsheet(&from, &to);
+        self.remap_split_spreadsheet(&from, &to);
         let active = self.spreadsheet.path.as_ref() == Some(&from);
         if active {
             self.set_last_open(to.as_str());
@@ -783,6 +786,14 @@ impl RainApp {
         self.remove_pin_exact(path.as_str());
         self.remove_recent_exact(path.as_str());
         self.nav_history.remove_spreadsheet(path);
+        self.workspace_tabs.remove_spreadsheet(path);
+        if matches!(
+            self.split_pane.target.as_ref(),
+            Some(TabTarget::Spreadsheet(target)) if target == path
+        ) {
+            self.split_pane = crate::tabs::SplitPaneState::default();
+            self.split_request = self.split_request.wrapping_add(1);
+        }
         self.handle_spreadsheet_deleted(path);
         if self.settings.last_open_page.as_deref() == Some(path.as_str()) {
             self.settings.last_open_page = None;
@@ -970,6 +981,9 @@ impl RainApp {
         self.spreadsheets.clear();
         self.folders.clear();
         self.doc = None;
+        self.workspace_tabs.clear();
+        self.split_pane = crate::tabs::SplitPaneState::default();
+        self.split_request = self.split_request.wrapping_add(1);
         self.active_view = ActiveView::Home;
         self.spreadsheet = crate::spreadsheet::SpreadsheetState::default();
         self.pending_sheet_target = None;

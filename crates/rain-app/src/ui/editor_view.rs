@@ -215,6 +215,33 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(
             palette
                 .style_control(
+                    el().key("editor-split-btn")
+                        .role("button")
+                        .label("Toggle Split View")
+                        .px(7.0)
+                        .py(3.0)
+                        .fill(if state.split_pane.open {
+                            palette.accent_soft
+                        } else {
+                            palette.surface
+                        })
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.toggle_split_view();
+                })
+                .child(
+                    icon(&icons::SPLIT_VIEW, 13.0).color(if state.split_pane.open {
+                        palette.accent
+                    } else {
+                        palette.fg_muted
+                    }),
+                ),
+        )
+        .child(
+            palette
+                .style_control(
                     el().key("editor-pin-btn")
                         .role("button")
                         .label(if is_pinned { "Unpin Page" } else { "Pin Page" })

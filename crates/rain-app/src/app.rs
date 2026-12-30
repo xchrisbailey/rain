@@ -25,7 +25,7 @@ use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
 use rune::{
     AppHandle, AppSpec, ClipboardContent, Color, Cx, El, ImageCache, Key, KeyEvent, TextEdit,
-    Titlebar, Tx, Waker, el, row,
+    Titlebar, Tx, Waker, col, el, row,
 };
 
 /// Unified custom titlebar height in points across macOS chrome bands.
@@ -102,7 +102,8 @@ use crate::persistence::Persistence;
 use crate::recent;
 use crate::sheet_files::FileTransferState;
 use crate::spreadsheet::{BlockRequest, SpreadsheetState, StatsRequest};
-use crate::spreadsheet_edit::SheetRegion;
+use crate::spreadsheet_edit::{EditMode, SheetRegion};
+use crate::tabs::{SplitContent, SplitPaneState, TabTarget, WorkspaceTabs};
 use crate::ui::backlinks::BacklinksState;
 use crate::ui::delete_modal::{DeleteModalState, DeleteTarget};
 use crate::ui::folder_modal::{FolderModalState, MovePageModalState};
@@ -147,8 +148,8 @@ use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
-    folder_modal, pair_modal, palette, quit_modal, settings_modal, sidebar, spreadsheet_view,
-    template_modal, todos_view, trash_view,
+    folder_modal, pair_modal, palette, quit_modal, settings_modal, sidebar, split_view,
+    spreadsheet_view, tabs_bar, template_modal, todos_view, trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -608,6 +609,11 @@ pub enum AppMsg {
         result: Result<SavedFolderPreferences, String>,
     },
     UpdateCheckFinished(Result<Option<AvailableUpdate>, String>),
+    SplitPaneLoaded {
+        generation: u64,
+        target: TabTarget,
+        content: SplitContent,
+    },
     Notice(String),
 }
 
@@ -643,6 +649,9 @@ pub struct RainApp {
     pub(crate) sheet_embed_generation: u64,
     pub(crate) query_embed_generation: u64,
     pub active_view: ActiveView,
+    pub workspace_tabs: WorkspaceTabs,
+    pub split_pane: SplitPaneState,
+    pub(crate) split_request: u64,
     pub nav_history: NavHistory,
     pub nav_suppress_record: bool,
     pub sidebar_open: bool,
@@ -914,6 +923,9 @@ impl RainApp {
             sheet_embed_generation: 0,
             query_embed_generation: 0,
             active_view: initial_view,
+            workspace_tabs: WorkspaceTabs::default(),
+            split_pane: SplitPaneState::default(),
+            split_request: 0,
             nav_history,
             nav_suppress_record: false,
             sidebar_open,
@@ -972,6 +984,9 @@ impl RainApp {
             folders_list_next_request: 0,
             folders_list_applied_request: 0,
         };
+        if let Some(path) = app.doc.as_ref().map(|doc| doc.path.clone()) {
+            app.workspace_tabs.open(TabTarget::Page(path));
+        }
         if let Some(path) = restored_sheet {
             app.open_spreadsheet(path);
         }
@@ -1836,6 +1851,360 @@ impl RainApp {
                 w();
             }
         });
+    }
+
+    /// The primary Vault Item currently open in the active workspace view.
+    #[must_use]
+    pub fn active_primary_target(&self) -> Option<TabTarget> {
+        match self.active_view {
+            ActiveView::Editor => self
+                .doc
+                .as_ref()
+                .map(|doc| TabTarget::Page(doc.path.clone())),
+            ActiveView::Spreadsheet => self.spreadsheet.path.clone().map(TabTarget::Spreadsheet),
+            _ => self.workspace_tabs.active_target(),
+        }
+    }
+
+    fn default_split_target(&self) -> Option<TabTarget> {
+        let active = self.active_primary_target();
+        if let Some(other) = self
+            .workspace_tabs
+            .tabs
+            .iter()
+            .find(|tab| Some(*tab) != active.as_ref())
+        {
+            return Some(other.clone());
+        }
+        if let Some(active) = active.as_ref() {
+            if let Some(page) = self
+                .pages
+                .iter()
+                .find(|page| &TabTarget::Page(page.path.clone()) != active)
+            {
+                return Some(TabTarget::Page(page.path.clone()));
+            }
+            if let Some(sheet) = self
+                .spreadsheets
+                .iter()
+                .find(|sheet| &TabTarget::Spreadsheet(sheet.path.clone()) != active)
+            {
+                return Some(TabTarget::Spreadsheet(sheet.path.clone()));
+            }
+        } else if let Some(page) = self.pages.first() {
+            return Some(TabTarget::Page(page.path.clone()));
+        } else if let Some(sheet) = self.spreadsheets.first() {
+            return Some(TabTarget::Spreadsheet(sheet.path.clone()));
+        }
+        active
+    }
+
+    /// Switches the primary pane to the tab at `index`.
+    pub fn select_tab(&mut self, index: usize) {
+        let Some(target) = self.workspace_tabs.select(index) else {
+            return;
+        };
+        self.activate_tab_target(target);
+    }
+
+    /// Opens or focuses a target as the primary workspace item.
+    pub fn activate_tab_target(&mut self, target: TabTarget) {
+        self.workspace_tabs.open(target.clone());
+        match target {
+            TabTarget::Page(path) => {
+                if self.active_view == ActiveView::Editor
+                    && self.doc.as_ref().is_some_and(|doc| doc.path == path)
+                {
+                    return;
+                }
+                if self.active_view == ActiveView::Spreadsheet
+                    && self.spreadsheet.edit.mode != EditMode::Select
+                {
+                    self.commit_sheet_edit_no_sync();
+                }
+                self.open_page(path.as_str());
+            }
+            TabTarget::Spreadsheet(path) => {
+                if self.active_view == ActiveView::Spreadsheet
+                    && self.spreadsheet.path.as_ref() == Some(&path)
+                {
+                    return;
+                }
+                self.open_spreadsheet(path);
+            }
+        }
+    }
+
+    /// Closes the tab at `index`, navigating to its neighbor when it was active.
+    pub fn close_tab(&mut self, index: usize) {
+        let Some(target) = self.workspace_tabs.tabs.get(index).cloned() else {
+            return;
+        };
+        let was_active = self.workspace_tabs.active == Some(index);
+        if self.active_view == ActiveView::Editor
+            && let TabTarget::Page(path) = &target
+            && self.doc.as_ref().is_some_and(|doc| doc.path == *path)
+        {
+            self.flush_save_if_dirty();
+        }
+        if self.active_view == ActiveView::Spreadsheet
+            && let TabTarget::Spreadsheet(path) = &target
+            && self.spreadsheet.path.as_ref() == Some(path)
+            && self.spreadsheet.edit.mode != EditMode::Select
+        {
+            self.commit_sheet_edit_no_sync();
+        }
+        let neighbor = self.workspace_tabs.close(index);
+        if was_active {
+            match neighbor {
+                Some(next) => self.activate_tab_target(next),
+                None => {
+                    self.close_split_view();
+                    self.open_home_view();
+                }
+            }
+        }
+    }
+
+    /// Closes the active tab when the Editor or Spreadsheet view is focused.
+    pub fn close_active_tab(&mut self) {
+        if !matches!(
+            self.active_view,
+            ActiveView::Editor | ActiveView::Spreadsheet
+        ) {
+            return;
+        }
+        let index = self.workspace_tabs.active.or_else(|| {
+            let target = self.active_primary_target()?;
+            self.workspace_tabs
+                .tabs
+                .iter()
+                .position(|tab| *tab == target)
+        });
+        if let Some(index) = index {
+            self.close_tab(index);
+        }
+    }
+
+    /// Toggles the secondary Split View pane.
+    pub fn toggle_split_view(&mut self) {
+        if self.split_pane.open {
+            self.close_split_view();
+            return;
+        }
+        let target = match self.split_pane.target.clone() {
+            Some(target) => target,
+            None => match self.default_split_target() {
+                Some(target) => target,
+                None => return,
+            },
+        };
+        self.open_in_split(target);
+    }
+
+    /// Closes the secondary Split View pane.
+    pub fn close_split_view(&mut self) {
+        self.split_pane.open = false;
+        self.split_pane.focused = false;
+        self.split_request = self.split_request.wrapping_add(1);
+    }
+
+    /// Opens `target` in the secondary Split View pane and fetches its live content.
+    pub fn open_in_split(&mut self, target: TabTarget) {
+        self.split_pane.open = true;
+        self.split_pane.target = Some(target.clone());
+        self.split_pane.content = Some(SplitContent::Loading(target.clone()));
+        self.split_pane.focused = false;
+        self.fetch_split_content(target);
+    }
+
+    /// Re-fetches the current secondary Split pane target.
+    pub fn refresh_split_content(&mut self) {
+        if !self.split_pane.open {
+            return;
+        }
+        let Some(target) = self.split_pane.target.clone() else {
+            return;
+        };
+        self.split_pane.content = Some(SplitContent::Loading(target.clone()));
+        self.fetch_split_content(target);
+    }
+
+    fn fetch_split_content(&mut self, target: TabTarget) {
+        self.split_request = self.split_request.wrapping_add(1);
+        let generation = self.split_request;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let content = match target.clone() {
+                TabTarget::Page(path) => match client.read_page(path.as_str()).await {
+                    Ok(page) => SplitContent::Page(Box::new(page)),
+                    Err(error) => SplitContent::Error {
+                        target: target.clone(),
+                        message: error.to_string(),
+                    },
+                },
+                TabTarget::Spreadsheet(path) => {
+                    let range = CellRange::parse_a1("A1:H25").ok();
+                    match client.read_spreadsheet_range(&path, None, range).await {
+                        Ok(cells) => match cells.problem {
+                            Some(problem) => SplitContent::Error {
+                                target: target.clone(),
+                                message: problem.message,
+                            },
+                            None => {
+                                let data = sheet_embed_from_cells(cells);
+                                SplitContent::Spreadsheet {
+                                    path: data.spreadsheet_path,
+                                    sheet_name: data.sheet_name,
+                                    columns: data.columns,
+                                    rows: data.rows,
+                                }
+                            }
+                        },
+                        Err(error) => SplitContent::Error {
+                            target: target.clone(),
+                            message: error.to_string(),
+                        },
+                    }
+                }
+            };
+            let _ = tx.send(AppMsg::SplitPaneLoaded {
+                generation,
+                target,
+                content,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Swaps the primary workspace target with the secondary Split pane target.
+    pub fn swap_split_pane(&mut self) {
+        if !self.split_pane.open {
+            return;
+        }
+        let Some(secondary) = self.split_pane.target.clone() else {
+            return;
+        };
+        let Some(primary) = self.active_primary_target() else {
+            return;
+        };
+        if primary == secondary {
+            return;
+        }
+        self.split_pane.target = Some(primary.clone());
+        self.split_pane.content = Some(SplitContent::Loading(primary.clone()));
+        self.fetch_split_content(primary);
+        self.activate_tab_target(secondary);
+    }
+
+    /// Promotes the secondary Split pane target into the primary workspace pane.
+    pub fn promote_split_pane(&mut self) {
+        let Some(target) = self.split_pane.target.clone() else {
+            return;
+        };
+        self.activate_tab_target(target);
+    }
+
+    fn clear_split_pane(&mut self) {
+        self.split_pane = SplitPaneState::default();
+        self.split_request = self.split_request.wrapping_add(1);
+    }
+
+    pub(crate) fn remap_split_page(&mut self, from: &PagePath, to: &PagePath) {
+        let matches = matches!(
+            self.split_pane.target.as_ref(),
+            Some(TabTarget::Page(path)) if path == from
+        );
+        if matches {
+            self.split_pane.target = Some(TabTarget::Page(to.clone()));
+            if self.split_pane.open {
+                self.refresh_split_content();
+            }
+        }
+    }
+
+    pub(crate) fn remap_split_spreadsheet(&mut self, from: &SpreadsheetPath, to: &SpreadsheetPath) {
+        let matches = matches!(
+            self.split_pane.target.as_ref(),
+            Some(TabTarget::Spreadsheet(path)) if path == from
+        );
+        if matches {
+            self.split_pane.target = Some(TabTarget::Spreadsheet(to.clone()));
+            if self.split_pane.open {
+                self.refresh_split_content();
+            }
+        }
+    }
+
+    pub(crate) fn remap_split_folder(&mut self, from: &FolderPath, to: &FolderPath) {
+        let from_prefix = format!("{}/", from.as_str());
+        let to_prefix = format!("{}/", to.as_str());
+        let mapped = match self.split_pane.target.clone() {
+            Some(TabTarget::Page(path)) => path
+                .as_str()
+                .strip_prefix(&from_prefix)
+                .and_then(|rest| PagePath::new(format!("{to_prefix}{rest}")).ok())
+                .map(TabTarget::Page),
+            Some(TabTarget::Spreadsheet(path)) => path
+                .as_str()
+                .strip_prefix(&from_prefix)
+                .and_then(|rest| SpreadsheetPath::new(format!("{to_prefix}{rest}")).ok())
+                .map(TabTarget::Spreadsheet),
+            None => None,
+        };
+        if let Some(mapped) = mapped
+            && self.split_pane.target.as_ref() != Some(&mapped)
+        {
+            self.split_pane.target = Some(mapped);
+            if self.split_pane.open {
+                self.refresh_split_content();
+            }
+        }
+    }
+
+    /// Opens a wikilink target in the secondary Split pane when it exists, else creates it.
+    pub fn open_wikilink_in_split(&mut self, target: &str) {
+        let trimmed = target.trim().replace('\\', "/");
+        if trimmed.is_empty() {
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".sheet") {
+            if let Some(found) = self
+                .spreadsheets
+                .iter()
+                .find(|sheet| sheet.path.as_str().eq_ignore_ascii_case(&trimmed))
+            {
+                self.open_in_split(TabTarget::Spreadsheet(found.path.clone()));
+                return;
+            }
+        } else if let Some(found) = self.pages.iter().find(|page| {
+            page.path.as_str().eq_ignore_ascii_case(&trimmed)
+                || page
+                    .path
+                    .as_str()
+                    .eq_ignore_ascii_case(&format!("{trimmed}.md"))
+                || page.title.eq_ignore_ascii_case(&trimmed)
+                || page.path.file_stem().eq_ignore_ascii_case(&trimmed)
+        }) {
+            self.open_in_split(TabTarget::Page(found.path.clone()));
+            return;
+        } else if let Some(found) = self.spreadsheets.iter().find(|sheet| {
+            sheet.path.as_str().eq_ignore_ascii_case(&trimmed)
+                || sheet
+                    .path
+                    .as_str()
+                    .eq_ignore_ascii_case(&format!("{trimmed}.sheet"))
+                || sheet.path.file_stem().eq_ignore_ascii_case(&trimmed)
+        }) {
+            self.open_in_split(TabTarget::Spreadsheet(found.path.clone()));
+            return;
+        }
+        self.open_or_create_wikilink(target);
     }
 
     /// Background reload triggered by a WebSocket event; never overwrites dirty/in-flight edits.
@@ -3661,6 +4030,8 @@ impl RainApp {
         self.active_tag_filter = None;
         self.todos_tag_filter = None;
         self.doc = None;
+        self.workspace_tabs.clear();
+        self.clear_split_pane();
         self.spreadsheet = SpreadsheetState::default();
         self.find = FindReplaceState::default();
         self.code_lang_picker = None;
@@ -4107,6 +4478,7 @@ impl RainApp {
     }
 
     fn install_page_doc(&mut self, page: Page) {
+        self.workspace_tabs.open(TabTarget::Page(page.path.clone()));
         self.link_popover = None;
         self.doc = Some(EditorDoc::from_page(page));
         if self.find.open {
@@ -4493,6 +4865,8 @@ impl RainApp {
                 AppMsg::FolderRenamed { from, to } => {
                     self.bump_folder_mutation();
                     self.nav_history.remap_folder(&from, &to);
+                    self.workspace_tabs.remap_folder(&from, &to);
+                    self.remap_split_folder(&from, &to);
                     let prefix = format!("{}/", from.as_str());
                     if let Some(cur) = self.doc.as_ref().map(|d| d.path.clone())
                         && let Some(rel) = cur.as_str().strip_prefix(&prefix)
@@ -4529,6 +4903,31 @@ impl RainApp {
                 AppMsg::FolderDeleted(path) => {
                     self.bump_folder_mutation();
                     let prefix = format!("{}/", path.as_str());
+                    let removed: Vec<TabTarget> = self
+                        .workspace_tabs
+                        .tabs
+                        .iter()
+                        .filter(|tab| tab.as_vault_item().as_str().starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    for tab in removed {
+                        match tab {
+                            TabTarget::Page(page) => {
+                                self.workspace_tabs.remove_page(&page);
+                            }
+                            TabTarget::Spreadsheet(sheet) => {
+                                self.workspace_tabs.remove_spreadsheet(&sheet);
+                            }
+                        }
+                    }
+                    if self
+                        .split_pane
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| target.as_vault_item().as_str().starts_with(&prefix))
+                    {
+                        self.clear_split_pane();
+                    }
                     self.folders
                         .retain(|f| f.path != path && !f.path.as_str().starts_with(&prefix));
                     self.pages.retain(|p| !p.path.as_str().starts_with(&prefix));
@@ -4586,6 +4985,8 @@ impl RainApp {
                             self.remap_recent_exact(&old_path, page.path.as_str());
                             if let Ok(from_path) = PagePath::new(&old_path) {
                                 self.nav_history.remap_page(&from_path, &page.path);
+                                self.workspace_tabs.remap_page(&from_path, &page.path);
+                                self.remap_split_page(&from_path, &page.path);
                             }
                         }
                         self.install_page_doc(page);
@@ -4637,6 +5038,14 @@ impl RainApp {
                         self.refresh_backlinks();
                     }
                     self.refresh_query_embeds();
+                    if self.split_pane.open
+                        && matches!(
+                            self.split_pane.target.as_ref(),
+                            Some(TabTarget::Page(path)) if *path == page.path
+                        )
+                    {
+                        self.refresh_split_content();
+                    }
                 }
                 AppMsg::PageConflict {
                     path,
@@ -4656,6 +5065,13 @@ impl RainApp {
                 AppMsg::PageDeleted(path) => {
                     self.bump_pages_mutation();
                     self.nav_history.remove_page(&path);
+                    self.workspace_tabs.remove_page(&path);
+                    if matches!(
+                        self.split_pane.target.as_ref(),
+                        Some(TabTarget::Page(target)) if *target == path
+                    ) {
+                        self.clear_split_pane();
+                    }
                     self.refresh_pages();
                     self.refresh_tags();
                     self.pages.retain(|p| p.path != path);
@@ -4667,10 +5083,15 @@ impl RainApp {
                         self.delete_modal = None;
                     }
                     if self.doc.as_ref().is_some_and(|d| d.path == path) {
+                        let neighbor = self.workspace_tabs.active_target();
                         let next = self.pages.first().map(|p| p.path.as_str().to_owned());
                         self.doc = None;
-                        if let Some(target) = next {
+                        if let Some(target) = neighbor {
+                            self.activate_tab_target(target);
+                        } else if let Some(target) = next {
                             self.open_page(&target);
+                        } else {
+                            self.open_home_view();
                         }
                     } else if self.settings.last_open_page.as_deref() == Some(path.as_str()) {
                         self.settings.last_open_page = None;
@@ -4685,6 +5106,8 @@ impl RainApp {
                     self.remap_pins_exact(from.as_str(), page.path.as_str());
                     self.remap_recent_exact(from.as_str(), page.path.as_str());
                     self.nav_history.remap_page(&from, &page.path);
+                    self.workspace_tabs.remap_page(&from, &page.path);
+                    self.remap_split_page(&from, &page.path);
                     if self.doc.as_ref().is_some_and(|d| d.path == from) {
                         self.set_last_open(page.path.as_str());
                         self.install_page_doc(page);
@@ -4737,6 +5160,11 @@ impl RainApp {
                     match ev {
                         VaultEvent::PageUpdated { path, rev }
                         | VaultEvent::PageCreated { path, rev } => {
+                            let split_matches = self.split_pane.open
+                                && matches!(
+                                    self.split_pane.target.as_ref(),
+                                    Some(TabTarget::Page(target)) if *target == path
+                                );
                             if let Some((cur, dirty, in_flight, cur_rev)) = active_path
                                 && cur == path
                                 && !dirty
@@ -4745,11 +5173,21 @@ impl RainApp {
                             {
                                 self.reload_page_if_clean(path.as_str());
                             }
+                            if split_matches {
+                                self.refresh_split_content();
+                            }
                         }
                         VaultEvent::PageDeleted { path } => {
                             self.remove_pin_exact(path.as_str());
                             self.remove_recent_exact(path.as_str());
                             self.nav_history.remove_page(&path);
+                            self.workspace_tabs.remove_page(&path);
+                            if matches!(
+                                self.split_pane.target.as_ref(),
+                                Some(TabTarget::Page(target)) if *target == path
+                            ) {
+                                self.clear_split_pane();
+                            }
                             if let Some(modal) = self.delete_modal.as_ref()
                                 && modal.target == DeleteTarget::Page(path.clone())
                             {
@@ -4759,12 +5197,19 @@ impl RainApp {
                                 && cur == path
                             {
                                 self.doc = None;
+                                if let Some(next) = self.workspace_tabs.active_target() {
+                                    self.activate_tab_target(next);
+                                } else {
+                                    self.open_home_view();
+                                }
                             }
                         }
                         VaultEvent::PageRenamed { from, to, .. } => {
                             self.remap_pins_exact(from.as_str(), to.as_str());
                             self.remap_recent_exact(from.as_str(), to.as_str());
                             self.nav_history.remap_page(&from, &to);
+                            self.workspace_tabs.remap_page(&from, &to);
+                            self.remap_split_page(&from, &to);
                             if let Some((cur, dirty, in_flight, _)) = active_path
                                 && cur == from
                                 && !dirty
@@ -4806,7 +5251,15 @@ impl RainApp {
                             changed_ranges,
                             structure,
                         } => {
+                            let split_matches = self.split_pane.open
+                                && matches!(
+                                    self.split_pane.target.as_ref(),
+                                    Some(TabTarget::Spreadsheet(target)) if *target == path
+                                );
                             self.handle_spreadsheet_updated(path, rev, changed_ranges, structure);
+                            if split_matches {
+                                self.refresh_split_content();
+                            }
                             if self.palette_open && !self.palette.query.text.trim().is_empty() {
                                 self.refresh_palette_search();
                             }
@@ -5384,6 +5837,18 @@ impl RainApp {
                         }
                     }
                 }
+                AppMsg::SplitPaneLoaded {
+                    generation,
+                    target,
+                    content,
+                } => {
+                    if generation == self.split_request
+                        && self.split_pane.open
+                        && self.split_pane.target.as_ref() == Some(&target)
+                    {
+                        self.split_pane.content = Some(content);
+                    }
+                }
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
@@ -5509,6 +5974,19 @@ impl RainApp {
         if c == 'l' && !ev.mods.shift && self.active_view == ActiveView::Editor {
             return self.open_link_popover(tx);
         }
+        if !self.has_modal_overlay()
+            && !ev.mods.alt
+            && !ev.mods.ctrl
+            && !ev.mods.shift
+            && let Some(digit) = c.to_digit(10)
+            && (1..=9).contains(&digit)
+        {
+            let index = digit as usize - 1;
+            if index < self.workspace_tabs.tabs.len() {
+                self.select_tab(index);
+                return true;
+            }
+        }
         match (c, ev.mods.shift) {
             ('n', false) => {
                 self.create_untitled_page();
@@ -5523,9 +6001,31 @@ impl RainApp {
                 true
             }
             ('\\', false) => {
-                let next = !self.sidebar_open;
-                self.set_sidebar_open(next);
+                if !self.has_modal_overlay()
+                    && matches!(
+                        self.active_view,
+                        ActiveView::Editor | ActiveView::Spreadsheet
+                    )
+                {
+                    self.toggle_split_view();
+                } else {
+                    let next = !self.sidebar_open;
+                    self.set_sidebar_open(next);
+                }
                 true
+            }
+            ('w', false) => {
+                if !self.has_modal_overlay()
+                    && matches!(
+                        self.active_view,
+                        ActiveView::Editor | ActiveView::Spreadsheet
+                    )
+                {
+                    self.close_active_tab();
+                    true
+                } else {
+                    false
+                }
             }
             ('z', false) => {
                 if self.active_view == ActiveView::Spreadsheet {
@@ -5882,7 +6382,32 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         ActiveView::Trash => trash_view::view(state, &palette, chrome),
         ActiveView::Spreadsheet => spreadsheet_view::view(state, &palette, chrome),
     };
-    layout = layout.child(main_pane);
+    let main_pane = if state.split_pane.open
+        && matches!(
+            state.active_view,
+            ActiveView::Editor | ActiveView::Spreadsheet
+        ) {
+        split_view::view(state, &palette, chrome, main_pane)
+    } else {
+        main_pane
+    };
+    let mut workspace = col()
+        .key("workspace-column")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .h_full();
+    if state.workspace_tabs.tabs.len() > 1 || state.split_pane.open {
+        workspace = workspace.child(tabs_bar::view(state, &palette, chrome));
+        workspace = workspace.child(
+            el().key("workspace-tab-divider")
+                .w_full()
+                .h(1.0)
+                .fill(palette.border),
+        );
+    }
+    workspace = workspace.child(main_pane);
+    layout = layout.child(workspace);
 
     let show_backlinks = state.backlinks_open
         && match state.active_view {

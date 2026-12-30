@@ -3,6 +3,7 @@ use rain_app::editor::highlight::CodeSyntaxPalette;
 use rain_app::editor::model::{EditorBlockKind, EditorDoc};
 use rain_app::editor::table::TableAlign;
 use rain_app::history::NavLocation;
+use rain_app::tabs::{SplitContent, TabTarget};
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -117,6 +118,18 @@ fn pump_until(rt: &mut Runtime<RainApp>, pred: impl Fn(&RainApp) -> bool) {
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("condition not reached within timeout");
+}
+
+fn send_cmd(rt: &mut Runtime<RainApp>, ch: char, shift: bool) {
+    rt.key(KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            shift,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
 }
 
 fn click_text_range(rt: &mut Runtime<RainApp>, key: &str, range: std::ops::Range<usize>) -> bool {
@@ -4934,4 +4947,443 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
     );
 
     assert!(rt.state.update_state.suppress_update_check);
+}
+
+#[test]
+fn workspace_tabs_switch_close_rename_and_delete() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client, _settings_path) =
+        make_runtime_unseeded(tmp.path(), AppSettings::default());
+
+    let alpha = PagePath::new("Alpha.md").unwrap();
+    let beta = PagePath::new("Beta.md").unwrap();
+    let renamed = PagePath::new("Alpha Renamed.md").unwrap();
+    let budget = SpreadsheetPath::new("Budget.sheet").unwrap();
+    rt.state
+        .rt
+        .block_on(client.create_page(&alpha, Some("Alpha"), Some("Alpha body")))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.create_page(&beta, Some("Beta"), Some("Beta body")))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.create_spreadsheet(&budget, Some("Sheet1")))
+        .unwrap();
+    rt.update(|app, _tx| {
+        app.refresh_pages();
+        app.refresh_spreadsheets();
+    });
+    pump_until(&mut rt, |app| {
+        app.pages.iter().any(|page| page.path == alpha)
+            && app.pages.iter().any(|page| page.path == beta)
+            && app.spreadsheets.iter().any(|sheet| sheet.path == budget)
+    });
+
+    rt.update(|app, _tx| app.open_page("Alpha.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| doc.path == alpha)
+            && app
+                .workspace_tabs
+                .tabs
+                .contains(&TabTarget::Page(alpha.clone()))
+    });
+    rt.update(|app, _tx| app.open_page("Beta.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| doc.path == beta)
+            && app
+                .workspace_tabs
+                .tabs
+                .contains(&TabTarget::Page(beta.clone()))
+    });
+    let budget_open = budget.clone();
+    rt.update(move |app, _tx| app.open_spreadsheet(budget_open));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(&budget)
+            && app.spreadsheet.overview.is_some()
+            && app
+                .workspace_tabs
+                .tabs
+                .contains(&TabTarget::Spreadsheet(budget.clone()))
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        rt.state.workspace_tabs.tabs,
+        vec![
+            TabTarget::Page(alpha.clone()),
+            TabTarget::Page(beta.clone()),
+            TabTarget::Spreadsheet(budget.clone()),
+        ]
+    );
+    assert!(rt.find("workspace-tab-bar").is_some());
+    for index in 0..3 {
+        assert!(
+            rt.find(&format!("workspace-tab-{index}")).is_some(),
+            "missing workspace tab {index}"
+        );
+        assert!(
+            rt.find(&format!("workspace-tab-close-{index}")).is_some(),
+            "missing workspace tab close {index}"
+        );
+    }
+
+    // Clicking a tab selects it; clicking its close button closes the tab.
+    rt.click("workspace-tab-0");
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == alpha)
+    });
+    rt.click("workspace-tab-close-1");
+    pump_until(&mut rt, |app| {
+        app.workspace_tabs.tabs
+            == vec![
+                TabTarget::Page(alpha.clone()),
+                TabTarget::Spreadsheet(budget.clone()),
+            ]
+    });
+    rt.update(|app, _tx| app.open_page("Beta.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| doc.path == beta)
+            && app.workspace_tabs.tabs
+                == vec![
+                    TabTarget::Page(alpha.clone()),
+                    TabTarget::Page(beta.clone()),
+                    TabTarget::Spreadsheet(budget.clone()),
+                ]
+    });
+
+    rt.update(|app, _tx| app.open_page("Alpha.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| doc.path == alpha)
+            && app.workspace_tabs.active == Some(0)
+    });
+    send_cmd(&mut rt, '2', false);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == beta)
+    });
+    send_cmd(&mut rt, '3', false);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Spreadsheet && app.spreadsheet.path.as_ref() == Some(&budget)
+    });
+
+    send_cmd(&mut rt, '1', false);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == alpha)
+    });
+    send_cmd(&mut rt, '2', false);
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| doc.path == beta)
+    });
+    send_cmd(&mut rt, 'w', false);
+    pump_until(&mut rt, |app| {
+        app.workspace_tabs.tabs
+            == vec![
+                TabTarget::Page(alpha.clone()),
+                TabTarget::Spreadsheet(budget.clone()),
+            ]
+            && app.workspace_tabs.active_target() == Some(TabTarget::Spreadsheet(budget.clone()))
+            && app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(&budget)
+    });
+
+    send_cmd(&mut rt, '1', false);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == alpha)
+    });
+    {
+        let from = alpha.clone();
+        let to = renamed.clone();
+        rt.update(move |app, _tx| app.rename_page(from, to));
+    }
+    pump_until(&mut rt, |app| {
+        app.pages.iter().any(|page| page.path == renamed)
+            && !app.pages.iter().any(|page| page.path == alpha)
+            && app
+                .workspace_tabs
+                .tabs
+                .contains(&TabTarget::Page(renamed.clone()))
+            && !app
+                .workspace_tabs
+                .tabs
+                .contains(&TabTarget::Page(alpha.clone()))
+            && app.doc.as_ref().is_some_and(|doc| doc.path == renamed)
+    });
+
+    {
+        let path = renamed.clone();
+        rt.update(move |app, _tx| app.delete_page(path));
+    }
+    pump_until(&mut rt, |app| {
+        !app.pages.iter().any(|page| page.path == renamed)
+            && app.workspace_tabs.tabs == vec![TabTarget::Spreadsheet(budget.clone())]
+            && app.workspace_tabs.active_target() == Some(TabTarget::Spreadsheet(budget.clone()))
+            && app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(&budget)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("workspace-tab-bar").is_none());
+}
+
+#[test]
+fn split_view_page_and_spreadsheet_swap_live_refresh_and_themes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let page = PagePath::new("Split Doc.md").unwrap();
+    let markdown = "# Split Doc\n\nReadable **preview** with [[Split Budget]].\n\n- [ ] Review budget\n- Bullet item\n\n1. Numbered item\n\n> Quoted line\n\n```rust\nfn main() {}\n```\n\n| Item | Cost |\n| --- | --- |\n| Coffee | 3.5 |\n\nA long paragraph with words that should wrap cleanly inside the secondary pane without overflowing any layout box across every theme preset.\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&page, markdown, None))
+        .unwrap();
+    let sheet = SpreadsheetPath::new("Split Budget.sheet").unwrap();
+    let created = rt
+        .state
+        .rt
+        .block_on(client.create_spreadsheet(&sheet, Some("Summary")))
+        .unwrap();
+    let set_cells = |cells: Vec<(&str, &str)>| {
+        CellAssignments(
+            cells
+                .into_iter()
+                .map(|(addr, value)| CellAssignment {
+                    cell: CellRef::parse_a1(addr).unwrap(),
+                    value: value.to_owned().into(),
+                    kept: None,
+                })
+                .collect(),
+        )
+    };
+    let first_edit = rt
+        .state
+        .rt
+        .block_on(client.edit_spreadsheet(
+            &sheet,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "Summary".into(),
+                    cells: set_cells(vec![
+                        ("A1", "Item"),
+                        ("B1", "Cost"),
+                        ("A2", "Coffee"),
+                        ("B2", "3.5"),
+                    ]),
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        ))
+        .unwrap();
+
+    rt.update(|app, _tx| app.open_page("Split Doc.md"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == page)
+            && app
+                .workspace_tabs
+                .tabs
+                .contains(&TabTarget::Page(page.clone()))
+    });
+    rt.frame(1.0 / 60.0);
+
+    send_cmd(&mut rt, '\\', false);
+    pump_until(&mut rt, |app| {
+        app.split_pane.open
+            && app.split_pane.target.is_some()
+            && matches!(app.split_pane.content, Some(SplitContent::Page(_)))
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("split-pane-shell").is_some());
+    assert!(rt.find("workspace-tab-bar").is_some());
+    assert!(rt.find("topbar-split-toggle").is_some());
+    assert!(rt.find("editor-split-btn").is_some());
+
+    let sheet_target = sheet.clone();
+    rt.update(move |app, _tx| app.open_in_split(TabTarget::Spreadsheet(sheet_target)));
+    pump_until(&mut rt, |app| {
+        matches!(
+            app.split_pane.content,
+            Some(SplitContent::Spreadsheet { ref rows, .. })
+                if rows.iter().flatten().any(|value| value == "Coffee")
+        )
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_view, ActiveView::Editor);
+    assert!(rt.find("split-pane-secondary").is_some());
+    assert!(rt.find("split-pane-header").is_some());
+    assert!(rt.find("split-pane-swap").is_some());
+    assert!(rt.find("split-pane-promote").is_some());
+    assert!(rt.find("split-pane-close").is_some());
+    assert!(rt.find("split-sheet-open-full").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Coffee")),
+        "spreadsheet split preview missing Coffee"
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "split sheet overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "split sheet traffic overlaps ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+
+    std::thread::sleep(Duration::from_millis(150));
+    rt.state
+        .rt
+        .block_on(client.edit_spreadsheet(
+            &sheet,
+            &EditBatch {
+                base_rev: first_edit.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "Summary".into(),
+                    cells: set_cells(vec![("A2", "Espresso")]),
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        ))
+        .unwrap();
+    pump_until(&mut rt, |app| {
+        matches!(
+            app.split_pane.content,
+            Some(SplitContent::Spreadsheet { ref rows, .. })
+                if rows.iter().flatten().any(|value| value == "Espresso")
+        )
+    });
+
+    rt.update(|app, _tx| app.swap_split_pane());
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.path.as_ref() == Some(&sheet)
+            && app.split_pane.target == Some(TabTarget::Page(page.clone()))
+            && matches!(
+                app.split_pane.content,
+                Some(SplitContent::Page(ref split_page)) if split_page.path == page
+            )
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("split-pane-page").is_some(),
+        "secondary Page reading view missing"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Readable")),
+        "rendered Page paragraph missing"
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "split page overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+
+    std::thread::sleep(Duration::from_millis(150));
+    let updated_markdown = markdown.replace("Readable **preview**", "Fresh **preview**");
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&page, &updated_markdown, None))
+        .unwrap();
+    pump_until(&mut rt, |app| {
+        matches!(
+            &app.split_pane.content,
+            Some(SplitContent::Page(split_page))
+                if split_page.blocks.iter().any(|block| match &block.kind {
+                    rain_core::BlockKind::Paragraph { text } => text.contains("Fresh"),
+                    _ => false,
+                })
+        )
+    });
+
+    let link_key = rt
+        .elements()
+        .into_iter()
+        .find_map(|el| {
+            let key = el.key?;
+            key.contains("-link-").then_some(key)
+        })
+        .expect("split wikilink element");
+    rt.click(&link_key);
+    pump_until(&mut rt, |app| {
+        app.split_pane.target == Some(TabTarget::Spreadsheet(sheet.clone()))
+            && matches!(
+                app.split_pane.content,
+                Some(SplitContent::Spreadsheet { .. })
+            )
+    });
+
+    let page_clone = page.clone();
+    rt.update(move |app, _tx| {
+        app.open_in_split(TabTarget::Page(page_clone.clone()));
+    });
+    pump_until(&mut rt, |app| {
+        app.split_pane.target == Some(TabTarget::Page(page.clone()))
+            && matches!(app.split_pane.content, Some(SplitContent::Page(_)))
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("split-pane-promote");
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| doc.path == page)
+    });
+
+    rt.click("split-pane-close");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.split_pane.open);
+    assert!(!rt.state.split_pane.focused);
+    assert!(rt.find("split-pane-shell").is_none());
+    send_cmd(&mut rt, '\\', false);
+    pump_until(&mut rt, |app| app.split_pane.open);
+    send_cmd(&mut rt, '\\', false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.split_pane.open);
+
+    // The Editor topbar split button opens Split View and the header close button closes it.
+    rt.click("editor-split-btn");
+    pump_until(&mut rt, |app| app.split_pane.open);
+    rt.click("split-pane-close");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.split_pane.open);
 }

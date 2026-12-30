@@ -58,6 +58,9 @@ pub enum PaletteAction {
     CalendarSettings,
     SyncCalendars,
     ToggleSidebar,
+    ToggleSplitView,
+    OpenInSplit,
+    SwapSplitPanes,
     ToggleBacklinks,
     TogglePageProperties,
     ToggleTheme,
@@ -88,6 +91,9 @@ impl PaletteAction {
         Self::CalendarSettings,
         Self::SyncCalendars,
         Self::ToggleSidebar,
+        Self::ToggleSplitView,
+        Self::OpenInSplit,
+        Self::SwapSplitPanes,
         Self::ToggleBacklinks,
         Self::TogglePageProperties,
         Self::ToggleTheme,
@@ -119,6 +125,9 @@ impl PaletteAction {
             Self::CalendarSettings => "Calendar Settings...",
             Self::SyncCalendars => "Sync Calendars",
             Self::ToggleSidebar => "Toggle Sidebar",
+            Self::ToggleSplitView => "Toggle Split View",
+            Self::OpenInSplit => "Open in Split View",
+            Self::SwapSplitPanes => "Swap Split Panes",
             Self::ToggleBacklinks => "Toggle Backlinks",
             Self::TogglePageProperties => "Toggle Page Properties",
             Self::ToggleTheme => "Cycle Light / Dark",
@@ -150,7 +159,10 @@ impl PaletteAction {
             Self::ViewTrash => "⌘4",
             Self::CalendarSettings => "",
             Self::SyncCalendars => "",
-            Self::ToggleSidebar => "⌘\\",
+            Self::ToggleSidebar => "",
+            Self::ToggleSplitView => "⌘\\",
+            Self::OpenInSplit => "",
+            Self::SwapSplitPanes => "",
             Self::ToggleBacklinks => "⌘⇧B",
             Self::TogglePageProperties => "",
             Self::ToggleTheme => "",
@@ -257,6 +269,9 @@ pub fn build_entries(state: &RainApp) -> Vec<PaletteEntry> {
         if *action == PaletteAction::ExportSpreadsheet && !state.export_applicable() {
             continue;
         }
+        if *action == PaletteAction::SwapSplitPanes && !state.split_pane.open {
+            continue;
+        }
         if q_lower.is_empty() || action.label().to_ascii_lowercase().contains(&q_lower) {
             out.push(PaletteEntry::Action(*action));
         }
@@ -352,6 +367,15 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
                 let next = !app.sidebar_open;
                 app.set_sidebar_open(next);
             }
+            PaletteAction::ToggleSplitView => app.toggle_split_view(),
+            PaletteAction::OpenInSplit => {
+                if let Some(target) = app.active_primary_target() {
+                    app.open_in_split(target);
+                } else {
+                    app.toggle_split_view();
+                }
+            }
+            PaletteAction::SwapSplitPanes => app.swap_split_pane(),
             PaletteAction::ToggleBacklinks => app.toggle_backlinks(),
             PaletteAction::TogglePageProperties => app.toggle_properties_inspector(),
             PaletteAction::ToggleTheme => app.cycle_theme(),

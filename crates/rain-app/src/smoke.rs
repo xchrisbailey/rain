@@ -35,6 +35,7 @@ use crate::editor::ops::{
 use crate::spreadsheet_edit::{
     DateOrder, DecimalMark, EditMode, SHEET_FORMULA_INPUT_KEY, SheetRegion,
 };
+use crate::tabs::{SplitContent, TabTarget};
 use crate::ui::palette::{self, PaletteAction, PaletteEntry};
 
 const WINDOW_SIZE: (f32, f32) = (1280.0, 820.0);
@@ -202,6 +203,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 32: In-app update banner and Settings Updates card without network access.
     scenario_30_update_banner_and_settings(&mut rt)?;
+
+    // Scenario 33: Multi-tab workspace and Split View side-by-side Page + Spreadsheet.
+    scenario_25_tabs_and_split_view(&mut rt)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -435,8 +439,9 @@ fn scenario_4_aggregated_todos(
 ) -> Result<(), String> {
     let open_before = rt.state.open_todo_count();
 
-    // Open Aggregated Todos view via Cmd+2.
-    send_cmd(rt, '2', false);
+    // Open Aggregated Todos view (the dedicated shortcut yields to open tabs).
+    rt.update(|app, _tx| app.open_todos_view());
+    rt.frame(1.0 / 60.0);
     pump_until(rt, "scenario 4: todos loaded", |app| {
         app.active_view == ActiveView::Todos
             && app.todos.items.iter().any(|t| t.text == "First task")
@@ -4224,8 +4229,9 @@ fn scenario_16_trash(
         return Err("scenario 15: expected sidebar Trash count badge".into());
     }
 
-    // Open Trash via Cmd+4 and verify zero overflows with the row controls.
-    send_cmd(rt, '4', false);
+    // Open Trash and verify zero overflows with the row controls.
+    rt.update(|app, _tx| app.open_trash_view());
+    rt.frame(1.0 / 60.0);
     pump_until(rt, "scenario 15: Trash view open", |app| {
         app.active_view == ActiveView::Trash
             && app
@@ -6069,6 +6075,91 @@ fn scenario_24_live_embeds(
             "scenario 31: raw fenced blocks changed on disk:\n{disk}"
         ));
     }
+    Ok(())
+}
+
+fn scenario_25_tabs_and_split_view(rt: &mut Runtime<RainApp>) -> Result<(), String> {
+    rt.update(|app, _tx| app.open_page("Welcome.md"));
+    pump_until(rt, "scenario 32: open Welcome.md", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Welcome.md")
+    })?;
+
+    let sheet = SpreadsheetPath::new("Moved.sheet").map_err(|e| e.to_string())?;
+    let sheet_target = sheet.clone();
+    rt.update(move |app, _tx| {
+        app.open_in_split(TabTarget::Spreadsheet(sheet_target));
+    });
+    pump_until(rt, "scenario 32: split Moved loaded", |app| {
+        app.split_pane.open
+            && matches!(
+                app.split_pane.content,
+                Some(SplitContent::Spreadsheet { .. })
+            )
+    })?;
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "workspace-tab-bar",
+        "split-pane-shell",
+        "split-pane-secondary",
+        "split-pane-header",
+        "split-pane-swap",
+        "split-pane-promote",
+        "split-pane-close",
+        "split-sheet-open-full",
+    ] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 32: missing {key}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 32 (split spreadsheet)")?;
+
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 32 (split {preset:?} {mode:?})"))?;
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = rain_core::ThemeMode::System;
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| app.swap_split_pane());
+    pump_until(rt, "scenario 32: swap panes", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|path| path.as_str() == "Moved.sheet")
+            && app.split_pane.target
+                == Some(TabTarget::Page(
+                    PagePath::new("Welcome.md").expect("valid page"),
+                ))
+            && matches!(app.split_pane.content, Some(SplitContent::Page(_)))
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("split-pane-page").is_none() {
+        return Err("scenario 32: missing split Page reading view".into());
+    }
+    assert_no_overflows(rt, "scenario 32 (split page)")?;
+
+    // Cmd+backslash closes Split View in the Spreadsheet view.
+    send_cmd(rt, '\\', false);
+    if rt.state.split_pane.open {
+        return Err("scenario 32: expected Cmd+\\ to close Split View".into());
+    }
+    assert_no_overflows(rt, "scenario 32 (split closed)")?;
     Ok(())
 }
 

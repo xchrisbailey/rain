@@ -27,6 +27,7 @@ pub mod smoke;
 pub mod spreadsheet;
 pub mod spreadsheet_edit;
 pub mod spreadsheet_formats;
+pub mod tabs;
 pub mod ui;
 pub mod updater;
 pub mod vault_items;
