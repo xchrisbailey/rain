@@ -657,7 +657,7 @@ fn verify_mcp_stdio_session(args: &[&str]) {
     assert!(responses[0]["result"]["protocolVersion"].is_string());
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        27
+        38
     );
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(
@@ -3410,6 +3410,185 @@ async fn cli_tags_against_live_server() {
     })
     .await
     .unwrap();
+
+    handle.shutdown().await;
+}
+
+fn verify_mcp_stdio_v2_tools(args: &[&str], export_dir: &str) {
+    let mut child = rain_cmd()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rain mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |line: &str| -> Value {
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut out = String::new();
+        reader.read_line(&mut out).unwrap();
+        assert!(!out.is_empty(), "rain mcp produced no response");
+        serde_json::from_str(&out).unwrap()
+    };
+    let ok = |response: &Value| -> Value {
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let listed = request(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 38);
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "query_pages",
+        "set_page_property",
+        "get_graph",
+        "list_templates",
+        "apply_template",
+        "list_views",
+        "upsert_view",
+        "delete_view",
+        "export_page",
+        "set_sheet_conditional_formats",
+        "set_sheet_charts",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing tool {expected}: {names:?}"
+        );
+    }
+
+    let created = ok(&request(
+        r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_page","arguments":{"path":"Projects/Alpha","title":"Alpha","body":"# Alpha\n\nShip #work"}}}"##,
+    ));
+    assert_eq!(created["path"], "Projects/Alpha.md");
+
+    let queried = ok(&request(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"query_pages","arguments":{"folder":"Projects","tag":"work","columns":["status"]}}}"#,
+    ));
+    assert_eq!(queried["rows"][0]["path"], "Projects/Alpha.md");
+
+    let patched = ok(&request(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"set_page_property","arguments":{"path":"Projects/Alpha","key":"status","value":"active"}}}"#,
+    ));
+    assert_eq!(patched["frontmatter"]["extra"]["status"], "active");
+
+    let graph = ok(&request(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_graph","arguments":{}}}"#,
+    ));
+    assert!(
+        graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["id"] == "Projects/Alpha.md"),
+        "{graph}"
+    );
+
+    let templates = ok(&request(
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_templates","arguments":{}}}"#,
+    ));
+    assert_eq!(templates["templates"][0]["name"], "Note");
+
+    let applied = ok(&request(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"apply_template","arguments":{"template":"Templates/Note","path":"Meetings/Kickoff","title":"Kickoff"}}}"#,
+    ));
+    assert_eq!(applied["path"], "Meetings/Kickoff.md");
+    assert_eq!(applied["title"], "Kickoff");
+
+    let view = ok(&request(
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"upsert_view","arguments":{"id":"active","name":"Active","layout":"table","folder":"Projects","columns":["status"],"sort_by":"title"}}}"#,
+    ));
+    assert_eq!(view["id"], "active");
+
+    let exported = ok(&request(&format!(
+        r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"export_page","arguments":{{"page":"Projects/Alpha","format":"html","output":{}}}}}}}"#,
+        serde_json::to_string(&format!("{export_dir}/alpha.html")).unwrap()
+    )));
+    assert_eq!(exported["format"], "html");
+    assert!(exported["bytes"].as_u64().unwrap() > 0);
+    let html = fs::read_to_string(format!("{export_dir}/alpha.html")).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"), "{html}");
+    assert!(html.contains("<h1>Alpha</h1>"), "{html}");
+
+    let sheet = ok(&request(
+        r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"create_spreadsheet","arguments":{"path":"CliSheet","sheet":"Sheet1"}}}"#,
+    ));
+    let sheet_rev = sheet["rev"].as_u64().unwrap();
+    let formatted = ok(&request(&format!(
+        r#"{{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{{"name":"set_sheet_conditional_formats","arguments":{{"path":"CliSheet","sheet":"Sheet1","base_rev":{sheet_rev},"rules":[{{"range":"A1:B2","op":{{"Gt":10}},"tone":"green"}}]}}}}}}"#
+    )));
+    let formatted_rev = formatted["rev"].as_u64().unwrap();
+    assert!(formatted_rev > sheet_rev);
+    assert_eq!(
+        formatted["reverse"]["ops"][0]["op"],
+        "set_conditional_formats"
+    );
+
+    let charted = ok(&request(&format!(
+        r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"set_sheet_charts","arguments":{{"path":"CliSheet","sheet":"Sheet1","base_rev":{formatted_rev},"charts":[{{"id":"c1","kind":"bar","range":"A1:B2","title":"Chart"}}]}}}}}}"#
+    )));
+    assert!(charted["rev"].as_u64().unwrap() > formatted_rev);
+    assert_eq!(charted["reverse"]["ops"][0]["op"], "set_charts");
+
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+}
+
+fn seed_mcp_v2_template(tmp: &TempDir) {
+    fs::create_dir_all(tmp.path().join("Templates")).unwrap();
+    fs::write(
+        tmp.path().join("Templates/Note.md"),
+        "---\nstatus: template-status\n---\n\n# {{title}}\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_mcp_stdio_v2_tools_offline() {
+    let tmp = TempDir::new().unwrap();
+    seed_mcp_v2_template(&tmp);
+    let export_dir = tmp.path().join("exports");
+    verify_mcp_stdio_v2_tools(
+        &["--vault", tmp.path().to_str().unwrap(), "mcp"],
+        export_dir.to_str().unwrap(),
+    );
+    assert!(tmp.path().join(".rain/views.json").is_file());
+    let sheet = fs::read_to_string(tmp.path().join("CliSheet.sheet")).unwrap();
+    assert!(sheet.contains("@condfmt A1:B2 gt 10 green"), "{sheet}");
+    assert!(sheet.contains("@chart c1 bar A1:B2 \"Chart\""), "{sheet}");
+}
+
+#[tokio::test]
+async fn cli_mcp_stdio_v2_tools_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    seed_mcp_v2_template(&tmp);
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let export_dir = tmp.path().join("exports");
+
+    tokio::task::spawn_blocking(move || {
+        verify_mcp_stdio_v2_tools(
+            &["--server", &url, "--token", &tok, "mcp"],
+            export_dir.to_str().unwrap(),
+        );
+    })
+    .await
+    .unwrap();
+
+    assert!(tmp.path().join(".rain/views.json").is_file());
+    let sheet = fs::read_to_string(tmp.path().join("CliSheet.sheet")).unwrap();
+    assert!(sheet.contains("@condfmt A1:B2 gt 10 green"), "{sheet}");
+    assert!(sheet.contains("@chart c1 bar A1:B2 \"Chart\""), "{sheet}");
 
     handle.shutdown().await;
 }

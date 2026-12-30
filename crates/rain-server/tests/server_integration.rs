@@ -540,7 +540,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .unwrap();
     assert!(init.result.unwrap()["protocolVersion"].is_string());
 
-    // tools/list returns all 27 tools (including the five Spreadsheet tools).
+    // tools/list returns all 38 tools (including the Spreadsheet tools).
     let tools_resp: JsonRpcResponse = client
         .post(&mcp_url)
         .bearer_auth(tok)
@@ -561,7 +561,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 38);
     for expected in [
         "list_pages",
         "read_page",
@@ -589,6 +589,17 @@ async fn streamable_http_mcp_tools_and_resources() {
         "read_cells",
         "create_spreadsheet",
         "edit_spreadsheet",
+        "query_pages",
+        "set_page_property",
+        "get_graph",
+        "list_templates",
+        "apply_template",
+        "list_views",
+        "upsert_view",
+        "delete_view",
+        "export_page",
+        "set_sheet_conditional_formats",
+        "set_sheet_charts",
     ] {
         assert!(
             tools.contains(&expected.to_owned()),
@@ -2367,6 +2378,562 @@ async fn views_crud_and_patch_page_property_broadcast() {
         .await
         .unwrap();
     assert!(listed.views.is_empty());
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_v2_queries_properties_graph_templates_views_export() {
+    use serde_json::Value;
+
+    fn ok_json(result: &Value) -> Value {
+        assert_eq!(result["isError"], false, "tool failed: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir_all(tmp.path().join("Projects")).unwrap();
+    fs::create_dir_all(tmp.path().join("Templates")).unwrap();
+    fs::write(
+        tmp.path().join("Projects/Alpha.md"),
+        "---\n# keep comment\ntitle: Alpha\nstatus: active\npriority: 1\ntags: [work]\n---\n\n# Alpha\n\nLinks [[Beta]] and [[Ghost]].\n\nHello **bold** <script>alert(1)</script> [bad](javascript:alert(1)).\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("Projects/Beta.md"),
+        "---\ntitle: Beta\nstatus: done\npriority: 2\ntags: [work]\n---\n\n# Beta\n\nBack to [[Alpha|alias]].\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("Templates/Meeting Note.md"),
+        "---\nstatus: active\ntags: [meeting]\n---\n\n# {{title}}\n\nOn {{date}} ({{weekday}}).\n",
+    )
+    .unwrap();
+
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = Client::new();
+    let mcp_url = format!("{}/mcp", handle.base_url());
+    let tok = handle.local_token().to_owned();
+
+    let call = |name: &'static str, arguments: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let tok = tok.clone();
+        async move {
+            let resp: JsonRpcResponse = client
+                .post(&mcp_url)
+                .bearer_auth(&tok)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            resp.result.unwrap()
+        }
+    };
+
+    // query_pages: folder/tag/filter/column/sort/limit support.
+    let queried = ok_json(
+        &call(
+            "query_pages",
+            json!({
+                "folder": "Projects",
+                "filters": [{ "key": "status", "op": "eq", "value": "active" }],
+                "columns": ["priority"],
+                "sort_by": "title"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(queried["rows"].as_array().unwrap().len(), 1, "{queried}");
+    assert_eq!(queried["rows"][0]["path"], "Projects/Alpha.md");
+    assert_eq!(queried["rows"][0]["title"], "Alpha");
+    assert_eq!(queried["rows"][0]["properties"]["priority"], "1");
+    let by_tag = ok_json(
+        &call(
+            "query_pages",
+            json!({ "tag": "work", "sort_by": "priority", "sort_desc": true, "limit": 1 }),
+        )
+        .await,
+    );
+    assert_eq!(by_tag["rows"].as_array().unwrap().len(), 1, "{by_tag}");
+    assert_eq!(by_tag["rows"][0]["path"], "Projects/Beta.md");
+
+    // set_page_property preserves YAML comments, body and broadcasts PageUpdated.
+    let mut events = handle.subscribe_events();
+    let patched = ok_json(
+        &call(
+            "set_page_property",
+            json!({ "path": "Projects/Alpha", "key": "priority", "value": "3" }),
+        )
+        .await,
+    );
+    assert_eq!(patched["path"], "Projects/Alpha.md");
+    assert_eq!(patched["frontmatter"]["extra"]["priority"], "3");
+    let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match event {
+        VaultEvent::PageUpdated { path, rev } => {
+            assert_eq!(path.as_str(), "Projects/Alpha.md");
+            assert_eq!(rev.value(), patched["rev"].as_u64().unwrap());
+        }
+        other => panic!("expected PageUpdated, got {other:?}"),
+    }
+    let disk = fs::read_to_string(tmp.path().join("Projects/Alpha.md")).unwrap();
+    assert!(disk.contains("# keep comment"), "{disk}");
+    assert!(disk.contains("priority: 3"), "{disk}");
+    assert!(disk.contains("Links [[Beta]] and [[Ghost]]."), "{disk}");
+
+    // get_graph returns resolved and unresolved nodes with edges.
+    let graph = ok_json(&call("get_graph", json!({})).await);
+    let ids: Vec<&str> = graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"Projects/Alpha.md"), "{ids:?}");
+    assert!(ids.contains(&"Projects/Beta.md"), "{ids:?}");
+    assert!(ids.contains(&"unresolved:ghost"), "{ids:?}");
+    assert!(graph["edges"].as_array().unwrap().iter().any(|edge| {
+        edge["source"] == "Projects/Alpha.md"
+            && edge["target"] == "Projects/Beta.md"
+            && edge["resolved"] == true
+    }));
+
+    // list_templates + apply_template with events and disk substitution.
+    let templates = ok_json(&call("list_templates", json!({})).await);
+    assert_eq!(templates["templates"][0]["name"], "Meeting Note");
+    assert_eq!(
+        templates["templates"][0]["path"],
+        "Templates/Meeting Note.md"
+    );
+    assert_eq!(templates["preferences"]["folder"], "Templates");
+    let applied = ok_json(
+        &call(
+            "apply_template",
+            json!({
+                "template": "Templates/Meeting Note",
+                "path": "Meetings/Kickoff",
+                "title": "Kickoff"
+            }),
+        )
+        .await,
+    );
+    assert_eq!(applied["path"], "Meetings/Kickoff.md");
+    assert_eq!(applied["title"], "Kickoff");
+    assert_eq!(applied["frontmatter"]["extra"]["status"], "active");
+    assert!(applied["frontmatter"]["id"].is_string());
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev1, VaultEvent::PageCreated { .. }));
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev2, VaultEvent::FoldersChanged);
+    let applied_disk = fs::read_to_string(tmp.path().join("Meetings/Kickoff.md")).unwrap();
+    assert!(applied_disk.contains("# Kickoff"), "{applied_disk}");
+    assert!(!applied_disk.contains("{{"), "{applied_disk}");
+    let duplicate = call(
+        "apply_template",
+        json!({ "template": "Templates/Meeting Note", "path": "Meetings/Kickoff" }),
+    )
+    .await;
+    assert_eq!(duplicate["isError"], true, "{duplicate}");
+
+    // list_views / upsert_view / delete_view persist .rain/views.json.
+    let views = ok_json(&call("list_views", json!({})).await);
+    assert!(views["views"].as_array().unwrap().is_empty());
+    let saved = ok_json(
+        &call(
+            "upsert_view",
+            json!({
+                "id": "projects",
+                "name": "Projects",
+                "layout": "board",
+                "folder": "Projects",
+                "columns": ["status", "priority"],
+                "group_by": "status",
+                "sort_by": "title",
+                "sort_desc": false
+            }),
+        )
+        .await,
+    );
+    assert_eq!(saved["id"], "projects");
+    assert_eq!(saved["layout"], "board");
+    assert!(tmp.path().join(".rain/views.json").is_file());
+    let views = ok_json(&call("list_views", json!({})).await);
+    assert_eq!(views["views"].as_array().unwrap().len(), 1);
+    assert_eq!(views["views"][0]["name"], "Projects");
+    assert_eq!(
+        ok_json(&call("delete_view", json!({ "id": "projects" })).await)["deleted"],
+        true
+    );
+    assert_eq!(
+        ok_json(&call("delete_view", json!({ "id": "projects" })).await)["deleted"],
+        false
+    );
+
+    // export_page: inline HTML, HTML file, PDF file, and PDF without output refusal.
+    let html = ok_json(
+        &call(
+            "export_page",
+            json!({ "page": "Projects/Alpha", "format": "html", "frontmatter": true }),
+        )
+        .await,
+    );
+    let html_text = html["html"].as_str().unwrap();
+    assert!(html_text.starts_with("<!DOCTYPE html>"), "{html_text}");
+    assert!(html_text.contains("<h1>Alpha</h1>"), "{html_text}");
+    assert!(html_text.contains("<strong>bold</strong>"), "{html_text}");
+    assert!(
+        html_text.contains("&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{html_text}"
+    );
+    assert!(!html_text.contains("<script>"), "{html_text}");
+    assert!(!html_text.contains("javascript:"), "{html_text}");
+    assert!(
+        html_text.contains("<th>status</th><td>active</td>"),
+        "{html_text}"
+    );
+    assert_eq!(html["bytes"].as_u64().unwrap() as usize, html_text.len());
+
+    let html_path = tmp.path().join("exports/alpha.html");
+    let written = ok_json(
+        &call(
+            "export_page",
+            json!({
+                "page": "Projects/Alpha.md",
+                "format": "html",
+                "output": html_path.to_str().unwrap()
+            }),
+        )
+        .await,
+    );
+    assert_eq!(written["page"], "Projects/Alpha.md");
+    assert_eq!(written["format"], "html");
+    assert_eq!(written["output"], html_path.to_str().unwrap());
+    let written_html = fs::read_to_string(&html_path).unwrap();
+    assert_eq!(
+        written["bytes"].as_u64().unwrap() as usize,
+        written_html.len()
+    );
+    assert!(written_html.contains("<h1>Alpha</h1>"));
+
+    let pdf_refused = call(
+        "export_page",
+        json!({ "page": "Projects/Alpha", "format": "pdf" }),
+    )
+    .await;
+    assert_eq!(pdf_refused["isError"], true, "{pdf_refused}");
+    assert!(
+        pdf_refused["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("output path is required for pdf export")
+    );
+
+    let pdf_path = tmp.path().join("exports/alpha.pdf");
+    let written = ok_json(
+        &call(
+            "export_page",
+            json!({
+                "page": "Projects/Alpha",
+                "format": "pdf",
+                "output": pdf_path.to_str().unwrap()
+            }),
+        )
+        .await,
+    );
+    assert_eq!(written["format"], "pdf");
+    let pdf_bytes = fs::read(&pdf_path).unwrap();
+    assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+    assert!(pdf_bytes.ends_with(b"%%EOF\n"));
+    assert!(pdf_bytes.windows(b"Alpha".len()).any(|w| w == b"Alpha"));
+    assert_eq!(written["bytes"].as_u64().unwrap() as usize, pdf_bytes.len());
+
+    // Traversal and invalid-input refusals.
+    for (name, arguments) in [
+        ("query_pages", json!({ "folder": "../escape" })),
+        (
+            "set_page_property",
+            json!({ "path": "../escape", "key": "x", "value": "y" }),
+        ),
+        (
+            "apply_template",
+            json!({ "template": "Templates/Meeting Note", "path": "../escape" }),
+        ),
+        (
+            "export_page",
+            json!({ "page": "../escape", "format": "html" }),
+        ),
+        (
+            "export_page",
+            json!({ "page": "Projects/Alpha", "format": "docx" }),
+        ),
+        ("upsert_view", json!({ "id": "bad/id", "name": "Bad" })),
+        ("delete_view", json!({})),
+    ] {
+        let result = call(name, arguments).await;
+        assert_eq!(result["isError"], true, "{name} should refuse: {result}");
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_v2_sheet_conditional_formats_and_charts() {
+    use serde_json::Value;
+
+    fn ok_json(result: &Value) -> Value {
+        assert_eq!(result["isError"], false, "tool failed: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = Client::new();
+    let mcp_url = format!("{}/mcp", handle.base_url());
+    let tok = handle.local_token().to_owned();
+
+    let call = |name: &'static str, arguments: Value| {
+        let client = client.clone();
+        let mcp_url = mcp_url.clone();
+        let tok = tok.clone();
+        async move {
+            let resp: JsonRpcResponse = client
+                .post(&mcp_url)
+                .bearer_auth(&tok)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            resp.result.unwrap()
+        }
+    };
+
+    let created = ok_json(
+        &call(
+            "create_spreadsheet",
+            json!({ "path": "Budget", "sheet": "Budget" }),
+        )
+        .await,
+    );
+    let created_rev = created["rev"].as_u64().unwrap();
+    let edited = ok_json(
+        &call(
+            "edit_spreadsheet",
+            json!({
+                "path": "Budget",
+                "base_rev": created_rev,
+                "ops": [{
+                    "op": "set_cells",
+                    "sheet": "Budget",
+                    "cells": {
+                        "A1": "Month", "B1": "Spend",
+                        "A2": "Jan", "B2": 120,
+                        "A3": "Feb", "B3": 80
+                    }
+                }]
+            }),
+        )
+        .await,
+    );
+    let base_rev = edited["rev"].as_u64().unwrap();
+
+    let mut events = handle.subscribe_events();
+    let formatted = ok_json(
+        &call(
+            "set_sheet_conditional_formats",
+            json!({
+                "path": "Budget.sheet",
+                "sheet": "Budget",
+                "base_rev": base_rev,
+                "rules": [
+                    { "range": "A1:B3", "op": { "Gt": 100 }, "tone": "green" },
+                    { "range": "A1:B3", "op": { "Contains": "late" }, "tone": "amber" }
+                ]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(formatted["path"], "Budget.sheet");
+    let formatted_rev = formatted["rev"].as_u64().unwrap();
+    assert!(formatted_rev > base_rev);
+    assert_eq!(
+        formatted["reverse"]["ops"][0]["op"],
+        "set_conditional_formats"
+    );
+    let disk = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
+    assert!(disk.contains("@condfmt A1:B3 gt 100 green"), "{disk}");
+    assert!(
+        disk.contains("@condfmt A1:B3 contains \"late\" amber"),
+        "{disk}"
+    );
+    for _ in 0..2 {
+        let event = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            VaultEvent::SpreadsheetUpdated { path, rev, .. } => {
+                assert_eq!(path.as_str(), "Budget.sheet");
+                assert_eq!(rev.value(), formatted_rev);
+            }
+            other => panic!("expected SpreadsheetUpdated, got {other:?}"),
+        }
+    }
+
+    // Apply the reverse batch through the REST edit handler to prove undo works.
+    let undone: Value = client
+        .post(format!(
+            "{}/v1/spreadsheets/Budget.sheet/edit",
+            handle.base_url()
+        ))
+        .bearer_auth(&tok)
+        .json(&formatted["reverse"])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let undone_rev = undone["rev"].as_u64().unwrap();
+    let disk = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
+    assert!(!disk.contains("@condfmt"), "{disk}");
+
+    let charted = ok_json(
+        &call(
+            "set_sheet_charts",
+            json!({
+                "path": "Budget",
+                "sheet": "Budget",
+                "base_rev": undone_rev,
+                "charts": [
+                    {
+                        "id": "spend",
+                        "kind": "bar",
+                        "range": "A1:B3",
+                        "title": "Monthly Spend"
+                    },
+                    {
+                        "id": "split",
+                        "kind": "pie",
+                        "range": "A1:B3",
+                        "title": ""
+                    }
+                ]
+            }),
+        )
+        .await,
+    );
+    let chart_rev = charted["rev"].as_u64().unwrap();
+    assert_eq!(charted["reverse"]["ops"][0]["op"], "set_charts");
+    let disk = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
+    assert!(
+        disk.contains("@chart spend bar A1:B3 \"Monthly Spend\""),
+        "{disk}"
+    );
+    assert!(disk.contains("@chart split pie A1:B3 \"\""), "{disk}");
+
+    // Validation refusal: duplicate chart ids leave the Sheet unchanged.
+    let duplicate_charts = call(
+        "set_sheet_charts",
+        json!({
+            "path": "Budget",
+            "sheet": "Budget",
+            "base_rev": chart_rev,
+            "charts": [
+                { "id": "dup", "kind": "bar", "range": "A1:B2", "title": "One" },
+                { "id": "dup", "kind": "pie", "range": "A1:B2", "title": "Two" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(duplicate_charts["isError"], true, "{duplicate_charts}");
+    let disk = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
+    assert!(disk.contains("@chart spend bar A1:B3"), "{disk}");
+
+    // Reverse charts through the REST edit handler.
+    let undone_charts: Value = client
+        .post(format!(
+            "{}/v1/spreadsheets/Budget.sheet/edit",
+            handle.base_url()
+        ))
+        .bearer_auth(&tok)
+        .json(&charted["reverse"])
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(undone_charts["rev"].as_u64().unwrap() > chart_rev);
+    let disk = fs::read_to_string(tmp.path().join("Budget.sheet")).unwrap();
+    assert!(!disk.contains("@chart"), "{disk}");
+
+    // Stale base_rev, unknown Sheet and traversal refusals.
+    for (name, arguments) in [
+        (
+            "set_sheet_conditional_formats",
+            json!({
+                "path": "Budget",
+                "sheet": "Budget",
+                "base_rev": 0,
+                "rules": []
+            }),
+        ),
+        (
+            "set_sheet_charts",
+            json!({
+                "path": "Budget",
+                "sheet": "Missing",
+                "base_rev": created_rev,
+                "charts": []
+            }),
+        ),
+        (
+            "set_sheet_conditional_formats",
+            json!({
+                "path": "../escape",
+                "sheet": "Budget",
+                "base_rev": 1,
+                "rules": []
+            }),
+        ),
+    ] {
+        let result = call(name, arguments).await;
+        assert_eq!(result["isError"], true, "{name} should refuse: {result}");
+    }
 
     handle.shutdown().await;
 }

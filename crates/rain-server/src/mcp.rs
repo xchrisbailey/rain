@@ -7,10 +7,12 @@ use std::sync::Arc;
 
 use rain_core::spreadsheet::{CELL_TEXT_LIMIT, SpreadsheetErrors};
 use rain_core::{
-    CellRange, CellRef, CellValue, CellValueType, ChangedResult, EditBatch, EditOp,
-    EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PagePath, PageRevision, SheetCell,
+    CellRange, CellRef, CellValue, CellValueType, ChangedResult, ConditionalFormatRule, EditBatch,
+    EditOp, EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PageExportFormat,
+    PageExportOptions, PagePath, PageQuery, PageRevision, SavedView, SheetCell, SheetChart,
     SpreadsheetCells, SpreadsheetPath, SpreadsheetRevision, TodoFilter, Vault, VaultError,
-    VaultEvent, parse_daily_date, parse_markdown, serialize_page, typed_cell_text,
+    VaultEvent, export_page_html, export_page_pdf, parse_daily_date, parse_markdown,
+    serialize_page, typed_cell_text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -989,6 +991,14 @@ pub(crate) async fn handle_mcp_request_with_state(
             "read_spreadsheet" => read_spreadsheet_tool_http(Arc::clone(&state), &args).await,
             "read_cells" => read_cells_tool_http(Arc::clone(&state), &args).await,
             "edit_spreadsheet" => edit_spreadsheet_tool_http(Arc::clone(&state), &args).await,
+            "set_sheet_conditional_formats" => match parse_set_conditional_formats_args(&args) {
+                Ok(parsed) => sheet_list_edit_tool_http(Arc::clone(&state), parsed).await,
+                Err(message) => Err(message),
+            },
+            "set_sheet_charts" => match parse_set_sheet_charts_args(&args) {
+                Ok(parsed) => sheet_list_edit_tool_http(Arc::clone(&state), parsed).await,
+                Err(message) => Err(message),
+            },
             _ => {
                 let mut vault = state.vault.lock().await;
                 let (result, events) = call_tool(&mut vault, &name, &args);
@@ -1326,6 +1336,192 @@ pub fn tool_specs() -> Vec<Value> {
             "name": "edit_spreadsheet",
             "description": "Apply an Edit Batch to a Spreadsheet atomically (all operations apply or none). base_rev is required: pass the current revision from read_spreadsheet, read_cells or the previous edit_spreadsheet so an edit made from an old view is refused instead of overwriting someone else's changes; on a conflict, read again and retry with the new revision. Replies carry the new rev, changed results (at most 200, with changed_total; spilled cells show their own number format, or the formula's cell format when they have none) and new errors; the reverse batch is omitted unless include_reverse:true because it can be very large. Supports set_cells, clear_cells, format, set_column_widths, set_frozen, sort, insert_rows, delete_rows, insert_columns, delete_columns, add_sheet, rename_sheet, move_sheet, delete_sheet and fill. Example arguments: {\"path\":\"Work/Budget.sheet\",\"base_rev\":1,\"ops\":[{\"op\":\"set_cells\",\"sheet\":\"Budget\",\"cells\":{\"A1\":\"Rent\",\"B1\":1200,\"C1\":\"=B1*12\"}},{\"op\":\"format\",\"sheet\":\"Budget\",\"range\":\"A1:C1\",\"format\":{\"bold\":true,\"fill\":\"blue\"}}]}",
             "inputSchema": edit_input_schema()
+        }),
+        json!({
+            "name": "query_pages",
+            "description": "Run a structured query over vault Pages: filter by folder, tag and frontmatter property filters, project columns, sort and limit results (1..=200, default 50). Returns {\"rows\":[...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "folder": { "type": "string", "description": "Optional vault-relative folder prefix." },
+                    "tag": { "type": "string", "description": "Optional normalized tag filter." },
+                    "filters": {
+                        "type": "array",
+                        "description": "Frontmatter property filters combined with AND.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "key": { "type": "string", "description": "Property key (case-insensitive)." },
+                                "op": { "type": "string", "enum": ["eq", "not_eq", "contains"] },
+                                "value": { "type": "string" }
+                            },
+                            "required": ["key", "op", "value"]
+                        }
+                    },
+                    "columns": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Additional frontmatter property columns to project."
+                    },
+                    "sort_by": { "type": "string", "description": "title, updated, created, or any frontmatter property key." },
+                    "sort_desc": { "type": "boolean", "description": "Sort descending when true." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                }
+            }
+        }),
+        json!({
+            "name": "set_page_property",
+            "description": "Set, update or remove one custom frontmatter property on a Page while preserving YAML comments, key order and the Markdown body verbatim. Omit value or pass null to remove the key.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Vault-relative Page path; .md is appended if omitted." },
+                    "key": { "type": "string" },
+                    "value": {
+                        "description": "String value to store, or null/omitted to remove the property.",
+                        "oneOf": [
+                            { "type": "string" },
+                            { "type": "null" }
+                        ]
+                    }
+                },
+                "required": ["path", "key"]
+            }
+        }),
+        json!({
+            "name": "get_graph",
+            "description": "Get the vault-wide knowledge graph: deterministic wikilink nodes and edges, including unresolved wikilink targets.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "list_templates",
+            "description": "List plain Markdown templates under the configured templates folder together with template preferences.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "apply_template",
+            "description": "Create a new Page from a template, substituting template variables and preserving custom frontmatter keys with fresh id/title/created/updated.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "template": { "type": "string", "description": "Vault-relative template Page path." },
+                    "path": { "type": "string", "description": "Destination Page path; .md is appended if omitted." },
+                    "title": { "type": "string", "description": "Optional explicit Page title." }
+                },
+                "required": ["template", "path"]
+            }
+        }),
+        json!({
+            "name": "list_views",
+            "description": "List saved database views from .rain/views.json. Returns {\"views\":[...]}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "upsert_view",
+            "description": "Insert or replace a saved database view by id, persisting .rain/views.json. Returns the saved view.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Stable slug or UUID (no path separators)." },
+                    "name": { "type": "string" },
+                    "layout": { "type": "string", "enum": ["table", "board"], "default": "table" },
+                    "folder": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "columns": { "type": "array", "items": { "type": "string" } },
+                    "group_by": { "type": "string", "description": "Frontmatter property key used for Kanban columns." },
+                    "sort_by": { "type": "string" },
+                    "sort_desc": { "type": "boolean" }
+                },
+                "required": ["id", "name"]
+            }
+        }),
+        json!({
+            "name": "delete_view",
+            "description": "Delete a saved view by id. Returns {\"deleted\": true|false}.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" }
+                },
+                "required": ["id"]
+            }
+        }),
+        json!({
+            "name": "export_page",
+            "description": "Export a Page as standalone HTML5 or pure-Rust PDF 1.4. With output, writes atomically and returns page/format/output/bytes; without output, html returns inline html, while pdf requires an output path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "page": { "type": "string", "description": "Page path, stem, or title." },
+                    "format": { "type": "string", "enum": ["html", "pdf"] },
+                    "output": { "type": "string", "description": "Optional output file path to write." },
+                    "frontmatter": { "type": "boolean", "default": false, "description": "Include a frontmatter properties table when true." }
+                },
+                "required": ["page", "format"]
+            }
+        }),
+        json!({
+            "name": "set_sheet_conditional_formats",
+            "description": "Replace the ordered conditional formatting rules on one Sheet as an Edit Batch. base_rev is required; the reply is the EditSpreadsheetResponse including reverse for undo. Rule op is externally tagged: {\"Gt\":10}, {\"Lt\":10}, {\"Gte\":10}, {\"Lte\":10}, {\"Eq\":\"x\"}, {\"NotEq\":\"x\"}, {\"Contains\":\"x\"}, {\"Between\":{\"min\":0,\"max\":10}}, or \"NotEmpty\".",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Vault-relative Spreadsheet path; .sheet is appended if omitted." },
+                    "sheet": { "type": "string", "description": "Sheet name." },
+                    "base_rev": { "type": "integer", "minimum": 1, "description": "Revision you last read." },
+                    "rules": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "range": { "type": "string", "description": "A1 range such as A2:B4." },
+                                "op": { "description": "Externally tagged comparison, for example {\"Gt\":10}." },
+                                "tone": {
+                                    "type": "string",
+                                    "enum": ["green", "amber", "red", "blue", "violet", "accent"]
+                                }
+                            },
+                            "required": ["range", "op", "tone"]
+                        }
+                    }
+                },
+                "required": ["path", "sheet", "base_rev", "rules"]
+            }
+        }),
+        json!({
+            "name": "set_sheet_charts",
+            "description": "Replace the charts defined on one Sheet as an Edit Batch. base_rev is required; the reply is the EditSpreadsheetResponse including reverse for undo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Vault-relative Spreadsheet path; .sheet is appended if omitted." },
+                    "sheet": { "type": "string", "description": "Sheet name." },
+                    "base_rev": { "type": "integer", "minimum": 1, "description": "Revision you last read." },
+                    "charts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string", "description": "Stable identifier (ASCII letters, digits, _ or -)." },
+                                "kind": { "type": "string", "enum": ["bar", "line", "pie"] },
+                                "range": { "type": "string", "description": "A1 range such as A1:B6." },
+                                "title": { "type": "string", "description": "Chart title; may be empty." }
+                            },
+                            "required": ["id", "kind", "range", "title"]
+                        }
+                    }
+                },
+                "required": ["path", "sheet", "base_rev", "charts"]
+            }
         }),
     ]
 }
@@ -2184,6 +2380,300 @@ fn parse_edit_args(args: &Value) -> Result<ParsedEdit, String> {
     })
 }
 
+struct ParsedSheetListEdit {
+    path: SpreadsheetPath,
+    base_rev: u64,
+    batch: EditBatch,
+}
+
+fn parse_base_rev_arg(args: &Value, next: &str) -> Result<u64, String> {
+    match args.get("base_rev").and_then(Value::as_u64) {
+        Some(rev) if rev > 0 => Ok(rev),
+        Some(rev) => Err(refusal(
+            "missing_argument",
+            format!("base_rev must be a positive revision; got {rev}"),
+            next,
+            json!({ "argument": "base_rev" }),
+        )),
+        None => Err(missing_arg(
+            "base_rev",
+            "base_rev is required so an edit from an old view is refused instead of overwriting newer changes. Call read_spreadsheet or read_cells for the current revision, then pass it as base_rev.",
+        )),
+    }
+}
+
+fn parse_sheet_list_edit_args<T: serde::de::DeserializeOwned>(
+    args: &Value,
+    field: &str,
+    next: &str,
+    build_op: impl FnOnce(String, Vec<T>) -> EditOp,
+) -> Result<ParsedSheetListEdit, String> {
+    let path = parse_spreadsheet_path(args)?;
+    let base_rev = parse_base_rev_arg(args, next)?;
+    let sheet = args
+        .get("sheet")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            missing_arg(
+                "sheet",
+                "Pass the Sheet name to update, for example {\"sheet\":\"Sheet1\"}.",
+            )
+        })?
+        .to_owned();
+    let raw = args.get(field).cloned().ok_or_else(|| {
+        let next = format!("Pass a JSON array as '{field}'.");
+        missing_arg(field, &next)
+    })?;
+    let items: Vec<T> = serde_json::from_value(raw).map_err(|error| {
+        refusal(
+            "invalid_edit",
+            format!("invalid {field}: {error}"),
+            format!("Fix '{field}' to match the tool schema and retry with the same base_rev."),
+            json!({ "argument": field }),
+        )
+    })?;
+    Ok(ParsedSheetListEdit {
+        path,
+        base_rev,
+        batch: EditBatch {
+            base_rev: SpreadsheetRevision::new(base_rev),
+            ops: vec![build_op(sheet, items)],
+            allow_changed_results: false,
+            origin: None,
+        },
+    })
+}
+
+fn parse_set_conditional_formats_args(args: &Value) -> Result<ParsedSheetListEdit, String> {
+    parse_sheet_list_edit_args(
+        args,
+        "rules",
+        "Retry with a valid rules array and the current base_rev; nothing was changed.",
+        |sheet, rules: Vec<ConditionalFormatRule>| EditOp::SetConditionalFormats { sheet, rules },
+    )
+}
+
+fn parse_set_sheet_charts_args(args: &Value) -> Result<ParsedSheetListEdit, String> {
+    parse_sheet_list_edit_args(
+        args,
+        "charts",
+        "Retry with a valid charts array and the current base_rev; nothing was changed.",
+        |sheet, charts: Vec<SheetChart>| EditOp::SetCharts { sheet, charts },
+    )
+}
+
+fn sheet_list_edit_tool(
+    vault: &mut Vault,
+    parsed: ParsedSheetListEdit,
+) -> Result<(Value, Vec<VaultEvent>), String> {
+    let ParsedSheetListEdit {
+        path,
+        base_rev,
+        batch,
+    } = parsed;
+    let report = vault
+        .edit_spreadsheet_report(&path, &batch)
+        .map_err(|error| edit_error_refusal(vault, &path, base_rev, error))?;
+    let value = serde_json::to_value(&report.response).map_err(|e| e.to_string())?;
+    let rev = report.response.rev;
+    let changed_ranges = report.response.changed_ranges.clone();
+    let events = vec![
+        VaultEvent::SpreadsheetUpdated {
+            path: path.clone(),
+            rev,
+            changed_ranges: report.touched_ranges,
+            structure: report.structure.clone(),
+        },
+        VaultEvent::SpreadsheetUpdated {
+            path,
+            rev,
+            changed_ranges,
+            structure: report.structure,
+        },
+    ];
+    Ok((value, events))
+}
+
+async fn sheet_list_edit_tool_http(
+    state: Arc<AppState>,
+    parsed: ParsedSheetListEdit,
+) -> Result<Value, String> {
+    let ParsedSheetListEdit {
+        path,
+        base_rev,
+        batch,
+    } = parsed;
+    match spreadsheet_ops::edit_spreadsheet(Arc::clone(&state), path.clone(), Arc::new(batch)).await
+    {
+        Ok(response) => serde_json::to_value(&response).map_err(|e| e.to_string()),
+        Err(EditError::Vault(error)) => {
+            let vault = state.vault.lock().await;
+            Err(edit_error_refusal(&vault, &path, base_rev, error))
+        }
+        Err(EditError::TaskFailed(message)) => Err(refusal(
+            "invalid_edit",
+            message,
+            "Read the Spreadsheet again, then retry.",
+            json!({ "path": path.as_str() }),
+        )),
+    }
+}
+
+fn parse_page_path_arg(args: &Value, field: &str, next: &str) -> Result<PagePath, String> {
+    let raw = args
+        .get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| missing_arg(field, next))?;
+    PagePath::normalize_with_extension(raw).map_err(|error| {
+        refusal(
+            "invalid_path",
+            error.to_string(),
+            next,
+            json!({ "argument": field, "value": raw }),
+        )
+    })
+}
+
+fn export_page_tool(vault: &Vault, args: &Value) -> Result<Value, String> {
+    let raw_page = args.get("page").and_then(Value::as_str).ok_or_else(|| {
+        missing_arg(
+            "page",
+            "Pass a Page path, stem or title, for example {\"page\":\"Inbox.md\"}.",
+        )
+    })?;
+    let raw_format = args.get("format").and_then(Value::as_str).ok_or_else(|| {
+        missing_arg(
+            "format",
+            "Pass format html or pdf, for example {\"page\":\"Inbox\",\"format\":\"html\"}.",
+        )
+    })?;
+    let format = PageExportFormat::parse(raw_format).ok_or_else(|| {
+        refusal(
+            "invalid_format",
+            format!("unsupported export format '{raw_format}'; use html or pdf"),
+            "Pass format html or pdf.",
+            json!({ "format": raw_format }),
+        )
+    })?;
+    let output = match args.get("output") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(output)) if !output.trim().is_empty() => Some(output.clone()),
+        Some(Value::String(_)) => {
+            return Err(refusal(
+                "invalid_path",
+                "output path cannot be empty",
+                "Pass a non-empty output file path, or omit output for inline html.",
+                json!({ "argument": "output" }),
+            ));
+        }
+        Some(_) => {
+            return Err(refusal(
+                "invalid_argument",
+                "output must be a string path",
+                "Pass an output file path as a string, for example /tmp/Inbox.html.",
+                json!({ "argument": "output" }),
+            ));
+        }
+    };
+    let include_frontmatter = match args.get("frontmatter") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(refusal(
+                "invalid_argument",
+                "frontmatter must be a boolean",
+                "Pass true to include a frontmatter properties table, or omit it.",
+                json!({ "argument": "frontmatter" }),
+            ));
+        }
+    };
+    let page = match PagePath::normalize_with_extension(raw_page) {
+        Ok(path) if vault.root().join(path.to_relative_path()).is_file() => {
+            vault.read_page_by_path(&path).map_err(|error| {
+                refusal(
+                    "not_found",
+                    error.to_string(),
+                    "Check the Page path and retry.",
+                    json!({ "page": raw_page }),
+                )
+            })?
+        }
+        Ok(_) => vault.read_page(raw_page).map_err(|error| {
+            refusal(
+                "not_found",
+                error.to_string(),
+                "Call list_pages to see existing Page paths.",
+                json!({ "page": raw_page }),
+            )
+        })?,
+        Err(error) => {
+            return Err(refusal(
+                "invalid_path",
+                error.to_string(),
+                "Use a vault-relative Page path, stem or title.",
+                json!({ "page": raw_page }),
+            ));
+        }
+    };
+    let options = PageExportOptions {
+        include_frontmatter,
+    };
+    let html = match format {
+        PageExportFormat::Html => Some(export_page_html(&page, &options)),
+        PageExportFormat::Pdf => None,
+    };
+    let bytes = match &html {
+        Some(html) => html.as_bytes().to_vec(),
+        None => export_page_pdf(&page, &options),
+    };
+    if let Some(output) = output {
+        let dest = std::path::Path::new(&output);
+        if dest.is_dir() {
+            return Err(refusal(
+                "invalid_path",
+                format!("output path is a directory: {output}"),
+                "Pass a file path for the exported document.",
+                json!({ "output": output }),
+            ));
+        }
+        if let Some(parent) = dest
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            && !parent.is_dir()
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "cannot create output directory {}: {error}",
+                    parent.display()
+                )
+            })?;
+        }
+        rain_core::atomic::write_atomic(dest, &bytes, ".rain-export", None)
+            .map_err(|error| format!("cannot write {output}: {error}"))?;
+        Ok(json!({
+            "page": page.path,
+            "format": format.as_str(),
+            "output": output,
+            "bytes": bytes.len()
+        }))
+    } else {
+        match (format, html) {
+            (PageExportFormat::Html, Some(html)) => Ok(json!({
+                "page": page.path,
+                "format": "html",
+                "html": html,
+                "bytes": bytes.len()
+            })),
+            _ => Err(refusal(
+                "missing_argument",
+                "output path is required for pdf export",
+                "Pass \"output\":\"<path>.pdf\" to write the PDF file.",
+                json!({ "argument": "output" }),
+            )),
+        }
+    }
+}
+
 fn build_edit_tool_response(response: &EditSpreadsheetResponse, include_reverse: bool) -> Value {
     let mut changed = Vec::new();
     let mut any_truncated = false;
@@ -2696,6 +3186,118 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
         }
         "edit_spreadsheet" => {
             let (value, more) = edit_spreadsheet_tool(vault, args)?;
+            events.extend(more);
+            Ok(value)
+        }
+        "query_pages" => {
+            let query: PageQuery = serde_json::from_value(args.clone()).map_err(|error| {
+                refusal(
+                    "invalid_query",
+                    format!("invalid Page query: {error}"),
+                    "Pass documented Page query fields such as folder, tag, filters, columns, sort_by and limit.",
+                    json!({}),
+                )
+            })?;
+            let rows = vault.query_pages(&query).map_err(|e| e.to_string())?;
+            Ok(json!({ "rows": rows }))
+        }
+        "set_page_property" => {
+            let path = parse_page_path_arg(
+                args,
+                "path",
+                "Pass a vault-relative Page path, for example {\"path\":\"Projects/Alpha\"}.",
+            )?;
+            let key = args.get("key").and_then(Value::as_str).ok_or_else(|| {
+                missing_arg("key", "Pass the frontmatter property key to set or remove.")
+            })?;
+            let value = match args.get("value") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(_) => {
+                    return Err(refusal(
+                        "invalid_value",
+                        "value must be a string or null",
+                        "Pass a string value, or null to remove the property.",
+                        json!({ "argument": "value" }),
+                    ));
+                }
+            };
+            let page = vault
+                .set_page_property(&path, key, value)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::PageUpdated {
+                path,
+                rev: page.rev,
+            });
+            serde_json::to_value(page).map_err(|e| e.to_string())
+        }
+        "get_graph" => {
+            let graph = vault.build_graph().map_err(|e| e.to_string())?;
+            serde_json::to_value(graph).map_err(|e| e.to_string())
+        }
+        "list_templates" => {
+            let templates = vault.list_templates().map_err(|e| e.to_string())?;
+            let preferences = vault.load_template_preferences();
+            Ok(json!({ "templates": templates, "preferences": preferences }))
+        }
+        "apply_template" => {
+            let template = parse_page_path_arg(
+                args,
+                "template",
+                "Pass a vault-relative template Page path from list_templates.",
+            )?;
+            let dest = parse_page_path_arg(
+                args,
+                "path",
+                "Pass the destination vault-relative Page path, for example {\"path\":\"Meetings/Kickoff\"}.",
+            )?;
+            let title = args.get("title").and_then(Value::as_str).map(str::to_owned);
+            let folder_existed = dest
+                .folder()
+                .is_none_or(|folder| vault.root().join(folder).is_dir());
+            let page = vault
+                .create_page_from_template(dest.clone(), &template, title, None)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::PageCreated {
+                path: dest,
+                rev: page.rev,
+            });
+            if !folder_existed {
+                events.push(VaultEvent::FoldersChanged);
+            }
+            serde_json::to_value(page).map_err(|e| e.to_string())
+        }
+        "list_views" => Ok(json!({ "views": vault.list_views() })),
+        "upsert_view" => {
+            let view: SavedView = serde_json::from_value(args.clone()).map_err(|error| {
+                refusal(
+                    "invalid_view",
+                    format!("invalid Saved view: {error}"),
+                    "Pass a Saved view object with id, name, layout and optional filters.",
+                    json!({}),
+                )
+            })?;
+            let saved = vault.upsert_view(view).map_err(|e| e.to_string())?;
+            serde_json::to_value(saved).map_err(|e| e.to_string())
+        }
+        "delete_view" => {
+            let id = args
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| missing_arg("id", "Pass the saved view id to delete."))?;
+            let deleted = vault.delete_view(id).map_err(|e| e.to_string())?;
+            Ok(json!({ "deleted": deleted }))
+        }
+        "export_page" => export_page_tool(vault, args),
+        "set_sheet_conditional_formats" => {
+            let parsed = parse_set_conditional_formats_args(args)?;
+            let (value, more) = sheet_list_edit_tool(vault, parsed)?;
+            events.extend(more);
+            Ok(value)
+        }
+        "set_sheet_charts" => {
+            let parsed = parse_set_sheet_charts_args(args)?;
+            let (value, more) = sheet_list_edit_tool(vault, parsed)?;
             events.extend(more);
             Ok(value)
         }
