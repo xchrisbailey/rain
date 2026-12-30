@@ -22,3 +22,68 @@ pub mod spreadsheet_view;
 pub mod theme;
 pub mod todos_view;
 pub mod trash_view;
+
+use rune::{El, Family, TextStyle, Tx, el, row, text};
+
+use crate::app::RainApp;
+use crate::ui::theme::ThemePalette;
+
+/// Compact topbar Back/Forward history buttons, dimmed when unavailable.
+#[must_use]
+pub fn nav_history_buttons(state: &RainApp, palette: &ThemePalette) -> El {
+    row()
+        .key("topbar-nav-history")
+        .gap(4.0)
+        .center_y()
+        .child(nav_button(
+            palette,
+            "topbar-nav-back",
+            "Back",
+            "←",
+            state.nav_history.can_go_back(),
+            true,
+        ))
+        .child(nav_button(
+            palette,
+            "topbar-nav-forward",
+            "Forward",
+            "→",
+            state.nav_history.can_go_forward(),
+            false,
+        ))
+}
+
+fn nav_button(
+    palette: &ThemePalette,
+    key: &'static str,
+    label: &'static str,
+    glyph: &'static str,
+    enabled: bool,
+    back: bool,
+) -> El {
+    let arrow_style = TextStyle::new(13.0, 550.0).family(Family::Sans);
+    palette
+        .style_control(
+            el().key(key)
+                .role("button")
+                .label(label)
+                .px(7.0)
+                .py(3.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .disabled(!enabled),
+        )
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            if back {
+                app.navigate_back();
+            } else {
+                app.navigate_forward();
+            }
+        })
+        .child(text(glyph).font(arrow_style).color(if enabled {
+            palette.fg_muted
+        } else {
+            palette.fg_subtle
+        }))
+}

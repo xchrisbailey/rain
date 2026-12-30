@@ -5,6 +5,7 @@ pub mod commands;
 pub mod editor;
 pub mod grid_coords;
 pub mod grid_proof;
+pub mod history;
 pub mod icon;
 pub mod import_bench;
 pub mod organize;

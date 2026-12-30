@@ -2,6 +2,7 @@ use rain_app::app::AttachmentImageState;
 use rain_app::editor::highlight::CodeSyntaxPalette;
 use rain_app::editor::model::{EditorBlockKind, EditorDoc};
 use rain_app::editor::table::TableAlign;
+use rain_app::history::NavLocation;
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -3182,4 +3183,214 @@ fn editor_multiblock_paste_and_cross_block_edit_shortcuts() {
         assert_eq!(doc.blocks[0].indent, 1);
         assert_eq!(doc.blocks[1].indent, 1);
     }
+}
+
+#[test]
+fn navigation_history_back_forward_buttons_rename_and_delete() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    let page_a = PagePath::new("Page A.md").unwrap();
+    let page_b = PagePath::new("Page B.md").unwrap();
+    let page_c = PagePath::new("Page C.md").unwrap();
+    for (path, title) in [
+        (&page_a, "Page A"),
+        (&page_b, "Page B"),
+        (&page_c, "Page C"),
+    ] {
+        rt.state
+            .rt
+            .block_on(client.create_page(path, Some(title), Some("body")))
+            .unwrap();
+    }
+    rt.update(|app, _tx| app.refresh_pages());
+    pump_until(&mut rt, |app| {
+        [&page_a, &page_b, &page_c]
+            .iter()
+            .all(|path| app.pages.iter().any(|p| &p.path == *path))
+    });
+
+    let cmd_key = |ch: char| KeyEvent {
+        key: Key::Command(ch),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    };
+    let on_page = |app: &RainApp, path: &PagePath| {
+        app.active_view == ActiveView::Editor && app.doc.as_ref().is_some_and(|d| &d.path == path)
+    };
+
+    // Home -> Page A -> Wikilink Page B -> Todos.
+    rt.update(|app, _tx| app.open_home_view());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nav_history.entries, vec![NavLocation::Home]);
+    rt.update(|app, _tx| app.open_page("Page A.md"));
+    pump_until(&mut rt, |app| on_page(app, &page_a));
+    rt.update(|app, _tx| app.open_or_create_wikilink("Page B"));
+    pump_until(&mut rt, |app| on_page(app, &page_b));
+    rt.update(|app, _tx| app.open_todos_view());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.nav_history.entries,
+        vec![
+            NavLocation::Home,
+            NavLocation::Page(page_a.clone()),
+            NavLocation::Page(page_b.clone()),
+            NavLocation::Todos,
+        ]
+    );
+    assert_eq!(rt.state.nav_history.cursor, Some(3));
+
+    // Cmd+[ steps back through Todos -> B -> A -> Home.
+    rt.key(cmd_key('['));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_b));
+    rt.key(cmd_key('['));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_a));
+    rt.key(cmd_key('['));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| app.active_view == ActiveView::Home);
+    assert_eq!(rt.state.nav_history.cursor, Some(0));
+
+    // Cmd+] steps forward Home -> A -> B -> Todos.
+    rt.key(cmd_key(']'));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_a));
+    rt.key(cmd_key(']'));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_b));
+    rt.key(cmd_key(']'));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| app.active_view == ActiveView::Todos);
+
+    // Going back then opening a new Page truncates forward history.
+    rt.key(cmd_key('['));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_b));
+    rt.key(cmd_key('['));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_a));
+    rt.update(|app, _tx| app.open_page("Page C.md"));
+    pump_until(&mut rt, |app| on_page(app, &page_c));
+    assert_eq!(
+        rt.state.nav_history.entries,
+        vec![
+            NavLocation::Home,
+            NavLocation::Page(page_a.clone()),
+            NavLocation::Page(page_c.clone()),
+        ]
+    );
+    assert_eq!(rt.state.nav_history.cursor, Some(2));
+    assert!(!rt.state.nav_history.can_go_forward());
+
+    // Topbar Back/Forward buttons work and render cleanly across all theme presets.
+    assert!(rt.find("topbar-nav-back").is_some());
+    assert!(rt.find("topbar-nav-forward").is_some());
+    rt.click("topbar-nav-back");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_a));
+    assert_eq!(rt.state.nav_history.cursor, Some(1));
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "navigation history overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlap ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.click("topbar-nav-forward");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_c));
+    assert_eq!(rt.state.nav_history.cursor, Some(2));
+
+    // Renaming a visited Page remaps its history entry and Back follows the new path.
+    let renamed_a = PagePath::new("Renamed A.md").unwrap();
+    {
+        let from = page_a.clone();
+        let to = renamed_a.clone();
+        rt.update(move |app, _tx| app.rename_page(from, to));
+    }
+    pump_until(&mut rt, |app| {
+        app.pages.iter().any(|p| p.path == renamed_a)
+            && !app.pages.iter().any(|p| p.path == page_a)
+            && app
+                .nav_history
+                .entries
+                .contains(&NavLocation::Page(renamed_a.clone()))
+    });
+    assert!(
+        !rt.state
+            .nav_history
+            .entries
+            .contains(&NavLocation::Page(page_a.clone()))
+    );
+    rt.key(cmd_key('['));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &renamed_a));
+
+    // Deleting a visited Page removes it from history; Back skips it cleanly.
+    rt.key(cmd_key(']'));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| on_page(app, &page_c));
+    {
+        let target = renamed_a.clone();
+        rt.update(move |app, _tx| app.delete_page(target));
+    }
+    pump_until(&mut rt, |app| {
+        !app.pages.iter().any(|p| p.path == renamed_a)
+            && !app
+                .nav_history
+                .entries
+                .contains(&NavLocation::Page(renamed_a.clone()))
+    });
+    assert_eq!(
+        rt.state.nav_history.entries,
+        vec![NavLocation::Home, NavLocation::Page(page_c.clone()),]
+    );
+    rt.key(cmd_key('['));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| app.active_view == ActiveView::Home);
+    assert_eq!(rt.state.nav_history.cursor, Some(0));
+
+    // A stale missing location already in history is skipped while stepping back.
+    let ghost = PagePath::new("Ghost.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.nav_history.entries = vec![
+            NavLocation::Home,
+            NavLocation::Page(ghost),
+            NavLocation::Todos,
+        ];
+        app.nav_history.cursor = Some(2);
+        app.active_view = ActiveView::Todos;
+    });
+    rt.update(|app, _tx| {
+        assert!(app.navigate_back());
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_view, ActiveView::Home);
+    assert_eq!(
+        rt.state.nav_history.entries,
+        vec![NavLocation::Home, NavLocation::Todos]
+    );
+    assert_eq!(rt.state.nav_history.cursor, Some(0));
 }

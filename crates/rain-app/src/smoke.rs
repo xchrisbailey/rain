@@ -179,6 +179,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 25: Multi-block Markdown paste and cross-block selection editing.
     scenario_20_multiblock_paste_and_selection(&mut rt, tmp.path(), &clipboard)?;
 
+    // Scenario 26: Back/Forward navigation history via Cmd+[ / Cmd+] and topbar buttons.
+    scenario_21_nav_history(&mut rt)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -5181,6 +5184,99 @@ fn scenario_20_multiblock_paste_and_selection(
         return Err("scenario 20: Cmd+Z did not restore deleted selection in one step".into());
     }
     assert_no_overflows(rt, "scenario 20 (restored selection)")?;
+    Ok(())
+}
+
+fn scenario_21_nav_history(rt: &mut Runtime<RainApp>) -> Result<(), String> {
+    rt.update(|app, _tx| app.open_home_view());
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| app.open_or_create_wikilink("Welcome"));
+    pump_until(rt, "scenario 26: open Welcome", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Welcome.md")
+    })?;
+    rt.update(|app, _tx| app.open_or_create_wikilink("Inbox"));
+    pump_until(rt, "scenario 26: open Inbox", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Inbox.md")
+    })?;
+    rt.update(|app, _tx| app.open_todos_view());
+    rt.frame(1.0 / 60.0);
+
+    send_cmd(rt, '[', false);
+    pump_until(rt, "scenario 26: Back to Inbox", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Inbox.md")
+    })?;
+    send_cmd(rt, '[', false);
+    pump_until(rt, "scenario 26: Back to Welcome", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Welcome.md")
+    })?;
+    send_cmd(rt, '[', false);
+    pump_until(rt, "scenario 26: Back to Home", |app| {
+        app.active_view == ActiveView::Home
+    })?;
+
+    send_cmd(rt, ']', false);
+    pump_until(rt, "scenario 26: Forward to Welcome", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Welcome.md")
+    })?;
+    send_cmd(rt, ']', false);
+    pump_until(rt, "scenario 26: Forward to Inbox", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Inbox.md")
+    })?;
+    send_cmd(rt, ']', false);
+    pump_until(rt, "scenario 26: Forward to Todos", |app| {
+        app.active_view == ActiveView::Todos
+    })?;
+
+    if rt.find("topbar-nav-back").is_none() || rt.find("topbar-nav-forward").is_none() {
+        return Err("scenario 26: topbar navigation buttons missing".into());
+    }
+    rt.click("topbar-nav-back");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 26: topbar Back to Inbox", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Inbox.md")
+    })?;
+    rt.click("topbar-nav-forward");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 26: topbar Forward to Todos", |app| {
+        app.active_view == ActiveView::Todos
+    })?;
+
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 26 (nav history {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
     Ok(())
 }
 

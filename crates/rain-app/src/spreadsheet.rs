@@ -2554,6 +2554,7 @@ impl RainApp {
         }
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Spreadsheet;
+        self.record_nav(crate::history::NavLocation::Spreadsheet(path.clone()));
         self.status_notice = None;
         self.pending_sheet_target = None;
         self.set_last_open(path.as_str());

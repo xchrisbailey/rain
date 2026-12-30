@@ -48,6 +48,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         );
     }
     left = left
+        .child(crate::ui::nav_history_buttons(state, palette))
         .child(icon(&icons::SHEET, 16.0).color(palette.fg_muted))
         .child(
             text(state.spreadsheet.title.clone())

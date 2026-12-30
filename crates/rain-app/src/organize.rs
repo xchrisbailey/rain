@@ -767,6 +767,7 @@ impl RainApp {
         let _ = self.note_vault_revision(rev);
         self.remap_pins_exact(from.as_str(), to.as_str());
         self.remap_recent_exact(from.as_str(), to.as_str());
+        self.nav_history.remap_spreadsheet(&from, &to);
         let active = self.spreadsheet.path.as_ref() == Some(&from);
         if active {
             self.set_last_open(to.as_str());
@@ -781,6 +782,7 @@ impl RainApp {
     pub(crate) fn apply_spreadsheet_deleted(&mut self, path: &SpreadsheetPath) {
         self.remove_pin_exact(path.as_str());
         self.remove_recent_exact(path.as_str());
+        self.nav_history.remove_spreadsheet(path);
         self.handle_spreadsheet_deleted(path);
         if self.settings.last_open_page.as_deref() == Some(path.as_str()) {
             self.settings.last_open_page = None;

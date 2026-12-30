@@ -122,6 +122,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             );
     };
 
+    left_group = left_group.child(crate::ui::nav_history_buttons(state, palette));
+
     // Fixed top bar: sidebar toggle (when collapsed) + breadcrumb + save status + backlinks toggle
     let status_label = if doc.save_in_flight {
         "Saving..."

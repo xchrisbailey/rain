@@ -93,6 +93,7 @@ use crate::editor::ops::{
     indent_selected_blocks, paste_markdown_blocks, redo_doc, remove_inline_link, select_all_blocks,
     set_code_block_language, undo_doc,
 };
+use crate::history::{NavHistory, NavLocation};
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
 use crate::recent;
@@ -439,6 +440,8 @@ pub struct RainApp {
     pub image_cache: Option<ImageCache>,
     pub loaded_images: HashMap<String, AttachmentImageState>,
     pub active_view: ActiveView,
+    pub nav_history: NavHistory,
+    pub nav_suppress_record: bool,
     pub sidebar_open: bool,
     pub backlinks_open: bool,
     pub palette_open: bool,
@@ -640,6 +643,16 @@ impl RainApp {
             .as_ref()
             .and_then(VaultItemPath::as_spreadsheet)
             .cloned();
+        let initial_location = if initial_view == ActiveView::Editor {
+            doc.as_ref()
+                .map_or(NavLocation::Home, |d| NavLocation::Page(d.path.clone()))
+        } else if let Some(path) = restored_sheet.as_ref() {
+            NavLocation::Spreadsheet(path.clone())
+        } else {
+            NavLocation::Home
+        };
+        let mut nav_history = NavHistory::new();
+        nav_history.push(initial_location);
 
         let sidebar_open = settings.sidebar_open;
         let backlinks_open = settings.backlinks_open;
@@ -680,6 +693,8 @@ impl RainApp {
             image_cache: None,
             loaded_images: HashMap::new(),
             active_view: initial_view,
+            nav_history,
+            nav_suppress_record: false,
             sidebar_open,
             backlinks_open,
             palette_open: false,
@@ -1939,10 +1954,91 @@ impl RainApp {
         });
     }
 
+    /// Records a newly visited location unless a Back/Forward step is replaying.
+    pub(crate) fn record_nav(&mut self, loc: NavLocation) {
+        if !self.nav_suppress_record {
+            self.nav_history.push(loc);
+        }
+    }
+
+    /// Returns whether a navigation target still exists in the known Vault listings.
+    fn nav_location_available(&self, loc: &NavLocation) -> bool {
+        match loc {
+            NavLocation::Page(path) => self.pages.iter().any(|p| &p.path == path),
+            NavLocation::Spreadsheet(path) => self.spreadsheets.iter().any(|s| &s.path == path),
+            NavLocation::Home | NavLocation::Todos | NavLocation::Calendar | NavLocation::Trash => {
+                true
+            }
+        }
+    }
+
+    fn remove_nav_location(&mut self, loc: &NavLocation) {
+        match loc {
+            NavLocation::Page(path) => self.nav_history.remove_page(path),
+            NavLocation::Spreadsheet(path) => self.nav_history.remove_spreadsheet(path),
+            _ => {}
+        }
+    }
+
+    fn activate_nav_location(&mut self, loc: NavLocation) {
+        self.nav_suppress_record = true;
+        match loc {
+            NavLocation::Home => self.open_home_view(),
+            NavLocation::Page(path) => self.open_page(path.as_str()),
+            NavLocation::Spreadsheet(path) => self.open_spreadsheet(path),
+            NavLocation::Todos => self.open_todos_view(),
+            NavLocation::Calendar => self.open_calendar_view(),
+            NavLocation::Trash => self.open_trash_view(),
+        }
+        self.nav_suppress_record = false;
+    }
+
+    /// Steps back through navigation history, skipping locations that no longer exist.
+    pub fn navigate_back(&mut self) -> bool {
+        let origin = self.nav_history.current().cloned();
+        let Some(mut target) = self.nav_history.go_back() else {
+            return false;
+        };
+        loop {
+            if self.nav_location_available(&target) {
+                self.activate_nav_location(target);
+                return true;
+            }
+            self.remove_nav_location(&target);
+            let Some(current) = self.nav_history.current().cloned() else {
+                return false;
+            };
+            // Deletion snaps the cursor to the nearest predecessor, which is this step's target.
+            if Some(&current) == origin.as_ref() {
+                return false;
+            }
+            target = current;
+        }
+    }
+
+    /// Steps forward through navigation history, skipping locations that no longer exist.
+    pub fn navigate_forward(&mut self) -> bool {
+        let Some(mut target) = self.nav_history.go_forward() else {
+            return false;
+        };
+        loop {
+            if self.nav_location_available(&target) {
+                self.activate_nav_location(target);
+                return true;
+            }
+            self.remove_nav_location(&target);
+            let Some(next) = self.nav_history.go_forward() else {
+                return false;
+            };
+            target = next;
+        }
+    }
+
     /// Switches to the Home landing dashboard (`Cmd+0`) and refreshes summaries.
     pub fn open_home_view(&mut self) {
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Home;
+        self.record_nav(NavLocation::Home);
         self.refresh_pages();
         self.refresh_folders();
         self.refresh_home_todos();
@@ -2078,6 +2174,7 @@ impl RainApp {
     pub fn open_todos_view(&mut self) {
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Todos;
+        self.record_nav(NavLocation::Todos);
         self.refresh_todos();
     }
 
@@ -2099,6 +2196,7 @@ impl RainApp {
     pub fn open_calendar_view(&mut self) {
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Calendar;
+        self.record_nav(NavLocation::Calendar);
         self.refresh_calendar();
     }
 
@@ -2107,6 +2205,7 @@ impl RainApp {
         self.flush_save_if_dirty();
         self.active_view = ActiveView::Trash;
         self.trash.error = None;
+        self.record_nav(NavLocation::Trash);
         self.refresh_trash();
     }
 
@@ -3174,6 +3273,7 @@ impl RainApp {
                 }
                 AppMsg::FolderRenamed { from, to } => {
                     self.bump_folder_mutation();
+                    self.nav_history.remap_folder(&from, &to);
                     let prefix = format!("{}/", from.as_str());
                     if let Some(cur) = self.doc.as_ref().map(|d| d.path.clone())
                         && let Some(rel) = cur.as_str().strip_prefix(&prefix)
@@ -3245,8 +3345,10 @@ impl RainApp {
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
+                    let nav_path = page.path.clone();
                     self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
+                    self.record_nav(NavLocation::Page(nav_path));
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
@@ -3263,6 +3365,9 @@ impl RainApp {
                         if renamed {
                             self.remap_pins_exact(&old_path, page.path.as_str());
                             self.remap_recent_exact(&old_path, page.path.as_str());
+                            if let Ok(from_path) = PagePath::new(&old_path) {
+                                self.nav_history.remap_page(&from_path, &page.path);
+                            }
                         }
                         self.install_page_doc(page);
                         if self.backlinks_open {
@@ -3275,8 +3380,10 @@ impl RainApp {
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
+                    let nav_path = page.path.clone();
                     self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
+                    self.record_nav(NavLocation::Page(nav_path));
                     self.refresh_pages();
                     self.refresh_tags();
                     self.refresh_home_todos();
@@ -3319,6 +3426,7 @@ impl RainApp {
                 }
                 AppMsg::PageDeleted(path) => {
                     self.bump_pages_mutation();
+                    self.nav_history.remove_page(&path);
                     self.refresh_pages();
                     self.refresh_tags();
                     self.pages.retain(|p| p.path != path);
@@ -3347,6 +3455,7 @@ impl RainApp {
                     self.refresh_tags();
                     self.remap_pins_exact(from.as_str(), page.path.as_str());
                     self.remap_recent_exact(from.as_str(), page.path.as_str());
+                    self.nav_history.remap_page(&from, &page.path);
                     if self.doc.as_ref().is_some_and(|d| d.path == from) {
                         self.set_last_open(page.path.as_str());
                         self.install_page_doc(page);
@@ -3395,6 +3504,7 @@ impl RainApp {
                         VaultEvent::PageDeleted { path } => {
                             self.remove_pin_exact(path.as_str());
                             self.remove_recent_exact(path.as_str());
+                            self.nav_history.remove_page(&path);
                             if let Some(modal) = self.delete_modal.as_ref()
                                 && modal.target == DeleteTarget::Page(path.clone())
                             {
@@ -3409,6 +3519,7 @@ impl RainApp {
                         VaultEvent::PageRenamed { from, to, .. } => {
                             self.remap_pins_exact(from.as_str(), to.as_str());
                             self.remap_recent_exact(from.as_str(), to.as_str());
+                            self.nav_history.remap_page(&from, &to);
                             if let Some((cur, dirty, in_flight, _)) = active_path
                                 && cur == from
                                 && !dirty
@@ -3558,8 +3669,10 @@ impl RainApp {
                     self.bump_pages_mutation();
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
+                    let nav_path = page.path.clone();
                     self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
+                    self.record_nav(NavLocation::Page(nav_path));
                     self.refresh_pages();
                     self.refresh_folders();
                     self.refresh_calendar();
@@ -3583,8 +3696,10 @@ impl RainApp {
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
+                    let nav_path = page.path.clone();
                     self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
+                    self.record_nav(NavLocation::Page(nav_path));
                     self.refresh_home_todos();
                     if self.backlinks_open {
                         self.refresh_backlinks();
@@ -3622,8 +3737,10 @@ impl RainApp {
                         self.pending_sheet_target = None;
                         self.set_last_open(page.path.as_str());
                         self.record_recent(page.path.as_str());
+                        let nav_path = page.path.clone();
                         self.install_page_doc(page);
                         self.active_view = ActiveView::Editor;
+                        self.record_nav(NavLocation::Page(nav_path));
                         if self.backlinks_open {
                             self.refresh_backlinks();
                         }
@@ -3936,6 +4053,14 @@ impl RainApp {
             }
             ('0', false) => {
                 self.open_home_view();
+                true
+            }
+            ('[', false) => {
+                self.navigate_back();
+                true
+            }
+            (']', false) => {
+                self.navigate_forward();
                 true
             }
             ('d', false) => {

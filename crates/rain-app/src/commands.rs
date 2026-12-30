@@ -147,6 +147,24 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         },
     ));
     items.push(menu_item(
+        "nav.back",
+        "Navigate",
+        "Back",
+        Some("mod+["),
+        |s| {
+            s.navigate_back();
+        },
+    ));
+    items.push(menu_item(
+        "nav.forward",
+        "Navigate",
+        "Forward",
+        Some("mod+]"),
+        |s| {
+            s.navigate_forward();
+        },
+    ));
+    items.push(menu_item(
         "nav.daily_note",
         "Navigate",
         "Today's Daily Note",

@@ -53,11 +53,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     }
-    top_left = top_left.child(
-        text("Calendar")
-            .font(TextStyle::new(12.0, 450.0).family(Family::Mono))
-            .color(palette.fg_subtle),
-    );
+    top_left = top_left
+        .child(crate::ui::nav_history_buttons(state, palette))
+        .child(
+            text("Calendar")
+                .font(TextStyle::new(12.0, 450.0).family(Family::Mono))
+                .color(palette.fg_subtle),
+        );
     let topbar = row()
         .key("calendar-topbar")
         .w_full()

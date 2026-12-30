@@ -252,11 +252,13 @@ fn build_topbar(
                 ),
         );
     }
-    left_group = left_group.child(
-        text("Home")
-            .font(TextStyle::new(12.0, 450.0).family(Family::Mono))
-            .color(palette.fg_subtle),
-    );
+    left_group = left_group
+        .child(crate::ui::nav_history_buttons(state, palette))
+        .child(
+            text("Home")
+                .font(TextStyle::new(12.0, 450.0).family(Family::Mono))
+                .color(palette.fg_subtle),
+        );
 
     let right_group = row()
         .gap(8.0)
