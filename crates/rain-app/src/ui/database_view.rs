@@ -1,6 +1,6 @@
 //! Structured Database Views workspace (`Cmd+Shift+V`): Table and Kanban Board over Frontmatter.
 
-use rain_core::{PageQueryRow, SavedView, SavedViewLayout};
+use rain_core::{PageQueryRow, SavedView, SavedViewLayout, compute_rollups};
 use rune::{
     Color, El, Family, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, edit_access_opt, el, icon,
     row, text, text_input,
@@ -63,6 +63,7 @@ pub fn default_saved_view() -> SavedView {
         group_by: "status".to_owned(),
         sort_by: Some("title".to_owned()),
         sort_desc: false,
+        rollups: std::collections::BTreeMap::new(),
     }
 }
 
@@ -713,6 +714,7 @@ fn table_view(
     small_style: TextStyle,
 ) -> El {
     let columns = &state.views.active_spec.columns;
+    let computed = compute_rollups(&state.views.rows, &state.views.active_spec.rollups);
     let sort_header = |column: &str, label: &str, grow: f32| {
         let active = state
             .views
@@ -796,7 +798,6 @@ fn table_view(
                     .color(palette.fg_subtle),
             ),
         );
-        return table;
     }
 
     for (idx, row_data) in state.views.rows.iter().enumerate() {
@@ -1009,6 +1010,88 @@ fn table_view(
 
         table = table.child(row_el);
     }
+
+    let row_count = state.views.rows.len();
+    let mut footer = row()
+        .key("views-rollup-footer")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .px(8.0)
+        .py(4.0)
+        .radius(palette.control_radius)
+        .fill(palette.well)
+        .border(1.0, palette.border)
+        .child(
+            el().key("views-rollup-title")
+                .grow(2.0)
+                .min_w(0.0)
+                .clip_x()
+                .px(6.0)
+                .py(3.0)
+                .child(
+                    text(format!(
+                        "{row_count} {}",
+                        if row_count == 1 { "page" } else { "pages" }
+                    ))
+                    .font(small_style)
+                    .color(palette.fg_muted)
+                    .truncate(),
+                ),
+        );
+    for column in columns {
+        let active = state
+            .views
+            .active_spec
+            .rollups
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(column))
+            .map(|(key, op)| (*op, computed.get(key).cloned()));
+        let is_active = active.is_some();
+        let display = match active {
+            Some((op, Some(value))) => format!("{} {value}", op.label()),
+            Some((op, None)) => format!("{} —", op.label()),
+            None => "Calc".to_owned(),
+        };
+        let press_column = column.clone();
+        footer = footer.child(
+            palette
+                .style_control(
+                    el().key(format!("views-rollup-cell-{column}"))
+                        .role("button")
+                        .label(format!("Cycle rollup for {}", capitalize_label(column)))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .clip_x()
+                        .px(6.0)
+                        .py(3.0)
+                        .fill(if is_active {
+                            palette.accent_soft
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover(palette.surface_hover),
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.cycle_view_rollup(&press_column);
+                })
+                .child(
+                    el().w_full().min_w(0.0).clip_x().child(
+                        text(display)
+                            .font(small_style)
+                            .color(if is_active {
+                                palette.accent
+                            } else {
+                                palette.fg_subtle
+                            })
+                            .truncate(),
+                    ),
+                ),
+        );
+    }
+    footer = footer.child(el().key("views-rollup-tags").grow(1.0).min_w(0.0));
+    table = table.child(footer);
 
     table
 }

@@ -33,6 +33,139 @@ impl TableAlign {
     }
 }
 
+/// Maximum number of columns accepted from pasted TSV/CSV grid data.
+pub const MAX_TABLE_COLS: usize = 24;
+/// Maximum number of rows accepted from pasted TSV/CSV grid data.
+pub const MAX_TABLE_ROWS: usize = 500;
+
+/// Parses clipboard text as a TSV or RFC 4180 CSV grid suitable for a GFM table.
+///
+/// TSV is detected when any line contains a tab (ragged rows are padded with empty
+/// cells). CSV only matches when at least two non-empty rows share the same column
+/// count of at least two, so ordinary prose containing commas is never misread.
+#[must_use]
+pub fn parse_tabular_paste(raw: &str) -> Option<Vec<Vec<String>>> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let has_tab = raw.lines().any(|line| line.contains('\t'));
+    let grid = if has_tab {
+        parse_tsv_grid(raw)
+    } else {
+        parse_csv_grid(raw)?
+    };
+    if grid.is_empty() {
+        return None;
+    }
+    let cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    if cols == 0 || cols > MAX_TABLE_COLS || grid.len() > MAX_TABLE_ROWS {
+        return None;
+    }
+    if grid.len() < 2 && cols < 2 {
+        return None;
+    }
+    Some(grid)
+}
+
+fn parse_tsv_grid(raw: &str) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = raw
+        .lines()
+        .map(|line| {
+            line.split('\t')
+                .map(|cell| cell.trim().to_owned())
+                .collect()
+        })
+        .collect();
+    while rows
+        .last()
+        .is_some_and(|row| row.iter().all(String::is_empty))
+    {
+        rows.pop();
+    }
+    if rows.is_empty() {
+        return rows;
+    }
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for row in &mut rows {
+        while row.len() < width {
+            row.push(String::new());
+        }
+    }
+    rows
+}
+
+fn parse_csv_grid(raw: &str) -> Option<Vec<Vec<String>>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut saw_any = false;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+            saw_any = true;
+            continue;
+        }
+        match ch {
+            '"' if field.trim().is_empty() => {
+                field.clear();
+                in_quotes = true;
+                saw_any = true;
+            }
+            ',' => {
+                row.push(field.trim().to_owned());
+                field.clear();
+                saw_any = true;
+            }
+            '\r' => {}
+            '\n' => {
+                if saw_any || !field.is_empty() || !row.is_empty() {
+                    row.push(field.trim().to_owned());
+                    rows.push(std::mem::take(&mut row));
+                }
+                field.clear();
+                saw_any = false;
+            }
+            _ => {
+                field.push(ch);
+                saw_any = true;
+            }
+        }
+    }
+    if in_quotes {
+        return None;
+    }
+    if saw_any || !field.is_empty() || !row.is_empty() {
+        row.push(field.trim().to_owned());
+        rows.push(row);
+    }
+    let rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .filter(|row| row.iter().any(|cell| !cell.is_empty()))
+        .collect();
+    if rows.len() < 2 {
+        return None;
+    }
+    let cols = rows[0].len();
+    if !(2..=MAX_TABLE_COLS).contains(&cols) || rows.len() > MAX_TABLE_ROWS {
+        return None;
+    }
+    if rows.iter().any(|row| row.len() != cols) {
+        return None;
+    }
+    Some(rows)
+}
+
 /// Editable in-memory representation of a GFM pipe table.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditableTable {

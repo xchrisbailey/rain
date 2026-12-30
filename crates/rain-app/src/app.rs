@@ -16,12 +16,13 @@ use rain_core::{
     ConnectionMode, CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet,
     FolderPath, FolderSummary, Frontmatter, GitCommitResult, GitStatus, GitSyncResult, ImportPlan,
     Page, PageExportFormat, PageHistoryDiff, PagePath, PageQueryRow, PageRevision,
-    PageSnapshotSummary, PageSummary, RestoreOutcome, SavedView, SavedViewLayout, SearchHit,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
-    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset,
-    TodoFilter, TodoItem, TrashItem, VaultEvent, VaultGraph, VaultItemPath, column_letters,
-    default_settings_path, extract_tags, normalize_tag, parse_markdown, parse_rain_query_spec,
-    parse_rain_sheet_spec, resolve_attachment_path, resolve_vault_path_from_env,
+    PageSnapshotSummary, PageSummary, RestoreOutcome, RollupOp, SavedView, SavedViewLayout,
+    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision,
+    SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary,
+    ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent, VaultGraph, VaultItemPath,
+    column_letters, compute_rollups, default_settings_path, extract_tags, normalize_tag,
+    parse_markdown, parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
+    resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -94,8 +95,8 @@ use crate::editor::model::{
 };
 use crate::editor::ops::{
     apply_inline_link, copy_selected_blocks_markdown, delete_selected_blocks,
-    indent_selected_blocks, paste_markdown_blocks, redo_doc, remove_inline_link, select_all_blocks,
-    set_code_block_language, undo_doc,
+    indent_selected_blocks, paste_markdown_blocks, paste_tsv_into_table, redo_doc,
+    remove_inline_link, select_all_blocks, set_code_block_language, undo_doc,
 };
 use crate::editor::properties::{add_page_tag, set_page_property};
 use crate::graph::compute_graph_layout;
@@ -356,10 +357,12 @@ pub enum SheetEmbedState {
 pub enum QueryEmbedState {
     /// Query results are being fetched from the server.
     Loading,
-    /// Matching Pages with the requested frontmatter columns.
+    /// Matching Pages with the requested frontmatter columns and summary rollups.
     Loaded {
         columns: Vec<String>,
         rows: Vec<PageQueryRow>,
+        rollups: BTreeMap<String, String>,
+        rollup_ops: BTreeMap<String, RollupOp>,
     },
     /// Spec parsing or querying failed.
     Error(String),
@@ -379,6 +382,8 @@ pub struct LoadedSheetEmbed {
 pub struct LoadedQueryEmbed {
     pub columns: Vec<String>,
     pub rows: Vec<PageQueryRow>,
+    pub rollups: BTreeMap<String, String>,
+    pub rollup_ops: BTreeMap<String, RollupOp>,
 }
 
 /// In-app GitHub Releases update-checker state.
@@ -1266,12 +1271,21 @@ impl RainApp {
                     self.query_embeds
                         .insert(block_id.clone(), QueryEmbedState::Loading);
                     let columns = query.columns.clone();
+                    let rollup_ops = query.rollups.clone();
                     let client = self.client.clone();
                     let tx = self.msg_tx.clone();
                     let waker = self.waker.clone();
                     self.rt.spawn(async move {
                         let result = match client.query_pages(&query).await {
-                            Ok(rows) => Ok(LoadedQueryEmbed { columns, rows }),
+                            Ok(rows) => {
+                                let rollups = compute_rollups(&rows, &rollup_ops);
+                                Ok(LoadedQueryEmbed {
+                                    columns,
+                                    rows,
+                                    rollups,
+                                    rollup_ops,
+                                })
+                            }
                             Err(error) => Err(error.to_string()),
                         };
                         let _ = tx.send(AppMsg::QueryEmbedLoaded {
@@ -1450,6 +1464,31 @@ impl RainApp {
                 };
                 tx.focus(key, false);
             }
+            return true;
+        }
+        false
+    }
+
+    /// Handles a multi-cell TSV/CSV paste into a table cell; returns `false` to keep default paste.
+    pub fn handle_table_cell_paste(
+        &mut self,
+        block_id: &str,
+        is_header: bool,
+        row: Option<usize>,
+        col: usize,
+        content: &ClipboardContent,
+    ) -> bool {
+        let raw = content.text();
+        if raw.is_empty() {
+            return false;
+        }
+        let row_idx = row.unwrap_or(0);
+        let pasted = self.doc.as_mut().and_then(|doc| {
+            let idx = doc.blocks.iter().position(|b| b.id == block_id)?;
+            paste_tsv_into_table(doc, idx, is_header, row_idx, col, raw).then_some(())
+        });
+        if pasted.is_some() {
+            self.sync_find_matches_after_edit();
             return true;
         }
         false
@@ -3476,8 +3515,9 @@ impl RainApp {
             tag,
             columns,
             group_by,
-            sort_by: existing.and_then(|v| v.sort_by),
+            sort_by: existing.as_ref().and_then(|v| v.sort_by.clone()),
             sort_desc: false,
+            rollups: existing.map(|v| v.rollups).unwrap_or_default(),
         };
         self.views.creating = false;
         self.views.error = None;
@@ -3527,6 +3567,37 @@ impl RainApp {
             *existing = view.clone();
         }
         self.spawn_upsert_view(view);
+    }
+
+    /// Cycles the summary rollup for a property column on the active Database View.
+    pub fn cycle_view_rollup(&mut self, column: &str) {
+        let column = column.trim();
+        if column.is_empty() {
+            return;
+        }
+        let current_key = self
+            .views
+            .active_spec
+            .rollups
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(column))
+            .cloned();
+        let current = current_key
+            .as_ref()
+            .and_then(|key| self.views.active_spec.rollups.get(key))
+            .copied();
+        if let Some(key) = current_key {
+            self.views.active_spec.rollups.remove(&key);
+        }
+        if let Some(next) = RollupOp::next(current) {
+            self.views
+                .active_spec
+                .rollups
+                .insert(column.to_owned(), next);
+        }
+        if self.views.active_view_id.is_some() {
+            self.persist_active_view();
+        }
     }
 
     /// Sets a folder filter on the active view and reloads its rows.
@@ -7129,6 +7200,8 @@ impl RainApp {
                             Ok(data) => QueryEmbedState::Loaded {
                                 columns: data.columns,
                                 rows: data.rows,
+                                rollups: data.rollups,
+                                rollup_ops: data.rollup_ops,
                             },
                             Err(message) => QueryEmbedState::Error(message),
                         };

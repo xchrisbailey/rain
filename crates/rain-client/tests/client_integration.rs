@@ -4258,6 +4258,7 @@ async fn client_query_pages_round_trip() {
         sort_by: Some("title".into()),
         sort_desc: false,
         limit: Some(10),
+        rollups: std::collections::BTreeMap::new(),
     };
     let rows = client.query_pages(&query).await.unwrap();
     assert_eq!(rows.len(), 1);
@@ -4362,6 +4363,7 @@ async fn client_saved_views_and_page_property_round_trip() {
         group_by: "status".into(),
         sort_by: Some("title".into()),
         sort_desc: true,
+        rollups: std::collections::BTreeMap::new(),
     };
     let saved = client.upsert_view(&view).await.unwrap();
     assert_eq!(saved, view);

@@ -2049,6 +2049,7 @@ fn table_cell_input(
     let id_edit = block_id.to_owned();
     let id_focus = block_id.to_owned();
     let id_key = block_id.to_owned();
+    let id_paste = block_id.to_owned();
     let focus_key = key.clone();
     let change_key = key.clone();
     let style = if header {
@@ -2096,6 +2097,11 @@ fn table_cell_input(
                 }
             }
         })
+        .on_input_paste(
+            move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
+                app.handle_table_cell_paste(&id_paste, header, row, col, content)
+            },
+        )
         .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
             handle_table_cell_key(app, &id_key, row, col, ev, tx)
         })
@@ -2544,7 +2550,12 @@ fn render_query_embed_body(state: &RainApp, id: &str, palette: &ThemePalette) ->
         .min_w(0.0)
         .gap(4.0);
     match state.query_embeds.get(id) {
-        Some(QueryEmbedState::Loaded { columns, rows }) if !rows.is_empty() => {
+        Some(QueryEmbedState::Loaded {
+            columns,
+            rows,
+            rollups,
+            rollup_ops,
+        }) if !rows.is_empty() => {
             let extra_columns: Vec<&String> = columns
                 .iter()
                 .filter(|column| {
@@ -2638,6 +2649,36 @@ fn render_query_embed_body(state: &RainApp, id: &str, palette: &ThemePalette) ->
                     ),
                 );
                 table = table.child(row_el);
+            }
+            if !rollups.is_empty() {
+                table = table.child(el().w_full().h(1.0).fill(palette.border));
+                let mut footer = row()
+                    .key(format!("embed-query-rollup-{id}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(0.0)
+                    .px(6.0)
+                    .py(3.0)
+                    .fill(palette.well);
+                for (index, (column, value)) in rollups.iter().enumerate() {
+                    let label = rollup_ops
+                        .get(column)
+                        .map(|op| op.label())
+                        .map_or_else(String::new, |label| format!("{label} "));
+                    footer = footer.child(
+                        el().key(format!("embed-query-rollup-{id}-{index}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .clip_x()
+                            .child(
+                                text(format!("{label}{column} {value}"))
+                                    .font(cell_style)
+                                    .color(palette.fg_muted)
+                                    .truncate(),
+                            ),
+                    );
+                }
+                table = table.child(footer);
             }
             outer.child(table)
         }

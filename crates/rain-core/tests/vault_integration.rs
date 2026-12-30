@@ -28,6 +28,7 @@ fn saved_views_crud_and_atomic_0600_persistence() {
         group_by: "status".into(),
         sort_by: Some("title".into()),
         sort_desc: false,
+        rollups: std::collections::BTreeMap::new(),
     };
     let saved = vault.upsert_view(view.clone()).unwrap();
     assert_eq!(saved.id, "projects");

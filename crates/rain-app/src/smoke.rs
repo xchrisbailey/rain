@@ -239,6 +239,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 43: Git Backups & Snapshots in Settings Vault tab.
     scenario_42_git_backups(&mut rt, tmp.path())?;
 
+    // Scenario 44: Summary rollups and CSV/TSV paste into Markdown tables.
+    scenario_43_rollups_and_tabular_paste(&mut rt, tmp.path(), &tokio_rt, &clipboard)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -7057,6 +7060,285 @@ fn scenario_42_git_backups(
         return Err("scenario 42: Escape did not close Settings".into());
     }
     assert_no_overflows(rt, "scenario 42 (done)")?;
+    Ok(())
+}
+
+fn scenario_43_rollups_and_tabular_paste(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+    clipboard: &rune::clipboard::MemoryClipboard,
+) -> Result<(), String> {
+    rt.enable_key_warnings();
+    let client = rt.state.client.clone();
+    let alpha = PagePath::new("RollupSmoke/Alpha.md").map_err(|e| e.to_string())?;
+    let beta = PagePath::new("RollupSmoke/Beta.md").map_err(|e| e.to_string())?;
+    tokio_rt
+        .block_on(client.update_page_markdown(
+            &alpha,
+            "---\ntitle: Alpha\ntags: [rollupsmoke]\namount: $1,200.50\nstatus: active\n---\n\n# Alpha\n",
+            None,
+        ))
+        .map_err(|e| format!("scenario 44: seed alpha: {e}"))?;
+    tokio_rt
+        .block_on(client.update_page_markdown(
+            &beta,
+            "---\ntitle: Beta\ntags: [rollupsmoke]\namount: 300\nstatus: done\n---\n\n# Beta\n",
+            None,
+        ))
+        .map_err(|e| format!("scenario 44: seed beta: {e}"))?;
+    let view = rain_core::SavedView {
+        id: "rollup-smoke".into(),
+        name: "Rollup Smoke".into(),
+        layout: SavedViewLayout::Table,
+        folder: Some("RollupSmoke".into()),
+        tag: None,
+        columns: vec!["amount".into(), "status".into()],
+        group_by: "status".into(),
+        sort_by: Some("title".into()),
+        sort_desc: false,
+        rollups: Default::default(),
+    };
+    tokio_rt
+        .block_on(client.upsert_view(&view))
+        .map_err(|e| format!("scenario 44: upsert view: {e}"))?;
+
+    rt.update(|app, _tx| {
+        app.views.active_view_id = Some("rollup-smoke".into());
+    });
+    send_cmd(rt, 'v', true);
+    pump_until(rt, "scenario 44: rollup view loaded", |app| {
+        app.active_view == ActiveView::Views
+            && !app.views.loading
+            && app.views.active_view_id.as_deref() == Some("rollup-smoke")
+            && app.views.rows.len() == 2
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("views-rollup-footer").is_none() || rt.find("views-rollup-cell-amount").is_none() {
+        return Err("scenario 44: views rollup footer missing".into());
+    }
+    rt.click("views-rollup-cell-amount");
+    rt.frame(1.0 / 60.0);
+    rt.click("views-rollup-cell-amount");
+    rt.frame(1.0 / 60.0);
+    if rt.state.views.active_spec.rollups.get("amount") != Some(&rain_core::RollupOp::Sum) {
+        return Err("scenario 44: rollup did not cycle to SUM".into());
+    }
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    if !texts.iter().any(|text| text == "SUM 1500.5") {
+        return Err(format!("scenario 44: SUM 1500.5 missing: {texts:?}"));
+    }
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let persisted = fs::read_to_string(vault.join(".rain/views.json")).unwrap_or_default();
+        if persisted.contains("\"amount\"") && persisted.contains("\"sum\"") {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "scenario 44: rollup not persisted to views.json: {persisted}"
+            ));
+        }
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_no_overflows(rt, "scenario 44 (views rollup)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 44: views rollup key warnings: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    let embed_page = PagePath::new("Rollup Smoke Embed.md").map_err(|e| e.to_string())?;
+    let markdown = "---\ntitle: Rollup Smoke Embed\n---\n\n```rain-query\ntag: rollupsmoke\ncolumns: amount, status\nsort: title asc\nrollup: amount=sum\n```\n";
+    tokio_rt
+        .block_on(client.update_page_markdown(&embed_page, markdown, None))
+        .map_err(|e| format!("scenario 44: write embed page: {e}"))?;
+    rt.update(|app, _tx| app.open_page("Rollup Smoke Embed.md"));
+    pump_until(rt, "scenario 44: rollup embed loaded", |app| {
+        app.doc.as_ref().is_some_and(|doc| doc.path == embed_page)
+            && app.query_embeds.values().any(|state| {
+                matches!(
+                    state,
+                    QueryEmbedState::Loaded { rows, rollups, .. }
+                        if rows.len() == 2
+                            && rollups.get("amount").map(String::as_str) == Some("1500.5")
+                )
+            })
+    })?;
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|block| {
+                    matches!(
+                        &block.kind,
+                        EditorBlockKind::RawExtension { kind, .. } if kind == "rain-query"
+                    )
+                })
+                .map(|block| block.id.clone())
+        })
+        .ok_or_else(|| "scenario 44: missing rain-query block".to_owned())?;
+    rt.frame(1.0 / 60.0);
+    if rt.find(&format!("embed-query-rollup-{block_id}")).is_none() {
+        return Err("scenario 44: query embed rollup footer missing".into());
+    }
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    if !texts.iter().any(|text| text == "SUM amount 1500.5") {
+        return Err(format!("scenario 44: embed rollup text missing: {texts:?}"));
+    }
+    assert_no_overflows(rt, "scenario 44 (query embed rollup)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 44: embed rollup key warnings: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    let paste_page = PagePath::new("Rollup Smoke Paste.md").map_err(|e| e.to_string())?;
+    let create_page = paste_page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_page,
+            Some("Rollup Smoke Paste".into()),
+            Some(String::new()),
+        );
+    });
+    pump_until(rt, "scenario 44: paste page created", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Rollup Smoke Paste.md" && !doc.dirty && !doc.save_in_flight
+            })
+    })?;
+    let para_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.first().map(|b| b.id.clone()))
+        .ok_or_else(|| "scenario 44: missing paste paragraph".to_owned())?;
+    let para_key = EditorDoc::block_key(&para_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            doc.blocks[0].edit.set_caret(0);
+        }
+        tx.focus(para_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    clipboard.set_content(ClipboardContent::new(
+        "Name\tAmount\nCoffee\t4.50\nTea\t3.00",
+    ));
+    send_cmd(rt, 'v', false);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 44: TSV table saved", |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                && !doc.dirty
+                && !doc.save_in_flight
+        })
+    })?;
+    let disk = fs::read_to_string(vault.join("Rollup Smoke Paste.md"))
+        .map_err(|e| format!("scenario 44: read paste page: {e}"))?;
+    for expected in [
+        "| Name | Amount |",
+        "| --- | --- |",
+        "| Coffee | 4.50 |",
+        "| Tea | 3.00 |",
+    ] {
+        if !disk.contains(expected) {
+            return Err(format!(
+                "scenario 44: expected {expected:?} on disk:\n{disk}"
+            ));
+        }
+    }
+    let table_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                .map(|b| b.id.clone())
+        })
+        .ok_or_else(|| "scenario 44: pasted table missing".to_owned())?;
+    let cell_key = format!("table-cell-{table_id}-1-1");
+    rt.update(move |_app, tx| {
+        tx.focus(cell_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    clipboard.set_content(ClipboardContent::new("x\ty\nz\tw"));
+    send_cmd(rt, 'v', false);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt
+            .state
+            .doc
+            .as_ref()
+            .ok_or_else(|| "scenario 44: missing doc after cell paste".to_owned())?;
+        let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+            return Err("scenario 44: expected table after cell paste".into());
+        };
+        if table.headers.len() != 3
+            || table.rows.len() != 3
+            || table.rows[1][1].text != "x"
+            || table.rows[1][2].text != "y"
+            || table.rows[2][1].text != "z"
+            || table.rows[2][2].text != "w"
+        {
+            return Err("scenario 44: cell paste did not expand and fill grid".into());
+        }
+    }
+    pump_until(rt, "scenario 44: cell paste saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let disk = fs::read_to_string(vault.join("Rollup Smoke Paste.md"))
+        .map_err(|e| format!("scenario 44: read paste page: {e}"))?;
+    if !disk.contains("| Tea | x | y |") || !disk.contains("|  | z | w |") {
+        return Err(format!("scenario 44: cell paste not on disk:\n{disk}"));
+    }
+    send_cmd(rt, 'z', false);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt
+            .state
+            .doc
+            .as_ref()
+            .ok_or_else(|| "scenario 44: missing doc after undo".to_owned())?;
+        let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+            return Err("scenario 44: expected table after undo".into());
+        };
+        if table.headers.len() != 2
+            || table.rows.len() != 2
+            || table.rows[1][0].text != "Tea"
+            || table.rows[1][1].text != "3.00"
+        {
+            return Err("scenario 44: Cmd+Z did not undo grid paste in one step".into());
+        }
+    }
+    assert_no_overflows(rt, "scenario 44 (tabular paste)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 44: paste key warnings: {:?}",
+            rt.key_warnings()
+        ));
+    }
     Ok(())
 }
 

@@ -2353,6 +2353,7 @@ async fn views_crud_and_patch_page_property_broadcast() {
         group_by: "status".into(),
         sort_by: Some("title".into()),
         sort_desc: false,
+        rollups: std::collections::BTreeMap::new(),
     };
     let saved: SavedView = client
         .put(format!("{base}/v1/views"))

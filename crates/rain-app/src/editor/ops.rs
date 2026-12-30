@@ -11,7 +11,7 @@ use crate::editor::inline::{
 use crate::editor::model::{
     EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, SlashMenuState, WikilinkMenuState,
 };
-use crate::editor::table::EditableTable;
+use crate::editor::table::{EditableTable, TableAlign, parse_tabular_paste};
 
 const SHEET_EMBED_STARTER: &str = "path: Budget.sheet\nsheet: Sheet1\nrange: A1:F12";
 const QUERY_EMBED_STARTER: &str =
@@ -845,6 +845,20 @@ pub fn paste_markdown_blocks(doc: &mut EditorDoc, idx: usize, raw_text: &str) ->
     if !kind_allowed {
         return None;
     }
+    if !looks_like_markdown_table(raw_text)
+        && let Some(grid) = parse_tabular_paste(raw_text)
+        && grid.len() >= 2
+        && grid[0].len() >= 2
+    {
+        let indent = block.indent;
+        let pasted = vec![EditorBlock {
+            id: doc.fresh_block_id(),
+            indent,
+            kind: EditorBlockKind::Table(editable_table_from_grid(&grid)),
+            edit: TextEdit::new(""),
+        }];
+        return Some(splice_pasted_blocks(doc, idx, pasted));
+    }
     let target_is_empty_paragraph =
         matches!(block.kind, EditorBlockKind::Paragraph) && block.edit.text.is_empty();
     let multi_line = raw_text.contains('\n') || raw_text.contains('\r');
@@ -881,8 +895,43 @@ pub fn paste_markdown_blocks(doc: &mut EditorDoc, idx: usize, raw_text: &str) ->
         edit_block.id = doc.fresh_block_id();
         pasted.push(edit_block);
     }
-    let count = pasted.len();
+    Some(splice_pasted_blocks(doc, idx, pasted))
+}
 
+fn looks_like_markdown_table(raw: &str) -> bool {
+    raw.lines()
+        .find(|line| !line.trim().is_empty())
+        .is_some_and(|line| line.trim_start().starts_with('|'))
+}
+
+fn editable_table_from_grid(grid: &[Vec<String>]) -> EditableTable {
+    let cols = grid.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let mut headers: Vec<TextEdit> = grid
+        .first()
+        .map(|row| row.iter().cloned().map(TextEdit::new).collect())
+        .unwrap_or_default();
+    while headers.len() < cols {
+        headers.push(TextEdit::new(""));
+    }
+    headers.truncate(cols);
+    let mut rows = Vec::with_capacity(grid.len().saturating_sub(1));
+    for source_row in grid.iter().skip(1) {
+        let mut row: Vec<TextEdit> = source_row.iter().cloned().map(TextEdit::new).collect();
+        while row.len() < cols {
+            row.push(TextEdit::new(""));
+        }
+        row.truncate(cols);
+        rows.push(row);
+    }
+    EditableTable {
+        headers,
+        alignments: vec![TableAlign::None; cols],
+        rows,
+    }
+}
+
+fn splice_pasted_blocks(doc: &mut EditorDoc, idx: usize, pasted: Vec<EditorBlock>) -> usize {
+    let count = pasted.len();
     let target = &doc.blocks[idx];
     let target_indent = target.indent;
     let target_is_paragraph = matches!(target.kind, EditorBlockKind::Paragraph);
@@ -942,7 +991,77 @@ pub fn paste_markdown_blocks(doc: &mut EditorDoc, idx: usize, raw_text: &str) ->
     doc.slash_menu = None;
     doc.wikilink_menu = None;
     doc.mark_dirty();
-    Some(doc.focused_block)
+    doc.focused_block
+}
+
+/// Pastes a TSV/CSV grid into a table starting at `(is_header, row_idx, col_idx)`,
+/// auto-expanding columns and body rows as needed. The whole paste is one undo step.
+pub fn paste_tsv_into_table(
+    doc: &mut EditorDoc,
+    idx: usize,
+    is_header: bool,
+    row_idx: usize,
+    col_idx: usize,
+    raw: &str,
+) -> bool {
+    let Some(grid) = parse_tabular_paste(raw) else {
+        return false;
+    };
+    let paste_cols = grid.iter().map(Vec::len).max().unwrap_or(0);
+    if paste_cols == 0 {
+        return false;
+    }
+    let Some(block) = doc.blocks.get(idx) else {
+        return false;
+    };
+    if !matches!(block.kind, EditorBlockKind::Table(_)) {
+        return false;
+    }
+    let snapshot = doc.snapshot();
+    let EditorBlockKind::Table(table) = &mut doc.blocks[idx].kind else {
+        return false;
+    };
+    let needed_cols = col_idx.saturating_add(paste_cols);
+    while table.headers.len() < needed_cols {
+        table.add_column();
+    }
+    let needed_body_rows = if is_header {
+        grid.len().saturating_sub(1)
+    } else {
+        row_idx.saturating_add(grid.len())
+    };
+    while table.rows.len() < needed_body_rows {
+        table.add_row();
+    }
+    for (r, cells) in grid.iter().enumerate() {
+        let target_body = if is_header {
+            if r == 0 { None } else { Some(r - 1) }
+        } else {
+            Some(row_idx + r)
+        };
+        for (c, value) in cells.iter().enumerate() {
+            let col = col_idx + c;
+            match target_body {
+                None => {
+                    if let Some(cell) = table.headers.get_mut(col) {
+                        cell.replace_text(value);
+                    }
+                }
+                Some(body_row) => {
+                    if let Some(cell) = table
+                        .rows
+                        .get_mut(body_row)
+                        .and_then(|row| row.get_mut(col))
+                    {
+                        cell.replace_text(value);
+                    }
+                }
+            }
+        }
+    }
+    doc.undo.push_before_edit(snapshot);
+    doc.mark_dirty();
+    true
 }
 
 /// Extends or starts a cross-block selection by moving the focus end `delta` blocks.

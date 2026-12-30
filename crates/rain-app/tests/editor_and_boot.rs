@@ -18,8 +18,8 @@ use rain_app::editor::model::{
 use rain_app::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
     copy_selected_blocks_markdown, delete_selected_blocks, extend_block_selection, indent_block,
-    indent_selected_blocks, normalize_code_language, paste_markdown_blocks, redo_doc,
-    reorder_block, select_all_blocks, set_code_block_language, split_block_on_enter,
+    indent_selected_blocks, normalize_code_language, paste_markdown_blocks, paste_tsv_into_table,
+    redo_doc, reorder_block, select_all_blocks, set_code_block_language, split_block_on_enter,
     sync_raw_extension_body, sync_slash_menu, sync_wikilink_menu, table_add_column, table_add_row,
     table_cycle_alignment, table_remove_column, table_remove_row, toggle_raw_edit,
     toggle_todo_block, undo_doc,
@@ -28,7 +28,7 @@ use rain_app::editor::properties::{
     add_page_tag, format_frontmatter_tags, parse_frontmatter_tags, remove_page_property,
     remove_page_tag, set_page_property, validate_property_key,
 };
-use rain_app::editor::table::{EditableTable, TableAlign};
+use rain_app::editor::table::{EditableTable, TableAlign, parse_tabular_paste};
 use rain_app::smoke::traffic_light_overlaps;
 use rain_client::RainClient;
 use rain_core::{
@@ -1253,6 +1253,128 @@ fn paste_markdown_blocks_splits_blocks_preserves_inline_and_undoes_once() {
         },
     }]);
     assert_eq!(paste_markdown_blocks(&mut code_doc, 0, "# A\n\nB"), None);
+}
+
+#[test]
+fn parse_tabular_paste_detects_tsv_and_uniform_csv_but_not_prose() {
+    let tsv = parse_tabular_paste("Name\tAmount\nCoffee\t4.50\n").expect("tsv");
+    assert_eq!(
+        tsv,
+        vec![
+            vec!["Name".to_owned(), "Amount".to_owned()],
+            vec!["Coffee".to_owned(), "4.50".to_owned()],
+        ]
+    );
+
+    // Ragged TSV rows are padded with empty cells.
+    let ragged = parse_tabular_paste("A\tB\tC\n1\t2\n").expect("ragged tsv");
+    assert_eq!(
+        ragged,
+        vec![
+            vec!["A".to_owned(), "B".to_owned(), "C".to_owned()],
+            vec!["1".to_owned(), "2".to_owned(), String::new()],
+        ]
+    );
+    // A single TSV row with multiple columns still parses for in-table paste.
+    assert_eq!(
+        parse_tabular_paste("x\ty"),
+        Some(vec![vec!["x".to_owned(), "y".to_owned()]])
+    );
+
+    // RFC 4180 CSV with quoted commas and escaped quotes.
+    let csv = parse_tabular_paste("Name,Amount\n\"Coffee, Large\",4.50\n\"Tea \"\"Green\"\"\",3\n")
+        .expect("csv");
+    assert_eq!(
+        csv,
+        vec![
+            vec!["Name".to_owned(), "Amount".to_owned()],
+            vec!["Coffee, Large".to_owned(), "4.50".to_owned()],
+            vec!["Tea \"Green\"".to_owned(), "3".to_owned()],
+        ]
+    );
+
+    // Ordinary prose with commas and ragged CSV rows are never turned into tables.
+    assert_eq!(
+        parse_tabular_paste(
+            "Rain is local, plain-text, and fast.\nIt works with agents and phones."
+        ),
+        None
+    );
+    assert_eq!(parse_tabular_paste("Hello, world"), None);
+    assert_eq!(parse_tabular_paste("a,b\n1,2,3\n"), None);
+    assert_eq!(parse_tabular_paste("just plain text\nsecond line"), None);
+}
+
+#[test]
+fn paste_tsv_into_paragraph_creates_table_and_undoes_once() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph { text: "".into() },
+    }]);
+    doc.blocks[0].edit = TextEdit::new("").rich();
+    let focus = paste_markdown_blocks(&mut doc, 0, "Name\tScore\nAda\t10\nLin\t20\n")
+        .expect("tsv paste creates table");
+    assert_eq!(focus, 0);
+    assert!(doc.dirty);
+    let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+        panic!("expected table block, got {:?}", doc.blocks[0].kind);
+    };
+    assert_eq!(table.headers[0].text, "Name");
+    assert_eq!(table.headers[1].text, "Score");
+    assert_eq!(table.alignments, vec![TableAlign::None, TableAlign::None]);
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0][0].text, "Ada");
+    assert_eq!(table.rows[1][1].text, "20");
+    let gfm = table.to_gfm();
+    assert_eq!(
+        gfm,
+        "| Name | Score |\n| --- | --- |\n| Ada | 10 |\n| Lin | 20 |"
+    );
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(markdown.contains(&gfm), "{markdown}");
+
+    // One undo restores the original empty paragraph.
+    assert!(undo_doc(&mut doc));
+    assert_eq!(doc.blocks.len(), 1);
+    assert_eq!(doc.blocks[0].kind, EditorBlockKind::Paragraph);
+    assert_eq!(doc.blocks[0].edit.text, "");
+}
+
+#[test]
+fn paste_tsv_into_table_cell_expands_grid_and_undoes_once() {
+    let raw = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::RawExtension {
+            kind: "table".into(),
+            body: raw.into(),
+        },
+    }]);
+    assert!(paste_tsv_into_table(&mut doc, 0, false, 0, 1, "x\ty\nz\tw"));
+    let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+        panic!("expected table");
+    };
+    assert_eq!(table.headers.len(), 3);
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.headers[2].text, "");
+    assert_eq!(table.rows[0][0].text, "1");
+    assert_eq!(table.rows[0][1].text, "x");
+    assert_eq!(table.rows[0][2].text, "y");
+    assert_eq!(table.rows[1][0].text, "");
+    assert_eq!(table.rows[1][1].text, "z");
+    assert_eq!(table.rows[1][2].text, "w");
+
+    // Pasting a single plain value is left to the normal text input.
+    assert!(!paste_tsv_into_table(&mut doc, 0, false, 0, 0, "plain"));
+
+    // One undo restores the original 2x2 table.
+    assert!(undo_doc(&mut doc));
+    let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+        panic!("expected table after undo");
+    };
+    assert_eq!(table.to_gfm(), raw);
 }
 
 #[test]

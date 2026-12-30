@@ -25,6 +25,74 @@ pub enum FilterOp {
     Contains,
 }
 
+/// Summary aggregation applied to a property column in a Database View or query embed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RollupOp {
+    /// Counts rows with a non-empty value.
+    Count,
+    /// Sums numeric values.
+    Sum,
+    /// Averages numeric values.
+    Avg,
+    /// Minimum numeric value.
+    Min,
+    /// Maximum numeric value.
+    Max,
+}
+
+impl RollupOp {
+    /// Parses a case-insensitive rollup operation name.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "count" => Some(Self::Count),
+            "sum" => Some(Self::Sum),
+            "avg" => Some(Self::Avg),
+            "min" => Some(Self::Min),
+            "max" => Some(Self::Max),
+            _ => None,
+        }
+    }
+
+    /// Snake-case serialized name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Count => "count",
+            Self::Sum => "sum",
+            Self::Avg => "avg",
+            Self::Min => "min",
+            Self::Max => "max",
+        }
+    }
+
+    /// Compact uppercase label for summary chips.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Count => "COUNT",
+            Self::Sum => "SUM",
+            Self::Avg => "AVG",
+            Self::Min => "MIN",
+            Self::Max => "MAX",
+        }
+    }
+
+    /// Cycles `None -> Count -> Sum -> Avg -> Min -> Max -> None`.
+    #[must_use]
+    pub const fn next(current: Option<Self>) -> Option<Self> {
+        match current {
+            None => Some(Self::Count),
+            Some(Self::Count) => Some(Self::Sum),
+            Some(Self::Sum) => Some(Self::Avg),
+            Some(Self::Avg) => Some(Self::Min),
+            Some(Self::Min) => Some(Self::Max),
+            Some(Self::Max) => None,
+        }
+    }
+}
+
 /// One `where` clause matching a frontmatter property (or built-in field).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PropertyFilter {
@@ -54,6 +122,9 @@ pub struct PageQuery {
     pub sort_desc: bool,
     /// Maximum number of rows to return (clamped to `1..=200`, default `50`).
     pub limit: Option<usize>,
+    /// Optional summary rollups keyed by frontmatter property column.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rollups: BTreeMap<String, RollupOp>,
 }
 
 impl PageQuery {
@@ -116,6 +187,9 @@ pub struct SavedView {
     pub sort_by: Option<String>,
     /// Sort descending when `true` (default ascending).
     pub sort_desc: bool,
+    /// Optional summary rollups keyed by frontmatter property column.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rollups: BTreeMap<String, RollupOp>,
 }
 
 impl Default for SavedView {
@@ -130,6 +204,7 @@ impl Default for SavedView {
             group_by: "status".to_owned(),
             sort_by: None,
             sort_desc: false,
+            rollups: BTreeMap::new(),
         }
     }
 }
@@ -183,6 +258,7 @@ impl SavedView {
             sort_by,
             sort_desc: self.sort_desc,
             limit: Some(MAX_QUERY_LIMIT),
+            rollups: self.rollups.clone(),
         }
     }
 }
@@ -313,13 +389,184 @@ pub fn parse_rain_query_spec(raw: &str) -> Result<PageQuery, String> {
                     .map_err(|_| format!("invalid rain-query limit '{value}'"))?;
                 query.limit = Some(parsed.clamp(1, MAX_QUERY_LIMIT));
             }
+            "rollup" => {
+                let cleaned = unquote(value);
+                for part in cleaned.split(',') {
+                    let entry = part.trim();
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    let Some((column, op_raw)) = entry.split_once('=') else {
+                        return Err(format!(
+                            "invalid rain-query rollup '{entry}'; expected 'column=op'"
+                        ));
+                    };
+                    let column = column.trim();
+                    let op_raw = op_raw.trim();
+                    if column.is_empty() || op_raw.is_empty() {
+                        continue;
+                    }
+                    let Some(op) = RollupOp::parse(op_raw) else {
+                        return Err(format!(
+                            "invalid rain-query rollup op '{op_raw}'; expected count, sum, avg, min, or max"
+                        ));
+                    };
+                    if let Some(existing) = query
+                        .rollups
+                        .keys()
+                        .find(|key| key.eq_ignore_ascii_case(column))
+                        .cloned()
+                    {
+                        query.rollups.remove(&existing);
+                    }
+                    query.rollups.insert(column.to_owned(), op);
+                }
+            }
             other => {
                 return Err(format!("unknown rain-query key '{other}'"));
             }
         }
     }
 
+    // Canonicalize rollup keys to the matching projected column casing when possible.
+    if !query.rollups.is_empty() && !query.columns.is_empty() {
+        let mut canonical = BTreeMap::new();
+        for (column, op) in std::mem::take(&mut query.rollups) {
+            let key = query
+                .columns
+                .iter()
+                .find(|existing| existing.eq_ignore_ascii_case(&column))
+                .cloned()
+                .unwrap_or(column);
+            canonical.insert(key, op);
+        }
+        query.rollups = canonical;
+    }
+
     Ok(query)
+}
+
+/// Computes summary rollup values for the requested columns over a set of query rows.
+///
+/// Numeric rollups strip leading currency symbols, thousands separators, and trailing
+/// percent signs, ignore non-numeric or empty cells, and render `—` when no numeric
+/// values exist.
+#[must_use]
+pub fn compute_rollups(
+    rows: &[PageQueryRow],
+    rollups: &BTreeMap<String, RollupOp>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (column, op) in rollups {
+        let value = match op {
+            RollupOp::Count => {
+                let count = if column.eq_ignore_ascii_case("title") {
+                    rows.len()
+                } else {
+                    rows.iter()
+                        .filter(|row| {
+                            row_property_value(row, column)
+                                .is_some_and(|value| !value.trim().is_empty())
+                        })
+                        .count()
+                };
+                count.to_string()
+            }
+            RollupOp::Sum | RollupOp::Avg | RollupOp::Min | RollupOp::Max => {
+                let mut count = 0usize;
+                let mut sum = 0.0_f64;
+                let mut min = f64::INFINITY;
+                let mut max = f64::NEG_INFINITY;
+                for row in rows {
+                    let Some(raw) = row_property_value(row, column) else {
+                        continue;
+                    };
+                    let Some(number) = parse_rollup_number(raw) else {
+                        continue;
+                    };
+                    count += 1;
+                    sum += number;
+                    if number < min {
+                        min = number;
+                    }
+                    if number > max {
+                        max = number;
+                    }
+                }
+                if count == 0 {
+                    "—".to_owned()
+                } else {
+                    let computed = match op {
+                        RollupOp::Sum => sum,
+                        RollupOp::Avg => sum / count as f64,
+                        RollupOp::Min => min,
+                        RollupOp::Max => max,
+                        RollupOp::Count => unreachable!(),
+                    };
+                    format_rollup_number(computed)
+                }
+            }
+        };
+        out.insert(column.clone(), value);
+    }
+    out
+}
+
+/// Formats a rollup number without trailing decimal zeros, at most two decimals.
+#[must_use]
+pub fn format_rollup_number(value: f64) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    if rounded == 0.0 {
+        return "0".to_owned();
+    }
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        return format!("{:.0}", rounded);
+    }
+    let mut out = format!("{:.2}", rounded);
+    while out.ends_with('0') {
+        out.pop();
+    }
+    if out.ends_with('.') {
+        out.pop();
+    }
+    out
+}
+
+fn row_property_value<'a>(row: &'a PageQueryRow, key: &str) -> Option<&'a str> {
+    if key.eq_ignore_ascii_case("title") {
+        return Some(row.title.as_str());
+    }
+    if let Some(value) = row.properties.get(key) {
+        return Some(value.as_str());
+    }
+    row.properties
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.as_str())
+}
+
+fn parse_rollup_number(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    let trimmed = if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    };
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_currency =
+        trimmed.trim_start_matches(|ch: char| ch.is_whitespace() || matches!(ch, '$' | '€' | '£'));
+    let without_percent = without_currency.trim_end_matches('%').trim();
+    let cleaned: String = without_percent.chars().filter(|&ch| ch != ',').collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let parsed: f64 = cleaned.parse().ok()?;
+    parsed.is_finite().then_some(parsed)
 }
 
 fn parse_where_clause(raw: &str) -> Result<PropertyFilter, String> {
@@ -487,5 +734,132 @@ mod tests {
         assert!(parse_rain_query_spec("sort: title sideways").is_err());
         assert!(parse_rain_query_spec("unknown: 1").is_err());
         assert!(parse_rain_query_spec("limit: many").is_err());
+    }
+
+    #[test]
+    fn parses_rollup_clauses_case_insensitively() {
+        let query = parse_rain_query_spec(
+            "columns: Amount, Score, status\nrollup: amount=SUM, score=avg, status=Count\n",
+        )
+        .unwrap();
+        assert_eq!(query.columns, vec!["Amount", "Score", "status"]);
+        assert_eq!(query.rollups.get("Amount"), Some(&RollupOp::Sum));
+        assert_eq!(query.rollups.get("Score"), Some(&RollupOp::Avg));
+        assert_eq!(query.rollups.get("status"), Some(&RollupOp::Count));
+
+        let multi = parse_rain_query_spec("rollup: budget=sum, hours=avg, status=count").unwrap();
+        assert_eq!(multi.rollups.len(), 3);
+        assert_eq!(multi.rollups.get("budget"), Some(&RollupOp::Sum));
+        assert_eq!(multi.rollups.get("hours"), Some(&RollupOp::Avg));
+        assert_eq!(multi.rollups.get("status"), Some(&RollupOp::Count));
+
+        // Empty entries are ignored cleanly; invalid ops and missing '=' are errors.
+        let sparse = parse_rain_query_spec("rollup: , amount=sum, ").unwrap();
+        assert_eq!(sparse.rollups.len(), 1);
+        assert!(parse_rain_query_spec("rollup: amount=median").is_err());
+        assert!(parse_rain_query_spec("rollup: amount").is_err());
+    }
+
+    #[test]
+    fn rollup_ops_cycle_and_round_trip_names() {
+        let mut current = None;
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            current = RollupOp::next(current);
+            if let Some(op) = current {
+                seen.push(op.as_str());
+                assert_eq!(RollupOp::parse(op.as_str()), Some(op));
+                assert!(!op.label().is_empty());
+            }
+        }
+        assert_eq!(seen, vec!["count", "sum", "avg", "min", "max"]);
+        assert_eq!(current, None);
+    }
+
+    fn rollup_row(title: &str, properties: &[(&str, &str)]) -> PageQueryRow {
+        PageQueryRow {
+            path: crate::domain::PagePath::new(format!("{title}.md")).unwrap(),
+            title: title.to_owned(),
+            folder: None,
+            tags: Vec::new(),
+            updated_at: String::new(),
+            properties: properties
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn computes_numeric_and_count_rollups() {
+        let rows = vec![
+            rollup_row(
+                "Alpha",
+                &[
+                    ("amount", "$1,200.50"),
+                    ("score", "45%"),
+                    ("status", "active"),
+                    ("note", "n/a"),
+                ],
+            ),
+            rollup_row(
+                "Beta",
+                &[
+                    ("amount", "300"),
+                    ("score", "55"),
+                    ("status", ""),
+                    ("note", "12"),
+                ],
+            ),
+            rollup_row("Gamma", &[("amount", "not a number")]),
+        ];
+        let ops = BTreeMap::from([
+            ("amount".to_owned(), RollupOp::Sum),
+            ("status".to_owned(), RollupOp::Count),
+            ("title".to_owned(), RollupOp::Count),
+            ("score".to_owned(), RollupOp::Avg),
+            ("note".to_owned(), RollupOp::Max),
+        ]);
+        let out = compute_rollups(&rows, &ops);
+        assert_eq!(out.get("amount").map(String::as_str), Some("1500.5"));
+        assert_eq!(out.get("status").map(String::as_str), Some("1"));
+        assert_eq!(out.get("title").map(String::as_str), Some("3"));
+        assert_eq!(out.get("score").map(String::as_str), Some("50"));
+        assert_eq!(out.get("note").map(String::as_str), Some("12"));
+
+        let avg = compute_rollups(
+            &rows,
+            &BTreeMap::from([("amount".to_owned(), RollupOp::Avg)]),
+        );
+        assert_eq!(avg.get("amount").map(String::as_str), Some("750.25"));
+
+        let min = compute_rollups(
+            &rows,
+            &BTreeMap::from([("amount".to_owned(), RollupOp::Min)]),
+        );
+        assert_eq!(min.get("amount").map(String::as_str), Some("300"));
+
+        let max = compute_rollups(
+            &rows,
+            &BTreeMap::from([("amount".to_owned(), RollupOp::Max)]),
+        );
+        assert_eq!(max.get("amount").map(String::as_str), Some("1200.5"));
+
+        // Empty or fully non-numeric columns render an em dash for numeric rollups.
+        let empty_rows: Vec<PageQueryRow> = Vec::new();
+        let empty = compute_rollups(
+            &empty_rows,
+            &BTreeMap::from([("amount".to_owned(), RollupOp::Sum)]),
+        );
+        assert_eq!(empty.get("amount").map(String::as_str), Some("—"));
+        let non_numeric = compute_rollups(
+            &[rollup_row("Only", &[("amount", "n/a")])],
+            &BTreeMap::from([
+                ("amount".to_owned(), RollupOp::Min),
+                ("status".to_owned(), RollupOp::Count),
+            ]),
+        );
+        assert_eq!(non_numeric.get("amount").map(String::as_str), Some("—"));
+        assert_eq!(non_numeric.get("status").map(String::as_str), Some("0"));
     }
 }

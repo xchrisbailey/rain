@@ -19,8 +19,8 @@ use rain_app::updater::AvailableUpdate;
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     ActivitySource, AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode,
-    EditBatch, EditOp, PageExportFormat, PagePath, SavedViewLayout, SpreadsheetPath, ThemeMode,
-    ThemePreset, TodoFilter, parse_frontmatter,
+    EditBatch, EditOp, PageExportFormat, PagePath, RollupOp, SavedView, SavedViewLayout,
+    SpreadsheetPath, ThemeMode, ThemePreset, TodoFilter, parse_frontmatter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Env, Runtime};
@@ -7464,6 +7464,383 @@ fn import_markdown_modal_preview_execute_open_and_themes() {
         app.settings.theme = ThemeMode::System;
     });
     rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn database_view_rollups_query_embed_footer_and_themes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    let alpha = PagePath::new("Rollup/Alpha.md").unwrap();
+    let beta = PagePath::new("Rollup/Beta.md").unwrap();
+    let alpha_md =
+        "---\ntitle: Alpha\ntags: [rollup]\namount: $1,200.50\nstatus: active\n---\n\n# Alpha\n";
+    let beta_md = "---\ntitle: Beta\ntags: [rollup]\namount: 300\nstatus: done\n---\n\n# Beta\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&alpha, alpha_md, None))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&beta, beta_md, None))
+        .unwrap();
+    let view = SavedView {
+        id: "rollups".into(),
+        name: "Rollups".into(),
+        layout: SavedViewLayout::Table,
+        folder: Some("Rollup".into()),
+        tag: None,
+        columns: vec!["amount".into(), "status".into()],
+        group_by: "status".into(),
+        sort_by: Some("title".into()),
+        sort_desc: false,
+        rollups: Default::default(),
+    };
+    rt.state.rt.block_on(client.upsert_view(&view)).unwrap();
+
+    send_cmd(&mut rt, 'v', true);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Views
+            && !app.views.loading
+            && app.views.active_view_id.as_deref() == Some("rollups")
+            && app.views.rows.len() == 2
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("views-rollup-footer").is_some());
+    assert!(rt.find("views-rollup-cell-amount").is_some());
+    assert!(rt.find("views-rollup-cell-status").is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+    assert!(texts.iter().any(|text| text == "2 pages"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Calc"), "{texts:?}");
+
+    // Cycle amount: None -> COUNT -> SUM -> AVG.
+    rt.click("views-rollup-cell-amount");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.views.active_spec.rollups.get("amount"),
+        Some(&RollupOp::Count)
+    );
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+    assert!(texts.iter().any(|text| text == "COUNT 2"), "{texts:?}");
+
+    rt.click("views-rollup-cell-amount");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.views.active_spec.rollups.get("amount"),
+        Some(&RollupOp::Sum)
+    );
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+    assert!(texts.iter().any(|text| text == "SUM 1500.5"), "{texts:?}");
+
+    rt.click("views-rollup-cell-amount");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.views.active_spec.rollups.get("amount"),
+        Some(&RollupOp::Avg)
+    );
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+    assert!(texts.iter().any(|text| text == "AVG 750.25"), "{texts:?}");
+
+    // The rollup choice persists to .rain/views.json.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let persisted = fs::read_to_string(tmp.path().join(".rain/views.json")).unwrap_or_default();
+        if persisted.contains("\"amount\"") && persisted.contains("\"avg\"") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rollup did not persist to views.json: {persisted}"
+        );
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Views Table footer fits every theme preset with zero warnings.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "views rollup overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "views rollup key warnings ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            assert!(rt.find("views-rollup-footer").is_some());
+            assert!(rt.find("views-rollup-cell-amount").is_some());
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // A live rain-query embed with rollup: amount=sum renders its summary footer row.
+    let embed_path = PagePath::new("Rollup Embed.md").unwrap();
+    let markdown = "---\ntitle: Rollup Embed\n---\n\n```rain-query\ntag: rollup\ncolumns: amount, status\nsort: title asc\nrollup: amount=sum\n```\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&embed_path, markdown, None))
+        .unwrap();
+    rt.update(|app, _tx| app.open_page("Rollup Embed.md"));
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| doc.path == embed_path)
+            && app.query_embeds.values().any(|state| {
+                matches!(
+                    state,
+                    QueryEmbedState::Loaded { rows, rollups, .. }
+                        if rows.len() == 2
+                            && rollups.get("amount").map(String::as_str) == Some("1500.5")
+                )
+            })
+    });
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .find(|block| {
+            matches!(
+                &block.kind,
+                EditorBlockKind::RawExtension { kind, .. } if kind == "rain-query"
+            )
+        })
+        .unwrap()
+        .id
+        .clone();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("embed-query-rollup-{block_id}")).is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+    assert!(
+        texts.iter().any(|text| text == "SUM amount 1500.5"),
+        "query embed rollup missing: {texts:?}"
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "query embed rollup overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "query embed rollup key warnings ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            assert!(rt.find(&format!("embed-query-rollup-{block_id}")).is_some());
+        }
+    }
+}
+
+#[test]
+fn tabular_paste_into_page_and_table_cell_saves_and_undoes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+
+    let path = PagePath::new("Paste Grid.md").unwrap();
+    rt.update(|app, _tx| {
+        app.create_page(path, Some("Paste Grid".into()), Some(String::new()));
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Paste Grid.md" && !doc.dirty && !doc.save_in_flight
+            })
+    });
+
+    let para_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let para_key = EditorDoc::block_key(&para_id);
+    rt.update(move |app, tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.focused_block = 0;
+            doc.blocks[0].edit.set_caret(0);
+        }
+        tx.focus(para_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    clipboard.set_content(ClipboardContent::new(
+        "Name\tAmount\nCoffee\t4.50\nTea\t3.00",
+    ));
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                && !doc.dirty
+                && !doc.save_in_flight
+        })
+    });
+    let disk = fs::read_to_string(tmp.path().join("Paste Grid.md")).unwrap();
+    for expected in [
+        "| Name | Amount |",
+        "| --- | --- |",
+        "| Coffee | 4.50 |",
+        "| Tea | 3.00 |",
+    ] {
+        assert!(disk.contains(expected), "missing {expected:?}:\n{disk}");
+    }
+
+    // One Cmd+Z restores the original empty paragraph.
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(matches!(doc.blocks[0].kind, EditorBlockKind::Paragraph));
+        assert_eq!(doc.blocks[0].edit.text, "");
+    }
+
+    // Re-paste the grid to get a table, then paste a 2x2 TSV into a body cell.
+    let para_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let para_key = EditorDoc::block_key(&para_id);
+    rt.update(move |_app, tx| {
+        tx.focus(para_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks
+                .iter()
+                .any(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                && !doc.dirty
+                && !doc.save_in_flight
+        })
+    });
+    let table_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                .map(|b| b.id.clone())
+        })
+        .unwrap();
+
+    // Focus body row 1, column 1 ("Tea", "3.00") and paste a 2x2 TSV.
+    let cell_key = format!("table-cell-{table_id}-1-1");
+    rt.update(move |_app, tx| {
+        tx.focus(cell_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    clipboard.set_content(ClipboardContent::new("x\ty\nz\tw"));
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table block");
+        };
+        assert_eq!(table.headers.len(), 3, "columns auto-expanded");
+        assert_eq!(table.rows.len(), 3, "rows auto-expanded");
+        assert_eq!(table.rows[0][0].text, "Coffee");
+        assert_eq!(table.rows[0][1].text, "4.50");
+        assert_eq!(table.rows[1][1].text, "x");
+        assert_eq!(table.rows[1][2].text, "y");
+        assert_eq!(table.rows[2][1].text, "z");
+        assert_eq!(table.rows[2][2].text, "w");
+    }
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Paste Grid.md")).unwrap();
+    assert!(disk.contains("| Tea | x | y |"), "{disk}");
+    assert!(disk.contains("|  | z | w |"), "{disk}");
+
+    // One Cmd+Z undoes the whole grid paste back to the 2x2 table.
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table after undo");
+        };
+        assert_eq!(table.headers.len(), 2);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[1][0].text, "Tea");
+        assert_eq!(table.rows[1][1].text, "3.00");
+    }
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "paste grid overflows: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "paste grid key warnings: {:?}",
+        rt.key_warnings()
+    );
 }
 
 fn run_git(dir: &std::path::Path, args: &[&str]) -> String {

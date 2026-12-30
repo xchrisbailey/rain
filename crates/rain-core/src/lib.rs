@@ -61,7 +61,8 @@ pub use paths::{
 };
 pub use query::{
     DEFAULT_QUERY_LIMIT, FilterOp, MAX_QUERY_LIMIT, PageQuery, PageQueryRow, PropertyFilter,
-    RainSheetEmbedSpec, SavedView, SavedViewLayout, parse_rain_query_spec, parse_rain_sheet_spec,
+    RainSheetEmbedSpec, RollupOp, SavedView, SavedViewLayout, compute_rollups,
+    format_rollup_number, parse_rain_query_spec, parse_rain_sheet_spec,
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::export::{
