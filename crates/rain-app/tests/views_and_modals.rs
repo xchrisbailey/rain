@@ -58,6 +58,47 @@ fn make_runtime(tmp: &TempDir) -> (Runtime<RainApp>, RainClient) {
     (rt, client)
 }
 
+fn make_runtime_unseeded(
+    vault: &std::path::Path,
+    settings: AppSettings,
+) -> (Runtime<RainApp>, RainClient, std::path::PathBuf) {
+    let tokio_rt = Arc::new(
+        Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let mut cfg = ServerConfig::new(vault.to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    cfg.seed_if_empty = false;
+    let handle = tokio_rt.block_on(RainServer::start(cfg)).unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    let conn = ConnectionInfo {
+        mode: ConnectionMode::Local,
+        server_url: handle.base_url().to_owned(),
+        ws_connected: true,
+        embedded_server: Some(handle),
+    };
+    let settings_path = vault.join(".rain/settings.json");
+    let mut app_state = RainApp::from_existing_client(
+        tokio_rt,
+        client.clone(),
+        conn,
+        settings,
+        settings_path.clone(),
+    )
+    .unwrap();
+    app_state.suppress_external_open = true;
+    let mut rt = App::new(app_spec(|| unreachable!()))
+        .with_state(app_state)
+        .titlebar(app_titlebar())
+        .headless_runtime((1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(1.0 / 60.0);
+    (rt, client, settings_path)
+}
+
 fn pump_until(rt: &mut Runtime<RainApp>, pred: impl Fn(&RainApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -4006,4 +4047,302 @@ fn template_modal_creates_page_with_substitution_and_all_theme_presets() {
     assert!(!disk.contains("<!--"), "{disk}");
     let page = rt.state.doc.as_ref().unwrap();
     assert_eq!(page.path.as_str(), "Meetings/Kickoff.md");
+}
+
+fn send_cmd_comma(rt: &mut Runtime<RainApp>) {
+    rt.key(KeyEvent {
+        key: Key::Command(','),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn settings_modal_shortcut_tabs_and_theme_presets_stay_overflow_free() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    send_cmd_comma(&mut rt);
+    assert!(
+        rt.state.settings_modal.is_some(),
+        "Cmd+, should open Settings"
+    );
+    pump_until(&mut rt, |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    });
+    assert!(rt.find("settings-modal").is_some());
+    assert!(rt.find("settings-choose-vault-btn").is_some());
+    assert!(rt.find("settings-vault-path-input").is_some());
+    assert!(rt.find("settings-switch-vault-btn").is_some());
+    assert!(rt.find("sidebar-settings-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in settings vault tab: {:?}",
+        rt.overflow_warnings()
+    );
+
+    rt.click("settings-tab-folders");
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "settings-inbox-input",
+        "settings-daily-folder-input",
+        "settings-calendar-folder-input",
+        "settings-templates-folder-input",
+        "settings-save-folders-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key} in Folders tab");
+    }
+    rt.click("settings-tab-appearance");
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "settings-theme-system",
+        "settings-theme-light",
+        "settings-theme-dark",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key} in Appearance tab");
+    }
+    for &preset in ThemePreset::ALL {
+        assert!(
+            rt.find(&format!("settings-preset-{}", preset.as_str()))
+                .is_some(),
+            "missing preset {}",
+            preset.as_str()
+        );
+    }
+    rt.click("settings-tab-connection");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-open-pair-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in settings connection tab: {:?}",
+        rt.overflow_warnings()
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            for tab in [
+                "settings-tab-vault",
+                "settings-tab-folders",
+                "settings-tab-appearance",
+                "settings-tab-connection",
+            ] {
+                rt.click(tab);
+                rt.frame(1.0 / 60.0);
+                rt.frame(1.0 / 60.0);
+                assert!(rt.find("settings-modal").is_some());
+                assert!(
+                    rt.overflow_warnings().is_empty(),
+                    "overflows in settings ({tab}, {preset:?}, {mode:?}): {:?}",
+                    rt.overflow_warnings()
+                );
+            }
+        }
+    }
+
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.settings_modal.is_none(),
+        "Escape should close Settings"
+    );
+}
+
+#[test]
+fn settings_appearance_and_folders_persist_to_disk() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let settings_path = tmp.path().join(".rain/settings.json");
+
+    send_cmd_comma(&mut rt);
+    pump_until(&mut rt, |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    });
+
+    rt.click("settings-tab-appearance");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-theme-dark");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-preset-sunshower");
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| app.flush_persistence());
+    let saved = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(saved.theme, ThemeMode::Dark);
+    assert_eq!(saved.theme_preset, ThemePreset::Sunshower);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    rt.click("settings-tab-folders");
+    rt.frame(1.0 / 60.0);
+    fill_input(&mut rt, "settings-inbox-input", "Capture/Inbox.md");
+    fill_input(&mut rt, "settings-daily-folder-input", "Journal");
+    fill_input(&mut rt, "settings-calendar-folder-input", "Calendar/Events");
+    fill_input(&mut rt, "settings-templates-folder-input", "Note Templates");
+    rt.frame(1.0 / 60.0);
+
+    // Invalid paths are rejected inline without touching the saved settings.
+    fill_input(&mut rt, "settings-inbox-input", "../escape.md");
+    rt.click("settings-save-folders-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .settings_modal
+            .as_ref()
+            .and_then(|modal| modal.error_msg.as_deref())
+            .is_some_and(|message| message.contains("Inbox page")),
+        "invalid inbox page should surface an inline error"
+    );
+    fill_input(&mut rt, "settings-inbox-input", "Capture/Inbox.md");
+
+    rt.click("settings-save-folders-btn");
+    pump_until(&mut rt, |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.saving && modal.status_msg.as_deref() == Some("Settings saved")
+        })
+    });
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after saving folders: {:?}",
+        rt.overflow_warnings()
+    );
+
+    let saved = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(saved.inbox_page.as_deref(), Some("Capture/Inbox.md"));
+
+    let daily: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tmp.path().join(".rain/daily.json")).unwrap())
+            .unwrap();
+    assert_eq!(daily["folder"], "Journal");
+    let calendar: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tmp.path().join(".rain/calendar.json")).unwrap())
+            .unwrap();
+    assert_eq!(calendar["events_folder"], "Calendar/Events");
+    let templates: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(tmp.path().join(".rain/templates.json")).unwrap())
+            .unwrap();
+    assert_eq!(templates["folder"], "Note Templates");
+}
+
+#[test]
+fn settings_vault_switch_flushes_dirty_page_and_tracks_recent_vaults() {
+    let base = TempDir::new().unwrap();
+    let vault_a = base.path().join("Vault A");
+    let vault_b = base.path().join("Vault B");
+    fs::create_dir_all(&vault_a).unwrap();
+    fs::write(vault_a.join("Alpha.md"), "# Alpha\n\nOriginal text\n").unwrap();
+    let (mut rt, _client_a, settings_path) =
+        make_runtime_unseeded(&vault_a, AppSettings::default());
+
+    pump_until(&mut rt, |app| {
+        app.pages.iter().any(|p| p.path.as_str() == "Alpha.md")
+    });
+    rt.update(|app, _tx| app.open_page("Alpha.md"));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Alpha.md" && !doc.save_in_flight)
+    });
+    rt.update(|app, _tx| {
+        let doc = app.doc.as_mut().expect("Alpha open");
+        doc.blocks[0].edit.replace_text("Edited in A");
+        doc.mark_dirty();
+    });
+    assert!(rt.state.doc.as_ref().is_some_and(|doc| doc.dirty));
+
+    let target_b = vault_b.clone();
+    let mut switch_outcome: Option<Result<(), String>> = None;
+    rt.update(|app, _tx| {
+        switch_outcome = Some(app.switch_vault(target_b.clone()));
+    });
+    assert_eq!(switch_outcome.unwrap(), Ok(()));
+
+    let disk_a = fs::read_to_string(vault_a.join("Alpha.md")).unwrap();
+    assert!(
+        disk_a.contains("Edited in A"),
+        "dirty page was not flushed before switching:\n{disk_a}"
+    );
+    assert!(vault_b.is_dir(), "new vault directory should be created");
+    assert_eq!(rt.state.active_view, ActiveView::Home);
+    assert!(rt.state.doc.is_none());
+    assert_eq!(
+        rt.state
+            .connection
+            .embedded_server
+            .as_ref()
+            .map(|server| server.vault_path().clone()),
+        Some(vault_b.clone())
+    );
+
+    pump_until(&mut rt, |app| {
+        app.pages.iter().any(|p| p.path.as_str() == "Welcome.md")
+    });
+    assert!(
+        rt.state.pages.iter().all(|p| p.path.as_str() != "Alpha.md"),
+        "stale Vault A pages remained: {:?}",
+        rt.state
+            .pages
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rt.state.current_vault_path(), vault_b);
+
+    let saved = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(saved.vault_path, Some(vault_b.clone()));
+    assert_eq!(saved.recent_vaults.first(), Some(&vault_b));
+    assert_eq!(saved.recent_vaults.get(1), Some(&vault_a));
+
+    rt.update(|app, _tx| app.open_settings_modal());
+    pump_until(&mut rt, |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-recent-vault-0").is_some());
+    assert!(rt.find("settings-recent-vault-1").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in settings vault tab with recents: {:?}",
+        rt.overflow_warnings()
+    );
+
+    rt.click("settings-recent-vault-1");
+    pump_until(&mut rt, |app| {
+        app.pages.iter().any(|p| p.path.as_str() == "Alpha.md")
+    });
+    assert_eq!(rt.state.current_vault_path(), vault_a);
+    assert!(
+        rt.state
+            .pages
+            .iter()
+            .all(|p| p.path.as_str() != "Welcome.md"),
+        "stale Vault B pages remained"
+    );
+    let switched_back = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(switched_back.vault_path, Some(vault_a.clone()));
+    assert_eq!(switched_back.recent_vaults.first(), Some(&vault_a));
+    assert_eq!(switched_back.recent_vaults.get(1), Some(&vault_b));
 }

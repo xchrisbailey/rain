@@ -13,12 +13,12 @@ use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainC
 use rain_core::{
     AppSettings, AttachmentInfo, AttachmentPath, CalendarEvent, CalendarPermission,
     CalendarPreferences, CalendarSource, CalendarSyncStatus, ConnectionMode,
-    CreateSpreadsheetResponse, ExportedSpreadsheet, FolderPath, FolderSummary, ImportPlan, Page,
-    PagePath, PageRevision, PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells,
-    SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
-    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset,
-    TodoFilter, TodoItem, TrashItem, VaultEvent, VaultItemPath, default_settings_path,
-    resolve_attachment_path, resolve_vault_path_from_env,
+    CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet, FolderPath,
+    FolderSummary, ImportPlan, Page, PagePath, PageRevision, PageSummary, RestoreOutcome,
+    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision,
+    SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary,
+    ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent, VaultItemPath,
+    default_settings_path, resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -145,8 +145,8 @@ use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
     backlinks, calendar_modal, calendar_view, delete_modal, editor_view, file_transfer,
-    folder_modal, pair_modal, palette, quit_modal, sidebar, spreadsheet_view, template_modal,
-    todos_view, trash_view,
+    folder_modal, pair_modal, palette, quit_modal, settings_modal, sidebar, spreadsheet_view,
+    template_modal, todos_view, trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -196,6 +196,77 @@ impl Default for CalendarAppState {
             search: TextEdit::new(""),
         }
     }
+}
+
+/// Tabs of the unified Settings modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Vault,
+    Folders,
+    Appearance,
+    Connection,
+}
+
+/// Editable state for the Settings modal (`Cmd+,`).
+#[derive(Debug)]
+pub struct SettingsModalState {
+    pub active_tab: SettingsTab,
+    pub vault_path_input: TextEdit,
+    pub inbox_input: TextEdit,
+    pub daily_folder_input: TextEdit,
+    pub calendar_folder_input: TextEdit,
+    pub templates_folder_input: TextEdit,
+    pub daily_template_input: TextEdit,
+    pub event_template_input: TextEdit,
+    pub status_msg: Option<String>,
+    pub error_msg: Option<String>,
+    pub saving: bool,
+    pub switching_vault: bool,
+    pub loading_prefs: bool,
+    pub prefs_generation: u64,
+}
+
+impl SettingsModalState {
+    fn new(
+        vault_path: &Path,
+        settings: &AppSettings,
+        calendar_preferences: &CalendarPreferences,
+        template_preferences: &TemplatePreferences,
+    ) -> Self {
+        let inbox = settings
+            .inbox_page
+            .clone()
+            .unwrap_or_else(|| AppSettings::DEFAULT_INBOX_PAGE.to_owned());
+        Self {
+            active_tab: SettingsTab::Vault,
+            vault_path_input: TextEdit::new(vault_path.to_string_lossy()),
+            inbox_input: TextEdit::new(inbox),
+            daily_folder_input: TextEdit::new("Daily"),
+            calendar_folder_input: TextEdit::new(&calendar_preferences.events_folder),
+            templates_folder_input: TextEdit::new(&template_preferences.folder),
+            daily_template_input: TextEdit::new(
+                template_preferences.daily_template.as_deref().unwrap_or(""),
+            ),
+            event_template_input: TextEdit::new(
+                template_preferences.event_template.as_deref().unwrap_or(""),
+            ),
+            status_msg: None,
+            error_msg: None,
+            saving: false,
+            switching_vault: false,
+            loading_prefs: true,
+            prefs_generation: 0,
+        }
+    }
+}
+
+/// Folder preferences returned after saving the Folders tab.
+#[derive(Clone, Debug)]
+pub struct SavedFolderPreferences {
+    pub daily: DailyNotesPreferences,
+    pub calendar: CalendarPreferences,
+    pub templates: TemplatePreferences,
 }
 
 /// Active connection metadata (plus embedded server handle when running in-process).
@@ -420,6 +491,18 @@ pub enum AppMsg {
         key: String,
         message: String,
     },
+    SettingsPrefsLoaded {
+        generation: u64,
+        daily_folder: Option<String>,
+        calendar_folder: Option<String>,
+        templates_folder: Option<String>,
+        daily_template: Option<String>,
+        event_template: Option<String>,
+        error: Option<String>,
+    },
+    SettingsFoldersSaved {
+        result: Result<SavedFolderPreferences, String>,
+    },
     Notice(String),
 }
 
@@ -478,6 +561,7 @@ pub struct RainApp {
     pub trash: TrashViewState,
     pub backlinks: BacklinksState,
     pub pair_modal: PairModalState,
+    pub settings_modal: Option<SettingsModalState>,
     pub pending_focus_block: Option<usize>,
     /// Number of the newest request to open a Page; replies to older ones are ignored.
     pub page_request: u64,
@@ -744,6 +828,7 @@ impl RainApp {
             },
             backlinks: BacklinksState::default(),
             pair_modal: PairModalState::default(),
+            settings_modal: None,
             pending_focus_block: None,
             page_request: 0,
             collapsed_folders,
@@ -1938,6 +2023,7 @@ impl RainApp {
     pub fn open_palette(&mut self) {
         self.pair_modal_open = false;
         self.template_modal = None;
+        self.settings_modal = None;
         self.palette_open = true;
         self.palette.query.clear();
         self.palette.hits.clear();
@@ -2141,19 +2227,18 @@ impl RainApp {
         self.home.capture_input.clear();
         self.home.capture_feedback = None;
 
-        let inbox_path = self
-            .pages
-            .iter()
-            .find(|p| p.path.as_str().eq_ignore_ascii_case("inbox.md"))
-            .map(|p| p.path.clone())
-            .or_else(|| PagePath::new("Inbox.md").ok());
+        let inbox_path = self.settings.inbox_page_path().unwrap_or_else(|_| {
+            PagePath::normalize_with_extension(AppSettings::DEFAULT_INBOX_PAGE)
+                .expect("default inbox path is valid")
+        });
 
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
+        let todo_inbox = inbox_path.clone();
         self.rt.spawn(async move {
             match kind {
-                CaptureKind::Todo => match client.add_todo(&text, None).await {
+                CaptureKind::Todo => match client.add_todo(&text, Some(&todo_inbox)).await {
                     Ok(res) => {
                         let _ = tx.send(AppMsg::InboxCaptured {
                             page: res.page,
@@ -2165,9 +2250,7 @@ impl RainApp {
                     }
                 },
                 CaptureKind::Note => {
-                    let Some(path) = inbox_path else {
-                        return;
-                    };
+                    let path = inbox_path;
                     let res = match client.append_markdown(&path, &text, None).await {
                         Ok(page) => Ok(page),
                         Err(ClientError::NotFound(_)) => {
@@ -2392,6 +2475,7 @@ impl RainApp {
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
+        self.settings_modal = None;
         self.calendar.events_folder_edit = TextEdit::new(&self.calendar.preferences.events_folder);
         self.calendar.modal_open = true;
         self.refresh_calendar();
@@ -2635,6 +2719,7 @@ impl RainApp {
         self.move_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
+        self.settings_modal = None;
         self.template_modal = Some(TemplateModalState::new(&self.templates));
         self.refresh_templates();
     }
@@ -2790,11 +2875,12 @@ impl RainApp {
             return;
         }
         self.todos.quick_add.clear();
+        let inbox = self.settings.inbox_page_path().ok();
         let client = self.client.clone();
         let tx = self.msg_tx.clone();
         let waker = self.waker.clone();
         self.rt.spawn(async move {
-            match client.add_todo(&text, None).await {
+            match client.add_todo(&text, inbox.as_ref()).await {
                 Ok(res) => {
                     let _ = tx.send(AppMsg::TodoMutated(res.page));
                 }
@@ -2928,8 +3014,461 @@ impl RainApp {
         }
     }
 
+    /// Returns the active vault directory path (embedded server, settings fallback, or default).
+    #[must_use]
+    pub fn current_vault_path(&self) -> PathBuf {
+        self.connection
+            .embedded_server
+            .as_ref()
+            .map(|handle| handle.vault_path().clone())
+            .or_else(|| self.settings.vault_path.clone())
+            .unwrap_or_else(|| resolve_vault_path_from_env(None))
+    }
+
+    /// Opens the unified Settings modal (`Cmd+,`) and refreshes folder preferences.
+    pub fn open_settings_modal(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.template_modal = None;
+        self.delete_modal = None;
+        self.calendar.modal_open = false;
+        let vault_path = self.current_vault_path();
+        let state = SettingsModalState::new(
+            &vault_path,
+            &self.settings,
+            &self.calendar.preferences,
+            &self.template_preferences,
+        );
+        self.settings_modal = Some(state);
+        self.load_settings_preferences();
+    }
+
+    /// Closes the Settings modal.
+    pub fn close_settings_modal(&mut self) {
+        self.settings_modal = None;
+    }
+
+    fn load_settings_preferences(&mut self) {
+        let Some(modal) = self.settings_modal.as_mut() else {
+            return;
+        };
+        modal.prefs_generation = modal.prefs_generation.wrapping_add(1);
+        let generation = modal.prefs_generation;
+        modal.loading_prefs = true;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let mut error = None;
+            let daily_folder = match client.daily_preferences().await {
+                Ok(prefs) => Some(prefs.folder),
+                Err(err) => {
+                    error.get_or_insert_with(|| format!("daily preferences: {err}"));
+                    None
+                }
+            };
+            let calendar_folder = match client.calendar_status().await {
+                Ok(bundle) => Some(bundle.preferences.events_folder),
+                Err(err) => {
+                    error.get_or_insert_with(|| format!("calendar preferences: {err}"));
+                    None
+                }
+            };
+            let templates = match client.list_templates().await {
+                Ok(bundle) => Some(bundle.preferences),
+                Err(err) => {
+                    error.get_or_insert_with(|| format!("template preferences: {err}"));
+                    None
+                }
+            };
+            let (templates_folder, daily_template, event_template) = match templates {
+                Some(prefs) => (
+                    Some(prefs.folder),
+                    prefs.daily_template,
+                    prefs.event_template,
+                ),
+                None => (None, None, None),
+            };
+            let _ = tx.send(AppMsg::SettingsPrefsLoaded {
+                generation,
+                daily_folder,
+                calendar_folder,
+                templates_folder,
+                daily_template,
+                event_template,
+                error,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Sets an inline error on the Settings modal, if open.
+    pub fn set_settings_error(&mut self, message: String) {
+        if let Some(modal) = self.settings_modal.as_mut() {
+            modal.error_msg = Some(message);
+            modal.status_msg = None;
+        }
+    }
+
+    /// Attempts to switch to the vault path typed into the Settings Vault tab.
+    pub fn submit_vault_path_input(&mut self) {
+        let raw = self
+            .settings_modal
+            .as_ref()
+            .map(|modal| modal.vault_path_input.text.trim().to_owned())
+            .unwrap_or_default();
+        if raw.is_empty() {
+            self.set_settings_error("Enter a vault folder path".to_owned());
+            return;
+        }
+        let target = expand_tilde_path(&raw);
+        let _ = self.switch_vault(target);
+    }
+
+    /// Switches to a local vault directory, creating it if necessary.
+    pub fn switch_vault(&mut self, target_path: PathBuf) -> Result<(), String> {
+        if target_path.as_os_str().is_empty() {
+            let err = "Vault folder path cannot be empty".to_owned();
+            self.set_settings_error(err.clone());
+            return Err(err);
+        }
+        if let Some(modal) = self.settings_modal.as_mut() {
+            modal.switching_vault = true;
+            modal.error_msg = None;
+            modal.status_msg = None;
+        }
+        let result = self.switch_vault_inner(target_path);
+        let success_label = result
+            .as_ref()
+            .ok()
+            .map(|()| format!("Switched to {}", self.current_vault_path().display()));
+        if let Some(modal) = self.settings_modal.as_mut() {
+            modal.switching_vault = false;
+            match &result {
+                Ok(()) => {
+                    modal.error_msg = None;
+                    modal.status_msg = success_label;
+                }
+                Err(err) => {
+                    modal.error_msg = Some(err.clone());
+                    modal.status_msg = None;
+                }
+            }
+        }
+        result
+    }
+
+    fn switch_vault_inner(&mut self, target_path: PathBuf) -> Result<(), String> {
+        if target_path.exists() && !target_path.is_dir() {
+            return Err(format!("{} is not a folder", target_path.display()));
+        }
+        fs::create_dir_all(&target_path).map_err(|err| {
+            format!(
+                "Could not create vault folder {}: {err}",
+                target_path.display()
+            )
+        })?;
+        if self.has_unsaved_sheet_edits() {
+            return Err("Save Spreadsheet edits before switching vaults".to_owned());
+        }
+
+        // Persist the active page before tearing down the old server so no edits are lost.
+        if let Some(doc) = self.doc.as_ref()
+            && (doc.dirty || doc.save_in_flight)
+        {
+            let path = doc.path.clone();
+            let frontmatter = doc.build_frontmatter();
+            let blocks = doc.to_core_blocks();
+            let base_rev = if doc.save_in_flight {
+                None
+            } else {
+                Some(doc.rev)
+            };
+            let saved = self
+                .rt
+                .block_on(
+                    self.client
+                        .update_page_blocks(&path, &frontmatter, &blocks, base_rev),
+                )
+                .map_err(|err| {
+                    format!(
+                        "Could not save {} before switching vaults: {err}",
+                        path.as_str()
+                    )
+                })?;
+            if let Some(doc) = self.doc.as_mut()
+                && doc.path == path
+            {
+                doc.rev = saved.rev;
+                doc.dirty = false;
+                doc.dirty_since = None;
+                doc.save_in_flight = false;
+                doc.conflict = None;
+            }
+        }
+
+        let old_vault = self.current_vault_path();
+        let old_server = self.connection.embedded_server.take();
+        if let Some(task) = self.ws_task.take() {
+            task.abort();
+        }
+        if let Some(server) = old_server {
+            self.rt.block_on(server.shutdown());
+        }
+
+        let mut cfg = ServerConfig::new(target_path.clone());
+        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        cfg.seed_if_empty = true;
+        cfg.enable_watcher = true;
+        cfg.enable_calendar = true;
+        let handle = self
+            .rt
+            .block_on(RainServer::start(cfg))
+            .map_err(|err| format!("Could not open vault {}: {err}", target_path.display()))?;
+        let server_url = handle.base_url().to_owned();
+        let new_client = RainClient::new(handle.base_url(), handle.local_token());
+        let connection = ConnectionInfo {
+            mode: ConnectionMode::Local,
+            server_url,
+            ws_connected: false,
+            embedded_server: Some(handle),
+        };
+
+        let (new_tx, new_rx) = mpsc::channel();
+        self.msg_tx = new_tx;
+        self.msg_rx = new_rx;
+        self.client = new_client;
+        self.connection = connection;
+
+        self.pages.clear();
+        self.spreadsheets.clear();
+        self.folders.clear();
+        self.tags.clear();
+        self.tag_filtered_pages.clear();
+        self.active_tag_filter = None;
+        self.todos_tag_filter = None;
+        self.doc = None;
+        self.spreadsheet = SpreadsheetState::default();
+        self.find = FindReplaceState::default();
+        self.code_lang_picker = None;
+        self.link_popover = None;
+        self.loaded_images.clear();
+        self.pending_sheet_target = None;
+        self.pending_focus_block = None;
+        self.renaming_item = None;
+        self.palette = PaletteState::default();
+        self.palette_open = false;
+        self.pair_modal = PairModalState::default();
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.template_modal = None;
+        self.delete_modal = None;
+        self.quit_confirm = None;
+        self.pending_leave = None;
+        self.persistence_flush = None;
+        self.calendar = CalendarAppState::default();
+        self.home = HomeViewState::default();
+        self.todos = TodosViewState::default();
+        self.templates.clear();
+        self.template_preferences = TemplatePreferences::default();
+        self.trash = TrashViewState::default();
+        self.backlinks = BacklinksState::default();
+        self.reset_file_transfer_for_switch();
+        self.status_notice = None;
+        self.copied_code_block = None;
+        self.nav_history = NavHistory::default();
+        self.nav_history.push(NavLocation::Home);
+        self.nav_suppress_record = false;
+        self.active_view = ActiveView::Home;
+        self.page_request = 0;
+        self.pages_list_next_request = 0;
+        self.pages_list_applied_request = 0;
+        self.pages_mutation_epoch = 0;
+        self.spreadsheets_list_next_request = 0;
+        self.spreadsheets_list_applied_request = 0;
+        self.spreadsheets_mutation_epoch = 0;
+        self.folders_list_next_request = 0;
+        self.folders_list_applied_request = 0;
+
+        self.settings.vault_path = Some(target_path.clone());
+        self.settings.connection_mode = ConnectionMode::Local;
+        self.settings.last_open_page = None;
+        self.settings.record_recent_vault(old_vault);
+        self.settings.record_recent_vault(target_path.clone());
+        self.persistence.flush();
+        AppSettings::save(&self.settings, &self.settings_path)
+            .map_err(|err| format!("Could not save settings: {err}"))?;
+
+        if let Some(modal) = self.settings_modal.as_mut() {
+            modal
+                .vault_path_input
+                .replace_text(target_path.to_string_lossy().into_owned());
+            modal.status_msg = None;
+        }
+
+        self.start_ws_forwarder();
+        self.refresh_all();
+        self.load_settings_preferences();
+        Ok(())
+    }
+
+    /// Returns from a remote server to a local embedded vault.
+    pub fn switch_to_local_vault(&mut self) {
+        let target = self
+            .settings
+            .vault_path
+            .clone()
+            .or_else(|| self.settings.recent_vaults.first().cloned())
+            .unwrap_or_else(|| resolve_vault_path_from_env(None));
+        let _ = self.switch_vault(target);
+    }
+
+    /// Refreshes every vault-scoped list and summary from the active server.
+    pub fn refresh_all(&mut self) {
+        self.refresh_pages();
+        self.refresh_folders();
+        self.refresh_spreadsheets();
+        self.refresh_tags();
+        self.refresh_home_todos();
+        self.refresh_calendar();
+        self.refresh_templates();
+        self.refresh_trash();
+        self.refresh_todos();
+        if self.backlinks_open {
+            self.refresh_backlinks();
+        }
+    }
+
+    /// Validates and persists the Settings Folders tab to settings and `.rain/*.json`.
+    pub fn save_folder_settings(&mut self) {
+        let (
+            inbox_raw,
+            daily_raw,
+            calendar_raw,
+            templates_raw,
+            daily_template_raw,
+            event_template_raw,
+        ) = {
+            let Some(modal) = self.settings_modal.as_ref() else {
+                return;
+            };
+            (
+                modal.inbox_input.text.trim().to_owned(),
+                modal.daily_folder_input.text.trim().to_owned(),
+                modal.calendar_folder_input.text.trim().to_owned(),
+                modal.templates_folder_input.text.trim().to_owned(),
+                modal.daily_template_input.text.trim().to_owned(),
+                modal.event_template_input.text.trim().to_owned(),
+            )
+        };
+
+        let inbox = if inbox_raw.is_empty() {
+            None
+        } else {
+            match PagePath::normalize_with_extension(&inbox_raw) {
+                Ok(path) => Some(path.as_str().to_owned()),
+                Err(err) => {
+                    self.set_settings_error(format!("Inbox page: {err}"));
+                    return;
+                }
+            }
+        };
+        let daily_prefs = match (DailyNotesPreferences {
+            folder: daily_raw.trim_matches('/').to_owned(),
+        })
+        .normalized()
+        {
+            Ok(prefs) => prefs,
+            Err(err) => {
+                self.set_settings_error(format!("Daily Notes folder: {err}"));
+                return;
+            }
+        };
+        let calendar_folder = calendar_raw.trim_matches('/').to_owned();
+        if !calendar_folder.is_empty()
+            && let Err(err) = FolderPath::new(&calendar_folder)
+        {
+            self.set_settings_error(format!("Calendar events folder: {err}"));
+            return;
+        }
+        let templates_prefs = match (TemplatePreferences {
+            folder: templates_raw.trim_matches('/').to_owned(),
+            daily_template: (!daily_template_raw.is_empty()).then_some(daily_template_raw),
+            event_template: (!event_template_raw.is_empty()).then_some(event_template_raw),
+        })
+        .normalized()
+        {
+            Ok(prefs) => prefs,
+            Err(err) => {
+                self.set_settings_error(format!("Templates folder: {err}"));
+                return;
+            }
+        };
+
+        self.settings.inbox_page = inbox.clone();
+        self.persist_settings();
+        if let Some(modal) = self.settings_modal.as_mut() {
+            modal.saving = true;
+            modal.error_msg = None;
+            modal.status_msg = None;
+            modal
+                .inbox_input
+                .replace_text(inbox.as_deref().unwrap_or(AppSettings::DEFAULT_INBOX_PAGE));
+            modal.daily_folder_input.replace_text(&daily_prefs.folder);
+            modal.calendar_folder_input.replace_text(&calendar_folder);
+            modal
+                .templates_folder_input
+                .replace_text(&templates_prefs.folder);
+            modal
+                .daily_template_input
+                .replace_text(templates_prefs.daily_template.as_deref().unwrap_or(""));
+            modal
+                .event_template_input
+                .replace_text(templates_prefs.event_template.as_deref().unwrap_or(""));
+        }
+
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        let daily_folder = daily_prefs.folder.clone();
+        let calendar_events_folder = calendar_folder;
+        let templates_for_task = templates_prefs;
+        self.rt.spawn(async move {
+            let result: Result<SavedFolderPreferences, String> = async {
+                let daily = client
+                    .update_daily_preferences(&daily_folder)
+                    .await
+                    .map_err(|err| format!("Daily Notes folder: {err}"))?;
+                let calendar = client
+                    .update_calendar_preferences(None, None, Some(&calendar_events_folder))
+                    .await
+                    .map_err(|err| format!("Calendar events folder: {err}"))?
+                    .preferences;
+                let templates = client
+                    .update_template_preferences(&templates_for_task)
+                    .await
+                    .map_err(|err| format!("Templates folder: {err}"))?;
+                Ok(SavedFolderPreferences {
+                    daily,
+                    calendar,
+                    templates,
+                })
+            }
+            .await;
+            let _ = tx.send(AppMsg::SettingsFoldersSaved { result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
     /// Opens the Connect Device QR pairing modal (`Cmd+Shift+P`).
     pub fn open_pair_modal(&mut self) {
+        self.settings_modal = None;
         self.palette_open = false;
         self.pair_modal_open = true;
         self.pair_modal.status_msg = None;
@@ -3071,18 +3610,24 @@ impl RainApp {
         }
     }
 
+    /// Selects a color theme mode, updates window chrome, and persists it to settings.
+    pub fn set_theme(&mut self, mode: ThemeMode) {
+        self.settings.theme = mode;
+        if let Some(ref handle) = self.app_handle {
+            handle.set_color_scheme(color_scheme_of(mode));
+        }
+        self.refresh_code_highlights();
+        self.persist_settings();
+    }
+
     /// Cycles theme preference (`System -> Light -> Dark -> System`).
     pub fn cycle_theme(&mut self) {
-        self.settings.theme = match self.settings.theme {
+        let next = match self.settings.theme {
             ThemeMode::System => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::System,
         };
-        if let Some(ref handle) = self.app_handle {
-            handle.set_color_scheme(color_scheme_of(self.settings.theme));
-        }
-        self.refresh_code_highlights();
-        self.persist_settings();
+        self.set_theme(next);
     }
 
     /// Selects an aesthetic theme preset and persists it to settings.
@@ -3359,6 +3904,7 @@ impl RainApp {
             || self.template_modal.is_some()
             || self.delete_modal.is_some()
             || self.calendar.modal_open
+            || self.settings_modal.is_some()
             || self.renaming_item.is_some()
     }
 
@@ -3373,6 +3919,7 @@ impl RainApp {
         self.template_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
+        self.settings_modal = None;
         if !self.trash.confirm_busy {
             self.trash.pending_confirm = None;
             self.trash.confirm_error = None;
@@ -4220,6 +4767,85 @@ impl RainApp {
                     self.loaded_images
                         .insert(key, AttachmentImageState::Error(message));
                 }
+                AppMsg::SettingsPrefsLoaded {
+                    generation,
+                    daily_folder,
+                    calendar_folder,
+                    templates_folder,
+                    daily_template,
+                    event_template,
+                    error,
+                } => {
+                    if let Some(modal) = self.settings_modal.as_mut()
+                        && modal.prefs_generation == generation
+                    {
+                        modal.loading_prefs = false;
+                        if let Some(folder) = daily_folder {
+                            modal.daily_folder_input.replace_text(&folder);
+                        }
+                        if let Some(folder) = calendar_folder {
+                            modal.calendar_folder_input.replace_text(&folder);
+                            self.calendar.preferences.events_folder = folder.clone();
+                            self.calendar.events_folder_edit.replace_text(&folder);
+                        }
+                        if let Some(folder) = templates_folder {
+                            modal.templates_folder_input.replace_text(&folder);
+                            self.template_preferences.folder = folder;
+                            self.template_preferences.daily_template = daily_template.clone();
+                            self.template_preferences.event_template = event_template.clone();
+                            modal
+                                .daily_template_input
+                                .replace_text(daily_template.as_deref().unwrap_or(""));
+                            modal
+                                .event_template_input
+                                .replace_text(event_template.as_deref().unwrap_or(""));
+                        }
+                        if let Some(err) = error
+                            && modal.error_msg.is_none()
+                            && modal.status_msg.is_none()
+                        {
+                            modal.error_msg =
+                                Some(format!("Could not load folder settings: {err}"));
+                        }
+                    }
+                }
+                AppMsg::SettingsFoldersSaved { result } => match result {
+                    Ok(saved) => {
+                        let SavedFolderPreferences {
+                            daily,
+                            calendar,
+                            templates,
+                        } = saved;
+                        self.calendar.preferences = calendar.clone();
+                        self.calendar
+                            .events_folder_edit
+                            .replace_text(&calendar.events_folder);
+                        self.template_preferences = templates.clone();
+                        if let Some(modal) = self.settings_modal.as_mut() {
+                            modal.saving = false;
+                            modal.error_msg = None;
+                            modal.status_msg = Some("Settings saved".to_owned());
+                            modal.daily_folder_input.replace_text(&daily.folder);
+                            modal
+                                .calendar_folder_input
+                                .replace_text(&calendar.events_folder);
+                            modal.templates_folder_input.replace_text(&templates.folder);
+                            modal
+                                .daily_template_input
+                                .replace_text(templates.daily_template.as_deref().unwrap_or(""));
+                            modal
+                                .event_template_input
+                                .replace_text(templates.event_template.as_deref().unwrap_or(""));
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(modal) = self.settings_modal.as_mut() {
+                            modal.saving = false;
+                            modal.status_msg = None;
+                            modal.error_msg = Some(format!("Could not save folders: {message}"));
+                        }
+                    }
+                },
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
@@ -4247,6 +4873,10 @@ impl RainApp {
             return true;
         }
         if ev.key == Key::Escape {
+            if self.settings_modal.is_some() {
+                self.close_settings_modal();
+                return true;
+            }
             if self.active_view == ActiveView::Editor
                 && self
                     .doc
@@ -4379,6 +5009,14 @@ impl RainApp {
                 }
                 true
             }
+            (',', false) => {
+                if self.settings_modal.is_some() {
+                    self.close_settings_modal();
+                } else {
+                    self.open_settings_modal();
+                }
+                true
+            }
             ('b', true) => {
                 self.toggle_backlinks();
                 true
@@ -4446,6 +5084,19 @@ impl RainApp {
     pub fn wikilink_target_of_pill(pill_id: &str) -> Option<&str> {
         pill_id.strip_prefix(WIKILINK_PILL_PREFIX)
     }
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return std::env::var_os("HOME").map_or_else(|| PathBuf::from(trimmed), PathBuf::from);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
 }
 
 fn has_uri_scheme(raw: &str) -> bool {
@@ -4745,6 +5396,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(trash_view::confirm_view(state, &palette));
     } else if state.calendar.modal_open {
         root = root.child(calendar_modal::view(state, &palette));
+    } else if state.settings_modal.is_some() {
+        root = root.child(settings_modal::view(state, &palette));
     } else if state.file_transfer.modal.is_some() {
         root = root.child(file_transfer::view(state, &palette));
     }

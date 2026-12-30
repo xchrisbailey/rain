@@ -1738,27 +1738,57 @@ fn vault_footer(
         .child(el().w_full().h(1.0).fill(palette.border))
         .child(
             row()
-                .key("sidebar-connect-btn")
-                .role("button")
-                .label("Connect Device")
                 .w_full()
-                .px(6.0)
-                .py(4.0)
-                .radius(6.0)
-                .hover(palette.surface_hover)
-                .justify_between()
+                .gap(4.0)
                 .center_y()
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_pair_modal();
-                })
                 .child(
                     row()
-                        .gap(6.0)
+                        .key("sidebar-connect-btn")
+                        .role("button")
+                        .label("Connect Device")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(6.0)
+                        .py(4.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .justify_between()
                         .center_y()
-                        .child(icon(&icons::DEVICES, 13.0).color(palette.fg_muted))
-                        .child(text("Connect Device").font(small_style).color(palette.fg)),
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.open_pair_modal();
+                        })
+                        .child(
+                            row()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(icon(&icons::DEVICES, 13.0).color(palette.fg_muted))
+                                .child(
+                                    text("Connect")
+                                        .font(small_style)
+                                        .color(palette.fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(icon(&icons::ARROW_UP_RIGHT, 11.5).color(palette.fg_subtle)),
                 )
-                .child(icon(&icons::ARROW_UP_RIGHT, 12.0).color(palette.fg_subtle)),
+                .child(
+                    row()
+                        .key("sidebar-settings-btn")
+                        .role("button")
+                        .label("Settings")
+                        .px(6.0)
+                        .py(4.0)
+                        .gap(5.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.open_settings_modal();
+                        })
+                        .child(icon(&icons::SLIDERS, 12.5).color(palette.fg_subtle))
+                        .child(text("Settings").font(small_style).color(palette.fg_muted)),
+                ),
         );
 
     let (theme_icon, theme_label) = match state.settings.theme {

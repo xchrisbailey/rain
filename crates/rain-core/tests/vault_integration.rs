@@ -363,6 +363,8 @@ fn paths_config_and_seed_behavior() {
         last_open_page: Some("Welcome.md".into()),
         collapsed_folders: ["Work".to_owned()].into_iter().collect(),
         pinned_pages: vec!["Welcome.md".to_owned()],
+        recent_vaults: Vec::new(),
+        inbox_page: None,
     };
 
     assert_eq!(

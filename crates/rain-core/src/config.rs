@@ -7,6 +7,7 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::{DomainError, PagePath};
 use crate::vault::VaultError;
 
 /// Pending asynchronous settings/recent file saves keyed by destination path.
@@ -124,6 +125,17 @@ impl ThemePreset {
         }
     }
 
+    /// Stable lowercase key used for theme preset controls and tests.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Atelier => "atelier",
+            Self::Sunshower => "sunshower",
+            Self::Cloudberry => "cloudberry",
+            Self::Greenhouse => "greenhouse",
+        }
+    }
+
     /// Advances to the next preset in [`Self::ALL`], wrapping around.
     #[must_use]
     pub const fn next(self) -> Self {
@@ -183,6 +195,12 @@ pub struct AppSettings {
     /// Vault-relative page paths pinned to the Home dashboard.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_pages: Vec<String>,
+    /// Most-recently-opened vault directories, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_vaults: Vec<PathBuf>,
+    /// Optional default Inbox Page path (defaults to `Inbox.md` when unset).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_page: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -200,11 +218,39 @@ impl Default for AppSettings {
             last_open_page: None,
             collapsed_folders: BTreeSet::new(),
             pinned_pages: Vec::new(),
+            recent_vaults: Vec::new(),
+            inbox_page: None,
         }
     }
 }
 
 impl AppSettings {
+    /// Maximum number of recent vault directories remembered.
+    pub const MAX_RECENT_VAULTS: usize = 8;
+
+    /// Default Inbox Page path used when [`Self::inbox_page`] is unset.
+    pub const DEFAULT_INBOX_PAGE: &'static str = "Inbox.md";
+
+    /// Moves `path` to the front of the recent-vaults MRU list, deduplicating and capping it.
+    pub fn record_recent_vault(&mut self, path: PathBuf) {
+        self.recent_vaults.retain(|existing| existing != &path);
+        self.recent_vaults.insert(0, path);
+        self.recent_vaults.truncate(Self::MAX_RECENT_VAULTS);
+    }
+
+    /// Returns the validated default Inbox Page path, falling back to `Inbox.md`.
+    pub fn inbox_page_path(&self) -> Result<PagePath, DomainError> {
+        match self
+            .inbox_page
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => PagePath::normalize_with_extension(raw),
+            None => PagePath::normalize_with_extension(Self::DEFAULT_INBOX_PAGE),
+        }
+    }
+
     /// Loads settings from `path`, returning defaults when the file does not exist.
     pub fn load(path: &Path) -> Result<Self, VaultError> {
         wait_for_pending_saves(path);
@@ -222,8 +268,92 @@ impl AppSettings {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let _ = self.inbox_page_path()?;
         let json = serde_json::to_vec_pretty(self)?;
         crate::atomic::write_atomic(path, &json, ".settings-tmp", Some(0o600))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_vaults_dedupes_moves_to_front_and_caps() {
+        let mut settings = AppSettings::default();
+        for index in 0..10 {
+            settings.record_recent_vault(PathBuf::from(format!("/vault-{index}")));
+        }
+        assert_eq!(settings.recent_vaults.len(), AppSettings::MAX_RECENT_VAULTS);
+        assert_eq!(settings.recent_vaults[0], PathBuf::from("/vault-9"));
+        assert_eq!(settings.recent_vaults[7], PathBuf::from("/vault-2"));
+
+        settings.record_recent_vault(PathBuf::from("/vault-5"));
+        assert_eq!(settings.recent_vaults.len(), AppSettings::MAX_RECENT_VAULTS);
+        assert_eq!(settings.recent_vaults[0], PathBuf::from("/vault-5"));
+        assert_eq!(
+            settings
+                .recent_vaults
+                .iter()
+                .filter(|path| path.as_path() == Path::new("/vault-5"))
+                .count(),
+            1
+        );
+        assert_eq!(settings.recent_vaults[1], PathBuf::from("/vault-9"));
+    }
+
+    #[test]
+    fn inbox_page_validates_and_round_trips_atomically() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut settings = AppSettings {
+            inbox_page: Some("Capture/Inbox".to_owned()),
+            ..AppSettings::default()
+        };
+        settings.record_recent_vault(PathBuf::from("/vault-a"));
+        settings.record_recent_vault(PathBuf::from("/vault-b"));
+        settings.save(&path).unwrap();
+
+        let loaded = AppSettings::load(&path).unwrap();
+        assert_eq!(loaded.inbox_page, Some("Capture/Inbox".to_owned()));
+        assert_eq!(
+            loaded.inbox_page_path().unwrap().as_str(),
+            "Capture/Inbox.md"
+        );
+        assert_eq!(
+            loaded.recent_vaults,
+            vec![PathBuf::from("/vault-b"), PathBuf::from("/vault-a")]
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let invalid = AppSettings {
+            inbox_page: Some("../escape.md".to_owned()),
+            ..AppSettings::default()
+        };
+        assert!(invalid.save(&tmp.path().join("bad.json")).is_err());
+    }
+
+    #[test]
+    fn default_inbox_and_legacy_settings_deserialize() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("legacy.json");
+        fs::write(
+            &path,
+            r#"{"theme":"dark","sidebar_open":false,"pinned_pages":["Inbox.md"]}"#,
+        )
+        .unwrap();
+        let loaded = AppSettings::load(&path).unwrap();
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert!(!loaded.sidebar_open);
+        assert_eq!(loaded.inbox_page, None);
+        assert!(loaded.recent_vaults.is_empty());
+        assert_eq!(loaded.inbox_page_path().unwrap().as_str(), "Inbox.md");
     }
 }

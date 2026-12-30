@@ -111,6 +111,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         s.flush_save(false)
     }));
     items.push(menu_item(
+        "app.settings",
+        "File",
+        "Settings...",
+        Some("mod+,"),
+        |s| s.open_settings_modal(),
+    ));
+    items.push(menu_item(
         "file.connect_device",
         "File",
         "Connect Device...",

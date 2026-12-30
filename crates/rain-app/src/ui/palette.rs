@@ -65,6 +65,7 @@ pub enum PaletteAction {
     ThemeSunshower,
     ThemeCloudberry,
     ThemeGreenhouse,
+    OpenSettings,
     ConnectDevice,
     RevealVault,
 }
@@ -94,6 +95,7 @@ impl PaletteAction {
         Self::ThemeSunshower,
         Self::ThemeCloudberry,
         Self::ThemeGreenhouse,
+        Self::OpenSettings,
         Self::ConnectDevice,
         Self::RevealVault,
     ];
@@ -124,6 +126,7 @@ impl PaletteAction {
             Self::ThemeSunshower => "Theme: Sunshower Glass",
             Self::ThemeCloudberry => "Theme: Cloudberry Plush",
             Self::ThemeGreenhouse => "Theme: Prism Greenhouse",
+            Self::OpenSettings => "Open Settings...",
             Self::ConnectDevice => "Connect Device...",
             Self::RevealVault => "Reveal Vault in Finder",
         }
@@ -155,6 +158,7 @@ impl PaletteAction {
             Self::ThemeSunshower => "",
             Self::ThemeCloudberry => "",
             Self::ThemeGreenhouse => "",
+            Self::OpenSettings => "⌘,",
             Self::ConnectDevice => "⌘⇧P",
             Self::RevealVault => "",
         }
@@ -355,6 +359,7 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
             PaletteAction::ThemeSunshower => app.set_theme_preset(ThemePreset::Sunshower),
             PaletteAction::ThemeCloudberry => app.set_theme_preset(ThemePreset::Cloudberry),
             PaletteAction::ThemeGreenhouse => app.set_theme_preset(ThemePreset::Greenhouse),
+            PaletteAction::OpenSettings => app.open_settings_modal(),
             PaletteAction::ConnectDevice => app.open_pair_modal(),
             PaletteAction::RevealVault => app.reveal_vault_in_finder(),
         },

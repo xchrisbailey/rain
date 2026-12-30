@@ -191,6 +191,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 29: Page Properties inspector, frontmatter-free preservation, and theme layout.
     scenario_23_properties(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
+    // Scenario 30: Settings modal tabs, folders, appearance and Vault switcher.
+    scenario_23_settings_and_vault_switcher(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -3888,6 +3891,156 @@ fn scenario_21_page_templates(
     Ok(())
 }
 
+fn scenario_23_settings_and_vault_switcher(
+    rt: &mut Runtime<RainApp>,
+    vault_a: &std::path::Path,
+) -> Result<(), String> {
+    send_cmd(rt, ',', false);
+    pump_until(rt, "scenario 29: settings modal opens", |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    })?;
+    if rt.find("settings-modal").is_none()
+        || rt.find("settings-choose-vault-btn").is_none()
+        || rt.find("settings-vault-path-input").is_none()
+        || rt.find("settings-switch-vault-btn").is_none()
+    {
+        return Err("scenario 29: missing vault controls in Settings".into());
+    }
+    assert_no_overflows(rt, "scenario 29 (settings vault tab)")?;
+
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| {
+            app.set_theme_preset(preset);
+        });
+        for tab in [
+            "settings-tab-vault",
+            "settings-tab-folders",
+            "settings-tab-appearance",
+            "settings-tab-connection",
+        ] {
+            rt.click(tab);
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 29 ({tab}, {preset:?})"))?;
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+    });
+
+    // Save default folders and verify the vault preference files.
+    rt.click("settings-tab-folders");
+    rt.frame(1.0 / 60.0);
+    if rt.find("settings-inbox-input").is_none()
+        || rt.find("settings-daily-folder-input").is_none()
+        || rt.find("settings-calendar-folder-input").is_none()
+        || rt.find("settings-templates-folder-input").is_none()
+        || rt.find("settings-save-folders-btn").is_none()
+    {
+        return Err("scenario 29: missing folder controls in Settings".into());
+    }
+    rt.update(|app, _tx| {
+        let modal = app.settings_modal.as_mut().expect("settings open");
+        modal.inbox_input.replace_text("Capture.md");
+        modal.daily_folder_input.replace_text("Journal");
+        modal.calendar_folder_input.replace_text("Calendar/Events");
+        modal.templates_folder_input.replace_text("Note Templates");
+    });
+    rt.click("settings-save-folders-btn");
+    pump_until(rt, "scenario 29: folders saved", |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| modal.status_msg.as_deref() == Some("Settings saved"))
+    })?;
+    if rt.state.settings.inbox_page.as_deref() != Some("Capture.md") {
+        return Err("scenario 29: inbox page preference was not updated".into());
+    }
+    let daily = fs::read_to_string(vault_a.join(".rain/daily.json"))
+        .map_err(|e| format!("scenario 29: read daily prefs: {e}"))?;
+    if !daily.contains("Journal") {
+        return Err(format!(
+            "scenario 29: daily prefs missing Journal:\n{daily}"
+        ));
+    }
+    assert_no_overflows(rt, "scenario 29 (folders saved)")?;
+
+    // Switch to a brand-new Vault B using the Settings Vault tab.
+    let vault_b_tmp = TempDir::new().map_err(|e| format!("scenario 29: temp dir: {e}"))?;
+    let vault_b = vault_b_tmp.path().join("Vault B");
+    rt.click("settings-tab-vault");
+    rt.frame(1.0 / 60.0);
+    rt.update({
+        let vault_b = vault_b.clone();
+        move |app, _tx| {
+            if let Some(modal) = app.settings_modal.as_mut() {
+                modal
+                    .vault_path_input
+                    .replace_text(vault_b.to_string_lossy().into_owned());
+            }
+        }
+    });
+    rt.click("settings-switch-vault-btn");
+    pump_until(rt, "scenario 29: Vault B boots", |app| {
+        app.current_vault_path() == vault_b
+            && app
+                .pages
+                .iter()
+                .any(|page| page.path.as_str() == "Welcome.md")
+    })?;
+    if rt.state.doc.is_some() || rt.state.active_view != ActiveView::Home {
+        return Err("scenario 29: Vault B did not reset to a clean Home view".into());
+    }
+    if rt
+        .state
+        .pages
+        .iter()
+        .any(|page| page.path.as_str() == "Untitled 1.md")
+        || !rt.state.spreadsheets.is_empty()
+    {
+        return Err("scenario 29: Vault A pages leaked into Vault B".into());
+    }
+    let saved = AppSettings::load(&rt.state.settings_path)
+        .map_err(|e| format!("scenario 29: load settings: {e}"))?;
+    if saved.vault_path.as_ref() != Some(&vault_b)
+        || saved.recent_vaults.first() != Some(&vault_b)
+        || saved.recent_vaults.get(1) != Some(&vault_a.to_path_buf())
+    {
+        return Err(format!(
+            "scenario 29: unexpected settings after switch: vault={:?} recent={:?}",
+            saved.vault_path, saved.recent_vaults
+        ));
+    }
+    assert_no_overflows(rt, "scenario 29 (Vault B)")?;
+
+    // Switch back to Vault A through the Recent Vaults list.
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-recent-vault-1");
+    pump_until(rt, "scenario 29: Vault A reopens", |app| {
+        app.current_vault_path() == vault_a
+            && app
+                .pages
+                .iter()
+                .any(|page| page.path.as_str() == "Untitled 1.md")
+            && !app.spreadsheets.is_empty()
+    })?;
+    if rt
+        .state
+        .pages
+        .iter()
+        .any(|page| page.path.as_str() == "Capture.md")
+    {
+        return Err("scenario 29: Vault B pages leaked into Vault A".into());
+    }
+    assert_no_overflows(rt, "scenario 29 (back on Vault A)")?;
+
+    send_cmd(rt, ',', false);
+    if rt.state.settings_modal.is_some() {
+        return Err("scenario 29: Cmd+, did not close Settings".into());
+    }
+    Ok(())
+}
 fn scenario_16_trash(
     rt: &mut Runtime<RainApp>,
     vault: &std::path::Path,

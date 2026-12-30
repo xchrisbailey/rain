@@ -14,6 +14,7 @@ pub mod icons;
 pub mod pair_modal;
 pub mod palette;
 pub mod quit_modal;
+pub mod settings_modal;
 pub mod sheet_chrome;
 pub mod sheet_tools;
 pub mod sidebar;

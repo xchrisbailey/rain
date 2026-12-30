@@ -1,0 +1,861 @@
+//! Unified Settings modal (`Cmd+,`) with Vault switcher, default folders,
+//! appearance, and connection tabs.
+
+use rain_core::{ConnectionMode, ThemeMode, ThemePreset};
+use rune::{
+    El, FileDialogOptions, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
+    text_input,
+};
+
+use crate::app::{RainApp, SettingsTab};
+use crate::ui::icons;
+use crate::ui::theme::ThemePalette;
+
+/// Renders the Settings modal overlay.
+pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
+    let Some(modal) = state.settings_modal.as_ref() else {
+        return el().key("settings-modal-empty");
+    };
+    let heading_style = palette.display_font(17.0, 650.0);
+    let body_style = palette.ui_font(13.0, 460.0);
+    let small_style = palette.ui_font(11.5, 500.0);
+    let mono_style = TextStyle::new(11.0, 450.0).family(rune::Family::Mono);
+
+    let header = row()
+        .key("settings-header")
+        .w_full()
+        .min_w(0.0)
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::SLIDERS, 16.0).color(palette.accent))
+                .child(text("Settings").font(heading_style).color(palette.fg)),
+        )
+        .child(
+            el().key("settings-close-btn")
+                .role("button")
+                .label("Close Settings")
+                .px(8.0)
+                .py(3.5)
+                .radius(6.0)
+                .hover(palette.surface_hover)
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.close_settings_modal();
+                })
+                .child(text("Done").font(small_style).color(palette.fg_muted)),
+        );
+
+    let mut tabs = row()
+        .key("settings-tabs")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y();
+    for (tab, label, key) in [
+        (SettingsTab::Vault, "Vault", "settings-tab-vault"),
+        (SettingsTab::Folders, "Folders", "settings-tab-folders"),
+        (
+            SettingsTab::Appearance,
+            "Appearance",
+            "settings-tab-appearance",
+        ),
+        (
+            SettingsTab::Connection,
+            "Connection",
+            "settings-tab-connection",
+        ),
+    ] {
+        let active = modal.active_tab == tab;
+        tabs = tabs.child(
+            palette
+                .style_control(
+                    el().key(key)
+                        .role("tab")
+                        .label(label)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .justify_center()
+                        .px(8.0)
+                        .py(6.0)
+                        .fill(if active {
+                            palette.surface_active
+                        } else {
+                            palette.well
+                        })
+                        .border(
+                            1.0,
+                            if active {
+                                palette.accent
+                            } else {
+                                palette.border
+                            },
+                        ),
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    if let Some(modal) = app.settings_modal.as_mut() {
+                        modal.active_tab = tab;
+                    }
+                })
+                .child(text(label).font(small_style).color(if active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                })),
+        );
+    }
+
+    let panel = match modal.active_tab {
+        SettingsTab::Vault => vault_tab(state, palette, body_style, small_style, mono_style),
+        SettingsTab::Folders => folders_tab(state, palette, body_style, small_style),
+        SettingsTab::Appearance => appearance_tab(state, palette, body_style, small_style),
+        SettingsTab::Connection => connection_tab(state, palette, body_style, small_style),
+    };
+
+    let mut dialog = palette
+        .style_modal(
+            col()
+                .key("settings-modal")
+                .role("dialog")
+                .label("Settings")
+                .w(580.0)
+                .max_h(560.0)
+                .padding(18.0)
+                .gap(12.0),
+        )
+        .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
+            app.close_settings_modal();
+        })
+        .on_key(|app: &mut RainApp, ev, _tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                app.close_settings_modal();
+                true
+            } else {
+                false
+            }
+        })
+        .child(header)
+        .child(tabs)
+        .child(
+            col()
+                .key("settings-panel")
+                .w_full()
+                .min_w(0.0)
+                .max_h(350.0)
+                .gap(10.0)
+                .scroll(ScrollSpec::default())
+                .child(panel),
+        );
+
+    if let Some(error) = modal.error_msg.as_deref() {
+        dialog = dialog.child(
+            el().key("settings-error")
+                .w_full()
+                .min_w(0.0)
+                .px(9.0)
+                .py(7.0)
+                .radius(7.0)
+                .fill(palette.danger_soft)
+                .border(1.0, palette.danger)
+                .child(text(error).font(small_style).color(palette.danger).wrap()),
+        );
+    } else if let Some(status) = modal.status_msg.as_deref() {
+        dialog = dialog.child(
+            el().key("settings-status")
+                .w_full()
+                .min_w(0.0)
+                .px(9.0)
+                .py(7.0)
+                .radius(7.0)
+                .fill(palette.accent_soft)
+                .border(1.0, palette.accent)
+                .child(text(status).font(small_style).color(palette.accent).wrap()),
+        );
+    }
+
+    el().key("settings-modal-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(palette.modal_backdrop)
+        .child(dialog)
+}
+
+fn vault_tab(
+    state: &RainApp,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    small_style: TextStyle,
+    mono_style: TextStyle,
+) -> El {
+    let Some(modal) = state.settings_modal.as_ref() else {
+        return col();
+    };
+    let current_path = state.current_vault_path();
+
+    let current_card = col()
+        .key("settings-current-vault-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(9.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(palette.well)
+        .border(1.0, palette.border)
+        .child(
+            text("CURRENT VAULT")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(
+            el().key("settings-current-vault-path")
+                .w_full()
+                .min_w(0.0)
+                .clip_x()
+                .child(
+                    text(current_path.display().to_string())
+                        .font(mono_style)
+                        .color(palette.fg)
+                        .truncate(),
+                ),
+        );
+
+    let path_input = palette
+        .style_well(
+            text_input(&modal.vault_path_input, body_style)
+                .key("settings-vault-path-input")
+                .label("Vault folder path")
+                .grow(1.0)
+                .min_w(0.0)
+                .px(9.0)
+                .py(6.0),
+        )
+        .color(palette.fg)
+        .placeholder("/path/to/vault", palette.fg_subtle)
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .on_edit(|app: &mut RainApp| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .vault_path_input
+        })
+        .on_submit(|app: &mut RainApp, _tx: &mut Tx| {
+            app.submit_vault_path_input();
+        });
+
+    let path_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(path_input)
+        .child(
+            palette
+                .style_cta(
+                    el().key("settings-switch-vault-btn")
+                        .role("button")
+                        .label("Open or Create Vault")
+                        .px(11.0)
+                        .py(6.5)
+                        .shrink(),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.submit_vault_path_input();
+                })
+                .child(
+                    text("Open / Create Vault")
+                        .font(small_style)
+                        .color(palette.cta_fg),
+                ),
+        );
+
+    let choose_row = row().w_full().min_w(0.0).gap(8.0).center_y().child(
+        palette
+            .style_control(
+                el().key("settings-choose-vault-btn")
+                    .role("button")
+                    .label("Choose Rain Vault Folder")
+                    .px(10.0)
+                    .py(6.0)
+                    .fill(palette.well)
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover),
+            )
+            .on_press(|_app: &mut RainApp, tx: &mut Tx| {
+                tx.open_folder::<RainApp>(
+                    FileDialogOptions {
+                        title: "Choose Rain Vault Folder".into(),
+                        ..FileDialogOptions::default()
+                    },
+                    |app, result, _tx| match result {
+                        Ok(Some(path)) => {
+                            let _ = app.switch_vault(path);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            app.set_settings_error(format!("Folder picker failed: {error}"));
+                        }
+                    },
+                );
+            })
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::FOLDER_OPEN, 13.0).color(palette.fg_muted))
+                    .child(text("Choose Folder…").font(small_style).color(palette.fg)),
+            ),
+    );
+
+    let recent = if state.settings.recent_vaults.is_empty() {
+        col().w_full().child(
+            text("No recent vaults yet.")
+                .font(small_style)
+                .color(palette.fg_subtle),
+        )
+    } else {
+        let mut list = col()
+            .key("settings-recent-vaults")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0);
+        for (index, path) in state.settings.recent_vaults.iter().enumerate() {
+            let is_current = path == &current_path;
+            let target = path.clone();
+            let mut item = palette
+                .style_nav_item(
+                    row()
+                        .key(format!("settings-recent-vault-{index}"))
+                        .role("button")
+                        .label(format!("Switch to vault {}", path.display()))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .justify_between()
+                        .center_y(),
+                    false,
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    let _ = app.switch_vault(target.clone());
+                })
+                .child(
+                    el().grow(1.0).min_w(0.0).clip_x().child(
+                        text(path.display().to_string())
+                            .font(mono_style)
+                            .color(palette.fg)
+                            .truncate(),
+                    ),
+                );
+            if is_current {
+                item = item.child(
+                    el().px(6.0)
+                        .py(1.5)
+                        .radius(5.0)
+                        .fill(palette.accent_soft)
+                        .shrink()
+                        .child(
+                            text("Current")
+                                .font(palette.ui_font(10.0, 620.0))
+                                .color(palette.accent),
+                        ),
+                );
+            }
+            list = list.child(item);
+        }
+        list
+    };
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(current_card)
+        .child(
+            text("SWITCH VAULT")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(path_row)
+        .child(choose_row)
+        .child(
+            text("RECENT VAULTS")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(recent)
+}
+
+fn folders_tab(
+    state: &RainApp,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    small_style: TextStyle,
+) -> El {
+    let Some(modal) = state.settings_modal.as_ref() else {
+        return col();
+    };
+    let field = |label: &'static str,
+                 placeholder: &'static str,
+                 key: &'static str,
+                 input: &TextEdit,
+                 edit: fn(&mut RainApp) -> &mut TextEdit| {
+        col()
+            .key(format!("{key}-field"))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(text(label).font(small_style).color(palette.fg_muted))
+            .child(
+                palette
+                    .style_well(
+                        text_input(input, body_style)
+                            .key(key)
+                            .label(label)
+                            .w_full()
+                            .min_w(0.0)
+                            .px(9.0)
+                            .py(6.0),
+                    )
+                    .color(palette.fg)
+                    .placeholder(placeholder, palette.fg_subtle)
+                    .caret(palette.accent, palette.sel)
+                    .single_line()
+                    .on_edit(edit)
+                    .on_submit(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.save_folder_settings();
+                    }),
+            )
+    };
+
+    let inbox = field(
+        "Inbox page",
+        "Inbox.md",
+        "settings-inbox-input",
+        &modal.inbox_input,
+        |app| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .inbox_input
+        },
+    );
+    let daily = field(
+        "Daily Notes folder",
+        "Daily",
+        "settings-daily-folder-input",
+        &modal.daily_folder_input,
+        |app| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .daily_folder_input
+        },
+    );
+    let calendar = field(
+        "Calendar Events folder",
+        "Events",
+        "settings-calendar-folder-input",
+        &modal.calendar_folder_input,
+        |app| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .calendar_folder_input
+        },
+    );
+    let templates = field(
+        "Templates folder",
+        "Templates",
+        "settings-templates-folder-input",
+        &modal.templates_folder_input,
+        |app| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .templates_folder_input
+        },
+    );
+    let daily_template = field(
+        "Daily Note template (optional)",
+        "Templates/Daily.md",
+        "settings-daily-template-input",
+        &modal.daily_template_input,
+        |app| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .daily_template_input
+        },
+    );
+    let event_template = field(
+        "Event Note template (optional)",
+        "Templates/Event.md",
+        "settings-event-template-input",
+        &modal.event_template_input,
+        |app| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .event_template_input
+        },
+    );
+
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            el().key("settings-folders-header").child(
+                text("DEFAULT FOLDERS & PATHS")
+                    .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                    .color(palette.fg_subtle),
+            ),
+        )
+        .child(inbox)
+        .child(daily)
+        .child(calendar)
+        .child(templates);
+
+    if modal.loading_prefs {
+        content = content.child(
+            el().key("settings-folders-loading").child(
+                text("Loading folder settings…")
+                    .font(small_style)
+                    .color(palette.fg_subtle),
+            ),
+        );
+    }
+
+    content = content
+        .child(
+            row()
+                .key("settings-folders-actions")
+                .w_full()
+                .min_w(0.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    palette
+                        .style_cta(
+                            el().key("settings-save-folders-btn")
+                                .role("button")
+                                .label("Save folders")
+                                .px(12.0)
+                                .py(6.5),
+                        )
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.save_folder_settings();
+                        })
+                        .child(
+                            text(if modal.saving {
+                                "Saving…"
+                            } else {
+                                "Save Folders"
+                            })
+                            .font(small_style)
+                            .color(palette.cta_fg),
+                        ),
+                ),
+        )
+        .child(
+            el().key("settings-optional-templates-header").child(
+                text("OPTIONAL TEMPLATES")
+                    .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                    .color(palette.fg_subtle),
+            ),
+        )
+        .child(daily_template)
+        .child(event_template);
+
+    content
+}
+
+fn appearance_tab(
+    state: &RainApp,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    small_style: TextStyle,
+) -> El {
+    let current_mode = state.settings.theme;
+
+    let mut modes = row().w_full().min_w(0.0).gap(6.0).center_y();
+    for (mode, label, key, glyph) in [
+        (
+            ThemeMode::System,
+            "System",
+            "settings-theme-system",
+            &icons::MONITOR,
+        ),
+        (
+            ThemeMode::Light,
+            "Light",
+            "settings-theme-light",
+            &icons::SUN,
+        ),
+        (ThemeMode::Dark, "Dark", "settings-theme-dark", &icons::MOON),
+    ] {
+        let active = current_mode == mode;
+        modes = modes.child(
+            palette
+                .style_segmented_item(
+                    el().key(key)
+                        .role("button")
+                        .label(format!("Use {label} appearance"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .justify_center()
+                        .px(8.0)
+                        .py(7.0),
+                    active,
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.set_theme(mode);
+                })
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(glyph, 13.0).color(if active {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        }))
+                        .child(text(label).font(small_style).color(if active {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        })),
+                ),
+        );
+    }
+
+    let current_preset = state.settings.theme_preset;
+    let mut presets = row()
+        .key("settings-theme-presets")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y();
+    for &preset in ThemePreset::ALL {
+        let active = preset == current_preset;
+        let (top, bottom) = ThemePalette::preset_swatch(preset, palette.is_dark);
+        let slug = preset.as_str();
+        presets = presets.child(
+            palette
+                .style_card(
+                    col()
+                        .key(format!("settings-preset-{slug}"))
+                        .role("button")
+                        .label(format!("Use {} theme", preset.display_name()))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .padding(9.0)
+                        .gap(7.0)
+                        .border(
+                            if active { 1.5 } else { 1.0 },
+                            if active {
+                                palette.accent
+                            } else {
+                                palette.border
+                            },
+                        )
+                        .hover(palette.surface_hover),
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.set_theme_preset(preset);
+                })
+                .child(
+                    el().w(24.0)
+                        .h(24.0)
+                        .radius(12.0)
+                        .fill(top)
+                        .gradient(top, bottom)
+                        .border(1.0, palette.border_strong),
+                )
+                .child(
+                    el().w_full().min_w(0.0).clip_x().child(
+                        text(preset.label())
+                            .font(body_style)
+                            .color(if active { palette.fg } else { palette.fg_muted })
+                            .truncate(),
+                    ),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            text("APPEARANCE")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(modes)
+        .child(
+            text("THEME PRESET")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(presets)
+        .child(
+            text("Theme presets combine with the System, Light, or Dark mode.")
+                .font(small_style)
+                .color(palette.fg_subtle)
+                .wrap(),
+        )
+}
+
+fn connection_tab(
+    state: &RainApp,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    small_style: TextStyle,
+) -> El {
+    let mode_label = match state.connection.mode {
+        ConnectionMode::Local => "Local embedded server",
+        ConnectionMode::Remote => "Remote paired server",
+    };
+    let ws_label = if state.connection.ws_connected {
+        "Connected"
+    } else {
+        "Disconnected"
+    };
+    let ws_color = if state.connection.ws_connected {
+        palette.success
+    } else {
+        palette.warning
+    };
+
+    let info_row = |label: &'static str, value: &str, wrap: bool| {
+        let value_text = if wrap {
+            text(value).font(body_style).color(palette.fg).wrap()
+        } else {
+            text(value).font(body_style).color(palette.fg).truncate()
+        };
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .justify_between()
+            .center_y()
+            .child(
+                text(label)
+                    .font(small_style)
+                    .color(palette.fg_muted)
+                    .shrink(),
+            )
+            .child(el().grow(1.0).min_w(0.0).clip_x().child(value_text))
+    };
+
+    let status_card = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(palette.well)
+        .border(1.0, palette.border)
+        .child(info_row("Mode", mode_label, false))
+        .child(info_row("Server URL", &state.connection.server_url, true))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    text("WebSocket")
+                        .font(small_style)
+                        .color(palette.fg_muted)
+                        .shrink(),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(el().w(7.0).h(7.0).radius(4.0).fill(ws_color))
+                        .child(text(ws_label).font(small_style).color(ws_color)),
+                ),
+        );
+
+    let mut actions = row().w_full().min_w(0.0).gap(8.0).center_y();
+    actions = actions.child(
+        palette
+            .style_cta(
+                el().key("settings-open-pair-btn")
+                    .role("button")
+                    .label("Connect Device")
+                    .px(11.0)
+                    .py(6.5),
+            )
+            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                app.close_settings_modal();
+                app.open_pair_modal();
+            })
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::DEVICES, 13.0).color(palette.cta_fg))
+                    .child(
+                        text("Connect Device…")
+                            .font(small_style)
+                            .color(palette.cta_fg),
+                    ),
+            ),
+    );
+    if state.connection.mode == ConnectionMode::Remote {
+        actions = actions.child(
+            palette
+                .style_control(
+                    el().key("settings-switch-local-btn")
+                        .role("button")
+                        .label("Switch to Local Vault")
+                        .px(10.0)
+                        .py(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.switch_to_local_vault();
+                })
+                .child(
+                    text("Switch to Local Vault")
+                        .font(small_style)
+                        .color(palette.fg),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            text("CONNECTION")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(status_card)
+        .child(
+            text("Pair another device over Tailscale or connect directly to a remote Rain server.")
+                .font(small_style)
+                .color(palette.fg_muted)
+                .wrap(),
+        )
+        .child(actions)
+}
