@@ -17,10 +17,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::Parser as _;
 use rain_core::{
-    CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets, EditBatch,
-    EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, FolderPath,
-    ImportOptions, MAX_READ_CELLS, PagePath, SpreadsheetPath, SpreadsheetRevision, TodoFilter,
-    VaultError, free_import_target, plan_import_file_with_options, serialize_page,
+    CellAssignment, CellAssignments, CellRange, CellRef, ClearCell, ClearTargets,
+    DailyNotesPreferences, EditBatch, EditOp, EditSpreadsheetResponse, ExportFormat, ExportOptions,
+    ExportReport, FolderPath, ImportOptions, MAX_READ_CELLS, PagePath, SpreadsheetPath,
+    SpreadsheetRevision, TodoFilter, VaultError, free_import_target, plan_import_file_with_options,
+    serialize_page,
 };
 use rain_server::auth::DeviceStore;
 use rain_server::pairing::detect_tailscale_host;
@@ -31,8 +32,8 @@ use crate::backend::{
     Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
 };
 use crate::cli::{
-    CalCmd, Cli, Command, DevicesCmd, FolderCmd, PageCmd, SheetCmd, SheetReadView, TodoCmd,
-    VaultCmd,
+    CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd, SheetCmd,
+    SheetReadView, TodoCmd, VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -385,6 +386,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Cal { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_cal_cmd(&mut backend, cmd, json_out).await
+        }
+        Command::Daily(args) => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_daily_cmd(&mut backend, args, json_out).await
         }
         Command::Mcp => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
@@ -1715,6 +1720,87 @@ async fn handle_todo_cmd(
             }
             Ok(())
         }
+    }
+}
+
+async fn handle_daily_cmd(
+    backend: &mut Backend,
+    args: DailyArgs,
+    json_out: bool,
+) -> Result<(), String> {
+    if let Some(DailyCmd::Config { folder }) = args.cmd {
+        let prefs = set_or_get_daily_folder(backend, folder).await?;
+        if json_out {
+            emit_json_ok(&prefs);
+        } else {
+            println!("Daily Notes folder: {}", daily_folder_label(&prefs.folder));
+        }
+        return Ok(());
+    }
+    if let Some(folder) = args.folder {
+        let _ = set_or_get_daily_folder(backend, Some(folder)).await?;
+    }
+    let parsed_date = match args.date.as_deref() {
+        Some(raw) => Some(rain_core::parse_daily_date(raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let (page, created) = match backend {
+        Backend::Remote(c) => {
+            let canonical = parsed_date.map(|d| d.format("%Y-%m-%d").to_string());
+            let resp = c
+                .open_or_create_daily_note(canonical.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            (resp.page, resp.created)
+        }
+        Backend::Local(v) => {
+            let date = parsed_date.unwrap_or_else(|| chrono::Local::now().date_naive());
+            v.open_or_create_daily_note(date)
+                .map_err(|e| e.to_string())?
+        }
+    };
+    if json_out {
+        emit_json_ok(&json!({ "page": page, "created": created }));
+    } else {
+        let verb = if created { "Created" } else { "Opened" };
+        println!("{verb} {} ({})", page.path, page.title);
+    }
+    Ok(())
+}
+
+async fn set_or_get_daily_folder(
+    backend: &mut Backend,
+    folder: Option<String>,
+) -> Result<DailyNotesPreferences, String> {
+    match folder {
+        Some(raw) => {
+            let normalized = DailyNotesPreferences { folder: raw }
+                .normalized()
+                .map_err(|e| e.to_string())?;
+            match backend {
+                Backend::Remote(c) => c
+                    .update_daily_preferences(&normalized.folder)
+                    .await
+                    .map_err(|e| e.to_string()),
+                Backend::Local(v) => {
+                    v.save_daily_preferences(&normalized)
+                        .map_err(|e| e.to_string())?;
+                    Ok(normalized)
+                }
+            }
+        }
+        None => match backend {
+            Backend::Remote(c) => c.daily_preferences().await.map_err(|e| e.to_string()),
+            Backend::Local(v) => Ok(v.load_daily_preferences()),
+        },
+    }
+}
+
+fn daily_folder_label(folder: &str) -> &str {
+    if folder.is_empty() {
+        "(vault root)"
+    } else {
+        folder
     }
 }
 

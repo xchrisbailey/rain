@@ -321,7 +321,34 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                                 .padding(12.0)
                                 .gap(6.0),
                         )
-                        .child(text(heading).font(day_style).color(palette.fg_subtle));
+                        .child(
+                            row()
+                                .w_full()
+                                .justify_between()
+                                .center_y()
+                                .child(text(heading).font(day_style).color(palette.fg_subtle))
+                                .child(
+                                    palette
+                                        .style_control(
+                                            el().key(format!("calendar-daily-note-{day}"))
+                                                .role("button")
+                                                .label(format!("Open daily note for {day}"))
+                                                .px(7.0)
+                                                .py(2.5)
+                                                .fill(palette.well)
+                                                .border(1.0, palette.border)
+                                                .hover(palette.surface_hover),
+                                        )
+                                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                                            app.open_daily_note(Some(day));
+                                        })
+                                        .child(
+                                            text("Daily note")
+                                                .font(small_style)
+                                                .color(palette.fg_muted),
+                                        ),
+                                ),
+                        );
 
                     for ev in events {
                         let dot_color = ev

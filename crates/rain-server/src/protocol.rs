@@ -435,3 +435,27 @@ pub struct CreateEventNoteRequest {
     /// Calendar event occurrence UID (`"{event_id}@{start_at}"`).
     pub event_uid: String,
 }
+
+/// Request body for `POST /v1/daily`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDailyNoteRequest {
+    /// Optional `YYYY-MM-DD` date (defaults to the server's local today).
+    #[serde(default)]
+    pub date: Option<String>,
+}
+
+/// Response for `POST /v1/daily`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyNoteResponse {
+    /// Opened or newly created Daily Note page.
+    pub page: Page,
+    /// `true` when the page was created by this request.
+    pub created: bool,
+}
+
+/// Request body for `PUT /v1/daily/preferences`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateDailyPreferencesRequest {
+    /// Vault-relative folder for daily notes (`""` for vault root).
+    pub folder: String,
+}

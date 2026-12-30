@@ -43,6 +43,7 @@ impl Default for PaletteState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteAction {
     ViewHome,
+    OpenDailyNote,
     NewPage,
     NewSpreadsheet,
     ImportFile,
@@ -68,6 +69,7 @@ pub enum PaletteAction {
 impl PaletteAction {
     pub const ALL: &'static [Self] = &[
         Self::ViewHome,
+        Self::OpenDailyNote,
         Self::NewPage,
         Self::NewSpreadsheet,
         Self::ImportFile,
@@ -94,6 +96,7 @@ impl PaletteAction {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ViewHome => "Go to Home",
+            Self::OpenDailyNote => "Open Today's Daily Note",
             Self::NewPage => "New Page",
             Self::NewSpreadsheet => "New Spreadsheet",
             Self::ImportFile => "Import Spreadsheet...",
@@ -121,6 +124,7 @@ impl PaletteAction {
     pub const fn hint(self) -> &'static str {
         match self {
             Self::ViewHome => "⌘0",
+            Self::OpenDailyNote => "⌘D",
             Self::NewPage => "⌘N",
             Self::NewSpreadsheet => "⌘⇧N",
             Self::ImportFile => "⌘⇧I",
@@ -263,6 +267,7 @@ pub fn execute_entry(app: &mut RainApp, entry: PaletteEntry) {
         }
         PaletteEntry::Action(action) => match action {
             PaletteAction::ViewHome => app.open_home_view(),
+            PaletteAction::OpenDailyNote => app.open_daily_note(None),
             PaletteAction::NewPage => app.create_untitled_page(),
             PaletteAction::NewSpreadsheet => app.create_untitled_spreadsheet(),
             PaletteAction::ImportFile => app.request_import(),

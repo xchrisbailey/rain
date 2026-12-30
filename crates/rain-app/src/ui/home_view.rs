@@ -289,6 +289,27 @@ fn build_topbar(
         )
         .child(
             palette
+                .style_control(
+                    row()
+                        .key("home-topbar-today")
+                        .role("button")
+                        .label("Today's Note")
+                        .px(9.0)
+                        .py(3.5)
+                        .gap(4.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .center_y(),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_daily_note(None);
+                })
+                .child(icon(&icons::CALENDAR, 12.0).color(palette.fg_muted))
+                .child(text("Today's Note").font(small_style).color(palette.fg)),
+        )
+        .child(
+            palette
                 .style_cta(
                     row()
                         .key("home-topbar-new-page")

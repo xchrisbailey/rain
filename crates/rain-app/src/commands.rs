@@ -103,6 +103,13 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         },
     ));
     items.push(menu_item(
+        "nav.daily_note",
+        "Navigate",
+        "Today's Daily Note",
+        Some("mod+d"),
+        |s| s.open_daily_note(None),
+    ));
+    items.push(menu_item(
         "view.sidebar",
         "View",
         "Toggle Sidebar",

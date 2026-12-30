@@ -3,9 +3,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rain_core::{
-    AppSettings, Block, BlockKind, ConnectionMode, FolderPath, PagePath, PageRevision, ThemeMode,
-    ThemePreset, TodoFilter, Vault, VaultError, VaultWatchEvent, VaultWatcher, resolve_vault_path,
-    seed_starter_vault,
+    AppSettings, Block, BlockKind, ConnectionMode, DailyNotesPreferences, FolderPath, PagePath,
+    PageRevision, ThemeMode, ThemePreset, TodoFilter, Vault, VaultError, VaultWatchEvent,
+    VaultWatcher, parse_daily_date, resolve_vault_path, seed_starter_vault,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -652,4 +652,102 @@ fn calendar_cache_preferences_and_idempotent_meeting_notes() {
         .find(|e| e.uid == "ev-standup@2026-12-21T15:00:00Z")
         .unwrap();
     assert_eq!(after_rebuild.linked_page, Some(note1.path));
+}
+
+#[test]
+fn daily_notes_preferences_idempotent_open_and_custom_folders() {
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    assert_eq!(vault.load_daily_preferences().folder, "Daily");
+    assert_eq!(
+        parse_daily_date("2026-12-29").unwrap().to_string(),
+        "2026-12-29"
+    );
+    for bad in [
+        "2026-1-1",
+        "2026-02-30",
+        "not-a-date",
+        "2026-12-29T00:00:00",
+    ] {
+        assert!(parse_daily_date(bad).is_err(), "{bad} should fail");
+    }
+
+    let (page, created) = vault
+        .open_or_create_daily_note(parse_daily_date("2026-12-29").unwrap())
+        .unwrap();
+    assert!(created);
+    assert_eq!(page.path.as_str(), "Daily/2026-12-29.md");
+    assert_eq!(page.title, "2026-12-29");
+    assert!(tmp.path().join("Daily/2026-12-29.md").is_file());
+    let first_disk = fs::read_to_string(tmp.path().join("Daily/2026-12-29.md")).unwrap();
+    assert!(!first_disk.contains("<!--"), "{first_disk}");
+
+    // Re-opening is idempotent and never rewrites the existing page.
+    let edited = vault
+        .write_raw_markdown(&page.path, "# 2026-12-29\n\nWrote something.\n", None)
+        .unwrap();
+    let edited_disk = fs::read_to_string(tmp.path().join("Daily/2026-12-29.md")).unwrap();
+    let (again, created_again) = vault
+        .open_or_create_daily_note(parse_daily_date("2026-12-29").unwrap())
+        .unwrap();
+    assert!(!created_again);
+    assert_eq!(again.path, page.path);
+    assert_eq!(again.rev, edited.rev);
+    assert_eq!(again.blocks.len(), edited.blocks.len());
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("Daily/2026-12-29.md")).unwrap(),
+        edited_disk
+    );
+
+    // Custom nested folder persists atomically in .rain/daily.json (0600 on Unix) and creates parents.
+    vault
+        .save_daily_preferences(&DailyNotesPreferences {
+            folder: "Journal/Days".into(),
+        })
+        .unwrap();
+    assert_eq!(vault.load_daily_preferences().folder, "Journal/Days");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(tmp.path().join(".rain/daily.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let (custom, custom_created) = vault
+        .open_or_create_daily_note(parse_daily_date("2026-12-30").unwrap())
+        .unwrap();
+    assert!(custom_created);
+    assert_eq!(custom.path.as_str(), "Journal/Days/2026-12-30.md");
+    assert_eq!(custom.title, "2026-12-30");
+
+    // Invalid preferences are rejected before touching disk.
+    assert!(
+        vault
+            .save_daily_preferences(&DailyNotesPreferences {
+                folder: "../escape".into(),
+            })
+            .is_err()
+    );
+    assert_eq!(vault.load_daily_preferences().folder, "Journal/Days");
+
+    // Empty folder places daily notes at the vault root.
+    vault
+        .save_daily_preferences(&DailyNotesPreferences {
+            folder: String::new(),
+        })
+        .unwrap();
+    let (rooted, rooted_created) = vault
+        .open_or_create_daily_note(parse_daily_date("2026-12-31").unwrap())
+        .unwrap();
+    assert!(rooted_created);
+    assert_eq!(rooted.path.as_str(), "2026-12-31.md");
+
+    // Preferences survive reopening the vault.
+    drop(vault);
+    let vault = Vault::open(tmp.path()).unwrap();
+    assert_eq!(vault.load_daily_preferences().folder, "");
 }

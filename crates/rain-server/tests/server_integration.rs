@@ -425,7 +425,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .unwrap();
     assert!(init.result.unwrap()["protocolVersion"].is_string());
 
-    // tools/list returns all 23 tools (including the five Spreadsheet tools).
+    // tools/list returns all 24 tools (including the five Spreadsheet tools).
     let tools_resp: JsonRpcResponse = client
         .post(&mcp_url)
         .bearer_auth(tok)
@@ -446,7 +446,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
     for expected in [
         "list_pages",
         "read_page",
@@ -466,6 +466,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         "list_calendars",
         "list_calendar_events",
         "create_event_note",
+        "open_daily_note",
         "list_spreadsheets",
         "read_spreadsheet",
         "read_cells",
@@ -1134,4 +1135,193 @@ async fn reversing_a_sort_keeps_later_changes_and_cached_results_match_the_file(
         overview_body["sheets"][0]["format_rules"][0]["format"]["fill"]["named"], "blue",
         "{overview_body}"
     );
+}
+
+#[tokio::test]
+async fn daily_notes_rest_preferences_events_and_mcp() {
+    use serde_json::Value;
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let mut rx = handle.subscribe_events();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    let prefs: Value = client
+        .get(format!("{base}/v1/daily/preferences"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(prefs["folder"], "Daily");
+
+    let updated: Value = client
+        .put(format!("{base}/v1/daily/preferences"))
+        .bearer_auth(tok)
+        .json(&json!({ "folder": "Journal" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(updated["folder"], "Journal");
+    assert!(tmp.path().join(".rain/daily.json").is_file());
+
+    let bad = client
+        .put(format!("{base}/v1/daily/preferences"))
+        .bearer_auth(tok)
+        .json(&json!({ "folder": "../escape" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Empty POST defaults to today's local date and creates the configured folder.
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let first: Value = client
+        .post(format!("{base}/v1/daily"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["created"], true);
+    assert_eq!(first["page"]["title"], today.as_str());
+    assert_eq!(
+        first["page"]["path"],
+        format!("Journal/{today}.md").as_str()
+    );
+    assert!(tmp.path().join(format!("Journal/{today}.md")).is_file());
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev1, VaultEvent::PageCreated { .. }));
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev2, VaultEvent::FoldersChanged);
+
+    // Null date also defaults to today and is idempotent on the second call.
+    let second: Value = client
+        .post(format!("{base}/v1/daily"))
+        .bearer_auth(tok)
+        .json(&json!({ "date": null }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["created"], false);
+    assert_eq!(second["page"]["path"], first["page"]["path"]);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .is_err()
+    );
+
+    let invalid = client
+        .post(format!("{base}/v1/daily"))
+        .bearer_auth(tok)
+        .json(&json!({ "date": "2026-1-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+    let explicit: Value = client
+        .post(format!("{base}/v1/daily"))
+        .bearer_auth(tok)
+        .json(&json!({ "date": "2026-12-30" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(explicit["created"], true);
+    assert_eq!(explicit["page"]["path"], "Journal/2026-12-30.md");
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, VaultEvent::PageCreated { .. }));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), rx.recv())
+            .await
+            .is_err()
+    );
+
+    // MCP open_daily_note returns page + created; a repeat is idempotent.
+    let mcp_call = |id: u64, arguments: Value| {
+        let client = &client;
+        let url = format!("{base}/mcp");
+        let tok = tok.to_owned();
+        async move {
+            let resp: JsonRpcResponse = client
+                .post(url)
+                .bearer_auth(tok)
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "open_daily_note", "arguments": arguments }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let result = resp.result.unwrap();
+            assert_eq!(result["isError"], false);
+            serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        }
+    };
+    let mcp_first = mcp_call(21, json!({ "date": "2027-01-02" })).await;
+    assert_eq!(mcp_first["created"], true);
+    assert_eq!(mcp_first["page"]["path"], "Journal/2027-01-02.md");
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, VaultEvent::PageCreated { .. }));
+    let mcp_second = mcp_call(22, json!({ "date": "2027-01-02" })).await;
+    assert_eq!(mcp_second["created"], false);
+    assert_eq!(mcp_second["page"]["path"], "Journal/2027-01-02.md");
+
+    // Empty folder preference writes daily notes at the vault root.
+    client
+        .put(format!("{base}/v1/daily/preferences"))
+        .bearer_auth(tok)
+        .json(&json!({ "folder": "" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let rooted: Value = client
+        .post(format!("{base}/v1/daily"))
+        .bearer_auth(tok)
+        .json(&json!({ "date": "2027-01-03" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rooted["page"]["path"], "2027-01-03.md");
+
+    handle.shutdown().await;
 }

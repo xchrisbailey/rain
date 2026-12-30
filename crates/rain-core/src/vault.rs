@@ -8,14 +8,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::domain::{
-    Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource, DomainError,
-    FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    SearchHit, SpreadsheetPath, SpreadsheetRevision, TodoItem, VaultEvent, VaultItemPath,
+    Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource,
+    DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
+    OutgoingLink, Page, PagePath, PageRevision, SearchHit, SpreadsheetPath, SpreadsheetRevision,
+    TodoItem, VaultEvent, VaultItemPath,
 };
 use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
@@ -779,6 +780,9 @@ pub enum VaultError {
         /// Requested zero-based block index.
         block_index: usize,
     },
+    /// A date string was not strictly formatted as `YYYY-MM-DD`.
+    #[error("invalid date '{0}': expected YYYY-MM-DD")]
+    InvalidDate(String),
 }
 
 /// A Spreadsheet snapshot and revision prepared for export.
@@ -3474,6 +3478,63 @@ impl Vault {
         Ok(())
     }
 
+    fn daily_prefs_path(&self) -> PathBuf {
+        self.root.join(".rain").join("daily.json")
+    }
+
+    /// Loads persisted Daily Notes preferences from `.rain/daily.json`.
+    #[must_use]
+    pub fn load_daily_preferences(&self) -> DailyNotesPreferences {
+        let path = self.daily_prefs_path();
+        if !path.exists() {
+            return DailyNotesPreferences::default();
+        }
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves Daily Notes preferences atomically to `.rain/daily.json` (`0600` on Unix).
+    pub fn save_daily_preferences(&self, prefs: &DailyNotesPreferences) -> Result<(), VaultError> {
+        let normalized = prefs.normalized()?;
+        let path = self.daily_prefs_path();
+        let parent = path.parent().unwrap_or(&self.root);
+        fs::create_dir_all(parent)?;
+        let json = serde_json::to_vec_pretty(&normalized)?;
+        crate::atomic::write_atomic(&path, &json, ".rain-daily-tmp", Some(0o600))?;
+        Ok(())
+    }
+
+    /// Opens the Daily Note for `date`, creating and indexing it when missing.
+    pub fn open_or_create_daily_note(
+        &mut self,
+        date: NaiveDate,
+    ) -> Result<(Page, bool), VaultError> {
+        let prefs = self.load_daily_preferences().normalized()?;
+        let date_str = date.format("%Y-%m-%d").to_string();
+        let file_name = format!("{date_str}.md");
+        let path = if prefs.folder.is_empty() {
+            PagePath::new(&file_name)?
+        } else {
+            FolderPath::new(&prefs.folder)?.join_page(&file_name)?
+        };
+
+        if self.abs_path(&path).exists() {
+            if self.index.get_rev(&path)?.is_none() {
+                self.index
+                    .reindex_file(&self.root, &path, Some(PageRevision::new(1)))?;
+            }
+            return self.read_page_by_path(&path).map(|page| (page, false));
+        }
+
+        if let Some(folder) = path.folder() {
+            fs::create_dir_all(self.root.join(folder))?;
+        }
+        let page = self.create_page(path, Some(date_str), None)?;
+        Ok((page, true))
+    }
+
     /// Replaces the disposable calendar sources and events cache in `.rain/index.db`.
     pub fn replace_calendar_cache(
         &mut self,
@@ -3874,6 +3935,21 @@ impl Vault {
             cache.record_delete(path);
         }
     }
+}
+
+/// Parses a strict `YYYY-MM-DD` calendar date.
+pub fn parse_daily_date(raw: &str) -> Result<NaiveDate, VaultError> {
+    let bytes = raw.as_bytes();
+    let shaped = bytes.len() == 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit);
+    if !shaped {
+        return Err(VaultError::InvalidDate(raw.to_owned()));
+    }
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| VaultError::InvalidDate(raw.to_owned()))
 }
 
 fn normalize_meta_opt(raw: Option<String>) -> Option<String> {

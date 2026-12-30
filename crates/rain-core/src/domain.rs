@@ -1117,3 +1117,35 @@ impl Default for CalendarPreferences {
         }
     }
 }
+
+/// Persisted Daily Notes preferences stored at `.rain/daily.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyNotesPreferences {
+    /// Vault-relative folder for daily notes (`""` puts them at the vault root).
+    pub folder: String,
+}
+
+impl Default for DailyNotesPreferences {
+    fn default() -> Self {
+        Self {
+            folder: "Daily".to_owned(),
+        }
+    }
+}
+
+impl DailyNotesPreferences {
+    /// Validates and normalizes the folder path while preserving an empty root folder.
+    pub fn normalized(&self) -> Result<Self, DomainError> {
+        let raw = self.folder.trim().trim_matches('/');
+        if raw.is_empty() {
+            return Ok(Self {
+                folder: String::new(),
+            });
+        }
+        let folder = FolderPath::new(raw)?;
+        Ok(Self {
+            folder: folder.as_str().to_owned(),
+        })
+    }
+}

@@ -277,6 +277,52 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
 
+    let today_stem = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let today_active = state.active_view == ActiveView::Editor
+        && state
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.path.file_stem() == today_stem);
+    let today_row = palette
+        .style_nav_item(
+            row()
+                .key("sidebar-today-btn")
+                .role("button")
+                .label("Today")
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .justify_between()
+                .center_y(),
+            today_active,
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_daily_note(None);
+        })
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::CALENDAR, 14.0).color(if today_active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                }))
+                .child(
+                    text("Today")
+                        .font(if today_active {
+                            active_style
+                        } else {
+                            body_style
+                        })
+                        .color(if today_active {
+                            palette.fg
+                        } else {
+                            palette.fg_muted
+                        }),
+                ),
+        );
+
     let active_path = state.doc.as_ref().map(|d| &d.path);
     let inbox_active = state.active_view == ActiveView::Editor
         && active_path.is_some_and(|p| p.as_str().eq_ignore_ascii_case("inbox.md"));
@@ -782,6 +828,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .pt(2.0)
                 .gap(2.0)
                 .child(home_row)
+                .child(today_row)
                 .child(inbox_row)
                 .child(todos_row)
                 .child(calendar_row),

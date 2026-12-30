@@ -666,6 +666,31 @@ fn calendar_home_card_modal_agenda_and_meeting_notes() {
         cal_col[2]
     );
 
+    // Each day header offers a subtle Daily note button that opens or creates that day's note.
+    let today = chrono::Local::now().date_naive();
+    let daily_key = format!("calendar-daily-note-{today}");
+    assert!(rt.find(&daily_key).is_some(), "missing {daily_key}");
+    rt.click(&daily_key);
+    rt.frame(1.0 / 60.0);
+    let daily_path = format!("Daily/{}.md", today.format("%Y-%m-%d"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == daily_path)
+    });
+    assert!(tmp.path().join(&daily_path).is_file());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after opening daily note from calendar: {:?}",
+        rt.overflow_warnings()
+    );
+    rt.update(|app, _tx| {
+        app.open_calendar_view();
+    });
+    rt.frame(1.0 / 60.0);
+
     // Check minimum window width (760x520) on Calendar view with sidebar collapsed.
     let mut rt_min = App::new(app_spec(|| unreachable!()))
         .with_state({
@@ -853,4 +878,121 @@ fn all_theme_presets_render_light_and_dark_without_overflows_or_overlaps() {
             assert_eq!(loaded.theme_preset, preset);
         }
     }
+}
+
+#[test]
+fn daily_note_cmd_d_sidebar_home_palette_and_custom_dates() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let today = chrono::Local::now().date_naive();
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let expected = format!("Daily/{today_str}.md");
+
+    // Cmd+D from Home creates and opens today's daily note.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('d'),
+        mods: rune::Mods {
+            cmd: true,
+            ..Default::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == expected)
+    });
+    assert!(tmp.path().join(&expected).is_file());
+    let doc = rt.state.doc.as_ref().unwrap();
+    assert_eq!(doc.title_edit.text, today_str);
+    assert_eq!(doc.rev.value(), 1);
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in daily note editor: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(rt.find("sidebar-today-btn").is_some());
+
+    // Delete the page, then let the Today sidebar button recreate and open it.
+    let client = rt.state.client.clone();
+    let tokio_rt = Arc::clone(&rt.state.rt);
+    let delete_path = PagePath::new(&expected).unwrap();
+    tokio_rt
+        .block_on(client.delete_page(&delete_path, true))
+        .unwrap();
+    assert!(!tmp.path().join(&expected).exists());
+    pump_until(&mut rt, |app| {
+        !app.pages.iter().any(|p| p.path.as_str() == expected)
+    });
+    rt.update(|app, _tx| {
+        app.open_home_view();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-today-btn");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == expected)
+    });
+    assert!(tmp.path().join(&expected).is_file());
+    assert_eq!(rt.state.doc.as_ref().unwrap().rev.value(), 1);
+
+    // Home dashboard Today's Note action and palette action both open today's note.
+    rt.update(|app, _tx| {
+        app.open_home_view();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("home-topbar-today").is_some());
+    rt.click("home-topbar-today");
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == expected)
+    });
+    assert!(palette::build_entries(&rt.state).iter().any(|entry| {
+        matches!(
+            entry,
+            PaletteEntry::Action(palette::PaletteAction::OpenDailyNote)
+        )
+    }));
+    rt.update(|app, _tx| {
+        app.open_home_view();
+        palette::execute_entry(
+            app,
+            PaletteEntry::Action(palette::PaletteAction::OpenDailyNote),
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == expected)
+    });
+
+    // Explicit date opens that calendar day's daily note.
+    rt.update(|app, _tx| {
+        app.open_daily_note(Some(chrono::NaiveDate::from_ymd_opt(2026, 12, 29).unwrap()));
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|d| d.path.as_str() == "Daily/2026-12-29.md")
+    });
+    assert!(tmp.path().join("Daily/2026-12-29.md").is_file());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows after custom daily note: {:?}",
+        rt.overflow_warnings()
+    );
 }

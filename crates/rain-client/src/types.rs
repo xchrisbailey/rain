@@ -322,3 +322,23 @@ pub(crate) struct UpdateCalendarPreferencesBody<'a> {
 pub(crate) struct CreateEventNoteBody<'a> {
     pub(crate) event_uid: &'a str,
 }
+
+/// Response for `POST /v1/daily`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyNoteResponse {
+    /// Opened or newly created Daily Note page.
+    pub page: Page,
+    /// `true` when the page was created by this request.
+    pub created: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct OpenDailyNoteBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) date: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UpdateDailyPreferencesBody<'a> {
+    pub(crate) folder: &'a str,
+}

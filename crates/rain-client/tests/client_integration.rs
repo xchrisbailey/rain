@@ -3699,3 +3699,62 @@ async fn client_remote_import_accepts_text_over_the_edit_body_limit() {
     assert_eq!(overview.sheets[0].name, "Data");
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_daily_notes_preferences_open_idempotent_and_events() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let mut rx = handle.subscribe_events();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    assert_eq!(client.daily_preferences().await.unwrap().folder, "Daily");
+    assert!(client.update_daily_preferences("../bad").await.is_err());
+    let updated = client.update_daily_preferences("Journal").await.unwrap();
+    assert_eq!(updated.folder, "Journal");
+    assert_eq!(client.daily_preferences().await.unwrap().folder, "Journal");
+
+    let opened = client
+        .open_or_create_daily_note(Some("2026-12-29"))
+        .await
+        .unwrap();
+    assert!(opened.created);
+    assert_eq!(opened.page.path.as_str(), "Journal/2026-12-29.md");
+    assert_eq!(opened.page.title, "2026-12-29");
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, VaultEvent::PageCreated { .. }));
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, VaultEvent::FoldersChanged);
+
+    let again = client
+        .open_or_create_daily_note(Some("2026-12-29"))
+        .await
+        .unwrap();
+    assert!(!again.created);
+    assert_eq!(again.page.path, opened.page.path);
+
+    assert!(
+        client
+            .open_or_create_daily_note(Some("2026-1-1"))
+            .await
+            .is_err()
+    );
+
+    client.update_daily_preferences("").await.unwrap();
+    let rooted = client
+        .open_or_create_daily_note(Some("2026-12-30"))
+        .await
+        .unwrap();
+    assert!(rooted.created);
+    assert_eq!(rooted.page.path.as_str(), "2026-12-30.md");
+
+    handle.shutdown().await;
+}

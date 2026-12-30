@@ -106,6 +106,7 @@ async fn mcp_spreadsheet_tool_list_is_exact() {
             "list_pages",
             "list_spreadsheets",
             "list_todos",
+            "open_daily_note",
             "read_cells",
             "read_page",
             "read_spreadsheet",

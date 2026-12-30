@@ -10,10 +10,11 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, EdgeDirection, EditBatch, ExportFormat, ExportOptions, FolderPath,
-    Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS,
-    PagePath, PageRevision, PreparedSpreadsheetExportOutcome, SpreadsheetPath, TodoFilter,
-    VaultError, VaultEvent, VaultItemPath, parse_markdown,
+    CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch, ExportFormat,
+    ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES,
+    MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
+    PreparedSpreadsheetExportOutcome, SpreadsheetPath, TodoFilter, VaultError, VaultEvent,
+    VaultItemPath, parse_daily_date, parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -24,14 +25,14 @@ use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
     AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, CalendarEventsResponse,
     CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest,
-    CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DeleteFolderResponse,
-    DeletePageResponse, DeleteSpreadsheetResponse, DeviceListResponse, ErrorResponse,
-    FolderListResponse, HealthResponse, ImportSpreadsheetRequest, PageListResponse,
-    PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
-    RenameSpreadsheetRequest, ResultChangeResponse, RevokeDeviceResponse, SearchResponse,
-    SpreadsheetConflictResponse, SpreadsheetListResponse, TodoListResponse, ToggleTodoRequest,
-    UpdateCalendarPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest,
-    VaultInfoResponse,
+    CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse,
+    DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse, DeviceListResponse,
+    ErrorResponse, FolderListResponse, HealthResponse, ImportSpreadsheetRequest,
+    OpenDailyNoteRequest, PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest,
+    RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest, ResultChangeResponse,
+    RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse,
+    TodoListResponse, ToggleTodoRequest, UpdateCalendarPreferencesRequest,
+    UpdateDailyPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
 };
 
 fn percent_encode(bytes: &[u8]) -> String {
@@ -119,6 +120,10 @@ fn map_vault_error(err: VaultError) -> Response {
         VaultError::NotATodo { path, block_index } => json_error(
             StatusCode::BAD_REQUEST,
             format!("block index {block_index} in {path} is not a todo"),
+        ),
+        VaultError::InvalidDate(raw) => json_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid date '{raw}': expected YYYY-MM-DD"),
         ),
         other => json_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
@@ -1344,4 +1349,63 @@ pub(crate) async fn create_event_note(
         }
         Err(e) => map_vault_error(e),
     }
+}
+
+pub(crate) async fn open_daily_note(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req: OpenDailyNoteRequest = if body.is_empty() {
+        OpenDailyNoteRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+        }
+    };
+    let date = match req.date.as_deref() {
+        Some(raw) => match parse_daily_date(raw) {
+            Ok(date) => date,
+            Err(e) => return map_vault_error(e),
+        },
+        None => chrono::Local::now().date_naive(),
+    };
+    let mut vault = state.vault.lock().await;
+    let folder_existed = match vault.load_daily_preferences().normalized() {
+        Ok(prefs) => prefs.folder.is_empty() || vault.root().join(&prefs.folder).is_dir(),
+        Err(e) => return map_vault_error(VaultError::Domain(e)),
+    };
+    match vault.open_or_create_daily_note(date) {
+        Ok((page, created)) => {
+            if created {
+                let _ = state.events_tx.send(VaultEvent::PageCreated {
+                    path: page.path.clone(),
+                    rev: page.rev,
+                });
+                if !folder_existed {
+                    let _ = state.events_tx.send(VaultEvent::FoldersChanged);
+                }
+            }
+            Json(DailyNoteResponse { page, created }).into_response()
+        }
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn daily_preferences(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    let prefs = vault.load_daily_preferences();
+    Json(prefs).into_response()
+}
+
+pub(crate) async fn update_daily_preferences(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateDailyPreferencesRequest>,
+) -> Response {
+    let prefs = match (DailyNotesPreferences { folder: req.folder }).normalized() {
+        Ok(prefs) => prefs,
+        Err(e) => return map_vault_error(VaultError::Domain(e)),
+    };
+    let vault = state.vault.lock().await;
+    if let Err(e) = vault.save_daily_preferences(&prefs) {
+        return map_vault_error(e);
+    }
+    Json(prefs).into_response()
 }

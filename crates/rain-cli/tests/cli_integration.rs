@@ -357,7 +357,7 @@ fn verify_mcp_stdio_session(args: &[&str]) {
     assert!(responses[0]["result"]["protocolVersion"].is_string());
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        23
+        24
     );
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(
@@ -2141,4 +2141,158 @@ fn cli_sheet_sort_and_help_know_the_sort_operation() {
         .expect("help");
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("\"op\": \"sort\""), "{help}");
+}
+
+#[test]
+fn cli_daily_offline_open_config_and_json() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+
+    let (ok, val) = run_json(&["--vault", v, "--json", "daily", "2026-12-29"], None);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["created"], true);
+    assert_eq!(val["data"]["page"]["path"], "Daily/2026-12-29.md");
+    assert_eq!(val["data"]["page"]["title"], "2026-12-29");
+    assert!(tmp.path().join("Daily/2026-12-29.md").is_file());
+
+    let (ok, val) = run_json(&["--vault", v, "--json", "daily", "2026-12-29"], None);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["created"], false);
+
+    // Explicit --folder saves the folder and opens the note there.
+    let (ok, val) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "daily",
+            "2026-12-30",
+            "--folder",
+            "Journal",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["page"]["path"], "Journal/2026-12-30.md");
+
+    let (ok, val) = run_json(&["--vault", v, "--json", "daily", "config"], None);
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["folder"], "Journal");
+
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "daily", "config", "--folder", "Archive",
+        ],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["folder"], "Archive");
+
+    // Invalid date and folder both fail with JSON errors.
+    let (ok, val) = run_json(&["--vault", v, "--json", "daily", "2026-1-1"], None);
+    assert!(!ok && val["ok"] == false, "{val}");
+    let (ok, val) = run_json(
+        &[
+            "--vault", v, "--json", "daily", "config", "--folder", "../bad",
+        ],
+        None,
+    );
+    assert!(!ok && val["ok"] == false, "{val}");
+
+    // Empty folder puts daily notes at vault root.
+    let (ok, val) = run_json(
+        &["--vault", v, "--json", "daily", "config", "--folder", ""],
+        None,
+    );
+    assert!(ok && val["ok"] == true, "{val}");
+    assert_eq!(val["data"]["folder"], "");
+    let (ok, val) = run_json(&["--vault", v, "--json", "daily"], None);
+    assert!(ok && val["ok"] == true, "{val}");
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert_eq!(val["data"]["page"]["path"], format!("{today}.md").as_str());
+    assert_eq!(val["data"]["page"]["title"], today.as_str());
+}
+
+#[tokio::test]
+async fn cli_daily_remote_uses_server_preferences_and_events() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let mut cfg = ServerConfig::new(vault.clone());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.advertise_host = Some("127.0.0.1".into());
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let vs = vault.to_str().unwrap().to_owned();
+
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "daily",
+                "2026-12-29",
+            ],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["created"], true);
+    assert_eq!(val["data"]["page"]["path"], "Daily/2026-12-29.md");
+    assert!(vault.join("Daily/2026-12-29.md").is_file());
+
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server", &u, "--token", &t, "--json", "daily", "config", "--folder", "Journal",
+            ],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["folder"], "Journal");
+
+    let client = RainClient::new(&url, &tok);
+    assert_eq!(client.daily_preferences().await.unwrap().folder, "Journal");
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(&["--vault", &vs, "--json", "daily", "config"], None);
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["folder"], "Journal");
+
+    let (u, t) = (url.clone(), tok.clone());
+    let val = tokio::task::spawn_blocking(move || {
+        let (ok, val) = run_json(
+            &[
+                "--server",
+                &u,
+                "--token",
+                &t,
+                "--json",
+                "daily",
+                "2026-12-30",
+            ],
+            None,
+        );
+        assert!(ok, "{val}");
+        val
+    })
+    .await
+    .unwrap();
+    assert_eq!(val["data"]["page"]["path"], "Journal/2026-12-30.md");
+    handle.shutdown().await;
 }

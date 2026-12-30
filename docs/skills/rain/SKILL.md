@@ -51,6 +51,8 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain search <query> [--limit <n>] --json` (Pages and Spreadsheets; Spreadsheet hits have `kind:"spreadsheet"`, `sheet`, `cell`)
 - `rain backlinks <target> --json`
 - `rain cal status|sources|today|week|sync|note <event-uid> --json`
+- `rain daily [YYYY-MM-DD] [--folder <dir>] --json` (opens or creates the Daily Note for a date, defaulting to today)
+- `rain daily config [--folder <dir>] --json` (shows or updates the Daily Notes folder; `""` puts daily notes at the vault root)
 
 ### Spreadsheets
 
@@ -73,7 +75,8 @@ Edit Batch operations: `set_cells`, `clear_cells`, `format`, `set_column_widths`
 
 ### MCP
 
-- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 23 tools: `list_pages`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`, `list_calendars`, `list_calendar_events`, `create_event_note`, `list_spreadsheets`, `read_spreadsheet`, `read_cells`, `create_spreadsheet`, `edit_spreadsheet`, plus `rain://page/<path>` resources.
+- `rain mcp`: stdio JSON-RPC 2.0 MCP server (proxies to `rain-server` when running/configured, or runs directly over local `rain-core`). Exposes 24 tools: `list_pages`, `read_page`, `create_page`, `write_page`, `append_blocks`, `search_pages`, `list_todos`, `add_todo`, `toggle_todo`, `get_backlinks`, `list_folders`, `create_folder`, `update_folder_meta`, `rename_folder`, `delete_folder`, `list_calendars`, `list_calendar_events`, `create_event_note`, `open_daily_note`, `list_spreadsheets`, `read_spreadsheet`, `read_cells`, `create_spreadsheet`, `edit_spreadsheet`, plus `rain://page/<path>` resources.
+- `open_daily_note {date?}`: opens or idempotently creates the Daily Note for a `YYYY-MM-DD` date (defaults to today) and returns the page JSON with a `created` boolean.
 - `POST /mcp`: Streamable HTTP MCP endpoint on `rain-server` with the same tools and resources.
 
 Spreadsheet MCP tools:

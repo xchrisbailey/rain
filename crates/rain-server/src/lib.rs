@@ -431,6 +431,11 @@ impl RainServer {
             .route("/v1/calendar/sync", post(routes::sync_calendar))
             .route("/v1/calendar/events", get(routes::list_calendar_events))
             .route("/v1/calendar/event-note", post(routes::create_event_note))
+            .route("/v1/daily", post(routes::open_daily_note))
+            .route(
+                "/v1/daily/preferences",
+                get(routes::daily_preferences).put(routes::update_daily_preferences),
+            )
             .route("/v1/events", get(routes::ws_events))
             .route("/v1/pair/start", post(routes::pair_start))
             .route("/v1/devices", get(routes::list_devices))

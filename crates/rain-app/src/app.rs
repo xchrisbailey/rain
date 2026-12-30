@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use chrono::NaiveDate;
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
     AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
@@ -307,6 +308,10 @@ pub enum AppMsg {
         events: Vec<CalendarEvent>,
     },
     EventNoteOpened(Page),
+    DailyNoteOpened {
+        page: Page,
+        created: bool,
+    },
     BacklinksLoaded {
         item: VaultItemPath,
         bundle: BacklinksBundle,
@@ -1565,6 +1570,31 @@ impl RainApp {
         });
     }
 
+    /// Opens or creates the Daily Note for `date` (or today) through the thin client.
+    pub fn open_daily_note(&mut self, date: Option<NaiveDate>) {
+        self.flush_save_if_dirty();
+        let date = date.map(|d| d.format("%Y-%m-%d").to_string());
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.open_or_create_daily_note(date.as_deref()).await {
+                Ok(resp) => {
+                    let _ = tx.send(AppMsg::DailyNoteOpened {
+                        page: resp.page,
+                        created: resp.created,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppMsg::Notice(format!("daily note failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     /// Opens macOS System Settings directly to the Calendars privacy pane.
     pub fn open_calendar_privacy_settings(&self) {
         #[cfg(target_os = "macos")]
@@ -2382,6 +2412,22 @@ impl RainApp {
                     self.refresh_folders();
                     self.refresh_calendar();
                 }
+                AppMsg::DailyNoteOpened { page, created } => {
+                    self.pending_sheet_target = None;
+                    self.set_last_open(page.path.as_str());
+                    self.record_recent(page.path.as_str());
+                    self.doc = Some(EditorDoc::from_page(page));
+                    self.active_view = ActiveView::Editor;
+                    if created {
+                        self.bump_pages_mutation();
+                        self.refresh_pages();
+                        self.refresh_folders();
+                    }
+                    self.refresh_home_todos();
+                    if self.backlinks_open {
+                        self.refresh_backlinks();
+                    }
+                }
                 AppMsg::BacklinksLoaded { item, bundle } => {
                     let matches = match &item {
                         VaultItemPath::Page(path) => {
@@ -2520,6 +2566,10 @@ impl RainApp {
             }
             ('0', false) => {
                 self.open_home_view();
+                true
+            }
+            ('d', false) => {
+                self.open_daily_note(None);
                 true
             }
             ('1', false) => {

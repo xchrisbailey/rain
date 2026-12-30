@@ -1,11 +1,11 @@
 //! Typed async HTTP client for `rain-server`.
 
 use rain_core::{
-    Block, CalendarSource, CellRange, CellRef, CreateSpreadsheetResponse, EditBatch,
-    EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet,
-    FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision, PageSummary, SearchHit,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary,
-    TodoFilter, TodoItem,
+    Block, CalendarSource, CellRange, CellRef, CreateSpreadsheetResponse, DailyNotesPreferences,
+    EditBatch, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport,
+    ExportedSpreadsheet, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
+    PageSummary, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetStats, SpreadsheetSummary, TodoFilter, TodoItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -17,13 +17,14 @@ use crate::pairing::parse_pairing_uri;
 use crate::types::{
     AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
     CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope,
-    CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody, DeviceInfo,
-    DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody,
-    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody,
-    RenamePageBody, RenameSpreadsheetBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
+    CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
+    DailyNoteResponse, DeviceInfo, DeviceListEnvelope, ErrorEnvelope, FolderListEnvelope,
+    HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageListEnvelope, PairClaimBody,
+    PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
+    RenameSpreadsheetBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
     SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TodoListEnvelope, ToggleTodoBody,
-    UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateFolderMetaBody, UpdateMarkdownBody,
-    VaultInfo,
+    UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody,
+    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo,
 };
 use crate::ws::EventSubscription;
 
@@ -817,6 +818,45 @@ impl RainClient {
             .post(url)
             .bearer_auth(&self.token)
             .json(&CreateEventNoteBody { event_uid })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/daily` opening or creating the Daily Note for `date` (defaults to today).
+    pub async fn open_or_create_daily_note(
+        &self,
+        date: Option<&str>,
+    ) -> Result<DailyNoteResponse, ClientError> {
+        let url = self.endpoint(&["v1", "daily"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&OpenDailyNoteBody { date })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/daily/preferences`
+    pub async fn daily_preferences(&self) -> Result<DailyNotesPreferences, ClientError> {
+        let url = self.endpoint(&["v1", "daily", "preferences"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `PUT /v1/daily/preferences`
+    pub async fn update_daily_preferences(
+        &self,
+        folder: &str,
+    ) -> Result<DailyNotesPreferences, ClientError> {
+        let url = self.endpoint(&["v1", "daily", "preferences"])?;
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(&self.token)
+            .json(&UpdateDailyPreferencesBody { folder })
             .send()
             .await?;
         decode_response(resp).await

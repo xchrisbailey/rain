@@ -16,10 +16,10 @@ pub mod watcher;
 pub use config::{AppSettings, ConnectionMode, ThemeMode, ThemePreset};
 pub use domain::{
     Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarPermission,
-    CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus, DomainError,
-    FolderMeta, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    PageSearchHit, SearchHit, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit, TodoItem,
-    VaultEvent, VaultItemPath, Wikilink,
+    CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus,
+    DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
+    OutgoingLink, Page, PagePath, PageRevision, PageSearchHit, SearchHit, SpreadsheetPath,
+    SpreadsheetRevision, SpreadsheetSearchHit, TodoItem, VaultEvent, VaultItemPath, Wikilink,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{
@@ -68,6 +68,6 @@ pub use spreadsheet::{
 };
 pub use vault::{
     PreparedSpreadsheetExport, PreparedSpreadsheetExportOutcome, SelfWriteCache,
-    SpreadsheetEditReport, Vault, VaultError,
+    SpreadsheetEditReport, Vault, VaultError, parse_daily_date,
 };
 pub use watcher::{VaultWatchEvent, VaultWatcher};

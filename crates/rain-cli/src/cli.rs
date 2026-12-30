@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 #[derive(Parser, Debug)]
 #[command(name = "rain", version, about = "Local-first Markdown second brain")]
@@ -92,6 +92,8 @@ pub enum Command {
         #[command(subcommand)]
         cmd: CalCmd,
     },
+    /// Open or create a Daily Note, or show/update Daily Notes preferences.
+    Daily(DailyArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server bridge.
     Mcp,
 }
@@ -421,6 +423,34 @@ pub enum TodoCmd {
         /// Explicit checked state (`true` or `false`); toggles when omitted.
         #[arg(long)]
         checked: Option<bool>,
+    },
+}
+
+/// Arguments for `rain daily`.
+#[derive(Args, Debug)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_precedence_over_arg = true
+)]
+pub struct DailyArgs {
+    /// Optional YYYY-MM-DD date (defaults to today).
+    #[arg(value_name = "DATE")]
+    pub date: Option<String>,
+    /// Vault-relative folder to save as the Daily Notes folder before opening.
+    #[arg(long)]
+    pub folder: Option<String>,
+    /// Show or update the configured Daily Notes folder.
+    #[command(subcommand)]
+    pub cmd: Option<DailyCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DailyCmd {
+    /// Show or update the configured Daily Notes folder.
+    Config {
+        /// Vault-relative folder (`""` for vault root); omit to show the current folder.
+        #[arg(long)]
+        folder: Option<String>,
     },
 }
 

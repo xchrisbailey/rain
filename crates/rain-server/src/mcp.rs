@@ -10,7 +10,7 @@ use rain_core::{
     CellRange, CellRef, CellValue, CellValueType, ChangedResult, EditBatch, EditOp,
     EditSpreadsheetResponse, FolderPath, MAX_READ_CELLS, PagePath, PageRevision, SheetCell,
     SpreadsheetCells, SpreadsheetPath, SpreadsheetRevision, TodoFilter, Vault, VaultError,
-    VaultEvent, parse_markdown, serialize_page, typed_cell_text,
+    VaultEvent, parse_daily_date, parse_markdown, serialize_page, typed_cell_text,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1218,6 +1218,16 @@ pub fn tool_specs() -> Vec<Value> {
                     "event_uid": { "type": "string" }
                 },
                 "required": ["event_uid"]
+            }
+        }),
+        json!({
+            "name": "open_daily_note",
+            "description": "Open or idempotently create the Daily Note for a date (YYYY-MM-DD, defaults to today).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "date": { "type": "string", "description": "Optional YYYY-MM-DD date; defaults to today." }
+                }
             }
         }),
         json!({
@@ -2549,6 +2559,32 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
             });
             events.push(VaultEvent::CalendarChanged);
             serde_json::to_value(page).map_err(|e| e.to_string())
+        }
+        "open_daily_note" => {
+            let date = match args.get("date") {
+                None | Some(Value::Null) => chrono::Local::now().date_naive(),
+                Some(Value::String(raw)) => parse_daily_date(raw).map_err(|e| e.to_string())?,
+                Some(_) => return Err("'date' must be a YYYY-MM-DD string".to_owned()),
+            };
+            let prefs = vault
+                .load_daily_preferences()
+                .normalized()
+                .map_err(|e| e.to_string())?;
+            let folder_existed =
+                prefs.folder.is_empty() || vault.root().join(&prefs.folder).is_dir();
+            let (page, created) = vault
+                .open_or_create_daily_note(date)
+                .map_err(|e| e.to_string())?;
+            if created {
+                events.push(VaultEvent::PageCreated {
+                    path: page.path.clone(),
+                    rev: page.rev,
+                });
+                if !folder_existed {
+                    events.push(VaultEvent::FoldersChanged);
+                }
+            }
+            Ok(json!({ "page": page, "created": created }))
         }
         "list_spreadsheets" => list_spreadsheets_tool(vault, args),
         "read_spreadsheet" => read_spreadsheet_tool(vault, args),

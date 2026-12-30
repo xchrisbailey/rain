@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue, ConnectionMode,
-    EditBatch, EditOp, FolderPath, PagePath, SearchHit, SpreadsheetPath, TodoFilter,
+    EditBatch, EditOp, FolderPath, PagePath, SearchHit, SpreadsheetPath, ThemePreset, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{
@@ -147,6 +147,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 16: Sort a table with formulas, undo it, filter it, and clear the filter.
     scenario_14_sheet_sort_filter(&mut rt, tmp.path(), &tokio_rt, &client)?;
+
+    // Scenario 17: Daily Notes via Cmd+D / Today button and all theme presets.
+    scenario_15_daily_notes(&mut rt, tmp.path(), &tokio_rt, &client)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -2482,7 +2485,7 @@ fn scenario_9_organise_spreadsheets(
     })?;
     rt.frame(1.0 / 60.0);
     rt.update(|_, tx| {
-        tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 600.0);
+        tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 360.0);
     });
     rt.frame(1.0 / 60.0);
     rt.click("sidebar-move-btn-Palette Sheet.sheet");
@@ -3626,6 +3629,119 @@ fn scenario_14_sheet_sort_filter(
         return Err("scenario 14: clear filter did not clear".into());
     }
     assert_no_overflows(rt, "scenario 14 (cleared)")?;
+    Ok(())
+}
+
+fn scenario_15_daily_notes(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &Arc<tokio::runtime::Runtime>,
+    client: &RainClient,
+) -> Result<(), String> {
+    let today = chrono::Local::now().date_naive();
+    let today_str = today.format("%Y-%m-%d").to_string();
+    let expected = format!("Daily/{today_str}.md");
+
+    // Home renders the Today actions across all four theme presets with zero overflows.
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| {
+            app.set_theme_preset(preset);
+            app.open_home_view();
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        if rt.find("home-topbar-today").is_none() || rt.find("sidebar-today-btn").is_none() {
+            return Err(format!("scenario 15: Today actions missing for {preset:?}"));
+        }
+        assert_no_overflows(rt, &format!("scenario 15 (Home {preset:?})"))?;
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.open_home_view();
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Cmd+D creates and opens today's Daily Note.
+    send_cmd(rt, 'd', false);
+    pump_until(rt, "scenario 15: Cmd+D opens today's daily note", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == expected)
+    })?;
+    if !vault.join(&expected).is_file() {
+        return Err(format!("scenario 15: missing {expected} on disk"));
+    }
+    let disk = fs::read_to_string(vault.join(&expected)).map_err(|e| e.to_string())?;
+    if !disk.contains(&format!("title: {today_str}")) {
+        return Err(format!(
+            "scenario 15: daily note frontmatter title wrong:\n{disk}"
+        ));
+    }
+    if disk.contains("<!--") {
+        return Err("scenario 15: daily note contains HTML comment block IDs".into());
+    }
+    if rt.state.doc.as_ref().map(|d| d.rev.value()) != Some(1) {
+        return Err("scenario 15: new daily note did not start at revision 1".into());
+    }
+    assert_no_overflows(rt, "scenario 15 (Cmd+D daily note)")?;
+
+    // Remove it and recreate through the sidebar Today button.
+    let delete_path = PagePath::new(&expected).map_err(|e| e.to_string())?;
+    tokio_rt
+        .block_on(client.delete_page(&delete_path, true))
+        .map_err(|e| format!("scenario 15: delete daily note: {e}"))?;
+    if vault.join(&expected).exists() {
+        return Err("scenario 15: delete did not remove daily note".into());
+    }
+    rt.update(|app, _tx| {
+        app.open_home_view();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-today-btn");
+    pump_until(
+        rt,
+        "scenario 15: Today button recreates daily note",
+        |app| {
+            app.active_view == ActiveView::Editor
+                && app
+                    .doc
+                    .as_ref()
+                    .is_some_and(|d| d.path.as_str() == expected && d.rev.value() == 1)
+                && vault.join(&expected).is_file()
+        },
+    )?;
+    assert_no_overflows(rt, "scenario 15 (Today button daily note)")?;
+
+    // Home dashboard Today's Note action opens the same page.
+    rt.update(|app, _tx| {
+        app.open_home_view();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("home-topbar-today");
+    pump_until(rt, "scenario 15: Home Today's Note action", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == expected)
+    })?;
+
+    // Daily editor stays overflow-free under every theme preset too.
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| {
+            app.set_theme_preset(preset);
+            app.active_view = ActiveView::Editor;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 15 (Daily editor {preset:?})"))?;
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+    });
+    rt.frame(1.0 / 60.0);
     Ok(())
 }
 
