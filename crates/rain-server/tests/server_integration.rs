@@ -540,7 +540,7 @@ async fn streamable_http_mcp_tools_and_resources() {
         .unwrap();
     assert!(init.result.unwrap()["protocolVersion"].is_string());
 
-    // tools/list returns all 24 tools (including the five Spreadsheet tools).
+    // tools/list returns all 27 tools (including the five Spreadsheet tools).
     let tools_resp: JsonRpcResponse = client
         .post(&mcp_url)
         .bearer_auth(tok)
@@ -561,13 +561,15 @@ async fn streamable_http_mcp_tools_and_resources() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(tools.len(), 25);
+    assert_eq!(tools.len(), 27);
     for expected in [
         "list_pages",
         "read_page",
         "create_page",
         "write_page",
         "append_blocks",
+        "rename_page",
+        "delete_page",
         "search_pages",
         "list_todos",
         "add_todo",
@@ -670,6 +672,184 @@ async fn streamable_http_mcp_tools_and_resources() {
             .unwrap()
             .contains("Written over MCP")
     );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_rename_and_delete_page() {
+    use serde_json::Value;
+
+    async fn call(
+        client: &Client,
+        mcp_url: &str,
+        token: &str,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        let resp: JsonRpcResponse = client
+            .post(mcp_url)
+            .bearer_auth(token)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        resp.result.unwrap()
+    }
+
+    fn payload(result: &Value) -> Value {
+        assert_eq!(result["isError"], false, "tool failed: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let mcp_url = format!("{base}/mcp");
+    let tok = handle.local_token();
+
+    let created = call(
+        &client,
+        &mcp_url,
+        tok,
+        "create_page",
+        json!({ "path": "Projects/Plan", "title": "Plan", "body": "Ship it" }),
+    )
+    .await;
+    assert_eq!(payload(&created)["path"], "Projects/Plan.md");
+    let created = call(
+        &client,
+        &mcp_url,
+        tok,
+        "create_page",
+        json!({ "path": "Notes/Ref", "title": "Ref", "body": "See [[Projects/Plan]] for details" }),
+    )
+    .await;
+    assert_eq!(payload(&created)["path"], "Notes/Ref.md");
+
+    let mut rx = handle.subscribe_events();
+
+    // rename_page rewrites incoming wikilinks and broadcasts PageRenamed.
+    let renamed = call(
+        &client,
+        &mcp_url,
+        tok,
+        "rename_page",
+        json!({ "from": "Projects/Plan", "to": "Archive/Plan 2", "update_links": true }),
+    )
+    .await;
+    let renamed = payload(&renamed);
+    assert_eq!(renamed["page"]["path"], "Archive/Plan 2.md");
+    assert_eq!(renamed["updated_referrers"], json!(["Notes/Ref.md"]));
+    assert!(!tmp.path().join("Projects/Plan.md").exists());
+    assert!(tmp.path().join("Archive/Plan 2.md").is_file());
+    let referrer = fs::read_to_string(tmp.path().join("Notes/Ref.md")).unwrap();
+    assert!(referrer.contains("[[Archive/Plan 2]]"), "{referrer}");
+    assert!(!referrer.contains("Projects/Plan"), "{referrer}");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let VaultEvent::PageRenamed { from, to, .. } = rx.recv().await.unwrap() {
+                assert_eq!(from.as_str(), "Projects/Plan.md");
+                assert_eq!(to.as_str(), "Archive/Plan 2.md");
+                break;
+            }
+        }
+    })
+    .await
+    .expect("PageRenamed event not broadcast");
+
+    // delete_page moves the page to .rain/trash/ and broadcasts PageDeleted + TrashChanged.
+    let deleted = call(
+        &client,
+        &mcp_url,
+        tok,
+        "delete_page",
+        json!({ "path": "Notes/Ref" }),
+    )
+    .await;
+    let deleted = payload(&deleted);
+    assert_eq!(deleted["deleted"], "Notes/Ref.md");
+    assert_eq!(deleted["trashed"], true);
+    assert!(!tmp.path().join("Notes/Ref.md").exists());
+    let trash_dir = tmp.path().join(".rain/trash");
+    assert!(
+        fs::read_dir(&trash_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("Notes__Ref.md")),
+        "trashed file missing from {trash_dir:?}"
+    );
+    let listed: Value = client
+        .get(format!("{base}/v1/trash"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["original_path"] == "Notes/Ref.md"),
+        "{listed}"
+    );
+    let pages = payload(&call(&client, &mcp_url, tok, "list_pages", json!({})).await);
+    assert!(
+        !pages["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|page| page["path"] == "Notes/Ref.md"),
+        "{pages}"
+    );
+    let mut saw_deleted = false;
+    let mut saw_trash = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(saw_deleted && saw_trash) {
+            match rx.recv().await.unwrap() {
+                VaultEvent::PageDeleted { path } => {
+                    assert_eq!(path.as_str(), "Notes/Ref.md");
+                    saw_deleted = true;
+                }
+                VaultEvent::TrashChanged => saw_trash = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("PageDeleted and TrashChanged events not broadcast");
+
+    // Traversal paths are refused as MCP tool errors.
+    for (tool, args) in [
+        ("rename_page", json!({ "from": "../escape", "to": "Safe" })),
+        (
+            "rename_page",
+            json!({ "from": "Archive/Plan 2", "to": "../escape" }),
+        ),
+        ("delete_page", json!({ "path": "../escape" })),
+        ("delete_page", json!({ "path": ".rain/trash/x" })),
+    ] {
+        let refused = call(&client, &mcp_url, tok, tool, args).await;
+        assert_eq!(
+            refused["isError"], true,
+            "{tool} should refuse bad path: {refused}"
+        );
+    }
 
     handle.shutdown().await;
 }

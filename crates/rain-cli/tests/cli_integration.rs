@@ -479,7 +479,7 @@ fn verify_mcp_stdio_session(args: &[&str]) {
     assert!(responses[0]["result"]["protocolVersion"].is_string());
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        25
+        27
     );
     assert_eq!(responses[2]["result"]["isError"], false);
     assert_eq!(
@@ -549,6 +549,143 @@ async fn cli_mcp_stdio_against_live_server() {
     })
     .await
     .unwrap();
+
+    handle.shutdown().await;
+}
+
+fn verify_mcp_stdio_page_rename_and_delete(args: &[&str]) {
+    let mut child = rain_cmd()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rain mcp");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut request = |line: &str| -> Value {
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+        let mut out = String::new();
+        reader.read_line(&mut out).unwrap();
+        assert!(!out.is_empty(), "rain mcp produced no response");
+        serde_json::from_str(&out).unwrap()
+    };
+    let parse_ok = |response: &Value| -> Value {
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let created = request(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_page","arguments":{"path":"Docs/Old","title":"Old","body":"Target"}}}"#,
+    );
+    assert_eq!(parse_ok(&created)["path"], "Docs/Old.md");
+    let referrer = request(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_page","arguments":{"path":"Docs/Ref","title":"Ref","body":"See [[Docs/Old]] for details"}}}"#,
+    );
+    assert_eq!(parse_ok(&referrer)["path"], "Docs/Ref.md");
+
+    let renamed = request(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rename_page","arguments":{"from":"Docs/Old","to":"Docs/New","update_links":true}}}"#,
+    );
+    let renamed = parse_ok(&renamed);
+    assert_eq!(renamed["page"]["path"], "Docs/New.md");
+    assert_eq!(renamed["updated_referrers"][0], "Docs/Ref.md");
+
+    let referrer = request(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_page","arguments":{"target":"Docs/Ref.md"}}}"#,
+    );
+    let referrer = parse_ok(&referrer);
+    let text = referrer["blocks"][0]["kind"]["text"].as_str().unwrap();
+    assert!(text.contains("[[Docs/New]]"), "{text}");
+    assert!(!text.contains("Docs/Old"), "{text}");
+
+    let listed = request(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_pages","arguments":{}}}"#,
+    );
+    let listed = parse_ok(&listed);
+    let paths: Vec<&str> = listed["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| page["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"Docs/New.md"), "{paths:?}");
+    assert!(!paths.contains(&"Docs/Old.md"), "{paths:?}");
+
+    let deleted = request(
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"delete_page","arguments":{"path":"Docs/New"}}}"#,
+    );
+    let deleted = parse_ok(&deleted);
+    assert_eq!(deleted["deleted"], "Docs/New.md");
+    assert_eq!(deleted["trashed"], true);
+
+    let listed = request(
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_pages","arguments":{}}}"#,
+    );
+    let listed = parse_ok(&listed);
+    let paths: Vec<&str> = listed["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| page["path"].as_str().unwrap())
+        .collect();
+    assert!(!paths.contains(&"Docs/New.md"), "{paths:?}");
+
+    let bad_rename = request(
+        r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"rename_page","arguments":{"from":"../escape","to":"Safe"}}}"#,
+    );
+    assert_eq!(bad_rename["result"]["isError"], true, "{bad_rename}");
+    let bad_delete = request(
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"delete_page","arguments":{"path":"../escape"}}}"#,
+    );
+    assert_eq!(bad_delete["result"]["isError"], true, "{bad_delete}");
+
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+}
+
+fn assert_page_in_trash(tmp: &TempDir) {
+    let trash = tmp.path().join(".rain/trash");
+    assert!(
+        fs::read_dir(&trash)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .ends_with("Docs__New.md")),
+        "trashed page missing from {trash:?}"
+    );
+}
+
+#[test]
+fn cli_mcp_stdio_page_rename_and_delete_offline() {
+    let tmp = TempDir::new().unwrap();
+    verify_mcp_stdio_page_rename_and_delete(&["--vault", tmp.path().to_str().unwrap(), "mcp"]);
+    assert_page_in_trash(&tmp);
+}
+
+#[tokio::test]
+async fn cli_mcp_stdio_page_rename_and_delete_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+
+    let vault_dir = tmp.path().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let v = vault_dir.to_str().unwrap();
+        verify_mcp_stdio_page_rename_and_delete(&[
+            "--vault", v, "--server", &url, "--token", &tok, "mcp",
+        ]);
+    })
+    .await
+    .unwrap();
+    assert_page_in_trash(&tmp);
 
     handle.shutdown().await;
 }

@@ -1080,6 +1080,31 @@ pub fn tool_specs() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "rename_page",
+            "description": "Rename or move a page and optionally rewrite incoming wikilinks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string" },
+                    "to": { "type": "string" },
+                    "update_links": { "type": "boolean" }
+                },
+                "required": ["from", "to"]
+            }
+        }),
+        json!({
+            "name": "delete_page",
+            "description": "Delete a page, moving it to .rain/trash/ by default.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "permanent": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }
+        }),
+        json!({
             "name": "search_pages",
             "description": "Full-text search across Pages and Spreadsheets. Every hit has kind \"page\" or \"spreadsheet\"; page hits keep path/title/snippet/score; spreadsheet hits add sheet, cell and row, and can be passed straight to read_cells with path, sheet and range set to cell. Example arguments: {\"query\":\"Rent\",\"limit\":20}",
             "inputSchema": {
@@ -2391,6 +2416,63 @@ fn call_tool(vault: &mut Vault, name: &str, args: &Value) -> (Value, Vec<VaultEv
                 rev: page.rev,
             });
             serde_json::to_value(page).map_err(|e| e.to_string())
+        }
+        "rename_page" => {
+            let from_raw = args
+                .get("from")
+                .and_then(Value::as_str)
+                .ok_or("missing 'from'")?;
+            let to_raw = args
+                .get("to")
+                .and_then(Value::as_str)
+                .ok_or("missing 'to'")?;
+            let from = PagePath::normalize_with_extension(from_raw).map_err(|e| e.to_string())?;
+            let to = PagePath::normalize_with_extension(to_raw).map_err(|e| e.to_string())?;
+            let update_links = args
+                .get("update_links")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let updated_referrers = if update_links {
+                let mut referrers: Vec<PagePath> = vault
+                    .backlinks(&from)
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|b| b.source_path)
+                    .collect();
+                referrers.sort();
+                referrers.dedup();
+                referrers
+            } else {
+                Vec::new()
+            };
+            let page = vault
+                .rename_page(&from, &to, update_links, None)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::PageRenamed {
+                from,
+                to,
+                rev: page.rev,
+            });
+            Ok(json!({ "page": page, "updated_referrers": updated_referrers }))
+        }
+        "delete_page" => {
+            let raw_path = args
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing 'path'")?;
+            let path = PagePath::normalize_with_extension(raw_path).map_err(|e| e.to_string())?;
+            let permanent = args
+                .get("permanent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            vault
+                .delete_page(&path, permanent)
+                .map_err(|e| e.to_string())?;
+            events.push(VaultEvent::PageDeleted { path: path.clone() });
+            if !permanent {
+                events.push(VaultEvent::TrashChanged);
+            }
+            Ok(json!({ "deleted": path, "trashed": !permanent }))
         }
         "search_pages" => {
             let query = args
