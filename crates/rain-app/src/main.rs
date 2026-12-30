@@ -66,7 +66,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
-                println!("[rain-smoke] PASS (40/40 scenarios, 0 overflow warnings)");
+                println!("[rain-smoke] PASS (41/41 scenarios, 0 overflow warnings)");
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -80,10 +80,15 @@ fn main() -> ExitCode {
     let mut server_override: Option<String> = None;
     let mut token_override: Option<String> = None;
     let mut deep_link_override: Option<String> = None;
+    let mut capture_override = false;
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
+            "--capture" => {
+                capture_override = true;
+                i += 1;
+            }
             "--vault" if i + 1 < args.len() => {
                 vault_override = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
@@ -121,6 +126,9 @@ fn main() -> ExitCode {
 
     if let Some(link) = deep_link_override {
         rain_app.queue_startup_deep_link(&link);
+    }
+    if capture_override {
+        rain_app.queue_startup_capture();
     }
 
     let initial_scheme = color_scheme_of(rain_app.settings.theme);

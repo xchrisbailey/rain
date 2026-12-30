@@ -606,6 +606,7 @@ impl RainApp {
         self.palette_open = false;
         self.pair_modal_open = false;
         self.folder_modal = None;
+        self.capture_modal = None;
         self.move_modal = Some(MovePageModalState { item });
     }
 
@@ -810,6 +811,7 @@ impl RainApp {
         self.pair_modal_open = false;
         self.folder_modal = None;
         self.move_modal = None;
+        self.capture_modal = None;
         self.delete_modal = Some(DeleteModalState {
             target,
             error: None,

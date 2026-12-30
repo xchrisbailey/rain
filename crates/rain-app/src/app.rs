@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
-    ActivityEntry, AppSettings, AttachmentInfo, AttachmentPath, Block, CalendarEvent,
+    ActivityEntry, AppSettings, AttachmentInfo, AttachmentPath, Block, BlockKind, CalendarEvent,
     CalendarPermission, CalendarPreferences, CalendarSource, CalendarSyncStatus, CellRange,
     ConnectionMode, CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet,
     FolderPath, FolderSummary, Frontmatter, ImportPlan, Page, PageExportFormat, PageHistoryDiff,
@@ -19,8 +19,8 @@ use rain_core::{
     SavedView, SavedViewLayout, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
     SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences,
     TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent,
-    VaultGraph, VaultItemPath, column_letters, default_settings_path, normalize_tag,
-    parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
+    VaultGraph, VaultItemPath, column_letters, default_settings_path, extract_tags, normalize_tag,
+    parse_markdown, parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
     resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
@@ -149,15 +149,16 @@ pub struct PendingLeave {
     pub started: Instant,
     pub started_flush: bool,
 }
+pub use crate::ui::capture_modal::{CaptureDestination, CaptureModalState};
 use crate::ui::database_view::DatabaseViewState;
 pub use crate::ui::history_modal::{HistoryModalState, HistoryModalTab};
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
-    backlinks, calendar_modal, calendar_view, clip_modal, database_view, delete_modal, editor_view,
-    file_transfer, folder_modal, graph_view, history_modal, pair_modal, palette, quit_modal,
-    settings_modal, sidebar, split_view, spreadsheet_view, tabs_bar, template_modal, todos_view,
-    trash_view,
+    backlinks, calendar_modal, calendar_view, capture_modal, clip_modal, database_view,
+    delete_modal, editor_view, file_transfer, folder_modal, graph_view, history_modal, pair_modal,
+    palette, quit_modal, settings_modal, sidebar, split_view, spreadsheet_view, tabs_bar,
+    template_modal, todos_view, trash_view,
 };
 
 /// Sidebar drag-and-drop destination target.
@@ -539,6 +540,7 @@ pub enum AppMsg {
     TemplatesLoadFailed(String),
     StarterTemplateCreated(Page),
     TemplateApplied(Page),
+    QuickCaptured(Result<PagePath, String>),
     ActivityLoaded(Result<Vec<ActivityEntry>, String>),
     PageHistoryLoaded {
         path: PagePath,
@@ -714,6 +716,7 @@ pub struct RainApp {
     pub templates: Vec<TemplateSummary>,
     pub template_preferences: TemplatePreferences,
     pub template_modal: Option<TemplateModalState>,
+    pub capture_modal: Option<CaptureModalState>,
     pub home: HomeViewState,
     pub todos: TodosViewState,
     pub views: DatabaseViewState,
@@ -738,6 +741,8 @@ pub struct RainApp {
     pub status_notice: Option<String>,
     /// A `rain://` link passed on the command line, handled on the first poll.
     pub pending_startup_deep_link: Option<String>,
+    /// `--capture` passed on the command line; opens Quick Capture on the first poll.
+    pub pending_startup_capture: bool,
     pub msg_tx: mpsc::Sender<AppMsg>,
     pub msg_rx: mpsc::Receiver<AppMsg>,
     pub waker: Option<Waker>,
@@ -993,6 +998,7 @@ impl RainApp {
             templates,
             template_preferences,
             template_modal: None,
+            capture_modal: None,
             home,
             todos: TodosViewState::default(),
             views: DatabaseViewState::default(),
@@ -1019,6 +1025,7 @@ impl RainApp {
             pending_sheet_target: None,
             status_notice: None,
             pending_startup_deep_link: None,
+            pending_startup_capture: false,
             msg_tx,
             msg_rx,
             waker: None,
@@ -2398,6 +2405,7 @@ impl RainApp {
         self.pair_modal_open = false;
         self.clip_modal = None;
         self.move_modal = None;
+        self.capture_modal = None;
         self.folder_modal = Some(FolderModalState::create(parent));
     }
 
@@ -2406,6 +2414,7 @@ impl RainApp {
         self.palette_open = false;
         self.pair_modal_open = false;
         self.move_modal = None;
+        self.capture_modal = None;
         self.folder_modal = Some(FolderModalState::edit(
             folder.path.clone(),
             folder.icon.clone(),
@@ -2761,6 +2770,7 @@ impl RainApp {
         self.pair_modal_open = false;
         self.clip_modal = None;
         self.template_modal = None;
+        self.capture_modal = None;
         self.settings_modal = None;
         self.palette_open = true;
         self.palette.query.clear();
@@ -3732,6 +3742,7 @@ impl RainApp {
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
+        self.capture_modal = None;
         self.settings_modal = None;
         self.calendar.modal_open = false;
         self.history_modal = Some(HistoryModalState::new(tab));
@@ -3909,6 +3920,7 @@ impl RainApp {
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
+        self.capture_modal = None;
         self.settings_modal = None;
         self.calendar.events_folder_edit = TextEdit::new(&self.calendar.preferences.events_folder);
         self.calendar.modal_open = true;
@@ -4225,6 +4237,142 @@ impl RainApp {
         });
     }
 
+    /// Queues Quick Capture to open on the first poll when launched with `--capture`.
+    pub fn queue_startup_capture(&mut self) {
+        self.pending_startup_capture = true;
+    }
+
+    /// Opens the Quick Capture modal with an empty note.
+    pub fn open_capture_modal(&mut self) {
+        self.palette_open = false;
+        self.pair_modal_open = false;
+        self.folder_modal = None;
+        self.move_modal = None;
+        self.template_modal = None;
+        self.delete_modal = None;
+        self.calendar.modal_open = false;
+        self.settings_modal = None;
+        self.history_modal = None;
+        self.capture_modal = Some(CaptureModalState::default());
+    }
+
+    /// Opens Quick Capture pre-filled from a `rain://capture?...` deep link.
+    pub fn open_capture_prefilled(
+        &mut self,
+        text: Option<String>,
+        target: Option<String>,
+        todo: bool,
+        tags: Vec<String>,
+    ) {
+        self.open_capture_modal();
+        let mut modal = CaptureModalState::with_target(target.as_deref());
+        if let Some(text) = text {
+            modal.text_input.replace_text(text);
+        }
+        modal.is_todo = todo;
+        if !tags.is_empty() {
+            let joined = tags
+                .iter()
+                .map(|tag| format!("#{tag}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            modal.tags_input.replace_text(joined);
+        }
+        self.capture_modal = Some(modal);
+    }
+
+    /// Closes the Quick Capture modal.
+    pub fn close_capture_modal(&mut self) {
+        self.capture_modal = None;
+    }
+
+    /// Validates and asynchronously appends the captured note or todo to its destination.
+    pub fn submit_capture_modal(&mut self) {
+        let Some(modal) = self.capture_modal.as_ref() else {
+            return;
+        };
+        if modal.saving {
+            return;
+        }
+        let raw_text = modal.text_input.text.trim().to_owned();
+        let raw_tags = modal.tags_input.text.clone();
+        let is_todo = modal.is_todo;
+        let destination = modal.destination;
+        let custom_raw = modal.custom_path.text.clone();
+
+        if raw_text.is_empty() {
+            if let Some(modal) = self.capture_modal.as_mut() {
+                modal.error = Some("Write a note or todo first".to_owned());
+            }
+            return;
+        }
+        let tags = match parse_capture_query_tags(&raw_tags) {
+            Ok(tags) => tags,
+            Err(err) => {
+                if let Some(modal) = self.capture_modal.as_mut() {
+                    modal.error = Some(err);
+                }
+                return;
+            }
+        };
+        let custom_path = match destination {
+            CaptureDestination::CustomPage => {
+                let raw = custom_raw.trim();
+                if raw.is_empty() {
+                    if let Some(modal) = self.capture_modal.as_mut() {
+                        modal.error = Some("Enter a page path or name".to_owned());
+                    }
+                    return;
+                }
+                match PagePath::normalize_with_extension(raw) {
+                    Ok(path) => Some(path),
+                    Err(e) => {
+                        if let Some(modal) = self.capture_modal.as_mut() {
+                            modal.error = Some(e.to_string());
+                        }
+                        return;
+                    }
+                }
+            }
+            CaptureDestination::Today | CaptureDestination::Inbox => None,
+        };
+        let inbox_path = match destination {
+            CaptureDestination::Inbox => match self.settings.inbox_page_path() {
+                Ok(path) => Some(path),
+                Err(e) => {
+                    if let Some(modal) = self.capture_modal.as_mut() {
+                        modal.error = Some(e.to_string());
+                    }
+                    return;
+                }
+            },
+            CaptureDestination::Today | CaptureDestination::CustomPage => None,
+        };
+        let blocks = build_capture_blocks(&raw_text, is_todo, &tags);
+        if blocks.is_empty() {
+            if let Some(modal) = self.capture_modal.as_mut() {
+                modal.error = Some("Write a note or todo first".to_owned());
+            }
+            return;
+        }
+        if let Some(modal) = self.capture_modal.as_mut() {
+            modal.saving = true;
+            modal.error = None;
+        }
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result =
+                append_captured_blocks(&client, destination, inbox_path, custom_path, &blocks)
+                    .await;
+            let _ = tx.send(AppMsg::QuickCaptured(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
     /// Opens the New Page from Template modal and refreshes available templates.
     pub fn open_template_modal(&mut self) {
         self.palette_open = false;
@@ -4233,6 +4381,7 @@ impl RainApp {
         self.folder_modal = None;
         self.move_modal = None;
         self.delete_modal = None;
+        self.capture_modal = None;
         self.calendar.modal_open = false;
         self.settings_modal = None;
         self.template_modal = Some(TemplateModalState::new(&self.templates));
@@ -4511,6 +4660,17 @@ impl RainApp {
                 self.open_daily_note(date);
                 true
             }
+            Ok(RainDeepLink::Capture {
+                text,
+                target,
+                todo,
+                tags,
+            }) => {
+                self.status_notice = None;
+                self.close_overlays();
+                self.open_capture_prefilled(text, target, todo, tags);
+                true
+            }
             Ok(RainDeepLink::Pair {
                 raw_uri,
                 server_url,
@@ -4548,6 +4708,7 @@ impl RainApp {
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
+        self.capture_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
         let vault_path = self.current_vault_path();
@@ -4878,6 +5039,7 @@ impl RainApp {
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
+        self.capture_modal = None;
         self.delete_modal = None;
         self.quit_confirm = None;
         self.pending_leave = None;
@@ -5090,6 +5252,7 @@ impl RainApp {
     pub fn open_pair_modal(&mut self) {
         self.settings_modal = None;
         self.clip_modal = None;
+        self.capture_modal = None;
         self.palette_open = false;
         self.pair_modal_open = true;
         self.pair_modal.status_msg = None;
@@ -5526,6 +5689,7 @@ impl RainApp {
             || self.folder_modal.is_some()
             || self.move_modal.is_some()
             || self.template_modal.is_some()
+            || self.capture_modal.is_some()
             || self.delete_modal.is_some()
             || self.calendar.modal_open
             || self.settings_modal.is_some()
@@ -5543,6 +5707,7 @@ impl RainApp {
         self.folder_modal = None;
         self.move_modal = None;
         self.template_modal = None;
+        self.capture_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
         self.settings_modal = None;
@@ -6427,6 +6592,32 @@ impl RainApp {
                         self.refresh_backlinks();
                     }
                 }
+                AppMsg::QuickCaptured(result) => match result {
+                    Ok(path) => {
+                        self.capture_modal = None;
+                        self.status_notice = Some(format!("Captured to {}", path.as_str()));
+                        self.bump_pages_mutation();
+                        self.refresh_pages();
+                        self.refresh_folders();
+                        self.refresh_tags();
+                        self.refresh_todos();
+                        self.refresh_home_todos();
+                        let reload_open = self.doc.as_ref().is_some_and(|doc| {
+                            doc.path == path && !doc.dirty && !doc.save_in_flight
+                        });
+                        if reload_open {
+                            self.reload_page_if_clean(path.as_str());
+                        }
+                    }
+                    Err(message) => {
+                        if let Some(modal) = self.capture_modal.as_mut() {
+                            modal.saving = false;
+                            modal.error = Some(message);
+                        } else {
+                            self.status_notice = Some(format!("capture failed: {message}"));
+                        }
+                    }
+                },
                 AppMsg::TrashLoaded(items) => {
                     self.trash.items = items;
                     self.trash.loaded = true;
@@ -6990,6 +7181,10 @@ impl RainApp {
             return true;
         }
         if ev.key == Key::Escape {
+            if self.capture_modal.is_some() {
+                self.close_capture_modal();
+                return true;
+            }
             if self.history_modal.is_some() {
                 self.close_history_modal();
                 return true;
@@ -7111,7 +7306,9 @@ impl RainApp {
                 true
             }
             ('n', true) => {
-                self.create_untitled_spreadsheet();
+                if self.capture_modal.is_none() {
+                    self.open_capture_modal();
+                }
                 true
             }
             ('s', false) => {
@@ -7335,6 +7532,132 @@ async fn try_discover_local(vault_path: &Path, token_override: Option<&str>) -> 
     Some(client)
 }
 
+fn parse_capture_query_tags(raw: &str) -> Result<Vec<String>, String> {
+    let mut tags = Vec::new();
+    for token in raw.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let Some(tag) = normalize_tag(token) else {
+            return Err(format!("Invalid tag '{token}'"));
+        };
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    Ok(tags)
+}
+
+fn append_capture_tags(text: &str, tags: &[String]) -> String {
+    if tags.is_empty() {
+        return text.to_owned();
+    }
+    let existing = extract_tags(text);
+    let mut suffix = String::new();
+    for tag in tags {
+        if existing.contains(tag) {
+            continue;
+        }
+        if !suffix.is_empty() {
+            suffix.push(' ');
+        }
+        suffix.push('#');
+        suffix.push_str(tag);
+    }
+    if suffix.is_empty() {
+        return text.to_owned();
+    }
+    if text.is_empty() {
+        suffix
+    } else {
+        format!("{text} {suffix}")
+    }
+}
+
+fn build_capture_blocks(raw_text: &str, is_todo: bool, tags: &[String]) -> Vec<Block> {
+    if is_todo {
+        let mut blocks = Vec::new();
+        for line in raw_text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+        {
+            let text = append_capture_tags(line, tags);
+            let id = format!("capture-{}", blocks.len());
+            blocks.push(Block {
+                id,
+                indent: 0,
+                kind: BlockKind::Todo {
+                    checked: false,
+                    text,
+                },
+            });
+        }
+        return blocks;
+    }
+    let text = append_capture_tags(raw_text, tags);
+    let path = PagePath::new("capture.md").expect("static capture path is valid");
+    let page = parse_markdown(path, PageRevision::new(1), &text);
+    page.blocks
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut block)| {
+            block.id = format!("capture-{index}");
+            block
+        })
+        .collect()
+}
+
+async fn append_captured_blocks(
+    client: &RainClient,
+    destination: CaptureDestination,
+    inbox_path: Option<PagePath>,
+    custom_path: Option<PagePath>,
+    blocks: &[Block],
+) -> Result<PagePath, String> {
+    match destination {
+        CaptureDestination::Today => {
+            let response = client
+                .open_or_create_daily_note(None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let path = response.page.path;
+            client
+                .append_blocks(&path, blocks, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(path)
+        }
+        CaptureDestination::Inbox | CaptureDestination::CustomPage => {
+            let path = match destination {
+                CaptureDestination::Inbox => {
+                    inbox_path.ok_or_else(|| "missing Inbox destination path".to_owned())?
+                }
+                CaptureDestination::CustomPage => {
+                    custom_path.ok_or_else(|| "missing custom destination path".to_owned())?
+                }
+                CaptureDestination::Today => unreachable!("matched non-Today destination"),
+            };
+            match client.append_blocks(&path, blocks, None).await {
+                Ok(_) => Ok(path),
+                Err(ClientError::NotFound(_)) => {
+                    client
+                        .create_page(&path, None, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    client
+                        .append_blocks(&path, blocks, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(path)
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+    }
+}
+
 fn setup(app: &mut RainApp, waker: Waker) {
     static WARMED: std::sync::Once = std::sync::Once::new();
     WARMED.call_once(|| {
@@ -7357,6 +7680,11 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
         }
     }
     let mut changed = false;
+    if app.pending_startup_capture {
+        app.pending_startup_capture = false;
+        app.open_capture_modal();
+        changed = true;
+    }
     if let Some(raw_url) = app.pending_startup_deep_link.take() {
         app.handle_deep_link(&raw_url, tx);
         changed = true;
@@ -7595,6 +7923,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(folder_modal::view_move_modal(state, &palette));
     } else if state.template_modal.is_some() {
         root = root.child(template_modal::view(state, &palette));
+    } else if state.capture_modal.is_some() {
+        root = root.child(capture_modal::view(state, &palette));
     } else if state.delete_modal.is_some() {
         root = root.child(delete_modal::view(state, &palette));
     } else if state.trash.pending_confirm.is_some() {

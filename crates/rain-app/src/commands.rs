@@ -82,10 +82,17 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         |s| s.open_template_modal(),
     ));
     items.push(menu_item(
+        "file.quick_capture",
+        "File",
+        "Quick Capture...",
+        Some("mod+shift+n"),
+        |s| s.open_capture_modal(),
+    ));
+    items.push(menu_item(
         "file.new_spreadsheet",
         "File",
         "New Spreadsheet",
-        Some("mod+shift+n"),
+        None,
         |s| s.create_untitled_spreadsheet(),
     ));
     items.push(menu_item(

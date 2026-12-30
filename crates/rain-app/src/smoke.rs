@@ -230,6 +230,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 40: Markdown Web Clipper modal, SSRF guard, clipping, and themes.
     scenario_38_web_clipper(&mut rt, tmp.path())?;
 
+    // Scenario 41: Quick Capture overlay shortcut, Today/Inbox capture, deep link, themes.
+    scenario_39_quick_capture(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -7486,5 +7489,176 @@ fn scenario_37_sheet_charts(
     });
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 37 (done)")?;
+    Ok(())
+}
+
+fn scenario_39_quick_capture(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    rt.update(|app, _tx| {
+        app.open_page("Welcome.md");
+    });
+    pump_until(rt, "scenario 40: open Welcome", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Welcome.md" && !doc.save_in_flight)
+    })?;
+    let open_before = rt.state.doc.as_ref().map(|doc| doc.path.clone());
+
+    // Cmd+Shift+N opens the Quick Capture overlay.
+    send_cmd(rt, 'n', true);
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "capture-modal",
+        "capture-mode-note",
+        "capture-mode-todo",
+        "capture-dest-today",
+        "capture-dest-inbox",
+        "capture-dest-custom",
+        "capture-text-input",
+        "capture-tags-input",
+        "capture-cancel-btn",
+        "capture-submit-btn",
+    ] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 40: missing {key}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 40 (capture open)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 40: key warnings opening capture: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    // Capture a Todo with #urgent to Today via Cmd+Enter; open Page stays put.
+    rt.click("capture-mode-todo");
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        if let Some(modal) = app.capture_modal.as_mut() {
+            modal.text_input.replace_text("Ship quick capture");
+            modal.tags_input.replace_text("urgent");
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|_app, tx| {
+        tx.focus("capture-text-input", false);
+    });
+    rt.frame(1.0 / 60.0);
+    send_key(
+        rt,
+        Key::Enter,
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    let daily = format!("Journal/{}.md", chrono::Local::now().format("%Y-%m-%d"));
+    let daily_status = format!("Captured to {daily}");
+    pump_until(rt, "scenario 40: Todo captured to Today", |app| {
+        app.capture_modal.is_none() && app.status_notice.as_deref() == Some(daily_status.as_str())
+    })?;
+    let disk = fs::read_to_string(vault.join(&daily)).map_err(|e| e.to_string())?;
+    if !disk.contains("- [ ] Ship quick capture #urgent") {
+        return Err(format!("scenario 40: daily note missing todo:\n{disk}"));
+    }
+    if rt.state.doc.as_ref().map(|doc| doc.path.clone()) != open_before {
+        return Err("scenario 40: capture navigated away from open Page".into());
+    }
+    if rt.state.active_view != ActiveView::Editor {
+        return Err("scenario 40: capture changed active view".into());
+    }
+    assert_no_overflows(rt, "scenario 40 (Todo to Today)")?;
+
+    // rain://capture deep link prefills and appends to the configured Inbox.
+    rt.update(|app, tx| {
+        app.handle_deep_link(
+            "rain://capture?text=Ship%20it&target=inbox&todo=false&tag=work",
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    let modal = rt
+        .state
+        .capture_modal
+        .as_ref()
+        .ok_or_else(|| "scenario 40: capture deep link did not open modal".to_owned())?;
+    if modal.text_input.text != "Ship it"
+        || modal.is_todo
+        || modal.destination != crate::ui::capture_modal::CaptureDestination::Inbox
+        || modal.tags_input.text != "#work"
+    {
+        return Err(format!(
+            "scenario 40: deep link prefill wrong: {:?} todo={} tags={:?}",
+            modal.text_input.text, modal.is_todo, modal.tags_input.text
+        ));
+    }
+    rt.click("capture-submit-btn");
+    pump_until(rt, "scenario 40: deep link captured to Inbox", |app| {
+        app.capture_modal.is_none()
+            && app.status_notice.as_deref() == Some("Captured to Capture.md")
+    })?;
+    let inbox = fs::read_to_string(vault.join("Capture.md")).map_err(|e| e.to_string())?;
+    if !inbox.contains("Ship it #work") {
+        return Err(format!(
+            "scenario 40: Capture.md missing captured note:\n{inbox}"
+        ));
+    }
+    if rt.state.active_view != ActiveView::Editor
+        || rt.state.doc.as_ref().map(|doc| doc.path.clone()) != open_before
+    {
+        return Err("scenario 40: deep link capture changed the open Page".into());
+    }
+    assert_no_overflows(rt, "scenario 40 (deep link Inbox)")?;
+
+    // Zero overflow and key warnings across all 4 presets in Light and Dark with custom path.
+    send_cmd(rt, 'n', true);
+    rt.frame(1.0 / 60.0);
+    rt.click("capture-dest-custom");
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        if let Some(modal) = app.capture_modal.as_mut() {
+            modal.custom_path.replace_text("Projects/Idea.md");
+            modal.tags_input.replace_text("#work #idea");
+            modal.error = Some("Could not save capture".to_owned());
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 40 (capture {preset:?} {mode:?})"))?;
+            if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                return Err(format!(
+                    "scenario 40: key warnings in capture {preset:?} {mode:?}: {:?}",
+                    rt.key_warnings()
+                ));
+            }
+            for key in ["capture-modal", "capture-custom-path", "capture-error"] {
+                if rt.find(key).is_none() {
+                    return Err(format!("scenario 40: missing {key} in {preset:?} {mode:?}"));
+                }
+            }
+        }
+    }
+    send_key(rt, Key::Escape, Mods::default());
+    if rt.state.capture_modal.is_some() {
+        return Err("scenario 40: Escape did not close capture modal".into());
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 40 (done)")?;
     Ok(())
 }

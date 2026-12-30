@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rain_app::app::{
-    ActiveView, AppMsg, ConnectionInfo, HistoryModalTab, QueryEmbedState, RainApp, SheetEmbedState,
-    app_spec, app_titlebar,
+    ActiveView, AppMsg, CaptureDestination, ConnectionInfo, HistoryModalTab, QueryEmbedState,
+    RainApp, SheetEmbedState, app_spec, app_titlebar,
 };
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
 use rain_app::updater::AvailableUpdate;
@@ -6982,4 +6982,178 @@ fn clip_modal_shortcut_ssrf_sample_article_and_themes() {
         app.settings.theme = ThemeMode::System;
     });
     rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn quick_capture_overlay_todo_to_today_and_theme_layout() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    // Open a Page so we can prove capturing to Today leaves it untouched.
+    rt.update(|app, _tx| app.open_page("Welcome.md"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Welcome.md" && !doc.save_in_flight)
+    });
+    rt.frame(1.0 / 60.0);
+    let open_before = rt.state.doc.as_ref().unwrap().path.clone();
+
+    // Cmd+Shift+N opens Quick Capture.
+    send_cmd(&mut rt, 'n', true);
+    assert!(rt.state.capture_modal.is_some());
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "capture-modal",
+        "capture-mode-note",
+        "capture-mode-todo",
+        "capture-dest-today",
+        "capture-dest-inbox",
+        "capture-dest-custom",
+        "capture-text-input",
+        "capture-tags-input",
+        "capture-cancel-btn",
+        "capture-submit-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key}");
+    }
+    assert!(rt.find("capture-custom-path").is_none());
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    // Choose Todo, keep Today, enter text and tag, then capture.
+    rt.click("capture-mode-todo");
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        let modal = app.capture_modal.as_mut().unwrap();
+        assert_eq!(modal.destination, CaptureDestination::Today);
+        modal.text_input.replace_text("Pay rent");
+        modal.tags_input.replace_text("#urgent");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("capture-submit-btn");
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let daily_path = format!("Daily/{today}.md");
+    let expected_status = format!("Captured to {daily_path}");
+    pump_until(&mut rt, |app| {
+        app.capture_modal.is_none()
+            && app.status_notice.as_deref() == Some(expected_status.as_str())
+    });
+    assert_eq!(rt.state.active_view, ActiveView::Editor);
+    assert_eq!(
+        rt.state.doc.as_ref().map(|doc| doc.path.clone()),
+        Some(open_before)
+    );
+    let disk = fs::read_to_string(tmp.path().join(&daily_path)).unwrap();
+    assert!(disk.contains("- [ ] Pay rent #urgent"), "{disk}");
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    // Zero overflow and key warnings across all 4 presets in Light and Dark, including
+    // the conditional custom-path field and inline error.
+    send_cmd(&mut rt, 'n', true);
+    rt.frame(1.0 / 60.0);
+    rt.click("capture-dest-custom");
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        let modal = app.capture_modal.as_mut().unwrap();
+        modal.custom_path.replace_text("Projects/Ideas.md");
+        modal.tags_input.replace_text("#work #idea");
+        modal.error = Some("Could not save capture".to_owned());
+    });
+    rt.frame(1.0 / 60.0);
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("capture-modal").is_some());
+            assert!(rt.find("capture-custom-path").is_some());
+            assert!(rt.find("capture-error").is_some());
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "capture modal overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "capture modal key warnings ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Custom page destination creates a missing Page and appends the captured note.
+    rt.update(|app, _tx| {
+        let modal = app.capture_modal.as_mut().unwrap();
+        modal.error = None;
+        modal.text_input.replace_text("## Idea\n\nCapture anywhere");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("capture-submit-btn");
+    let custom_status = "Captured to Projects/Ideas.md";
+    pump_until(&mut rt, |app| {
+        app.capture_modal.is_none() && app.status_notice.as_deref() == Some(custom_status)
+    });
+    let custom = fs::read_to_string(tmp.path().join("Projects/Ideas.md")).unwrap();
+    assert!(custom.contains("Capture anywhere #work #idea"), "{custom}");
+    assert_eq!(
+        rt.state.doc.as_ref().map(|doc| doc.path.clone()),
+        Some(PagePath::new("Welcome.md").unwrap())
+    );
+
+    // Cancel closes the modal without capturing.
+    send_cmd(&mut rt, 'n', true);
+    rt.frame(1.0 / 60.0);
+    rt.click("capture-cancel-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.capture_modal.is_none());
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+}
+
+#[test]
+fn quick_capture_deep_link_prefills_and_appends_to_inbox() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+    assert_eq!(rt.state.active_view, ActiveView::Home);
+
+    rt.update(|app, tx| {
+        assert!(app.handle_deep_link(
+            "rain://capture?text=Ship%20it&target=inbox&todo=false&tag=work",
+            tx
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("capture-modal").is_some());
+    let modal = rt.state.capture_modal.as_ref().unwrap();
+    assert_eq!(modal.text_input.text, "Ship it");
+    assert!(!modal.is_todo);
+    assert_eq!(modal.destination, CaptureDestination::Inbox);
+    assert_eq!(modal.tags_input.text, "#work");
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    rt.click("capture-submit-btn");
+    pump_until(&mut rt, |app| {
+        app.capture_modal.is_none() && app.status_notice.as_deref() == Some("Captured to Inbox.md")
+    });
+    assert_eq!(rt.state.active_view, ActiveView::Home);
+    let inbox = fs::read_to_string(tmp.path().join("Inbox.md")).unwrap();
+    assert!(inbox.contains("Ship it #work"), "{inbox}");
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
 }

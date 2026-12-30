@@ -347,6 +347,7 @@ fn remote_tab_view(
                 .child(
                     text_input(&state.pair_modal.remote_uri_input, body_style)
                         .key("pair-remote-uri-input")
+                        .label("Pairing URI")
                         .grow(1.0)
                         .min_w(0.0)
                         .px(8.0)
@@ -379,6 +380,7 @@ fn remote_tab_view(
         .child(
             text_input(&state.pair_modal.remote_url_input, body_style)
                 .key("pair-remote-url-input")
+                .label("Remote server URL")
                 .w_full()
                 .px(8.0)
                 .py(6.0)
@@ -394,6 +396,7 @@ fn remote_tab_view(
         .child(
             text_input(&state.pair_modal.remote_token_input, body_style)
                 .key("pair-remote-token-input")
+                .label("Remote bearer token")
                 .w_full()
                 .px(8.0)
                 .py(6.0)
