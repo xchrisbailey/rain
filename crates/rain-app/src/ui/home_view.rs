@@ -1045,6 +1045,7 @@ fn build_folders_card(
 
     let mut card = card_shell("home-folders-card", palette).child(
         row()
+            .key("home-folders-header")
             .w_full()
             .justify_between()
             .center_y()
@@ -1082,6 +1083,7 @@ fn build_folders_card(
     if state.folders.is_empty() {
         card = card.child(
             row()
+                .key("home-folders-empty")
                 .w_full()
                 .gap(10.0)
                 .justify_between()
@@ -1117,8 +1119,11 @@ fn build_folders_card(
         return card;
     }
 
-    for chunk in state.folders.chunks(2) {
-        let mut grid_row = row().w_full().gap(10.0);
+    for (row_index, chunk) in state.folders.chunks(2).enumerate() {
+        let mut grid_row = row()
+            .key(format!("home-folders-row-{row_index}"))
+            .w_full()
+            .gap(10.0);
         for folder in chunk {
             let (fg, soft_bg) = palette.folder_color(folder.color.as_deref());
             let ic = icons::folder_icon_by_slug(folder.icon.as_deref());
@@ -1213,7 +1218,11 @@ fn build_folders_card(
             grid_row = grid_row.child(tile);
         }
         if chunk.len() == 1 {
-            grid_row = grid_row.child(el().grow(1.0).min_w(0.0));
+            grid_row = grid_row.child(
+                el().key(format!("home-folders-filler-{row_index}"))
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
         }
         card = card.child(grid_row);
     }
@@ -1232,7 +1241,7 @@ fn build_schedule_card(
 ) -> El {
     let today = Local::now().date_naive();
     let today_count = state.today_calendar_event_count();
-    let mut header_actions = row().gap(4.0).center_y();
+    let mut header_actions = row().key("home-schedule-actions").gap(4.0).center_y();
     if state.calendar.status.permission == CalendarPermission::Authorized {
         header_actions = header_actions.child(
             el().key("home-calendar-sync-btn")
@@ -1278,13 +1287,15 @@ fn build_schedule_card(
         );
 
     let mut title_group = row()
+        .key("home-schedule-title")
         .gap(7.0)
         .center_y()
         .child(icon(&icons::CALENDAR, 14.0).color(palette.accent))
         .child(text("Schedule").font(card_title_style).color(palette.fg));
     if today_count > 0 {
         title_group = title_group.child(
-            el().px(6.0)
+            el().key("home-schedule-today-badge")
+                .px(6.0)
                 .py(1.0)
                 .radius(palette.badge_radius)
                 .fill(palette.accent_soft)
@@ -1298,6 +1309,7 @@ fn build_schedule_card(
 
     let mut card = card_shell("home-schedule-card", palette).child(
         row()
+            .key("home-schedule-header")
             .w_full()
             .justify_between()
             .center_y()
@@ -1309,6 +1321,7 @@ fn build_schedule_card(
         CalendarPermission::NotDetermined | CalendarPermission::Unknown => {
             return card.child(
                 row()
+                    .key("home-schedule-connect")
                     .w_full()
                     .gap(10.0)
                     .justify_between()
@@ -1344,6 +1357,7 @@ fn build_schedule_card(
         CalendarPermission::Denied | CalendarPermission::Restricted => {
             return card.child(
                 row()
+                    .key("home-schedule-denied")
                     .w_full()
                     .gap(10.0)
                     .justify_between()
@@ -1398,6 +1412,7 @@ fn build_schedule_card(
         CalendarPermission::Unavailable => {
             return card.child(
                 text("Calendar sync is unavailable on this server.")
+                    .key("home-schedule-unavailable")
                     .font(body_style)
                     .color(palette.fg_subtle),
             );

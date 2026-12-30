@@ -3983,7 +3983,8 @@ fn scenario_23_settings_and_vault_switcher(
     });
     rt.click("settings-switch-vault-btn");
     pump_until(rt, "scenario 29: Vault B boots", |app| {
-        app.current_vault_path() == vault_b
+        !app.vault_switch_in_flight
+            && app.current_vault_path() == vault_b
             && app
                 .pages
                 .iter()
@@ -4018,7 +4019,8 @@ fn scenario_23_settings_and_vault_switcher(
     rt.frame(1.0 / 60.0);
     rt.click("settings-recent-vault-1");
     pump_until(rt, "scenario 29: Vault A reopens", |app| {
-        app.current_vault_path() == vault_a
+        !app.vault_switch_in_flight
+            && app.current_vault_path() == vault_a
             && app
                 .pages
                 .iter()

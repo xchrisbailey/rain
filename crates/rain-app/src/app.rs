@@ -11,14 +11,14 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
-    AppSettings, AttachmentInfo, AttachmentPath, CalendarEvent, CalendarPermission,
+    AppSettings, AttachmentInfo, AttachmentPath, Block, CalendarEvent, CalendarPermission,
     CalendarPreferences, CalendarSource, CalendarSyncStatus, ConnectionMode,
     CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet, FolderPath,
-    FolderSummary, ImportPlan, Page, PagePath, PageRevision, PageSummary, RestoreOutcome,
-    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary,
-    ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent, VaultItemPath,
-    default_settings_path, resolve_attachment_path, resolve_vault_path_from_env,
+    FolderSummary, Frontmatter, ImportPlan, Page, PagePath, PageRevision, PageSummary,
+    RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences,
+    TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent,
+    VaultItemPath, default_settings_path, resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -277,6 +277,14 @@ pub struct ConnectionInfo {
     pub embedded_server: Option<ServerHandle>,
 }
 
+/// Captured unsaved page state flushed against the outgoing server during a vault switch.
+struct DirtyPageSnapshot {
+    path: PagePath,
+    expected_rev: Option<PageRevision>,
+    frontmatter: Frontmatter,
+    blocks: Vec<Block>,
+}
+
 /// Cached load state for an image attachment rendered inside the editor.
 #[derive(Clone)]
 pub enum AttachmentImageState {
@@ -460,6 +468,17 @@ pub enum AppMsg {
         token: String,
         device_id: Option<String>,
     },
+    VaultSwitched {
+        target_path: PathBuf,
+        server_handle: Box<ServerHandle>,
+        client: Box<RainClient>,
+        url: String,
+        settings: Box<AppSettings>,
+    },
+    VaultSwitchFailed {
+        error: String,
+        restored_server: Option<Box<ServerHandle>>,
+    },
     PairError(String),
     ImportPlanned {
         task: u64,
@@ -545,6 +564,7 @@ pub struct RainApp {
     pub delete_modal: Option<DeleteModalState>,
     pub quit_confirm: Option<QuitConfirmState>,
     pub pending_leave: Option<PendingLeave>,
+    pub vault_switch_in_flight: bool,
     pub persistence_flush: Option<mpsc::Receiver<()>>,
     pub quit_discarding_sheets: bool,
     pub drag_over_target: Option<DropTarget>,
@@ -808,6 +828,7 @@ impl RainApp {
             delete_modal: None,
             quit_confirm: None,
             pending_leave: None,
+            vault_switch_in_flight: false,
             persistence_flush: None,
             quit_discarding_sheets: false,
             drag_over_target: None,
@@ -3130,119 +3151,211 @@ impl RainApp {
     }
 
     /// Switches to a local vault directory, creating it if necessary.
+    ///
+    /// Only fast in-memory checks run here; path validation, dirty-page flush, server
+    /// shutdown/startup, and settings persistence run on the Tokio runtime and report back
+    /// through [`AppMsg::VaultSwitched`] / [`AppMsg::VaultSwitchFailed`].
     pub fn switch_vault(&mut self, target_path: PathBuf) -> Result<(), String> {
         if target_path.as_os_str().is_empty() {
             let err = "Vault folder path cannot be empty".to_owned();
             self.set_settings_error(err.clone());
             return Err(err);
         }
+        if self.has_unsaved_sheet_edits() {
+            let err = "Save Spreadsheet edits before switching vaults".to_owned();
+            self.set_settings_error(err.clone());
+            return Err(err);
+        }
+        if self.vault_switch_in_flight {
+            let err = "A vault switch is already in progress".to_owned();
+            self.set_settings_error(err.clone());
+            return Err(err);
+        }
+
+        // Persist the active page before tearing down the old server so no edits are lost.
+        let dirty_page = self.doc.as_ref().and_then(|doc| {
+            (doc.dirty || doc.save_in_flight).then(|| DirtyPageSnapshot {
+                path: doc.path.clone(),
+                expected_rev: if doc.save_in_flight {
+                    None
+                } else {
+                    Some(doc.rev)
+                },
+                frontmatter: doc.build_frontmatter(),
+                blocks: doc.to_core_blocks(),
+            })
+        });
+        let old_vault = self.current_vault_path();
+        let old_client = self.client.clone();
+        let old_server = self.connection.embedded_server.take();
+        if let Some(task) = self.ws_task.take() {
+            task.abort();
+        }
+        let settings = self.settings.clone();
+        let settings_path = self.settings_path.clone();
+        let persistence_flush = self.persistence.flush_receiver();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+
+        self.vault_switch_in_flight = true;
         if let Some(modal) = self.settings_modal.as_mut() {
             modal.switching_vault = true;
             modal.error_msg = None;
             modal.status_msg = None;
         }
-        let result = self.switch_vault_inner(target_path);
-        let success_label = result
-            .as_ref()
-            .ok()
-            .map(|()| format!("Switched to {}", self.current_vault_path().display()));
-        if let Some(modal) = self.settings_modal.as_mut() {
-            modal.switching_vault = false;
-            match &result {
-                Ok(()) => {
-                    modal.error_msg = None;
-                    modal.status_msg = success_label;
+
+        self.rt.spawn(async move {
+            let fail = |error: String, restored_server: Option<ServerHandle>| {
+                let _ = tx.send(AppMsg::VaultSwitchFailed {
+                    error,
+                    restored_server: restored_server.map(Box::new),
+                });
+                if let Some(ref w) = waker {
+                    w();
+                }
+            };
+            let mut restored_server = old_server;
+
+            let path_check = target_path.clone();
+            let validated = tokio::task::spawn_blocking(move || {
+                if path_check.exists() && !path_check.is_dir() {
+                    return Err(format!("{} is not a folder", path_check.display()));
+                }
+                fs::create_dir_all(&path_check).map_err(|err| {
+                    format!(
+                        "Could not create vault folder {}: {err}",
+                        path_check.display()
+                    )
+                })
+            })
+            .await;
+            match validated {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    fail(error, restored_server);
+                    return;
                 }
                 Err(err) => {
-                    modal.error_msg = Some(err.clone());
-                    modal.status_msg = None;
+                    fail(
+                        format!("Could not prepare vault folder: {err}"),
+                        restored_server,
+                    );
+                    return;
                 }
             }
-        }
-        result
+
+            if let Some(dirty) = dirty_page {
+                let saved = old_client
+                    .update_page_blocks(
+                        &dirty.path,
+                        &dirty.frontmatter,
+                        &dirty.blocks,
+                        dirty.expected_rev,
+                    )
+                    .await;
+                if let Err(err) = saved {
+                    fail(
+                        format!(
+                            "Could not save {} before switching vaults: {err}",
+                            dirty.path.as_str()
+                        ),
+                        restored_server,
+                    );
+                    return;
+                }
+            }
+
+            if let Some(server) = restored_server.take() {
+                server.shutdown().await;
+            }
+
+            let mut cfg = ServerConfig::new(target_path.clone());
+            cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+            cfg.seed_if_empty = true;
+            cfg.enable_watcher = true;
+            cfg.enable_calendar = true;
+            let server_handle = match RainServer::start(cfg).await {
+                Ok(handle) => handle,
+                Err(err) => {
+                    fail(
+                        format!("Could not open vault {}: {err}", target_path.display()),
+                        None,
+                    );
+                    return;
+                }
+            };
+            let url = server_handle.base_url().to_owned();
+            let client = RainClient::new(&url, server_handle.local_token());
+
+            if tokio::task::spawn_blocking(move || {
+                let _ = persistence_flush.recv();
+            })
+            .await
+            .is_err()
+            {
+                let _ = server_handle.shutdown().await;
+                fail("Could not flush pending settings".to_owned(), None);
+                return;
+            }
+
+            let mut settings = settings;
+            settings.vault_path = Some(target_path.clone());
+            settings.connection_mode = ConnectionMode::Local;
+            settings.last_open_page = None;
+            settings.record_recent_vault(old_vault);
+            settings.record_recent_vault(target_path.clone());
+            let save_settings = settings.clone();
+            let save_path = settings_path.clone();
+            let save_result =
+                tokio::task::spawn_blocking(move || AppSettings::save(&save_settings, &save_path))
+                    .await;
+            match save_result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    let _ = server_handle.shutdown().await;
+                    fail(format!("Could not save settings: {err}"), None);
+                    return;
+                }
+                Err(err) => {
+                    let _ = server_handle.shutdown().await;
+                    fail(format!("Could not save settings: {err}"), None);
+                    return;
+                }
+            }
+
+            let _ = tx.send(AppMsg::VaultSwitched {
+                target_path,
+                server_handle: Box::new(server_handle),
+                client: Box::new(client),
+                url,
+                settings: Box::new(settings),
+            });
+            if let Some(ref w) = waker {
+                w();
+            }
+        });
+        Ok(())
     }
 
-    fn switch_vault_inner(&mut self, target_path: PathBuf) -> Result<(), String> {
-        if target_path.exists() && !target_path.is_dir() {
-            return Err(format!("{} is not a folder", target_path.display()));
-        }
-        fs::create_dir_all(&target_path).map_err(|err| {
-            format!(
-                "Could not create vault folder {}: {err}",
-                target_path.display()
-            )
-        })?;
-        if self.has_unsaved_sheet_edits() {
-            return Err("Save Spreadsheet edits before switching vaults".to_owned());
-        }
-
-        // Persist the active page before tearing down the old server so no edits are lost.
-        if let Some(doc) = self.doc.as_ref()
-            && (doc.dirty || doc.save_in_flight)
-        {
-            let path = doc.path.clone();
-            let frontmatter = doc.build_frontmatter();
-            let blocks = doc.to_core_blocks();
-            let base_rev = if doc.save_in_flight {
-                None
-            } else {
-                Some(doc.rev)
-            };
-            let saved = self
-                .rt
-                .block_on(
-                    self.client
-                        .update_page_blocks(&path, &frontmatter, &blocks, base_rev),
-                )
-                .map_err(|err| {
-                    format!(
-                        "Could not save {} before switching vaults: {err}",
-                        path.as_str()
-                    )
-                })?;
-            if let Some(doc) = self.doc.as_mut()
-                && doc.path == path
-            {
-                doc.rev = saved.rev;
-                doc.dirty = false;
-                doc.dirty_since = None;
-                doc.save_in_flight = false;
-                doc.conflict = None;
-            }
-        }
-
-        let old_vault = self.current_vault_path();
-        let old_server = self.connection.embedded_server.take();
-        if let Some(task) = self.ws_task.take() {
-            task.abort();
-        }
-        if let Some(server) = old_server {
-            self.rt.block_on(server.shutdown());
-        }
-
-        let mut cfg = ServerConfig::new(target_path.clone());
-        cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        cfg.seed_if_empty = true;
-        cfg.enable_watcher = true;
-        cfg.enable_calendar = true;
-        let handle = self
-            .rt
-            .block_on(RainServer::start(cfg))
-            .map_err(|err| format!("Could not open vault {}: {err}", target_path.display()))?;
-        let server_url = handle.base_url().to_owned();
-        let new_client = RainClient::new(handle.base_url(), handle.local_token());
-        let connection = ConnectionInfo {
-            mode: ConnectionMode::Local,
-            server_url,
-            ws_connected: false,
-            embedded_server: Some(handle),
-        };
-
+    fn apply_vault_switched(
+        &mut self,
+        target_path: PathBuf,
+        server_handle: ServerHandle,
+        client: RainClient,
+        url: String,
+        settings: AppSettings,
+    ) {
         let (new_tx, new_rx) = mpsc::channel();
         self.msg_tx = new_tx;
         self.msg_rx = new_rx;
-        self.client = new_client;
-        self.connection = connection;
+        self.client = client;
+        self.connection = ConnectionInfo {
+            mode: ConnectionMode::Local,
+            server_url: url,
+            ws_connected: false,
+            embedded_server: Some(server_handle),
+        };
+        self.settings = settings;
 
         self.pages.clear();
         self.spreadsheets.clear();
@@ -3294,27 +3407,33 @@ impl RainApp {
         self.spreadsheets_mutation_epoch = 0;
         self.folders_list_next_request = 0;
         self.folders_list_applied_request = 0;
-
-        self.settings.vault_path = Some(target_path.clone());
-        self.settings.connection_mode = ConnectionMode::Local;
-        self.settings.last_open_page = None;
-        self.settings.record_recent_vault(old_vault);
-        self.settings.record_recent_vault(target_path.clone());
-        self.persistence.flush();
-        AppSettings::save(&self.settings, &self.settings_path)
-            .map_err(|err| format!("Could not save settings: {err}"))?;
+        self.vault_switch_in_flight = false;
 
         if let Some(modal) = self.settings_modal.as_mut() {
+            modal.switching_vault = false;
+            modal.error_msg = None;
+            modal.status_msg = Some(format!("Switched to {}", target_path.display()));
             modal
                 .vault_path_input
                 .replace_text(target_path.to_string_lossy().into_owned());
-            modal.status_msg = None;
         }
 
         self.start_ws_forwarder();
         self.refresh_all();
         self.load_settings_preferences();
-        Ok(())
+    }
+
+    fn apply_vault_switch_failed(&mut self, error: String, restored_server: Option<ServerHandle>) {
+        if let Some(server) = restored_server {
+            self.connection.embedded_server = Some(server);
+        }
+        self.vault_switch_in_flight = false;
+        if let Some(modal) = self.settings_modal.as_mut() {
+            modal.switching_vault = false;
+            modal.error_msg = Some(error);
+            modal.status_msg = None;
+        }
+        self.start_ws_forwarder();
     }
 
     /// Returns from a remote server to a local embedded vault.
@@ -4708,6 +4827,21 @@ impl RainApp {
                     device_id,
                 } => {
                     self.apply_remote_switch(url, token, device_id);
+                }
+                AppMsg::VaultSwitched {
+                    target_path,
+                    server_handle,
+                    client,
+                    url,
+                    settings,
+                } => {
+                    self.apply_vault_switched(target_path, *server_handle, *client, url, *settings);
+                }
+                AppMsg::VaultSwitchFailed {
+                    error,
+                    restored_server,
+                } => {
+                    self.apply_vault_switch_failed(error, restored_server.map(|server| *server));
                 }
                 AppMsg::PairError(msg) => {
                     self.pair_modal.status_msg = Some(msg);

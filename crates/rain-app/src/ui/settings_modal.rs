@@ -247,6 +247,7 @@ fn vault_tab(
         });
 
     let path_row = row()
+        .key("settings-vault-path-row")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
@@ -272,46 +273,52 @@ fn vault_tab(
                 ),
         );
 
-    let choose_row = row().w_full().min_w(0.0).gap(8.0).center_y().child(
-        palette
-            .style_control(
-                el().key("settings-choose-vault-btn")
-                    .role("button")
-                    .label("Choose Rain Vault Folder")
-                    .px(10.0)
-                    .py(6.0)
-                    .fill(palette.well)
-                    .border(1.0, palette.border)
-                    .hover(palette.surface_hover),
-            )
-            .on_press(|_app: &mut RainApp, tx: &mut Tx| {
-                tx.open_folder::<RainApp>(
-                    FileDialogOptions {
-                        title: "Choose Rain Vault Folder".into(),
-                        ..FileDialogOptions::default()
-                    },
-                    |app, result, _tx| match result {
-                        Ok(Some(path)) => {
-                            let _ = app.switch_vault(path);
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            app.set_settings_error(format!("Folder picker failed: {error}"));
-                        }
-                    },
-                );
-            })
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(icon(&icons::FOLDER_OPEN, 13.0).color(palette.fg_muted))
-                    .child(text("Choose Folder…").font(small_style).color(palette.fg)),
-            ),
-    );
+    let choose_row = row()
+        .key("settings-choose-vault-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            palette
+                .style_control(
+                    el().key("settings-choose-vault-btn")
+                        .role("button")
+                        .label("Choose Rain Vault Folder")
+                        .px(10.0)
+                        .py(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover),
+                )
+                .on_press(|_app: &mut RainApp, tx: &mut Tx| {
+                    tx.open_folder::<RainApp>(
+                        FileDialogOptions {
+                            title: "Choose Rain Vault Folder".into(),
+                            ..FileDialogOptions::default()
+                        },
+                        |app, result, _tx| match result {
+                            Ok(Some(path)) => {
+                                let _ = app.switch_vault(path);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                app.set_settings_error(format!("Folder picker failed: {error}"));
+                            }
+                        },
+                    );
+                })
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::FOLDER_OPEN, 13.0).color(palette.fg_muted))
+                        .child(text("Choose Folder…").font(small_style).color(palette.fg)),
+                ),
+        );
 
     let recent = if state.settings.recent_vaults.is_empty() {
-        col().w_full().child(
+        col().key("settings-recent-empty").w_full().child(
             text("No recent vaults yet.")
                 .font(small_style)
                 .color(palette.fg_subtle),
@@ -371,12 +378,14 @@ fn vault_tab(
     };
 
     col()
+        .key("settings-vault-tab")
         .w_full()
         .min_w(0.0)
         .gap(10.0)
         .child(current_card)
         .child(
             text("SWITCH VAULT")
+                .key("settings-switch-vault-heading")
                 .font(palette.ui_font(10.5, 620.0).tracking(0.8))
                 .color(palette.fg_subtle),
         )
@@ -384,6 +393,7 @@ fn vault_tab(
         .child(choose_row)
         .child(
             text("RECENT VAULTS")
+                .key("settings-recent-heading")
                 .font(palette.ui_font(10.5, 620.0).tracking(0.8))
                 .color(palette.fg_subtle),
         )
@@ -512,6 +522,7 @@ fn folders_tab(
     );
 
     let mut content = col()
+        .key("settings-folders-tab")
         .w_full()
         .min_w(0.0)
         .gap(8.0)
@@ -589,7 +600,12 @@ fn appearance_tab(
 ) -> El {
     let current_mode = state.settings.theme;
 
-    let mut modes = row().w_full().min_w(0.0).gap(6.0).center_y();
+    let mut modes = row()
+        .key("settings-theme-modes")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y();
     for (mode, label, key, glyph) in [
         (
             ThemeMode::System,
@@ -695,23 +711,27 @@ fn appearance_tab(
     }
 
     col()
+        .key("settings-appearance-tab")
         .w_full()
         .min_w(0.0)
         .gap(10.0)
         .child(
             text("APPEARANCE")
+                .key("settings-appearance-heading")
                 .font(palette.ui_font(10.5, 620.0).tracking(0.8))
                 .color(palette.fg_subtle),
         )
         .child(modes)
         .child(
             text("THEME PRESET")
+                .key("settings-preset-heading")
                 .font(palette.ui_font(10.5, 620.0).tracking(0.8))
                 .color(palette.fg_subtle),
         )
         .child(presets)
         .child(
             text("Theme presets combine with the System, Light, or Dark mode.")
+                .key("settings-preset-note")
                 .font(small_style)
                 .color(palette.fg_subtle)
                 .wrap(),
@@ -761,6 +781,7 @@ fn connection_tab(
     };
 
     let status_card = col()
+        .key("settings-connection-status")
         .w_full()
         .min_w(0.0)
         .padding(10.0)
@@ -791,7 +812,12 @@ fn connection_tab(
                 ),
         );
 
-    let mut actions = row().w_full().min_w(0.0).gap(8.0).center_y();
+    let mut actions = row()
+        .key("settings-connection-actions")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y();
     actions = actions.child(
         palette
             .style_cta(
@@ -842,17 +868,20 @@ fn connection_tab(
     }
 
     col()
+        .key("settings-connection-tab")
         .w_full()
         .min_w(0.0)
         .gap(10.0)
         .child(
             text("CONNECTION")
+                .key("settings-connection-heading")
                 .font(palette.ui_font(10.5, 620.0).tracking(0.8))
                 .color(palette.fg_subtle),
         )
         .child(status_card)
         .child(
             text("Pair another device over Tailscale or connect directly to a remote Rain server.")
+                .key("settings-connection-note")
                 .font(small_style)
                 .color(palette.fg_muted)
                 .wrap(),

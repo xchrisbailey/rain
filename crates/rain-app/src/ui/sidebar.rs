@@ -903,17 +903,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let recent = vault_items::recent_items(state, 3);
     if !recent.is_empty() {
         let now = Utc::now();
-        tree = tree.child(el().w_full().h(12.0)).child(
-            row()
-                .key("sidebar-recent-header")
-                .w_full()
-                .px(8.0)
-                .pb(4.0)
-                .justify_between()
-                .center_y()
-                .child(text("RECENT").font(section_style).color(palette.fg_subtle))
-                .child(icon(&icons::CLOCK, 11.5).color(palette.fg_subtle)),
-        );
+        tree = tree
+            .child(el().key("sidebar-recent-spacer").w_full().h(12.0))
+            .child(
+                row()
+                    .key("sidebar-recent-header")
+                    .w_full()
+                    .px(8.0)
+                    .pb(4.0)
+                    .justify_between()
+                    .center_y()
+                    .child(text("RECENT").font(section_style).color(palette.fg_subtle))
+                    .child(icon(&icons::CLOCK, 11.5).color(palette.fg_subtle)),
+            );
         for info in recent {
             let item_open = info.item.clone();
             let age_label = info
@@ -1280,7 +1282,11 @@ fn render_folder_node(
 
     // Prepend ancestor guide stems if nested inside a parent folder.
     if !ancestor_continues.is_empty() {
-        let mut r = row().w_full().min_w(0.0).center_y();
+        let mut r = row()
+            .key(format!("sidebar-folder-branch-{}", node.path))
+            .w_full()
+            .min_w(0.0)
+            .center_y();
         let last_idx = ancestor_continues.len() - 1;
         for (idx, &continues) in ancestor_continues.iter().enumerate() {
             if idx == last_idx {
@@ -1319,7 +1325,11 @@ fn render_folder_node(
             entry_idx += 1;
             let info = VaultItemInfo::from_page(page);
             let is_active = item_is_active(state, &info.item);
-            let mut r = row().w_full().min_w(0.0).center_y();
+            let mut r = row()
+                .key(format!("sidebar-folder-item-{}", info.item.as_str()))
+                .w_full()
+                .min_w(0.0)
+                .center_y();
             for &continues in &ancestor_continues {
                 r = r.child(ancestor_guide_stem(continues, palette.guide_line));
             }
@@ -1342,7 +1352,11 @@ fn render_folder_node(
             entry_idx += 1;
             let info = VaultItemInfo::from_spreadsheet(sheet);
             let is_active = item_is_active(state, &info.item);
-            let mut r = row().w_full().min_w(0.0).center_y();
+            let mut r = row()
+                .key(format!("sidebar-folder-item-{}", info.item.as_str()))
+                .w_full()
+                .min_w(0.0)
+                .center_y();
             for &continues in &ancestor_continues {
                 r = r.child(ancestor_guide_stem(continues, palette.guide_line));
             }

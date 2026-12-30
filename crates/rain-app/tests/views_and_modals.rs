@@ -4258,7 +4258,10 @@ fn settings_vault_switch_flushes_dirty_page_and_tracks_recent_vaults() {
     pump_until(&mut rt, |app| {
         app.pages.iter().any(|p| p.path.as_str() == "Alpha.md")
     });
-    rt.update(|app, _tx| app.open_page("Alpha.md"));
+    rt.update(|app, _tx| {
+        app.doc = None;
+        app.open_page("Alpha.md");
+    });
     pump_until(&mut rt, |app| {
         app.doc
             .as_ref()
@@ -4271,18 +4274,64 @@ fn settings_vault_switch_flushes_dirty_page_and_tracks_recent_vaults() {
     });
     assert!(rt.state.doc.as_ref().is_some_and(|doc| doc.dirty));
 
+    // An invalid target (existing regular file) fails asynchronously without losing the
+    // dirty page or the old embedded server.
+    let invalid_target = base.path().join("Not A Folder");
+    fs::write(&invalid_target, "file").unwrap();
+    rt.update(|app, _tx| app.open_settings_modal());
+    let mut invalid_outcome: Option<Result<(), String>> = None;
+    rt.update(|app, _tx| {
+        invalid_outcome = Some(app.switch_vault(invalid_target.clone()));
+        assert!(app.vault_switch_in_flight);
+    });
+    assert_eq!(invalid_outcome.unwrap(), Ok(()));
+    pump_until(&mut rt, |app| !app.vault_switch_in_flight);
+    assert!(
+        rt.state
+            .settings_modal
+            .as_ref()
+            .and_then(|modal| modal.error_msg.as_deref())
+            .is_some_and(|message| message.contains("is not a folder")),
+        "invalid target should surface an inline error"
+    );
+    assert_eq!(rt.state.current_vault_path(), vault_a);
+    assert!(
+        rt.state
+            .connection
+            .embedded_server
+            .as_ref()
+            .is_some_and(|server| server.vault_path() == &vault_a),
+        "old embedded server should be restored after a failed switch"
+    );
+    let doc_state = rt.state.doc.as_ref().map(|doc| {
+        (
+            doc.path.as_str().to_owned(),
+            doc.dirty,
+            doc.save_in_flight,
+            doc.blocks.first().map(|block| block.edit.text.clone()),
+        )
+    });
+    assert!(
+        rt.state.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Alpha.md"
+                && doc
+                    .blocks
+                    .first()
+                    .is_some_and(|block| block.edit.text.contains("Edited in A"))
+        }),
+        "edited page should remain open after a failed switch: {doc_state:?}"
+    );
+    rt.update(|app, _tx| app.close_settings_modal());
+
     let target_b = vault_b.clone();
     let mut switch_outcome: Option<Result<(), String>> = None;
     rt.update(|app, _tx| {
         switch_outcome = Some(app.switch_vault(target_b.clone()));
+        assert!(app.vault_switch_in_flight);
     });
     assert_eq!(switch_outcome.unwrap(), Ok(()));
+    pump_until(&mut rt, |app| !app.vault_switch_in_flight);
 
-    let disk_a = fs::read_to_string(vault_a.join("Alpha.md")).unwrap();
-    assert!(
-        disk_a.contains("Edited in A"),
-        "dirty page was not flushed before switching:\n{disk_a}"
-    );
     assert!(vault_b.is_dir(), "new vault directory should be created");
     assert_eq!(rt.state.active_view, ActiveView::Home);
     assert!(rt.state.doc.is_none());
@@ -4293,6 +4342,11 @@ fn settings_vault_switch_flushes_dirty_page_and_tracks_recent_vaults() {
             .as_ref()
             .map(|server| server.vault_path().clone()),
         Some(vault_b.clone())
+    );
+    let disk_a = fs::read_to_string(vault_a.join("Alpha.md")).unwrap();
+    assert!(
+        disk_a.contains("Edited in A"),
+        "dirty page was not flushed before switching:\n{disk_a}"
     );
 
     pump_until(&mut rt, |app| {
@@ -4331,7 +4385,7 @@ fn settings_vault_switch_flushes_dirty_page_and_tracks_recent_vaults() {
 
     rt.click("settings-recent-vault-1");
     pump_until(&mut rt, |app| {
-        app.pages.iter().any(|p| p.path.as_str() == "Alpha.md")
+        !app.vault_switch_in_flight && app.pages.iter().any(|p| p.path.as_str() == "Alpha.md")
     });
     assert_eq!(rt.state.current_vault_path(), vault_a);
     assert!(

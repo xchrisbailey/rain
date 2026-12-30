@@ -38,7 +38,12 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         16.0
     };
 
-    let mut left_group = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
+    let mut left_group = row()
+        .key("editor-topbar-left")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y();
     if !state.sidebar_open {
         left_group = left_group.child(
             palette
@@ -196,6 +201,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let pin_target_page = doc.path.clone();
     let is_pinned = state.is_page_pinned(&doc.path);
     let right_group = row()
+        .key("editor-topbar-right")
         .gap(8.0)
         .center_y()
         .child(
