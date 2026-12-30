@@ -1465,6 +1465,42 @@ pub fn map_edit_op_through_structure(op: &EditOp, structure: &StructureChange) -
                 restore: restore.clone(),
             })
         }
+        EditOp::SetCharts { sheet, charts } => {
+            let Some(new_sheet) = crate::sheet_map::map_sheet(sheet, structure) else {
+                return EditOpMap::Refused(
+                    "A queued chart change was not applied because its Sheet was deleted elsewhere."
+                        .to_owned(),
+                );
+            };
+            let mut mapped = Vec::with_capacity(charts.len());
+            for chart in charts {
+                let (Some((_, r1, c1)), Some((_, r2, c2))) = (
+                    map(sheet, chart.range.start.row, chart.range.start.column),
+                    map(sheet, chart.range.end.row, chart.range.end.column),
+                ) else {
+                    return EditOpMap::Refused(
+                        "A queued chart change was not applied because its range was deleted elsewhere."
+                            .to_owned(),
+                    );
+                };
+                let Some(range) =
+                    rain_core::CellRange::new(CellRef::new(r1, c1), CellRef::new(r2, c2)).ok()
+                else {
+                    return EditOpMap::Refused(
+                        "A queued chart change was not applied because its range changed elsewhere."
+                            .to_owned(),
+                    );
+                };
+                mapped.push(rain_core::SheetChart {
+                    range,
+                    ..chart.clone()
+                });
+            }
+            EditOpMap::Mapped(EditOp::SetCharts {
+                sheet: new_sheet,
+                charts: mapped,
+            })
+        }
         EditOp::SetFrozen {
             sheet,
             frozen,

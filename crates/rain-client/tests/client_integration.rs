@@ -4440,3 +4440,88 @@ async fn client_conditional_formats_edit_undo_and_redo_round_trip() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_sheet_charts_round_trip_through_overview_and_reverse() {
+    use rain_core::{CellRange, ChartKind, EditBatch, EditOp, SheetChart, SpreadsheetPath};
+
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let path = SpreadsheetPath::new("Charts.sheet").unwrap();
+    let created = client
+        .create_spreadsheet(&path, Some("Data"))
+        .await
+        .unwrap();
+
+    let chart = SheetChart {
+        id: "c1".to_owned(),
+        kind: ChartKind::Bar,
+        range: CellRange::parse_a1("A1:B4").unwrap(),
+        title: "Monthly Spend".to_owned(),
+    };
+    let response = client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![EditOp::SetCharts {
+                    sheet: "Data".to_owned(),
+                    charts: vec![chart.clone()],
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(response.calculated, "{:?}", response.calculation_problem);
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert_eq!(overview.sheets.len(), 1);
+    assert_eq!(overview.sheets[0].charts, vec![chart.clone()]);
+    let disk = std::fs::read_to_string(tmp.path().join("Charts.sheet")).unwrap();
+    assert!(
+        disk.contains("@chart c1 bar A1:B4 \"Monthly Spend\""),
+        "{disk}"
+    );
+
+    // Undo through the reversing batch removes the chart and its directive.
+    let undone = client
+        .edit_spreadsheet(&path, &response.reverse)
+        .await
+        .unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert!(overview.sheets[0].charts.is_empty());
+    let disk = std::fs::read_to_string(tmp.path().join("Charts.sheet")).unwrap();
+    assert!(!disk.contains("@chart"), "{disk}");
+
+    // Redo through the reverse of the undo restores it.
+    client
+        .edit_spreadsheet(&path, &undone.reverse)
+        .await
+        .unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert_eq!(overview.sheets[0].charts, vec![chart]);
+
+    // Explicitly clearing charts is also accepted and saved.
+    client
+        .edit_spreadsheet(
+            &path,
+            &EditBatch {
+                base_rev: overview.rev,
+                ops: vec![EditOp::SetCharts {
+                    sheet: "Data".to_owned(),
+                    charts: Vec::new(),
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap();
+    let overview = client.read_spreadsheet(&path).await.unwrap();
+    assert!(overview.sheets[0].charts.is_empty());
+
+    handle.shutdown().await;
+}

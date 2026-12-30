@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Alignment, CellFormat, CellRange, CellRef, CellValue, ColorChoice, CondFormatOp,
+    Alignment, CellFormat, CellRange, CellRef, CellValue, ChartKind, ColorChoice, CondFormatOp,
     CondFormatTone, ConditionalFormatRule, ExtraAnchor, FILE_VERSION, FormatRange, FormatRule,
-    FrozenPanes, MAX_COLUMNS, MAX_ROWS, NamedColor, PreservedLine, Sheet, Spreadsheet,
-    SpreadsheetDate, SpreadsheetParseError, column_letters, escape_cell_text, format_number,
-    parse_column_letters, parse_number,
+    FrozenPanes, MAX_COLUMNS, MAX_ROWS, MAX_SHEET_CHARTS, NamedColor, PreservedLine, Sheet,
+    SheetChart, Spreadsheet, SpreadsheetDate, SpreadsheetParseError, column_letters,
+    escape_cell_text, format_number, parse_column_letters, parse_number,
 };
 
 struct SheetBuild {
@@ -131,6 +131,24 @@ pub(super) fn parse(input: &str) -> Result<Spreadsheet, SpreadsheetParseError> {
                     b.anchor = ExtraAnchor::AfterCondFmt(rule_idx);
                 } else {
                     // Malformed or future-operator rules stay verbatim in the sheet.
+                    push_preserved(b, line.to_owned());
+                }
+            } else if let Some(rest) = directive_rest(line, "@chart") {
+                finish_run(&mut run, &mut build);
+                let b = build.as_mut().expect("sheet present");
+                let parsed = parse_chart_line(rest)
+                    .filter(|_| b.sheet.charts.len() < MAX_SHEET_CHARTS)
+                    .filter(|chart| {
+                        !b.sheet
+                            .charts
+                            .iter()
+                            .any(|existing| existing.id == chart.id)
+                    });
+                if let Some(chart) = parsed {
+                    let chart_idx = b.sheet.charts.len();
+                    b.sheet.charts.push(chart);
+                    b.anchor = ExtraAnchor::AfterChart(chart_idx);
+                } else {
                     push_preserved(b, line.to_owned());
                 }
             } else if let Some(rest) = directive_rest(line, "@kept") {
@@ -677,6 +695,81 @@ fn format_condfmt_rule(rule: &ConditionalFormatRule) -> String {
     parts.join(" ")
 }
 
+fn take_token(rest: &str) -> Option<(&str, &str)> {
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    Some((&rest[..end], rest[end..].trim_start()))
+}
+
+fn parse_chart_line(rest: &str) -> Option<SheetChart> {
+    let (id, rest) = take_token(rest)?;
+    let (kind_raw, rest) = take_token(rest)?;
+    let (range_raw, rest) = take_token(rest)?;
+    let kind = ChartKind::parse(kind_raw)?;
+    let range = CellRange::parse_a1(range_raw).ok()?;
+    let title = parse_chart_title(rest.trim())?;
+    let chart = SheetChart {
+        id: id.to_owned(),
+        kind,
+        range,
+        title,
+    };
+    chart.validate().ok()?;
+    Some(chart)
+}
+
+fn parse_chart_title(raw: &str) -> Option<String> {
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(after) = raw.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = after.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    if chars.as_str().chars().any(|tail| !tail.is_whitespace()) {
+                        return None;
+                    }
+                    return Some(out);
+                }
+                '\\' => match chars.next()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    _ => return None,
+                },
+                other => out.push(other),
+            }
+        }
+        return None;
+    }
+    if raw.contains('"') {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+fn format_chart(chart: &SheetChart) -> String {
+    let mut title = String::from("\"");
+    for c in chart.title.chars() {
+        match c {
+            '\\' => title.push_str("\\\\"),
+            '"' => title.push_str("\\\""),
+            c => title.push(c),
+        }
+    }
+    title.push('"');
+    format!(
+        "@chart {} {} {} {title}",
+        chart.id,
+        chart.kind.as_str(),
+        chart.range
+    )
+}
+
 fn parse_kept(rest: &str, line_no: usize) -> Result<(CellRef, String), SpreadsheetParseError> {
     let rest = rest.trim_start();
     let mut split = rest.splitn(2, char::is_whitespace);
@@ -902,6 +995,33 @@ fn serialize_sheet(sheet: &Sheet, lines: &mut Vec<String>) {
                 lines,
                 sheet,
                 &|a| matches!(a, ExtraAnchor::AfterCondFmt(i) if *i == idx),
+            );
+        }
+    }
+
+    for (idx, chart) in sheet.charts.iter().enumerate() {
+        lines.push(format_chart(chart));
+        emit_anchor(
+            lines,
+            sheet,
+            &|a| matches!(a, ExtraAnchor::AfterChart(i) if *i == idx),
+        );
+    }
+    let chart_count = sheet.charts.len();
+    if let Some(max_idx) = sheet
+        .preserved
+        .iter()
+        .filter_map(|p| match p.anchor {
+            ExtraAnchor::AfterChart(i) if i >= chart_count => Some(i),
+            _ => None,
+        })
+        .max()
+    {
+        for idx in chart_count..=max_idx {
+            emit_anchor(
+                lines,
+                sheet,
+                &|a| matches!(a, ExtraAnchor::AfterChart(i) if *i == idx),
             );
         }
     }

@@ -653,6 +653,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     if let Some(banner) = crate::ui::update_banner::view(state, palette) {
         shell = shell.child(banner);
     }
+    if let Some(panel) = crate::ui::sheet_charts::charts_panel(state, palette) {
+        shell = shell.child(panel);
+    }
 
     let grid = state.build_spreadsheet_grid(palette);
     shell = shell.child(
@@ -780,12 +783,19 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .fill(palette.sidebar_bg)
         .border(1.0, palette.border)
         .center_y()
-        .child(tabs);
+        .child(tabs)
+        .child(crate::ui::sheet_charts::toolbar_button(state, palette));
     if let Some(controls) = filter_controls {
         footer = footer.child(controls);
     }
     footer = footer.child(stats_row);
     shell = shell.child(footer);
+    if let Some(backdrop) = crate::ui::sheet_charts::popover_backdrop(state, palette) {
+        shell = shell.child(backdrop);
+    }
+    if let Some(panel) = crate::ui::sheet_charts::insert_popover(state, palette) {
+        shell = shell.child(panel);
+    }
     if let Some(panel) = crate::ui::spreadsheet_toolbar::menu_panel(state, palette) {
         shell = shell
             .child(

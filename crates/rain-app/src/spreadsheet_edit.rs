@@ -4067,6 +4067,13 @@ impl RainApp {
             self.cancel_hidden_edit(tx);
             return true;
         }
+        if self.spreadsheet.chart_ui.open {
+            if ev.key == Key::Escape {
+                self.close_sheet_chart_popover(tx);
+                return true;
+            }
+            return false;
+        }
         if self.handle_sheet_menu_key(ev, tx) {
             return true;
         }
@@ -5208,6 +5215,7 @@ fn history_focus_sheet(ops: &[EditOp]) -> Option<String> {
             | EditOp::MoveSheet { sheet, .. }
             | EditOp::Format { sheet, .. }
             | EditOp::SetColumnWidths { sheet, .. }
+            | EditOp::SetCharts { sheet, .. }
             | EditOp::SetFrozen { sheet, .. }
             | EditOp::SetConditionalFormats { sheet, .. }
             | EditOp::Sort { sheet, .. }

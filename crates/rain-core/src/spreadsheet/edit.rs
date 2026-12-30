@@ -32,10 +32,10 @@ use super::structure::{
 use super::{
     CELL_TEXT_LIMIT, CellFormat, CellRange, CellRef, CellValue, ChangedRange, ColumnsRestore,
     CondFormatOp, ConditionalFormatRule, FormatRange, FormatRule, FormulaRestore, FrozenPanes,
-    MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS, MIN_COLUMN_WIDTH, PreservedLine, RowsRestore, Sheet,
-    SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange, apply_format_rule,
-    apply_structural, format_number, is_structural, parse_column_letters, parse_number,
-    validate_structural,
+    MAX_COLUMN_WIDTH, MAX_COLUMNS, MAX_ROWS, MAX_SHEET_CHARTS, MIN_COLUMN_WIDTH, PreservedLine,
+    RowsRestore, Sheet, SheetChart, SheetRestore, Spreadsheet, SpreadsheetDate, StructureChange,
+    apply_format_rule, apply_structural, format_number, is_structural, parse_column_letters,
+    parse_number, validate_structural,
 };
 
 /// Maximum number of cells one Edit Batch may set or clear.
@@ -531,6 +531,13 @@ pub enum EditOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restore: Option<Box<ColumnWidthsRestore>>,
     },
+    /// Replace the charts defined on one Sheet.
+    SetCharts {
+        /// Sheet name.
+        sheet: String,
+        /// Complete list of charts for the Sheet.
+        charts: Vec<SheetChart>,
+    },
     /// Set the frozen row and column counts of one Sheet.
     SetFrozen {
         /// Sheet name.
@@ -662,6 +669,7 @@ impl EditOp {
             | Self::ClearCells { sheet, .. }
             | Self::Format { sheet, .. }
             | Self::SetColumnWidths { sheet, .. }
+            | Self::SetCharts { sheet, .. }
             | Self::SetFrozen { sheet, .. }
             | Self::SetConditionalFormats { sheet, .. }
             | Self::Sort { sheet, .. } => sheet,
@@ -731,6 +739,20 @@ impl EditOp {
                                 "column width {width} must be between {MIN_COLUMN_WIDTH} and {MAX_COLUMN_WIDTH}"
                             )));
                         }
+                    }
+                }
+            }
+            Self::SetCharts { charts, .. } => {
+                if charts.len() > MAX_SHEET_CHARTS {
+                    return Err(EditError(format!(
+                        "a Sheet may have at most {MAX_SHEET_CHARTS} charts"
+                    )));
+                }
+                let mut seen = BTreeSet::new();
+                for chart in charts {
+                    chart.validate().map_err(EditError)?;
+                    if !seen.insert(chart.id.as_str()) {
+                        return Err(EditError(format!("duplicate chart id '{}'", chart.id)));
                     }
                 }
             }
@@ -866,7 +888,8 @@ impl EditOp {
             | Self::Format { sheet, .. }
             | Self::SetColumnWidths { sheet, .. }
             | Self::SetFrozen { sheet, .. }
-            | Self::SetConditionalFormats { sheet, .. } => sheet.clone(),
+            | Self::SetConditionalFormats { sheet, .. }
+            | Self::SetCharts { sheet, .. } => sheet.clone(),
             _ => return Err(EditError("not a cell operation".to_owned())),
         };
         let sheet_index = spreadsheet
@@ -975,6 +998,14 @@ impl EditOp {
             return Ok(vec![EditOp::SetConditionalFormats {
                 sheet: sheet_name,
                 rules: before,
+            }]);
+        }
+        if let Self::SetCharts { charts, .. } = self {
+            let sheet = &mut spreadsheet.sheets[sheet_index];
+            let before = std::mem::replace(&mut sheet.charts, charts.clone());
+            return Ok(vec![EditOp::SetCharts {
+                sheet: sheet_name,
+                charts: before,
             }]);
         }
         if let Self::SetFrozen {
@@ -1236,6 +1267,7 @@ impl EditBatch {
                     | EditOp::ClearCells { .. }
                     | EditOp::Format { .. }
                     | EditOp::SetColumnWidths { .. }
+                    | EditOp::SetCharts { .. }
                     | EditOp::SetFrozen { .. }
                     | EditOp::SetConditionalFormats { .. }
             )
@@ -1457,6 +1489,7 @@ impl Spreadsheet {
                     op,
                     EditOp::Format { .. }
                         | EditOp::SetColumnWidths { .. }
+                        | EditOp::SetCharts { .. }
                         | EditOp::SetFrozen { .. }
                         | EditOp::SetConditionalFormats { .. }
                 )

@@ -320,6 +320,7 @@ pub struct SpreadsheetState {
     pub sheet_region: crate::spreadsheet_edit::SheetRegion,
     pub toolbar: crate::ui::spreadsheet_toolbar::ToolbarState,
     pub condfmt: ConditionalFormatState,
+    pub chart_ui: crate::ui::sheet_charts::SheetChartUi,
     pub column_resize: Option<ColumnResizeSession>,
     pub edit: SheetEditState,
     pub clipboard: crate::sheet_clipboard::SheetClipboardState,
@@ -380,6 +381,7 @@ impl Default for SpreadsheetState {
             sheet_region: crate::spreadsheet_edit::SheetRegion::default(),
             toolbar: crate::ui::spreadsheet_toolbar::ToolbarState::default(),
             condfmt: ConditionalFormatState::default(),
+            chart_ui: crate::ui::sheet_charts::SheetChartUi::default(),
             column_resize: None,
             edit: SheetEditState::default(),
             clipboard: crate::sheet_clipboard::SheetClipboardState::default(),
@@ -469,6 +471,7 @@ impl SpreadsheetState {
         self.toolbar.menu = None;
         self.toolbar.focused = false;
         self.condfmt = ConditionalFormatState::default();
+        self.chart_ui.reset();
         self.chrome = crate::sheet_actions::SheetChromeState::default();
         self.clipboard.clear_gestures();
         self.clipboard.fill_to_data_request = None;
@@ -845,6 +848,7 @@ impl SpreadsheetState {
         self.toolbar.menu = None;
         self.toolbar.focused = false;
         self.condfmt = ConditionalFormatState::default();
+        self.chart_ui.reset();
         self.column_resize = None;
         self.stats_failed = false;
         self.stats_retry_delay = Duration::ZERO;
@@ -1035,6 +1039,14 @@ impl SpreadsheetState {
                     };
                     if let Some(target) = overview.sheets.iter_mut().find(|s| s.name == *sheet) {
                         target.conditional_formats = rules.clone();
+                    }
+                }
+                rain_core::EditOp::SetCharts { sheet, charts } => {
+                    let Some(overview) = self.overview.as_mut() else {
+                        continue;
+                    };
+                    if let Some(target) = overview.sheets.iter_mut().find(|s| s.name == *sheet) {
+                        target.charts = charts.clone();
                     }
                 }
                 _ => {}
@@ -2788,6 +2800,7 @@ impl RainApp {
                         rain_core::EditOp::Format { .. }
                             | rain_core::EditOp::SetColumnWidths { .. }
                             | rain_core::EditOp::SetFrozen { .. }
+                            | rain_core::EditOp::SetCharts { .. }
                     )
                 })
                 .cloned()
@@ -3738,6 +3751,7 @@ mod tests {
                     conditional_formats: Vec::new(),
                     kept_values: 1,
                     kept_cells: vec![CellRef::parse_a1("E2").unwrap()],
+                    charts: Vec::new(),
                 },
                 SheetOverview {
                     name: "Summary".to_owned(),
@@ -3750,6 +3764,7 @@ mod tests {
                     conditional_formats: Vec::new(),
                     kept_values: 0,
                     kept_cells: Vec::new(),
+                    charts: Vec::new(),
                 },
             ],
             problem: None,

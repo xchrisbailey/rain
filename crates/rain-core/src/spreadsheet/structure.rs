@@ -21,8 +21,8 @@ use super::engine::{
 use super::formula::{ReferenceEdit, rewrite_formula};
 use super::{
     CellRange, CellRef, CellValue, ConditionalFormatRule, Engine, ExtraAnchor, FormatRange,
-    FormatRule, FrozenPanes, MAX_COLUMNS, MAX_ROWS, PreservedLine, Sheet, SheetCellRef,
-    Spreadsheet,
+    FormatRule, FrozenPanes, MAX_COLUMNS, MAX_ROWS, MAX_SHEET_CHARTS, PreservedLine, Sheet,
+    SheetCellRef, SheetChart, Spreadsheet,
 };
 
 mod formula_map_serde {
@@ -280,6 +280,12 @@ pub struct RowsRestore {
     /// Frozen panes right after the structural edit, to tell later changes apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_frozen: Option<FrozenPanes>,
+    /// Earlier charts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charts: Option<Vec<SheetChart>>,
+    /// Charts right after the structural edit, to tell later changes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_charts: Option<Vec<SheetChart>>,
     /// Earlier preserved lines and anchors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) preserved: Option<Vec<PreservedLine>>,
@@ -319,6 +325,12 @@ pub struct ColumnsRestore {
     /// Frozen panes right after the structural edit, to tell later changes apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_frozen: Option<FrozenPanes>,
+    /// Earlier charts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charts: Option<Vec<SheetChart>>,
+    /// Charts right after the structural edit, to tell later changes apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_charts: Option<Vec<SheetChart>>,
     /// Earlier column widths.
     #[serde(
         default,
@@ -362,6 +374,8 @@ pub struct SheetSnapshot {
     pub conditional_formats: Vec<ConditionalFormatRule>,
     #[serde(default)]
     pub kept_values: BTreeMap<CellRef, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charts: Vec<SheetChart>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) preserved: Vec<PreservedLine>,
 }
@@ -643,6 +657,12 @@ fn validate_rows_restore(restore: Option<&RowsRestore>) -> Result<(), EditError>
     if let Some(frozen) = restore.after_frozen {
         validate_frozen(frozen)?;
     }
+    if let Some(charts) = &restore.charts {
+        validate_charts(charts)?;
+    }
+    if let Some(charts) = &restore.after_charts {
+        validate_charts(charts)?;
+    }
     if let Some(preserved) = &restore.preserved {
         validate_preserved(preserved)?;
     }
@@ -680,6 +700,12 @@ fn validate_columns_restore(restore: Option<&ColumnsRestore>) -> Result<(), Edit
     }
     if let Some(frozen) = restore.after_frozen {
         validate_frozen(frozen)?;
+    }
+    if let Some(charts) = &restore.charts {
+        validate_charts(charts)?;
+    }
+    if let Some(charts) = &restore.after_charts {
+        validate_charts(charts)?;
     }
     if let Some(widths) = &restore.column_widths {
         for column in widths.keys() {
@@ -792,6 +818,22 @@ pub(crate) fn validate_formats(formats: &[FormatRule]) -> Result<(), EditError> 
                     ));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_charts(charts: &[SheetChart]) -> Result<(), EditError> {
+    if charts.len() > MAX_SHEET_CHARTS {
+        return Err(EditError(format!(
+            "a Sheet may have at most {MAX_SHEET_CHARTS} charts"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for chart in charts {
+        chart.validate().map_err(EditError)?;
+        if !seen.insert(chart.id.as_str()) {
+            return Err(EditError(format!("duplicate chart id '{}'", chart.id)));
         }
     }
     Ok(())
@@ -1243,6 +1285,20 @@ impl<'a> AxisRestore<'a> {
         }
     }
 
+    fn charts(&self) -> Option<&Vec<SheetChart>> {
+        match self {
+            Self::Rows(r) => r.charts.as_ref(),
+            Self::Columns(r) => r.charts.as_ref(),
+        }
+    }
+
+    fn after_charts(&self) -> Option<&Vec<SheetChart>> {
+        match self {
+            Self::Rows(r) => r.after_charts.as_ref(),
+            Self::Columns(r) => r.after_charts.as_ref(),
+        }
+    }
+
     fn preserved(&self) -> Option<&Vec<PreservedLine>> {
         match self {
             Self::Rows(r) => r.preserved.as_ref(),
@@ -1302,6 +1358,7 @@ fn apply_axis(
     let old_formats;
     let old_conditional_formats;
     let old_frozen;
+    let old_charts;
     let old_preserved;
     let old_widths;
     {
@@ -1309,6 +1366,7 @@ fn apply_axis(
         old_formats = sheet.formats.clone();
         old_conditional_formats = sheet.conditional_formats.clone();
         old_frozen = sheet.frozen;
+        old_charts = sheet.charts.clone();
         old_preserved = sheet.preserved.clone();
         old_widths = sheet.column_widths.clone();
         if !movement.insert {
@@ -1415,6 +1473,7 @@ fn apply_axis(
         }
         transform_frozen(&mut sheet.frozen, movement);
         transform_conditional_formats(&mut sheet.conditional_formats, movement);
+        sheet.charts = transform_charts_only(&sheet.charts, movement);
         transform_formats_and_preserved(sheet, movement);
     }
 
@@ -1528,6 +1587,18 @@ fn apply_axis(
             };
             sheet.frozen = desired;
         }
+        if let Some(charts) = restore.charts() {
+            sheet.charts = if let Some(after) = restore.after_charts() {
+                let after_in_geometry = transform_charts_only(after, movement);
+                if sheet.charts == after_in_geometry {
+                    charts.clone()
+                } else {
+                    sheet.charts.clone()
+                }
+            } else {
+                charts.clone()
+            };
+        }
         if let Some(preserved) = restore.preserved() {
             sheet.preserved = preserved.clone();
         }
@@ -1630,6 +1701,8 @@ fn apply_axis(
                 ),
                 frozen: Some(old_frozen),
                 after_frozen: Some(spreadsheet.sheets[target_index].frozen),
+                charts: Some(old_charts),
+                after_charts: Some(spreadsheet.sheets[target_index].charts.clone()),
                 preserved: Some(old_preserved),
                 formulas: formula_restore,
             };
@@ -1661,6 +1734,8 @@ fn apply_axis(
                 ),
                 frozen: Some(old_frozen),
                 after_frozen: Some(spreadsheet.sheets[target_index].frozen),
+                charts: Some(old_charts),
+                after_charts: Some(spreadsheet.sheets[target_index].charts.clone()),
                 column_widths: Some(old_widths),
                 after_widths: Some(spreadsheet.sheets[target_index].column_widths.clone()),
                 preserved: Some(old_preserved),
@@ -1888,6 +1963,50 @@ fn transform_formats_only(rules: &[FormatRule], movement: AxisMove) -> Vec<Forma
         .collect()
 }
 
+fn transform_chart_range(range: super::CellRange, movement: AxisMove) -> Option<super::CellRange> {
+    match movement.axis {
+        Axis::Rows => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.row >= movement.at && range.end.row <= end {
+                    return None;
+                }
+            }
+            let (new_from, new_to) = movement.move_range_clamped(range.start.row, range.end.row);
+            Some(super::CellRange {
+                start: CellRef::new(new_from, range.start.column),
+                end: CellRef::new(new_to, range.end.column),
+            })
+        }
+        Axis::Columns => {
+            if !movement.insert {
+                let end = movement.end();
+                if range.start.column >= movement.at && range.end.column <= end {
+                    return None;
+                }
+            }
+            let (new_from, new_to) =
+                movement.move_range_clamped(range.start.column, range.end.column);
+            Some(super::CellRange {
+                start: CellRef::new(range.start.row, new_from),
+                end: CellRef::new(range.end.row, new_to),
+            })
+        }
+    }
+}
+
+fn transform_charts_only(charts: &[SheetChart], movement: AxisMove) -> Vec<SheetChart> {
+    charts
+        .iter()
+        .filter_map(|chart| {
+            transform_chart_range(chart.range, movement).map(|range| SheetChart {
+                range,
+                ..chart.clone()
+            })
+        })
+        .collect()
+}
+
 fn transform_formats_and_preserved(sheet: &mut Sheet, movement: AxisMove) {
     let old_formats = std::mem::take(&mut sheet.formats);
     let mut new_formats = Vec::with_capacity(old_formats.len());
@@ -1942,6 +2061,9 @@ fn transform_formats_and_preserved(sheet: &mut Sheet, movement: AxisMove) {
             ExtraAnchor::AfterCondFmt(index) => {
                 let count = sheet.conditional_formats.len();
                 ExtraAnchor::AfterCondFmt((*index).min(count.saturating_sub(1)))
+            }
+            ExtraAnchor::AfterChart(index) => {
+                ExtraAnchor::AfterChart((*index).min(sheet.charts.len().saturating_sub(1)))
             }
             other => other.clone(),
         };
@@ -2050,6 +2172,7 @@ fn apply_add_sheet(
             formats: snapshot.formats.clone(),
             conditional_formats: snapshot.conditional_formats.clone(),
             kept_values: snapshot.kept_values.clone(),
+            charts: snapshot.charts.clone(),
             preserved: snapshot.preserved.clone(),
         }
     } else {
@@ -2293,6 +2416,7 @@ fn apply_delete_sheet(
         formats: sheet.formats.clone(),
         conditional_formats: sheet.conditional_formats.clone(),
         kept_values: sheet.kept_values.clone(),
+        charts: sheet.charts.clone(),
         preserved: sheet.preserved.clone(),
     };
     let reference_edit = ReferenceEdit::DeleteSheet {

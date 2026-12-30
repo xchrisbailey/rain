@@ -6325,3 +6325,230 @@ fn sheet_conditional_formatting_rules_add_undo_redo_and_theme_layout() {
         rt.overflow_warnings()
     );
 }
+
+#[test]
+fn spreadsheet_charts_insert_render_live_update_undo_and_themes() {
+    use rain_app::ui::grid::{GridCellPos, GridSelection};
+    use rain_app::ui::sheet_charts::extract_chart_data;
+    use std::collections::BTreeMap;
+
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    let tokio_rt = Builder::new_current_thread().enable_all().build().unwrap();
+
+    let path = SpreadsheetPath::new("Charts.sheet").unwrap();
+    let created = tokio_rt
+        .block_on(client.create_spreadsheet(&path, Some("Data")))
+        .unwrap();
+    let cells = [
+        ("A1", "Month"),
+        ("B1", "Spent"),
+        ("A2", "Jan"),
+        ("B2", "10"),
+        ("A3", "Feb"),
+        ("B3", "20"),
+        ("A4", "Mar"),
+        ("B4", "30"),
+    ];
+    let batch = EditBatch {
+        base_rev: created.rev,
+        ops: vec![EditOp::SetCells {
+            sheet: "Data".to_owned(),
+            cells: CellAssignments(
+                cells
+                    .iter()
+                    .map(|(a1, value)| CellAssignment {
+                        cell: CellRef::parse_a1(a1).unwrap(),
+                        value: (*value).into(),
+                        kept: None,
+                    })
+                    .collect(),
+            ),
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    tokio_rt
+        .block_on(client.edit_spreadsheet(&path, &batch))
+        .unwrap();
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B2").unwrap())
+                .is_some_and(|cell| cell.displayed == "10")
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-chart-btn").is_some());
+    assert!(rt.find("sheet-charts-panel").is_none());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "initial chart sheet overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Selecting A1:B4 prefills the popover range.
+    rt.update(|app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::cells(
+            GridCellPos::new(0, 0),
+            GridCellPos::new(3, 1),
+        ));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-chart-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-chart-popover").is_some());
+    assert_eq!(rt.state.spreadsheet.chart_ui.range.text, "A1:B4");
+    assert!(rt.find("sheet-chart-title").is_some());
+    assert!(rt.find("sheet-chart-range").is_some());
+
+    let add_chart = |rt: &mut Runtime<RainApp>, kind_key: &str, title: &str, expected: usize| {
+        if rt.find("sheet-chart-popover").is_none() {
+            rt.click("sheet-chart-btn");
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click(kind_key);
+        rt.frame(1.0 / 60.0);
+        let title = title.to_owned();
+        rt.update(move |app, _tx| {
+            app.spreadsheet.chart_ui.title.replace_text(&title);
+            app.spreadsheet.chart_ui.range.replace_text("A1:B4");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("sheet-chart-add");
+        rt.frame(1.0 / 60.0);
+        pump_until(rt, |app| {
+            app.spreadsheet
+                .active_sheet_overview()
+                .is_some_and(|sheet| sheet.charts.len() == expected)
+        });
+    };
+    add_chart(&mut rt, "sheet-chart-kind-bar", "Monthly Spend", 1);
+    add_chart(&mut rt, "sheet-chart-kind-line", "Revenue vs Cost", 2);
+    add_chart(&mut rt, "sheet-chart-kind-pie", "Budget Split", 3);
+
+    // Charts save to the .sheet file as plain-text @chart directives.
+    pump_until(&mut rt, |_| {
+        fs::read_to_string(tmp.path().join("Charts.sheet"))
+            .is_ok_and(|disk| disk.contains("@chart c3 pie A1:B4 \"Budget Split\""))
+    });
+    let disk = fs::read_to_string(tmp.path().join("Charts.sheet")).unwrap();
+    assert!(
+        disk.contains("@chart c1 bar A1:B4 \"Monthly Spend\""),
+        "{disk}"
+    );
+    assert!(
+        disk.contains("@chart c2 line A1:B4 \"Revenue vs Cost\""),
+        "{disk}"
+    );
+    assert!(
+        disk.contains("@chart c3 pie A1:B4 \"Budget Split\""),
+        "{disk}"
+    );
+
+    // Chart cards, vector canvases, titles, badges, legends and remove buttons render.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-charts-panel").is_some());
+    for id in ["c1", "c2", "c3"] {
+        assert!(rt.find(&format!("sheet-chart-card-{id}")).is_some());
+        assert!(rt.find(&format!("sheet-chart-canvas-{id}")).is_some());
+        assert!(rt.find(&format!("sheet-chart-del-{id}")).is_some());
+        assert!(rt.find(&format!("sheet-chart-legend-{id}")).is_some());
+    }
+    assert!(rt.find("sheet-chart-labels-c1").is_some());
+    assert!(rt.find("sheet-chart-labels-c2").is_some());
+    assert!(rt.find("sheet-chart-title-c1").is_some());
+
+    // Undo removes the last chart (Pie c3); redo restores it.
+    send_cmd(&mut rt, 'z', false);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .is_some_and(|sheet| sheet.charts.len() == 2)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-chart-card-c3").is_none());
+    assert!(rt.find("sheet-chart-card-c2").is_some());
+    send_cmd(&mut rt, 'z', true);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .is_some_and(|sheet| sheet.charts.len() == 3)
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sheet-chart-card-c3").is_some());
+
+    // Editing a cell in the range refreshes chart data live.
+    rt.update(|app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::single(1, 1));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    for ch in '5'.to_string().chars().chain('0'.to_string().chars()) {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+            .is_some_and(|cell| cell.displayed == "50")
+    });
+    rt.frame(1.0 / 60.0);
+    let chart = rt.state.spreadsheet.active_sheet_overview().unwrap().charts[0].clone();
+    let range_cells: BTreeMap<CellRef, rain_core::SheetCell> = rt
+        .state
+        .spreadsheet
+        .cells
+        .iter()
+        .filter(|(cell, _)| chart.range.contains(**cell))
+        .map(|(cell, value)| (*cell, value.clone()))
+        .collect();
+    let data = extract_chart_data(&chart.range, &range_cells);
+    assert_eq!(data.labels, vec!["Jan", "Feb", "Mar"]);
+    assert_eq!(data.series[0].values, vec![50.0, 20.0, 30.0]);
+    assert!(rt.find("sheet-chart-card-c1").is_some());
+    assert!(rt.find("sheet-chart-canvas-c1").is_some());
+
+    // Zero layout overflow and key warnings across all 4 theme presets in Light and Dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in charts ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in charts ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps in charts ({preset:?}, {mode:?})"
+            );
+            assert!(rt.find("sheet-charts-panel").is_some());
+            for id in ["c1", "c2", "c3"] {
+                assert!(rt.find(&format!("sheet-chart-card-{id}")).is_some());
+                assert!(rt.find(&format!("sheet-chart-canvas-{id}")).is_some());
+            }
+        }
+    }
+}

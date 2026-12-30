@@ -492,6 +492,7 @@ fn snapshot_sheet(sheet: &Sheet) -> SheetSnapshot {
         formats: sheet.formats.clone(),
         conditional_formats: sheet.conditional_formats.clone(),
         kept_values: sheet.kept_values.clone(),
+        charts: sheet.charts.clone(),
         preserved: sheet.preserved.clone(),
     }
 }
@@ -565,6 +566,7 @@ pub(crate) fn apply_sort(
             formats: formats.clone(),
             conditional_formats: current.conditional_formats.clone(),
             kept_values,
+            charts: restore.sheet.charts.clone(),
             preserved: restore.sheet.preserved.clone(),
         };
         let reverse = EditOp::Sort {
@@ -664,6 +666,7 @@ pub(crate) fn apply_sort(
         formats: new_formats,
         conditional_formats: working.conditional_formats,
         kept_values,
+        charts: working.charts,
         preserved,
     };
     Ok(vec![EditOp::Sort {

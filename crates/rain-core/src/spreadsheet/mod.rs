@@ -48,17 +48,21 @@
 //!   text values use double quotes with `\\` and `"` escapes; tones are
 //!   `green|amber|red|blue|violet|accent`. Unknown or malformed `@condfmt`
 //!   lines are preserved verbatim.
+//! - `@chart ID bar|line|pie RANGE "TITLE"` defines a vector chart over a
+//!   cell range; quotes escape `\\` and `"`. Unknown chart kinds or malformed
+//!   chart lines are preserved verbatim as unknown `@` lines.
 //! - `@kept CELL =FORMULA` stores a kept formula using the same cell escapes.
 //! - Unknown `@` lines and `#` comments are preserved verbatim at their place
 //!   within the sheet (or in the file preamble before the first sheet).
 //! - The writer uses canonical order within each sheet: columns, frozen panes,
-//!   format rules, conditional formatting rules, kept values, then `@rows` runs. Consecutive rows share a run
+//!   format rules, conditional formatting rules, charts, kept values, then `@rows` runs. Consecutive rows share a run
 //!   unless starting a new run is shorter than padding with tabs; a row with
 //!   far-apart cells may therefore use more than one `@rows` run.
 //! - Parsing never writes to disk. Malformed, newer-version or non-UTF-8 files
 //!   are returned as damaged plain text naming the problem.
 
 mod calc;
+mod chart;
 mod clipboard;
 mod codec;
 mod edit;
@@ -86,6 +90,7 @@ pub(crate) use calc::{
     Digest as CalcDigest, EditCalculationRequest, EditCellChange, IndexCalcMode, IndexCalcOutcome,
     SpreadsheetCalculations, Validator, file_validator,
 };
+pub use chart::{ChartKind, MAX_CHART_TITLE, MAX_SHEET_CHARTS, SheetChart};
 pub use clipboard::{
     CellEditRestore, CellRestoreEntry, ClipboardBlock, ClipboardCell, ClipboardFormatRule,
     ClipboardSource, MAX_CLIPBOARD_CELLS, RAIN_SHEET_CLIPBOARD_MIME, SheetCellRestore,
@@ -909,6 +914,7 @@ pub(super) enum ExtraAnchor {
     AfterFrozen,
     AfterFormat(usize),
     AfterCondFmt(usize),
+    AfterChart(usize),
     AfterKept(CellRef),
     BeforeRow(u32),
 }
@@ -931,6 +937,9 @@ pub struct Sheet {
     pub conditional_formats: Vec<ConditionalFormatRule>,
     /// Kept formulas keyed by cell, including leading `=`.
     pub kept_values: BTreeMap<CellRef, String>,
+    /// Vector charts defined on this Sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charts: Vec<SheetChart>,
     #[serde(skip)]
     pub(super) preserved: Vec<PreservedLine>,
 }
@@ -947,6 +956,7 @@ impl Sheet {
             formats: Vec::new(),
             conditional_formats: Vec::new(),
             kept_values: BTreeMap::new(),
+            charts: Vec::new(),
             preserved: Vec::new(),
         }
     }
@@ -993,6 +1003,7 @@ impl Sheet {
             kept_values: self.kept_values.len(),
             format_rules: self.formats.clone(),
             kept_cells: self.kept_values.keys().copied().collect(),
+            charts: self.charts.clone(),
         }
     }
 }
@@ -1303,6 +1314,9 @@ pub struct SheetOverview {
     /// Cells that hold a Kept Value.
     #[serde(default)]
     pub kept_cells: Vec<CellRef>,
+    /// Charts defined on this Sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub charts: Vec<SheetChart>,
 }
 
 /// Overview of one Spreadsheet file, or its plain text when malformed/newer.

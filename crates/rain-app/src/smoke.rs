@@ -220,6 +220,10 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 37: Plain-text @condfmt rules added in the Rules popover, undo/redo and themes.
     scenario_35_sheet_conditional_formatting(&mut rt, tmp.path(), &tokio_rt)?;
 
+    // Scenario 38: Plain-text @chart definitions and pure-Rust vector charts.
+    let live_client = rt.state.client.clone();
+    scenario_37_sheet_charts(&mut rt, tmp.path(), &tokio_rt, &live_client)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -716,9 +720,14 @@ Spent\t=Budget!C4
 Other\t=Budget!B4
 ";
 
+const CHART_SHEET: &str =
+    "# rain-spreadsheet 1\n\n@sheet Data\n@rows 1\nMonth\tSpent\nJan\t10\nFeb\t20\nMar\t30\n";
+
 pub(crate) fn write_spreadsheet_fixtures(vault: &std::path::Path) -> Result<(), String> {
     fs::write(vault.join("Budget.sheet"), BUDGET_SHEET)
         .map_err(|e| format!("scenario 8: write Budget.sheet: {e}"))?;
+    fs::write(vault.join("Charts.sheet"), CHART_SHEET)
+        .map_err(|e| format!("scenario 37: write Charts.sheet: {e}"))?;
     fs::write(
         vault.join("Damaged.sheet"),
         "# rain-spreadsheet 2\n\n@sheet Future\n@rows 1\nnewer file\n",
@@ -6905,5 +6914,240 @@ fn scenario_35_sheet_conditional_formatting(
     rt.click("sheet-condfmt-close");
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 36 (closed)")?;
+    Ok(())
+}
+
+fn scenario_37_sheet_charts(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+    client: &RainClient,
+) -> Result<(), String> {
+    use crate::ui::grid::{GridCellPos, GridSelection};
+    use std::collections::BTreeMap;
+
+    let path = SpreadsheetPath::new("Charts.sheet").map_err(|e| e.to_string())?;
+    rt.update(|app, _tx| app.open_spreadsheet(path.clone()));
+    pump_until(rt, "scenario 37: Charts open", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app.spreadsheet.active_sheet_name() == Some("Data")
+            && app
+                .spreadsheet
+                .cells
+                .get(&CellRef::parse_a1("B2").unwrap())
+                .is_some_and(|cell| cell.displayed == "10")
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 37 (open)")?;
+    if rt.find("sheet-chart-btn").is_none() || rt.find("sheet-charts-panel").is_some() {
+        return Err("scenario 37: chart toolbar button or empty panel wrong".into());
+    }
+
+    // Select A1:B4 so the popover prefills its range.
+    rt.update(|app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::cells(
+            GridCellPos::new(0, 0),
+            GridCellPos::new(3, 1),
+        ));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("sheet-chart-btn");
+    rt.frame(1.0 / 60.0);
+    if rt.find("sheet-chart-popover").is_none()
+        || rt.state.spreadsheet.chart_ui.range.text != "A1:B4"
+    {
+        return Err(format!(
+            "scenario 37: chart popover missing or range wrong: {:?}",
+            rt.state.spreadsheet.chart_ui.range.text
+        ));
+    }
+    assert_no_overflows(rt, "scenario 37 (chart popover)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 37: key warnings in chart popover: {:?}",
+            rt.key_warnings()
+        ));
+    }
+    rt.click("sheet-chart-title");
+    rt.frame(1.0 / 60.0);
+    type_text(rt, "Monthly Spend");
+    rt.frame(1.0 / 60.0);
+    if rt.state.spreadsheet.chart_ui.title.text != "Monthly Spend" {
+        return Err(format!(
+            "scenario 37: typed chart title wrong: {:?}",
+            rt.state.spreadsheet.chart_ui.title.text
+        ));
+    }
+
+    let add_chart = |rt: &mut Runtime<RainApp>,
+                     kind_key: &str,
+                     title: &str,
+                     expected: usize|
+     -> Result<(), String> {
+        if rt.find("sheet-chart-popover").is_none() {
+            rt.click("sheet-chart-btn");
+            rt.frame(1.0 / 60.0);
+        }
+        rt.click(kind_key);
+        rt.frame(1.0 / 60.0);
+        let title = title.to_owned();
+        rt.update(move |app, _tx| {
+            app.spreadsheet.chart_ui.title.replace_text(&title);
+            app.spreadsheet.chart_ui.range.replace_text("A1:B4");
+        });
+        rt.frame(1.0 / 60.0);
+        rt.click("sheet-chart-add");
+        rt.frame(1.0 / 60.0);
+        pump_until(rt, "scenario 37: chart saved", |app| {
+            app.spreadsheet
+                .active_sheet_overview()
+                .is_some_and(|sheet| sheet.charts.len() == expected)
+        })
+    };
+    // The first chart was typed through the title input above.
+    rt.click("sheet-chart-add");
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 37: bar chart saved", |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .is_some_and(|sheet| sheet.charts.len() == 1)
+    })?;
+    add_chart(rt, "sheet-chart-kind-line", "Revenue vs Cost", 2)?;
+    add_chart(rt, "sheet-chart-kind-pie", "Budget Split", 3)?;
+
+    pump_until(rt, "scenario 37: @chart directives on disk", |_| {
+        fs::read_to_string(vault.join("Charts.sheet")).is_ok_and(|disk| {
+            disk.contains("@chart c1 bar A1:B4 \"Monthly Spend\"")
+                && disk.contains("@chart c2 line A1:B4 \"Revenue vs Cost\"")
+                && disk.contains("@chart c3 pie A1:B4 \"Budget Split\"")
+        })
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("sheet-charts-panel").is_none() {
+        return Err("scenario 37: charts panel missing".into());
+    }
+    for id in ["c1", "c2", "c3"] {
+        for key in [
+            format!("sheet-chart-card-{id}"),
+            format!("sheet-chart-canvas-{id}"),
+            format!("sheet-chart-del-{id}"),
+            format!("sheet-chart-legend-{id}"),
+        ] {
+            if rt.find(&key).is_none() {
+                return Err(format!("scenario 37: missing {key}"));
+            }
+        }
+    }
+    if rt.find("sheet-chart-labels-c1").is_none() || rt.find("sheet-chart-labels-c2").is_none() {
+        return Err("scenario 37: category labels missing".into());
+    }
+    assert_no_overflows(rt, "scenario 37 (three charts)")?;
+
+    // Cmd+Z removes the last chart; Cmd+Shift+Z restores it.
+    send_cmd(rt, 'z', false);
+    pump_until(rt, "scenario 37: undo last chart", |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .is_some_and(|sheet| sheet.charts.len() == 2)
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("sheet-chart-card-c3").is_some() || rt.find("sheet-chart-card-c2").is_none() {
+        return Err("scenario 37: undo did not remove the last chart".into());
+    }
+    send_cmd(rt, 'z', true);
+    pump_until(rt, "scenario 37: redo last chart", |app| {
+        app.spreadsheet
+            .active_sheet_overview()
+            .is_some_and(|sheet| sheet.charts.len() == 3)
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("sheet-chart-card-c3").is_none() {
+        return Err("scenario 37: redo did not restore the last chart".into());
+    }
+
+    // Editing B2 refreshes chart data live.
+    rt.update(|app, _tx| {
+        app.spreadsheet.set_selection(GridSelection::single(1, 1));
+        app.spreadsheet.sync_edit_to_selection();
+    });
+    rt.frame(1.0 / 60.0);
+    type_text(rt, "50");
+    send_key(rt, Key::Enter, Mods::default());
+    pump_until(rt, "scenario 37: edited chart cell saved", |app| {
+        app.spreadsheet
+            .cells
+            .get(&CellRef::parse_a1("B2").unwrap())
+            .is_some_and(|cell| cell.displayed == "50")
+    })?;
+    rt.frame(1.0 / 60.0);
+    let chart = rt
+        .state
+        .spreadsheet
+        .active_sheet_overview()
+        .and_then(|sheet| sheet.charts.first().cloned())
+        .ok_or_else(|| "scenario 37: first chart missing".to_owned())?;
+    let range_cells: BTreeMap<CellRef, rain_core::SheetCell> = rt
+        .state
+        .spreadsheet
+        .cells
+        .iter()
+        .filter(|(cell, _)| chart.range.contains(**cell))
+        .map(|(cell, value)| (*cell, value.clone()))
+        .collect();
+    let data = crate::ui::sheet_charts::extract_chart_data(&chart.range, &range_cells);
+    if data.labels != ["Jan", "Feb", "Mar"]
+        || data
+            .series
+            .first()
+            .is_none_or(|series| series.values != [50.0, 20.0, 30.0])
+    {
+        return Err(format!(
+            "scenario 37: chart data did not refresh live: {data:?}"
+        ));
+    }
+    if rt.find("sheet-chart-canvas-c1").is_none() {
+        return Err("scenario 37: chart canvas disappeared after edit".into());
+    }
+    let _ = tokio_rt;
+    let _ = client;
+    assert_no_overflows(rt, "scenario 37 (live update)")?;
+
+    // Zero overflows and key warnings across all 4 presets in Light and Dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 37 (charts {preset:?} {mode:?})"))?;
+            if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                return Err(format!(
+                    "scenario 37: key warnings in charts {preset:?} {mode:?}: {:?}",
+                    rt.key_warnings()
+                ));
+            }
+            for key in [
+                "sheet-charts-panel",
+                "sheet-chart-card-c1",
+                "sheet-chart-card-c2",
+                "sheet-chart-card-c3",
+                "sheet-chart-canvas-c1",
+                "sheet-chart-canvas-c2",
+                "sheet-chart-canvas-c3",
+            ] {
+                if rt.find(key).is_none() {
+                    return Err(format!("scenario 37: missing {key} in {preset:?} {mode:?}"));
+                }
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 37 (done)")?;
     Ok(())
 }
