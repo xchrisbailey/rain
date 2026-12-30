@@ -2274,6 +2274,182 @@ fn editor_click_links_opens_safe_urls_rejects_unsafe_and_keeps_wikilinks() {
 }
 
 #[test]
+fn deep_links_open_page_sheet_daily_and_confirm_pair_without_switching_servers() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+
+    let page = PagePath::new("Work/My Note.md").unwrap();
+    let sheet = rain_core::SpreadsheetPath::new("Household/Q1 Budget.sheet").unwrap();
+    rt.state
+        .rt
+        .block_on(client.create_page(&page, Some("My Note"), Some("body")))
+        .unwrap();
+    rt.state
+        .rt
+        .block_on(client.create_spreadsheet(&sheet, Some("Budget")))
+        .unwrap();
+
+    // Page deep link navigates to the target Page and leaves the Editor view active.
+    let mut ok = false;
+    rt.update(|app, tx| {
+        ok = app.handle_deep_link("rain://page/Work/My%20Note.md", tx);
+    });
+    assert!(ok);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Work/My Note.md")
+    });
+    assert!(rt.state.status_notice.is_none());
+    assert!(rt.overflow_warnings().is_empty());
+
+    // Spreadsheet deep link opens the target Spreadsheet (normalizing missing extension).
+    let mut ok = false;
+    rt.update(|app, tx| {
+        ok = app.handle_deep_link("rain://sheet/Household/Q1%20Budget", tx);
+    });
+    assert!(ok);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "Household/Q1 Budget.sheet")
+            && app.spreadsheet.active_sheet_name() == Some("Budget")
+    });
+    assert!(rt.overflow_warnings().is_empty());
+
+    // Daily deep link opens the dated Daily Note.
+    let mut ok = false;
+    rt.update(|app, tx| {
+        ok = app.handle_deep_link("rain://daily/2027-01-15", tx);
+    });
+    assert!(ok);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Daily/2027-01-15.md")
+    });
+    assert!(rt.overflow_warnings().is_empty());
+
+    // Pair deep link opens the Remote tab pre-filled with a confirmation prompt, never claiming
+    // the code or switching servers on its own.
+    let pair_uri = "rain://pair?url=http://100.64.0.1:7426&code=abc123";
+    let server_before = rt.state.connection.server_url.clone();
+    let doc_before = rt.state.doc.as_ref().map(|d| d.path.clone());
+    let mut ok = false;
+    rt.update(|app, tx| {
+        ok = app.handle_deep_link(pair_uri, tx);
+    });
+    assert!(ok);
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.pair_modal_open && app.pair_modal.active_pair.is_some()
+    });
+    assert!(rt.state.pair_modal.connect_tab);
+    assert_eq!(rt.state.pair_modal.remote_uri_input.text, pair_uri);
+    assert_eq!(
+        rt.state.pair_modal.status_msg.as_deref(),
+        Some("Confirm pairing with http://100.64.0.1:7426 before connecting.")
+    );
+    assert_eq!(rt.state.connection.server_url, server_before);
+    assert_eq!(
+        rt.state.doc.as_ref().map(|d| d.path.clone()),
+        doc_before,
+        "pair link must not navigate or switch servers without confirmation"
+    );
+
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "overflows in pair confirmation modal ({preset:?}): {:?}",
+            rt.overflow_warnings()
+        );
+        assert!(
+            rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+            "traffic-light overlaps in pair confirmation modal ({preset:?})"
+        );
+    }
+    rt.update(|app, _tx| {
+        app.close_overlays();
+        app.set_theme_preset(ThemePreset::Atelier);
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn deep_links_reject_invalid_and_traversal_urls_without_changing_state() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    rt.update(|app, _tx| app.open_or_create_wikilink("Welcome"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Welcome.md")
+    });
+    let doc_before = rt.state.doc.as_ref().map(|d| d.path.clone());
+    let server_before = rt.state.connection.server_url.clone();
+    let mode_before = rt.state.connection.mode;
+
+    for bad in [
+        "http://example.com/Welcome.md",
+        "file:///etc/passwd",
+        "rain://page/../etc/passwd",
+        "rain://page/%2e%2e/secret.md",
+        "rain://page/.rain/local.token",
+        "rain://sheet/../evil.sheet",
+        "rain://unknown/foo",
+        "rain://pair",
+        "rain://pair?url=http://100.64.0.1:7426",
+        "",
+    ] {
+        let mut accepted = true;
+        rt.update(|app, tx| {
+            accepted = app.handle_deep_link(bad, tx);
+        });
+        assert!(!accepted, "expected rejection for {bad:?}");
+        let notice = rt.state.status_notice.clone().unwrap_or_default();
+        assert!(
+            notice.starts_with("invalid rain:// link:"),
+            "expected invalid-link notice for {bad:?}, got {notice:?}"
+        );
+        assert_eq!(
+            rt.state.doc.as_ref().map(|d| d.path.clone()),
+            doc_before,
+            "invalid link {bad:?} must leave the current document untouched"
+        );
+        assert_eq!(rt.state.connection.server_url, server_before);
+        assert_eq!(rt.state.connection.mode, mode_before);
+    }
+
+    // A subsequent valid link still works and clears the stale notice.
+    let mut ok = false;
+    rt.update(|app, tx| {
+        ok = app.handle_deep_link("rain://page/Inbox", tx);
+    });
+    assert!(ok);
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.path.as_str() == "Inbox.md")
+    });
+    assert!(rt.state.status_notice.is_none());
+}
+
+#[test]
 fn code_block_language_picker_copy_and_highlighting() {
     let tmp = TempDir::new().unwrap();
     let (mut rt, _client) = make_runtime(&tmp);

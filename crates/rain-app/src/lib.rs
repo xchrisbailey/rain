@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod commands;
+pub mod deep_link;
 pub mod editor;
 pub mod grid_coords;
 pub mod grid_proof;

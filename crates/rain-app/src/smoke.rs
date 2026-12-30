@@ -182,6 +182,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 26: Back/Forward navigation history via Cmd+[ / Cmd+] and topbar buttons.
     scenario_21_nav_history(&mut rt)?;
 
+    // Scenario 27: rain:// URL scheme deep links (page, sheet, daily, pair confirmation, invalid).
+    scenario_22_deep_links(&mut rt)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -5277,6 +5280,138 @@ fn scenario_21_nav_history(rt: &mut Runtime<RainApp>) -> Result<(), String> {
     }
     rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
     rt.frame(1.0 / 60.0);
+    Ok(())
+}
+
+fn scenario_22_deep_links(rt: &mut Runtime<RainApp>) -> Result<(), String> {
+    // Page deep link switches to Editor and opens the target Page.
+    rt.update(|app, tx| {
+        app.handle_deep_link("rain://page/Inbox.md", tx);
+    });
+    pump_until(rt, "scenario 27: open Inbox via deep link", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Inbox.md")
+    })?;
+    if rt.state.status_notice.is_some() {
+        return Err(format!(
+            "scenario 27: valid page link left notice {:?}",
+            rt.state.status_notice
+        ));
+    }
+    assert_no_overflows(rt, "scenario 27 (page deep link)")?;
+
+    // Spreadsheet deep link opens the target Spreadsheet and loads its first Sheet.
+    rt.update(|app, tx| {
+        app.handle_deep_link("rain://sheet/Moved.sheet", tx);
+    });
+    pump_until(rt, "scenario 27: open Moved via deep link", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|p| p.as_str() == "Moved.sheet")
+            && app.spreadsheet.active_sheet_name() == Some("Budget")
+    })?;
+    assert_no_overflows(rt, "scenario 27 (spreadsheet deep link)")?;
+
+    // Daily deep link opens or creates the dated Daily Note.
+    rt.update(|app, tx| {
+        app.handle_deep_link("rain://daily/2027-01-15", tx);
+    });
+    pump_until(rt, "scenario 27: open dated daily note", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Daily/2027-01-15.md")
+    })?;
+    assert_no_overflows(rt, "scenario 27 (daily deep link)")?;
+
+    // Pair deep link requires explicit confirmation: opens the modal on the Remote tab
+    // with the URI pre-filled, but never claims the code or switches servers.
+    let pair_uri = "rain://pair?url=http://100.64.0.1:7426&code=confirm-me";
+    let server_before = rt.state.connection.server_url.clone();
+    let doc_before = rt.state.doc.as_ref().map(|doc| doc.path.clone());
+    rt.update(|app, tx| {
+        app.handle_deep_link(pair_uri, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(
+        rt,
+        "scenario 27: pair modal opens for confirmation",
+        |app| app.pair_modal_open && app.pair_modal.active_pair.is_some(),
+    )?;
+    if !rt.state.pair_modal.connect_tab {
+        return Err("scenario 27: pair deep link did not select the Remote tab".into());
+    }
+    if rt.state.pair_modal.remote_uri_input.text != pair_uri {
+        return Err("scenario 27: pair URI was not pre-filled".into());
+    }
+    let expected_msg = "Confirm pairing with http://100.64.0.1:7426 before connecting.";
+    if rt.state.pair_modal.status_msg.as_deref() != Some(expected_msg) {
+        return Err(format!(
+            "scenario 27: missing pairing confirmation prompt, got {:?}",
+            rt.state.pair_modal.status_msg
+        ));
+    }
+    if !matches!(rt.state.connection.mode, ConnectionMode::Local)
+        || rt.state.connection.server_url != server_before
+    {
+        return Err("scenario 27: pair deep link switched servers without confirmation".into());
+    }
+    if rt.state.doc.as_ref().map(|doc| doc.path.clone()) != doc_before {
+        return Err("scenario 27: pair deep link navigated the open document".into());
+    }
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 27 (pair confirmation {preset:?})"))?;
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.close_overlays();
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Invalid and traversal links leave the document, connection, and page preserved.
+    let doc_before = rt.state.doc.as_ref().map(|doc| doc.path.clone());
+    for bad in [
+        "rain://page/../etc/passwd",
+        "rain://page/%2e%2e/secret.md",
+        "rain://page/.rain/local.token",
+        "rain://sheet/../evil.sheet",
+        "rain://unknown/foo",
+        "https://example.com/Inbox.md",
+    ] {
+        let mut accepted = true;
+        rt.update(|app, tx| {
+            accepted = app.handle_deep_link(bad, tx);
+        });
+        if accepted {
+            return Err(format!("scenario 27: invalid link accepted: {bad}"));
+        }
+        if !matches!(rt.state.connection.mode, ConnectionMode::Local)
+            || rt.state.connection.server_url != server_before
+        {
+            return Err(format!(
+                "scenario 27: invalid link changed connection: {bad}"
+            ));
+        }
+        if rt.state.doc.as_ref().map(|doc| doc.path.clone()) != doc_before {
+            return Err(format!("scenario 27: invalid link changed document: {bad}"));
+        }
+        let notice = rt.state.status_notice.clone().unwrap_or_default();
+        if !notice.starts_with("invalid rain:// link:") {
+            return Err(format!(
+                "scenario 27: expected invalid-link notice for {bad}, got {notice:?}"
+            ));
+        }
+    }
     Ok(())
 }
 

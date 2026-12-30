@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use rain_app::app::{RainApp, app_spec, app_titlebar};
 use rain_app::commands::configure_app_menus;
 use rain_app::ui::theme::color_scheme_of;
-use rune::{App, CloseResponse, QuitResponse};
+use rune::{App, CloseResponse, QuitResponse, Tx};
 
 fn placeholder_init() -> RainApp {
     unreachable!("App::init supplies runtime state")
@@ -66,7 +66,7 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--smoke") {
         return match rain_app::smoke::run_smoke_suite() {
             Ok(()) => {
-                println!("[rain-smoke] PASS (26/26 scenarios, 0 overflow warnings)");
+                println!("[rain-smoke] PASS (27/27 scenarios, 0 overflow warnings)");
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -79,6 +79,7 @@ fn main() -> ExitCode {
     let mut vault_override: Option<PathBuf> = None;
     let mut server_override: Option<String> = None;
     let mut token_override: Option<String> = None;
+    let mut deep_link_override: Option<String> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -95,13 +96,17 @@ fn main() -> ExitCode {
                 token_override = Some(args[i + 1].clone());
                 i += 2;
             }
+            arg if arg.starts_with("rain://") => {
+                deep_link_override = Some(arg.to_owned());
+                i += 1;
+            }
             _ => {
                 i += 1;
             }
         }
     }
 
-    let rain_app = match RainApp::connect_or_embed(
+    let mut rain_app = match RainApp::connect_or_embed(
         vault_override.as_deref(),
         server_override.as_deref(),
         token_override.as_deref(),
@@ -113,6 +118,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(link) = deep_link_override {
+        rain_app.queue_startup_deep_link(&link);
+    }
 
     let initial_scheme = color_scheme_of(rain_app.settings.theme);
     if let Err(err) = rain_app::icon::apply_app_icon() {
@@ -134,6 +143,9 @@ fn main() -> ExitCode {
             } else {
                 QuitResponse::Defer
             }
+        })
+        .on_open_url(|state: &mut RainApp, url: &str, tx: &mut Tx| {
+            state.handle_deep_link(url, tx);
         });
     #[cfg(target_os = "macos")]
     let app = configure_app_menus(app);

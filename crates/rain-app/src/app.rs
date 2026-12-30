@@ -77,6 +77,7 @@ pub fn titlebar_for_state(state: &RainApp, env_dark: bool) -> Titlebar {
 }
 use tokio::runtime::{Builder, Runtime};
 
+use crate::deep_link::{RainDeepLink, parse_deep_link};
 use crate::editor::find::{
     FindReplaceState, recompute_matches, replace_all, replace_current, step_match,
 };
@@ -474,6 +475,8 @@ pub struct RainApp {
     pub renaming_item: Option<(VaultItemPath, TextEdit)>,
     pub pending_sheet_target: Option<PendingSheetTarget>,
     pub status_notice: Option<String>,
+    /// A `rain://` link passed on the command line, handled on the first poll.
+    pub pending_startup_deep_link: Option<String>,
     pub msg_tx: mpsc::Sender<AppMsg>,
     pub msg_rx: mpsc::Receiver<AppMsg>,
     pub waker: Option<Waker>,
@@ -730,6 +733,7 @@ impl RainApp {
             renaming_item: None,
             pending_sheet_target: None,
             status_notice: None,
+            pending_startup_deep_link: None,
             msg_tx,
             msg_rx,
             waker: None,
@@ -2723,6 +2727,57 @@ impl RainApp {
         });
     }
 
+    /// Queues a `rain://` link from the command line to be handled on the first poll.
+    pub fn queue_startup_deep_link(&mut self, raw_url: &str) {
+        let trimmed = raw_url.trim();
+        if !trimmed.is_empty() {
+            self.pending_startup_deep_link = Some(trimmed.to_owned());
+        }
+    }
+
+    /// Handles an incoming `rain://` deep link. Pairing never claims a code or switches
+    /// servers without the person explicitly confirming in the Connect Device modal.
+    pub fn handle_deep_link(&mut self, raw_url: &str, _tx: &mut Tx) -> bool {
+        match parse_deep_link(raw_url) {
+            Err(reason) => {
+                self.status_notice = Some(format!("invalid rain:// link: {reason}"));
+                false
+            }
+            Ok(RainDeepLink::Page(path)) => {
+                self.status_notice = None;
+                self.close_overlays();
+                self.open_page(path.as_str());
+                true
+            }
+            Ok(RainDeepLink::Spreadsheet(path)) => {
+                self.close_overlays();
+                self.open_spreadsheet(path);
+                true
+            }
+            Ok(RainDeepLink::Daily { date }) => {
+                self.status_notice = None;
+                self.close_overlays();
+                self.open_daily_note(date);
+                true
+            }
+            Ok(RainDeepLink::Pair {
+                raw_uri,
+                server_url,
+                ..
+            }) => {
+                self.status_notice = None;
+                self.close_overlays();
+                self.open_pair_modal();
+                self.pair_modal.connect_tab = true;
+                self.pair_modal.remote_uri_input.replace_text(&raw_uri);
+                self.pair_modal.status_msg = Some(format!(
+                    "Confirm pairing with {server_url} before connecting."
+                ));
+                true
+            }
+        }
+    }
+
     /// Opens the Connect Device QR pairing modal (`Cmd+Shift+P`).
     pub fn open_pair_modal(&mut self) {
         self.palette_open = false;
@@ -3805,7 +3860,9 @@ impl RainApp {
                 AppMsg::PairStarted(info) => {
                     self.pair_modal.active_pair = Some(info);
                     self.pair_modal.pair_started_at = Some(Instant::now());
-                    self.pair_modal.status_msg = None;
+                    if !self.pair_modal.connect_tab {
+                        self.pair_modal.status_msg = None;
+                    }
                 }
                 AppMsg::DevicesLoaded(devices) => {
                     self.pair_modal.devices = devices;
@@ -4200,7 +4257,14 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
             app.spreadsheet.sync_edit_to_selection();
         }
     }
-    let mut changed = app.drain_messages();
+    let mut changed = false;
+    if let Some(raw_url) = app.pending_startup_deep_link.take() {
+        app.handle_deep_link(&raw_url, tx);
+        changed = true;
+    }
+    if app.drain_messages() {
+        changed = true;
+    }
     if (app.active_view != ActiveView::Editor || app.doc.is_none())
         && (app.find.open || !app.find.matches.is_empty())
     {
