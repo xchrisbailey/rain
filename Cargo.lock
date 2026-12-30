@@ -1372,7 +1372,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rain-app"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "rain-client",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "rain-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "clap",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "rain-client"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "rain-core",
@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "rain-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "rain-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1465,7 +1465,7 @@ dependencies = [
 
 [[package]]
 name = "rain-tear"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures-util",
  "rain-client",
