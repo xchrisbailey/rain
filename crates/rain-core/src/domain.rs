@@ -34,6 +34,14 @@ pub enum DomainError {
         /// Human-readable reason the path was rejected.
         reason: &'static str,
     },
+    /// A vault-relative attachment path failed validation.
+    #[error("invalid attachment path '{path}': {reason}")]
+    InvalidAttachmentPath {
+        /// Raw path string supplied by the caller.
+        path: String,
+        /// Human-readable reason the path was rejected.
+        reason: &'static str,
+    },
 }
 
 /// Validated vault-relative forward-slash directory path (for example `Work/Projects`).
@@ -407,6 +415,252 @@ impl From<SpreadsheetPath> for String {
     }
 }
 
+/// Validated vault-relative forward-slash attachment path (for example `attachments/photo.png`).
+///
+/// Rejects empty paths, leading/trailing slashes, backslashes, absolute paths,
+/// Windows drive prefixes, empty segments, `.` / `..` segments, `.rain`, `.git`,
+/// null bytes, and `.md` / `.sheet` extensions so attachments cannot masquerade as
+/// Pages or Spreadsheets.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct AttachmentPath(String);
+
+/// Maximum attachment size accepted by the vault and HTTP upload endpoint (20 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+impl AttachmentPath {
+    /// Validates and constructs an [`AttachmentPath`] from a vault-relative string.
+    pub fn new(raw: impl AsRef<str>) -> Result<Self, DomainError> {
+        let s = raw.as_ref();
+        let invalid = |reason: &'static str| DomainError::InvalidAttachmentPath {
+            path: s.to_owned(),
+            reason,
+        };
+        validate_path_base(s).map_err(invalid)?;
+        validate_path_segments(s, true, false).map_err(invalid)?;
+
+        let lower = s.to_ascii_lowercase();
+        if lower.ends_with(".md") || lower.ends_with(".sheet") {
+            return Err(invalid("attachment path cannot end with '.md' or '.sheet'"));
+        }
+        let file_name = s.rsplit('/').next().unwrap_or(s);
+        if file_name.is_empty() || file_name == "." || file_name == ".." {
+            return Err(invalid("attachment filename cannot be empty"));
+        }
+        Ok(Self(s.to_owned()))
+    }
+
+    /// Returns the validated forward-slash vault-relative path.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the file name including its extension.
+    #[must_use]
+    pub fn file_name(&self) -> &str {
+        self.0.rsplit('/').next().unwrap_or(&self.0)
+    }
+
+    /// Returns the file name without the final extension.
+    #[must_use]
+    pub fn file_stem(&self) -> &str {
+        let name = self.file_name();
+        match name.rsplit_once('.') {
+            Some((stem, _)) if !stem.is_empty() => stem,
+            _ => name,
+        }
+    }
+
+    /// Returns the lowercase extension without the dot, if present.
+    #[must_use]
+    pub fn extension(&self) -> Option<String> {
+        let name = self.file_name();
+        let (stem, ext) = name.rsplit_once('.')?;
+        if stem.is_empty() || ext.is_empty() {
+            None
+        } else {
+            Some(ext.to_ascii_lowercase())
+        }
+    }
+
+    /// Returns `true` when the extension is a common web or bitmap image format.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        matches!(
+            self.extension().as_deref(),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "avif" | "heic")
+        )
+    }
+
+    /// Maps the attachment extension to a standard MIME type.
+    #[must_use]
+    pub fn mime_type(&self) -> &'static str {
+        match self.extension().as_deref() {
+            Some("png") => "image/png",
+            Some("jpg" | "jpeg") => "image/jpeg",
+            Some("gif") => "image/gif",
+            Some("webp") => "image/webp",
+            Some("bmp") => "image/bmp",
+            Some("svg") => "image/svg+xml",
+            Some("ico") => "image/x-icon",
+            Some("avif") => "image/avif",
+            Some("heic") => "image/heic",
+            Some("pdf") => "application/pdf",
+            Some("txt") => "text/plain; charset=utf-8",
+            Some("json") => "application/json",
+            Some("csv") => "text/csv; charset=utf-8",
+            Some("mp3") => "audio/mpeg",
+            Some("wav") => "audio/wav",
+            Some("mp4") => "video/mp4",
+            Some("mov") => "video/quicktime",
+            _ => "application/octet-stream",
+        }
+    }
+
+    /// Returns this path as a relative [`Path`].
+    #[must_use]
+    pub fn to_relative_path(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl fmt::Display for AttachmentPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for AttachmentPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for AttachmentPath {
+    type Error = DomainError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<AttachmentPath> for String {
+    fn from(value: AttachmentPath) -> Self {
+        value.0
+    }
+}
+
+/// Metadata for one stored attachment in the vault.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    /// Validated vault-relative attachment path.
+    pub path: AttachmentPath,
+    /// Standard MIME type derived from the extension.
+    pub mime_type: String,
+    /// Size of the attachment in bytes.
+    pub size_bytes: u64,
+    /// Whether the extension is an image format.
+    pub is_image: bool,
+}
+
+impl AttachmentInfo {
+    /// Builds an [`AttachmentInfo`] from a path and byte length.
+    #[must_use]
+    pub fn new(path: AttachmentPath, size_bytes: u64) -> Self {
+        let mime_type = path.mime_type().to_owned();
+        let is_image = path.is_image();
+        Self {
+            path,
+            mime_type,
+            size_bytes,
+            is_image,
+        }
+    }
+
+    /// Standard GFM snippet for embedding or linking this attachment in a Page.
+    #[must_use]
+    pub fn markdown_snippet(&self) -> String {
+        if self.is_image {
+            format!("![{}]({})", self.path.file_stem(), self.path.as_str())
+        } else {
+            format!("[{}]({})", self.path.file_name(), self.path.as_str())
+        }
+    }
+}
+
+/// Resolves a Markdown image or attachment target against a Page path and the vault root.
+///
+/// External URLs (`http://`, `https://`, `data:`, `mailto:`) are ignored. Relative target
+/// paths are normalized against the Page's folder, and `attachments/...` targets also resolve
+/// from the vault root. Any path escaping the vault root returns `None`.
+#[must_use]
+pub fn resolve_attachment_path(page_path: &PagePath, raw_url: &str) -> Option<AttachmentPath> {
+    let trimmed = raw_url.trim();
+    let cleaned = trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+        .unwrap_or(trimmed)
+        .trim();
+    if cleaned.is_empty() || cleaned.contains('\0') || cleaned.contains('\\') {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("//")
+        || lower.starts_with('#')
+    {
+        return None;
+    }
+    let without_query = cleaned.split(['?', '#']).next().unwrap_or(cleaned).trim();
+    if without_query.is_empty() {
+        return None;
+    }
+
+    let from_root = normalized_relative_to(&[], without_query);
+    let from_folder = page_path.folder().and_then(|folder| {
+        normalized_relative_to(&folder.split('/').collect::<Vec<_>>(), without_query)
+    });
+
+    let prefer_root = without_query.starts_with('/') || without_query.starts_with("attachments/");
+
+    let candidate = if prefer_root {
+        from_root.or(from_folder)
+    } else {
+        from_folder.or(from_root)
+    }?;
+    AttachmentPath::new(candidate).ok()
+}
+
+fn normalized_relative_to(base: &[&str], raw: &str) -> Option<String> {
+    let mut segs: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+    for seg in raw.split('/') {
+        match seg {
+            "" => {
+                if segs.is_empty() && raw.starts_with('/') {
+                    continue;
+                }
+                if raw.starts_with('/') {
+                    continue;
+                }
+                return None;
+            }
+            "." => continue,
+            ".." => {
+                segs.pop()?;
+            }
+            other => segs.push(other.to_owned()),
+        }
+    }
+    if segs.is_empty() {
+        return None;
+    }
+    Some(segs.join("/"))
+}
+
 /// Monotonic per-page revision counter used for optimistic concurrency control (`base_rev`).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -597,6 +851,13 @@ pub enum BlockKind {
     },
     /// Thematic break (`---`).
     Divider,
+    /// Standalone Markdown image paragraph (`![alt](url)`).
+    Image {
+        /// Alt text / caption.
+        alt: String,
+        /// Image URL or vault-relative attachment path.
+        url: String,
+    },
     /// Lossless preservation of unknown GFM constructs (tables, raw HTML, footnotes)
     /// and future typed extension blocks (`rain-habit`, `rain-db`, etc.).
     RawExtension {

@@ -966,6 +966,148 @@ fn trash_rejects_traversal_ids_and_restores_legacy_files_without_manifest() {
 }
 
 #[test]
+fn attachments_save_read_list_and_safety() {
+    use rain_core::{AttachmentPath, MAX_ATTACHMENT_BYTES};
+
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    // Empty and oversized bytes, and Pages/Spreadsheet names, are rejected.
+    assert!(matches!(
+        vault.save_attachment("empty.png", &[]).unwrap_err(),
+        VaultError::InvalidAttachment(_)
+    ));
+    let too_big = vec![0u8; MAX_ATTACHMENT_BYTES + 1];
+    assert!(matches!(
+        vault.save_attachment("big.png", &too_big).unwrap_err(),
+        VaultError::AttachmentTooLarge { .. }
+    ));
+    assert!(matches!(
+        vault.save_attachment("note.md", b"# hi").unwrap_err(),
+        VaultError::InvalidAttachment(_)
+    ));
+    assert!(matches!(
+        vault
+            .save_attachment("budget.sheet", b"@sheet")
+            .unwrap_err(),
+        VaultError::InvalidAttachment(_)
+    ));
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake-png-data";
+    let first = vault
+        .save_attachment("../../My Screenshot.PNG", PNG)
+        .unwrap();
+    assert!(
+        first
+            .path
+            .as_str()
+            .starts_with("attachments/My-Screenshot-")
+    );
+    assert!(first.path.as_str().ends_with(".png"));
+    assert_eq!(first.mime_type, "image/png");
+    assert!(first.is_image);
+    assert_eq!(first.size_bytes, PNG.len() as u64);
+    assert_eq!(
+        first.markdown_snippet(),
+        format!("![{}]({})", first.path.file_stem(), first.path.as_str())
+    );
+
+    // Identical bytes never overwrite the first upload.
+    let second = vault.save_attachment("My Screenshot.PNG", PNG).unwrap();
+    assert_ne!(first.path, second.path);
+
+    // Empty name with PNG magic defaults to attachment.png.
+    let defaulted = vault.save_attachment("", PNG).unwrap();
+    assert!(
+        defaulted
+            .path
+            .as_str()
+            .starts_with("attachments/attachment-")
+    );
+    assert!(defaulted.path.as_str().ends_with(".png"));
+
+    // Non-image PDF uses standard link snippet and MIME.
+    let pdf = vault
+        .save_attachment("Report.PDF", b"%PDF-1.4 test")
+        .unwrap();
+    assert!(!pdf.is_image);
+    assert_eq!(pdf.mime_type, "application/pdf");
+    assert_eq!(
+        pdf.markdown_snippet(),
+        format!("[{}]({})", pdf.path.file_name(), pdf.path.as_str())
+    );
+
+    let (bytes, info) = vault.read_attachment(&first.path).unwrap();
+    assert_eq!(bytes, PNG);
+    assert_eq!(info, first);
+
+    let listed = vault.list_attachments().unwrap();
+    assert_eq!(listed.len(), 4);
+    let mut expected = vec![
+        first.path.clone(),
+        second.path.clone(),
+        defaulted.path.clone(),
+        pdf.path.clone(),
+    ];
+    expected.sort();
+    assert_eq!(
+        listed.iter().map(|a| a.path.clone()).collect::<Vec<_>>(),
+        expected
+    );
+
+    // Missing attachment reports NotFound.
+    let missing = AttachmentPath::new("attachments/missing.png").unwrap();
+    assert!(matches!(
+        vault.read_attachment(&missing).unwrap_err(),
+        VaultError::NotFound(_)
+    ));
+
+    // Attachments directory does not break page/folder listings.
+    vault
+        .create_page(
+            PagePath::new("Note.md").unwrap(),
+            Some("Note".into()),
+            Some("Body".into()),
+        )
+        .unwrap();
+    assert!(
+        vault
+            .list_pages(None)
+            .unwrap()
+            .iter()
+            .any(|p| p.path.as_str() == "Note.md")
+    );
+    assert!(
+        vault
+            .list_folders()
+            .unwrap()
+            .iter()
+            .any(|f| f.path.as_str() == "attachments")
+    );
+
+    // Symlinks escaping the vault are rejected on read and omitted from listings.
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("secret.png");
+        fs::write(&secret, b"secret-bytes").unwrap();
+        let link = tmp.path().join("attachments").join("escape.png");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let link_path = AttachmentPath::new("attachments/escape.png").unwrap();
+        assert!(matches!(
+            vault.read_attachment(&link_path).unwrap_err(),
+            VaultError::InvalidAttachment(_)
+        ));
+        assert!(
+            !vault
+                .list_attachments()
+                .unwrap()
+                .iter()
+                .any(|a| a.path.as_str() == "attachments/escape.png")
+        );
+    }
+}
+#[test]
 fn folder_delete_records_manifest_entries_for_pages_and_spreadsheets() {
     let tmp = TempDir::new().unwrap();
     let mut vault = Vault::open(tmp.path()).unwrap();

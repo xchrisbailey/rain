@@ -380,7 +380,11 @@ pub fn parse_markdown(path: PagePath, rev: PageRevision, input: &str) -> Page {
                         }
                         i += 1;
                     }
-                    push_block(&mut blocks, 0, BlockKind::Paragraph { text: raw });
+                    if let Some((alt, url)) = parse_standalone_image(&raw) {
+                        push_block(&mut blocks, 0, BlockKind::Image { alt, url });
+                    } else {
+                        push_block(&mut blocks, 0, BlockKind::Paragraph { text: raw });
+                    }
                 }
             }
             Event::Start(Tag::BlockQuote(_)) => {
@@ -681,6 +685,153 @@ fn derive_title(path: &PagePath, fm: &Frontmatter, blocks: &[Block]) -> String {
     path.file_stem().to_owned()
 }
 
+/// Parses a paragraph that consists solely of a single Markdown image, returning `(alt, url)`.
+///
+/// Inline images mixed with other prose are left as ordinary paragraph text.
+fn parse_standalone_image(raw: &str) -> Option<(String, String)> {
+    let s = raw.trim();
+    if s.contains('\n') || s.contains('\r') {
+        return None;
+    }
+    let body = s.strip_prefix("![")?;
+    let mut alt_end = None;
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let _ = chars.next();
+            }
+            ']' => {
+                alt_end = Some(idx);
+                break;
+            }
+            '[' => return None,
+            _ => {}
+        }
+    }
+    let alt_end = alt_end?;
+    let alt_raw = &body[..alt_end];
+    let after = body[alt_end + 1..].strip_prefix('(')?.strip_suffix(')')?;
+    let dest = after.trim();
+    if dest.is_empty() {
+        return None;
+    }
+    let url = if let Some(inner) = dest.strip_prefix('<') {
+        let inner = inner.strip_suffix('>')?;
+        unescape_image_url_angle(inner)?
+    } else {
+        if dest.chars().any(char::is_whitespace) {
+            return None;
+        }
+        unescape_image_url_bare(dest)?
+    };
+    Some((unescape_image_alt(alt_raw), url))
+}
+
+fn unescape_image_alt(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(next @ ('\\' | '[' | ']')) => out.push(next),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unescape_image_url_angle(raw: &str) -> Option<String> {
+    if raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(next @ ('\\' | '<' | '>')) => out.push(next),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn unescape_image_url_bare(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn escape_image_alt(alt: &str) -> String {
+    let mut out = String::with_capacity(alt.len());
+    for ch in alt.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ']' => out.push_str("\\]"),
+            '[' => out.push_str("\\["),
+            '\n' | '\r' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_image_url(url: &str) -> String {
+    let clean: String = url
+        .chars()
+        .map(|ch| if matches!(ch, '\n' | '\r') { ' ' } else { ch })
+        .collect();
+    let needs_angle = clean
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '(' | ')' | '<' | '>'));
+    if needs_angle {
+        let mut out = String::with_capacity(clean.len() + 2);
+        out.push('<');
+        for ch in clean.chars() {
+            if matches!(ch, '\\' | '<' | '>') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('>');
+        out
+    } else {
+        let mut out = String::with_capacity(clean.len());
+        for ch in clean.chars() {
+            if ch == '\\' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out
+    }
+}
+
 /// Serializes optional frontmatter and blocks to canonical GFM Markdown without HTML-comment IDs.
 #[must_use]
 pub fn serialize_markdown(frontmatter: &Frontmatter, blocks: &[Block]) -> String {
@@ -817,6 +968,13 @@ pub fn serialize_markdown(frontmatter: &Frontmatter, blocks: &[Block]) -> String
                     out.push_str(&fence);
                 }
                 BlockKind::Divider => out.push_str("---"),
+                BlockKind::Image { alt, url } => {
+                    out.push_str("![");
+                    out.push_str(&escape_image_alt(alt));
+                    out.push_str("](");
+                    out.push_str(&format_image_url(url));
+                    out.push(')');
+                }
                 BlockKind::RawExtension { kind, body } => {
                     if kind.starts_with("rain-") {
                         let fence = choose_backtick_fence(body);
@@ -1009,7 +1167,10 @@ pub fn extract_wikilinks_from_blocks(blocks: &[Block]) -> Vec<(usize, Wikilink)>
             | BlockKind::Bullet { text }
             | BlockKind::Numbered { text, .. }
             | BlockKind::Quote { text } => text.as_str(),
-            BlockKind::Code { .. } | BlockKind::Divider | BlockKind::RawExtension { .. } => {
+            BlockKind::Code { .. }
+            | BlockKind::Divider
+            | BlockKind::Image { .. }
+            | BlockKind::RawExtension { .. } => {
                 continue;
             }
         };
@@ -1254,7 +1415,10 @@ pub fn extract_page_tags(page: &Page) -> Vec<String> {
             | BlockKind::Bullet { text }
             | BlockKind::Numbered { text, .. }
             | BlockKind::Quote { text } => text.as_str(),
-            BlockKind::Code { .. } | BlockKind::Divider | BlockKind::RawExtension { .. } => {
+            BlockKind::Code { .. }
+            | BlockKind::Divider
+            | BlockKind::Image { .. }
+            | BlockKind::RawExtension { .. } => {
                 continue;
             }
         };

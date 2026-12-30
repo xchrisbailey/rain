@@ -34,6 +34,102 @@ fn sample_doc(blocks: Vec<Block>) -> EditorDoc {
 }
 
 #[test]
+fn image_blocks_edit_caption_split_and_delete() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Image {
+            alt: "Old caption".into(),
+            url: "attachments/photo.png".into(),
+        },
+    }]);
+    assert_eq!(
+        doc.blocks[0].kind,
+        EditorBlockKind::Image {
+            alt: "Old caption".into(),
+            url: "attachments/photo.png".into(),
+        }
+    );
+    assert_eq!(doc.blocks[0].edit.text, "Old caption");
+    assert!(doc.blocks[0].is_image());
+    assert_eq!(doc.blocks[0].image_url(), Some("attachments/photo.png"));
+
+    // Caption edits flow back into BlockKind::Image.
+    doc.blocks[0].edit.replace_text("New caption");
+    assert_eq!(
+        doc.to_core_blocks()[0].kind,
+        BlockKind::Image {
+            alt: "New caption".into(),
+            url: "attachments/photo.png".into(),
+        }
+    );
+
+    // Enter after an image inserts a paragraph without splitting the caption.
+    let next = split_block_on_enter(&mut doc, 0);
+    assert_eq!(next, 1);
+    assert!(matches!(doc.blocks[0].kind, EditorBlockKind::Image { .. }));
+    assert!(matches!(doc.blocks[1].kind, EditorBlockKind::Paragraph));
+
+    // Slash command inserts an image block.
+    let mut slash_doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph { text: "".into() },
+    }]);
+    slash_doc.blocks[0].edit = TextEdit::new("/image").rich();
+    check_live_prefix(&mut slash_doc, 0);
+    sync_slash_menu(&mut slash_doc, 0);
+    assert!(SlashCommand::filter("image").contains(&SlashCommand::Image));
+    assert_eq!(SlashCommand::Image.label(), "Image");
+    assert_eq!(SlashCommand::Image.hint(), "![]");
+    assert!(apply_slash_command(&mut slash_doc, SlashCommand::Image));
+    assert!(matches!(
+        slash_doc.blocks[0].kind,
+        EditorBlockKind::Image { .. }
+    ));
+
+    // Backspace removes an image block only when its caption is empty.
+    let mut delete_doc = sample_doc(vec![
+        Block {
+            id: "b0".into(),
+            indent: 0,
+            kind: BlockKind::Image {
+                alt: "".into(),
+                url: "attachments/photo.png".into(),
+            },
+        },
+        Block {
+            id: "b1".into(),
+            indent: 0,
+            kind: BlockKind::Paragraph {
+                text: "After".into(),
+            },
+        },
+    ]);
+    delete_doc.blocks[0].edit = TextEdit::new("").rich();
+    delete_doc.blocks[0].edit.anchor = 0;
+    delete_doc.blocks[0].edit.focus = 0;
+    assert_eq!(backspace_at_start(&mut delete_doc, 0), Some(0));
+    assert_eq!(delete_doc.blocks.len(), 1);
+    assert!(matches!(
+        delete_doc.blocks[0].kind,
+        EditorBlockKind::Paragraph
+    ));
+
+    let mut keep_doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Image {
+            alt: "Caption".into(),
+            url: "attachments/photo.png".into(),
+        },
+    }]);
+    keep_doc.blocks[0].edit.anchor = 0;
+    keep_doc.blocks[0].edit.focus = 0;
+    assert_eq!(backspace_at_start(&mut keep_doc, 0), None);
+    assert!(keep_doc.blocks[0].is_image());
+}
+#[test]
 fn inline_markdown_round_trips_marks_and_wikilinks() {
     let md = "Hello **bold** *italic* `code` ~~old~~ [site](https://example.com) [[Inbox]] [[Guide|Rain Guide]]";
     let edit = markdown_to_text_edit(md);

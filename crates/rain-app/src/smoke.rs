@@ -157,6 +157,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 19: Tags (#tag + frontmatter), sidebar & Todos filtering.
     scenario_16_tags(&mut rt, &tokio_rt, &client)?;
 
+    // Scenario 20: Images and attachments upload, GFM round-trip, and inline decode.
+    scenario_17_attachments(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -4032,6 +4035,118 @@ fn scenario_16_tags(
     Ok(())
 }
 
+fn scenario_17_attachments(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    use crate::app::AttachmentImageState;
+    use rain_core::resolve_attachment_path;
+
+    // Valid 1x1 PNG.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    let page = PagePath::new("Attachment Smoke.md").unwrap();
+    let create_path = page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Attachment Smoke".into()),
+            Some("Some intro text.".into()),
+        );
+    });
+    pump_until(rt, "scenario 17: attachment page created", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Attachment Smoke.md")
+    })?;
+
+    let drop_path = vault.join(".rain").join("attachment-smoke.png");
+    fs::write(&drop_path, TINY_PNG)
+        .map_err(|e| format!("scenario 17: write drop fixture failed: {e}"))?;
+    let drop_arg = drop_path.clone();
+    rt.update(move |app, _tx| {
+        app.attach_dropped_files_to_page(&[drop_arg]);
+    });
+
+    pump_until(rt, "scenario 17: image block inserted and saved", |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| {
+                matches!(&b.kind, EditorBlockKind::Image { url, .. } if url.starts_with("attachments/"))
+            }) && !doc.dirty
+                && !doc.save_in_flight
+        })
+    })?;
+
+    let markdown = fs::read_to_string(vault.join("Attachment Smoke.md"))
+        .map_err(|e| format!("scenario 17: read saved page failed: {e}"))?;
+    if !markdown.contains("![attachment-smoke](")
+        || !markdown.contains("attachments/attachment-smoke-")
+    {
+        return Err(format!(
+            "scenario 17: saved page missing GFM image block: {markdown:?}"
+        ));
+    }
+    if markdown.contains("<!--") {
+        return Err("scenario 17: saved page contains HTML comment block IDs".into());
+    }
+
+    pump_until(rt, "scenario 17: attachment fetched and decoded", |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| match &b.kind {
+                EditorBlockKind::Image { url, .. } => resolve_attachment_path(&doc.path, url)
+                    .is_some_and(|path| {
+                        matches!(
+                            app.loaded_images.get(path.as_str()),
+                            Some(AttachmentImageState::Ready(img)) if img.size().is_some()
+                        )
+                    }),
+                _ => false,
+            })
+        })
+    })?;
+
+    let image_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| b.is_image())
+                .map(|b| b.id.clone())
+        })
+        .ok_or_else(|| "scenario 17: missing image block".to_owned())?;
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt
+        .find(&format!("editor-image-pixels-{image_id}"))
+        .is_none()
+    {
+        return Err("scenario 17: rendered image pixels element missing".into());
+    }
+    assert_no_overflows(rt, "scenario 17 (image rendered)")?;
+
+    for preset in [
+        ThemePreset::Sunshower,
+        ThemePreset::Cloudberry,
+        ThemePreset::Greenhouse,
+        ThemePreset::Atelier,
+    ] {
+        rt.update(|app, _tx| {
+            app.set_theme_preset(preset);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 17 (image {preset:?})"))?;
+    }
+    Ok(())
+}
 fn move_caret_to_end(edit: &mut TextEdit) {
     let end = edit.text.len();
     edit.anchor = end;

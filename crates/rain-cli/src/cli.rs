@@ -102,6 +102,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: CalCmd,
     },
+    /// List or add vault attachments under attachments/.
+    Attachment {
+        #[command(subcommand)]
+        cmd: AttachmentCmd,
+    },
     /// Open or create a Daily Note, or show/update Daily Notes preferences.
     Daily(DailyArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server bridge.
@@ -501,6 +506,17 @@ pub enum TrashCmd {
         /// Confirm permanent deletion of all Trash items.
         #[arg(long)]
         confirm: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AttachmentCmd {
+    /// List stored attachments under attachments/.
+    List,
+    /// Upload a local file as an attachment.
+    Add {
+        /// Local file to copy into the vault's attachments/ directory.
+        file: PathBuf,
     },
 }
 

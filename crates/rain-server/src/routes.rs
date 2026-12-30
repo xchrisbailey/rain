@@ -11,9 +11,9 @@ use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rain_core::{
-    CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch, ExportFormat,
-    ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES, MAX_IMPORT_BODY_BYTES,
-    MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
+    AttachmentPath, CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch,
+    ExportFormat, ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES,
+    MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
     PreparedSpreadsheetExportOutcome, SpreadsheetPath, TodoFilter, TrashItemKind, VaultError,
     VaultEvent, VaultItemPath, parse_daily_date, parse_markdown,
 };
@@ -24,17 +24,18 @@ use crate::AppState;
 use crate::mcp::JsonRpcRequest;
 use crate::pairing::{PairingClaimError, detect_tailscale_host};
 use crate::protocol::{
-    AddTodoRequest, AddTodoResponse, AppendPageRequest, BacklinksResponse, CalendarEventsResponse,
-    CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse, CreateEventNoteRequest,
-    CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse,
-    DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse,
-    DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
-    ImportSpreadsheetRequest, OpenDailyNoteRequest, PageListResponse, PairClaimRequest,
-    PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
-    RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
-    SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse,
-    TodoListResponse, ToggleTodoRequest, TrashListResponse, UpdateCalendarPreferencesRequest,
-    UpdateDailyPreferencesRequest, UpdateFolderMetaRequest, UpdatePageRequest, VaultInfoResponse,
+    AddTodoRequest, AddTodoResponse, AppendPageRequest, AttachmentListResponse, BacklinksResponse,
+    CalendarEventsResponse, CalendarSourcesResponse, CalendarStatusResponse, ConflictResponse,
+    CreateEventNoteRequest, CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest,
+    DailyNoteResponse, DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse,
+    DeleteTrashItemResponse, DeviceListResponse, EmptyTrashResponse, ErrorResponse,
+    FolderListResponse, HealthResponse, ImportSpreadsheetRequest, OpenDailyNoteRequest,
+    PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest, RenameFolderRequest,
+    RenamePageRequest, RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse,
+    RevokeDeviceResponse, SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse,
+    TagListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
+    UpdateCalendarPreferencesRequest, UpdateDailyPreferencesRequest, UpdateFolderMetaRequest,
+    UpdatePageRequest, VaultInfoResponse,
 };
 
 fn percent_encode(bytes: &[u8]) -> String {
@@ -130,6 +131,16 @@ fn map_vault_error(err: VaultError) -> Response {
             StatusCode::BAD_REQUEST,
             format!("invalid date '{raw}': expected YYYY-MM-DD"),
         ),
+        VaultError::AttachmentTooLarge {
+            size_bytes,
+            max_bytes,
+        } => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "attachment too large: {size_bytes} bytes exceeds the maximum of {max_bytes} bytes"
+            ),
+        ),
+        VaultError::InvalidAttachment(message) => json_error(StatusCode::BAD_REQUEST, message),
         other => json_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
 }
@@ -700,6 +711,60 @@ pub(crate) async fn post_spreadsheet_action(
     )
 }
 
+#[derive(Deserialize)]
+pub(crate) struct UploadAttachmentQuery {
+    name: Option<String>,
+}
+
+pub(crate) async fn list_attachments(State(state): State<Arc<AppState>>) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.list_attachments() {
+        Ok(attachments) => Json(AttachmentListResponse { attachments }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn upload_attachment(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<UploadAttachmentQuery>,
+    body: Bytes,
+) -> Response {
+    let name = query.name.unwrap_or_else(|| "attachment".to_owned());
+    let mut vault = state.vault.lock().await;
+    match vault.save_attachment(&name, &body) {
+        Ok(info) => (StatusCode::CREATED, Json(info)).into_response(),
+        Err(e) => map_vault_error(e),
+    }
+}
+
+pub(crate) async fn get_attachment(
+    State(state): State<Arc<AppState>>,
+    Path(raw_path): Path<String>,
+) -> Response {
+    let attachment_path = match AttachmentPath::new(&raw_path) {
+        Ok(path) => path,
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    };
+    let vault = state.vault.lock().await;
+    let (bytes, info) = match vault.read_attachment(&attachment_path) {
+        Ok(result) => result,
+        Err(e) => return map_vault_error(e),
+    };
+    let content_type = axum::http::HeaderValue::from_str(&info.mime_type)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
+    let mut response = Response::new(Body::from(bytes));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, content_type);
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    response
+}
 pub(crate) async fn get_page(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,

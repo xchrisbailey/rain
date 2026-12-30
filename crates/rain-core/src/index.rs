@@ -2477,6 +2477,7 @@ fn page_body_plain(page: &Page) -> String {
             | BlockKind::Numbered { text, .. }
             | BlockKind::Quote { text } => inline_to_plain(text),
             BlockKind::Code { code, .. } => code.clone(),
+            BlockKind::Image { alt, .. } => alt.clone(),
             BlockKind::RawExtension { body, .. } => body.clone(),
             BlockKind::Divider => continue,
         };
@@ -2500,6 +2501,7 @@ fn block_plain_snippet(page: &Page, block_index: usize) -> String {
         | BlockKind::Numbered { text, .. }
         | BlockKind::Quote { text } => inline_to_plain(text),
         BlockKind::Code { code, .. } => code.clone(),
+        BlockKind::Image { alt, .. } => alt.clone(),
         BlockKind::RawExtension { body, .. } => body.clone(),
         BlockKind::Divider => String::new(),
     };

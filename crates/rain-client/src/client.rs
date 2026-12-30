@@ -1,11 +1,12 @@
 //! Typed async HTTP client for `rain-server`.
 
 use rain_core::{
-    Block, CalendarSource, CellRange, CellRef, CreateSpreadsheetResponse, DailyNotesPreferences,
-    EditBatch, EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport,
-    ExportedSpreadsheet, FolderPath, FolderSummary, Frontmatter, Page, PagePath, PageRevision,
-    PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetStats, SpreadsheetSummary, TagSummary, TodoFilter, TodoItem, TrashItem,
+    AttachmentInfo, AttachmentPath, Block, CalendarSource, CellRange, CellRef,
+    CreateSpreadsheetResponse, DailyNotesPreferences, EditBatch, EditSpreadsheetResponse,
+    ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet, FolderPath, FolderSummary,
+    Frontmatter, Page, PagePath, PageRevision, PageSummary, RestoreOutcome, SearchHit,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary,
+    TagSummary, TodoFilter, TodoItem, TrashItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -15,9 +16,9 @@ use url::Url;
 use crate::error::ClientError;
 use crate::pairing::parse_pairing_uri;
 use crate::types::{
-    AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, BacklinksBundle,
-    CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle, ConflictEnvelope,
-    CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
+    AddTodoBody, AddTodoResult, AppendBlocksBody, AppendMarkdownBody, AttachmentListEnvelope,
+    BacklinksBundle, CalendarEventsBundle, CalendarSourcesEnvelope, CalendarStatusBundle,
+    ConflictEnvelope, CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
     DailyNoteResponse, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope, ErrorEnvelope,
     FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody, PageListEnvelope,
     PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody, RenamePageBody,
@@ -105,6 +106,53 @@ impl RainClient {
         decode_response(resp).await
     }
 
+    /// `GET /v1/attachments`
+    pub async fn list_attachments(&self) -> Result<Vec<AttachmentInfo>, ClientError> {
+        let url = self.endpoint(&["v1", "attachments"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let env: AttachmentListEnvelope = decode_response(resp).await?;
+        Ok(env.attachments)
+    }
+
+    /// `POST /v1/attachments?name=<file_name>` uploading raw attachment bytes.
+    pub async fn upload_attachment(
+        &self,
+        file_name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<AttachmentInfo, ClientError> {
+        let mut url = self.endpoint(&["v1", "attachments"])?;
+        url.query_pairs_mut().append_pair("name", file_name);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `GET /v1/attachments/{*path}` returning raw bytes and the response content type.
+    pub async fn fetch_attachment(
+        &self,
+        path: &AttachmentPath,
+    ) -> Result<(Vec<u8>, String), ClientError> {
+        let url = self.path_endpoint(&["v1", "attachments"], path.as_str(), None)?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(decode_error(status, resp).await);
+        }
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| path.mime_type().to_owned());
+        let bytes = resp.bytes().await?;
+        Ok((bytes.to_vec(), content_type))
+    }
     /// `GET /v1/pages`
     pub async fn list_pages(&self, folder: Option<&str>) -> Result<Vec<PageSummary>, ClientError> {
         let (pages, _) = self.list_pages_and_spreadsheets(folder).await?;

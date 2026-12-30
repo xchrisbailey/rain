@@ -13,10 +13,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::domain::{
-    Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences, CalendarSource,
-    DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
-    OutgoingLink, Page, PagePath, PageRevision, RestoreOutcome, SearchHit, SpreadsheetPath,
-    SpreadsheetRevision, TagSummary, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath,
+    AttachmentInfo, AttachmentPath, Backlink, Block, BlockKind, CalendarEvent, CalendarPreferences,
+    CalendarSource, DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary,
+    Frontmatter, MAX_ATTACHMENT_BYTES, OutgoingLink, Page, PagePath, PageRevision, RestoreOutcome,
+    SearchHit, SpreadsheetPath, SpreadsheetRevision, TagSummary, TodoItem, TrashItem,
+    TrashItemKind, VaultEvent, VaultItemPath,
 };
 use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
@@ -786,6 +787,17 @@ pub enum VaultError {
     /// A Trash item id was empty, hidden, or contained path separators.
     #[error("invalid trash id: {0}")]
     InvalidTrashId(String),
+    /// An attachment exceeded the 20 MiB limit.
+    #[error("attachment too large: {size_bytes} bytes exceeds the maximum of {max_bytes} bytes")]
+    AttachmentTooLarge {
+        /// Size of the rejected attachment in bytes.
+        size_bytes: usize,
+        /// Maximum allowed attachment size in bytes.
+        max_bytes: usize,
+    },
+    /// An attachment name or path was invalid.
+    #[error("invalid attachment: {0}")]
+    InvalidAttachment(String),
 }
 
 /// Metadata recorded for one item in `.rain/trash.json`.
@@ -2702,6 +2714,142 @@ impl Vault {
         Arc::clone(&self.self_writes)
     }
 
+    /// Saves an attachment under `attachments/` with a sanitized unique filename.
+    ///
+    /// Writes atomically under the vault lock and never overwrites an existing file.
+    pub fn save_attachment(
+        &mut self,
+        suggested_name: &str,
+        bytes: &[u8],
+    ) -> Result<AttachmentInfo, VaultError> {
+        if bytes.is_empty() {
+            return Err(VaultError::InvalidAttachment(
+                "attachment cannot be empty".to_owned(),
+            ));
+        }
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(VaultError::AttachmentTooLarge {
+                size_bytes: bytes.len(),
+                max_bytes: MAX_ATTACHMENT_BYTES,
+            });
+        }
+
+        let (stem, ext) = sanitize_attachment_name(suggested_name, bytes)?;
+        let digest = hex::encode(Sha256::digest(bytes));
+        let short_hash = &digest[..8.min(digest.len())];
+
+        let _lock = self.acquire_lock()?;
+        let attachments_dir = self.root.join("attachments");
+        fs::create_dir_all(&attachments_dir)?;
+
+        let mut counter = 1usize;
+        loop {
+            let candidate_name = if counter == 1 {
+                format!("{stem}-{short_hash}.{ext}")
+            } else {
+                format!("{stem}-{short_hash}-{counter}.{ext}")
+            };
+            let rel = format!("attachments/{candidate_name}");
+            let path = AttachmentPath::new(&rel).map_err(VaultError::Domain)?;
+            let abs = self.root.join(path.to_relative_path());
+            if abs.exists() {
+                counter += 1;
+                continue;
+            }
+            crate::atomic::write_atomic(&abs, bytes, ".rain-attachment-tmp", None)?;
+            return Ok(AttachmentInfo::new(path, bytes.len() as u64));
+        }
+    }
+
+    /// Reads an attachment by validated vault-relative path, rejecting symlink escapes.
+    pub fn read_attachment(
+        &self,
+        path: &AttachmentPath,
+    ) -> Result<(Vec<u8>, AttachmentInfo), VaultError> {
+        let root_canon = fs::canonicalize(&self.root)?;
+        let abs = self.root.join(path.to_relative_path());
+        let abs_canon = match fs::canonicalize(&abs) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(VaultError::NotFound(path.to_string()));
+            }
+            Err(error) => return Err(VaultError::Io(error)),
+        };
+        if !abs_canon.starts_with(&root_canon) {
+            return Err(VaultError::InvalidAttachment(format!(
+                "attachment path escapes the vault: {path}"
+            )));
+        }
+        let meta = fs::metadata(&abs_canon)?;
+        if !meta.is_file() {
+            return Err(VaultError::NotFound(path.to_string()));
+        }
+        if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+            return Err(VaultError::AttachmentTooLarge {
+                size_bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                max_bytes: MAX_ATTACHMENT_BYTES,
+            });
+        }
+        let bytes = fs::read(&abs_canon)?;
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(VaultError::AttachmentTooLarge {
+                size_bytes: bytes.len(),
+                max_bytes: MAX_ATTACHMENT_BYTES,
+            });
+        }
+        let size_bytes = bytes.len() as u64;
+        Ok((bytes, AttachmentInfo::new(path.clone(), size_bytes)))
+    }
+
+    /// Lists files stored under the vault's `attachments/` directory, sorted by path.
+    pub fn list_attachments(&self) -> Result<Vec<AttachmentInfo>, VaultError> {
+        let dir = self.root.join("attachments");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let root_canon = fs::canonicalize(&self.root)?;
+        let mut out = Vec::new();
+        let mut stack = vec![dir];
+        while let Some(current) = stack.pop() {
+            for entry in fs::read_dir(&current)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str == ".DS_Store" || name_str.starts_with(".rain-") {
+                    continue;
+                }
+                let path = entry.path();
+                let file_type = entry.file_type()?;
+                if file_type.is_dir() {
+                    if let Ok(canon) = fs::canonicalize(&path)
+                        && canon.starts_with(&root_canon)
+                        && canon.is_dir()
+                    {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                let Ok(canon) = fs::canonicalize(&path) else {
+                    continue;
+                };
+                if !canon.starts_with(&root_canon) || !canon.is_file() {
+                    continue;
+                }
+                let Ok(rel) = path.strip_prefix(&self.root) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                let Ok(attachment_path) = AttachmentPath::new(&rel_str) else {
+                    continue;
+                };
+                let meta = fs::metadata(&canon)?;
+                out.push(AttachmentInfo::new(attachment_path, meta.len()));
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
+    }
+
     /// Lists indexed pages, optionally filtered to a vault-relative folder.
     pub fn list_pages(&self, folder: Option<&str>) -> Result<Vec<PageSummary>, VaultError> {
         self.index.list_pages(folder)
@@ -4376,6 +4524,84 @@ impl Vault {
     }
 }
 
+fn sanitize_attachment_name(
+    suggested_name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), VaultError> {
+    let file_part = suggested_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let (raw_stem, raw_ext) = match file_part.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+        _ => (file_part, None),
+    };
+
+    if let Some(ext) = raw_ext {
+        let lower = ext.to_ascii_lowercase();
+        if lower == "md" || lower == "sheet" {
+            return Err(VaultError::InvalidAttachment(
+                "attachment cannot use a '.md' or '.sheet' extension".to_owned(),
+            ));
+        }
+    }
+
+    let mut stem = sanitize_attachment_component(raw_stem);
+    if stem.is_empty() {
+        stem = "attachment".to_owned();
+    }
+    if stem.chars().count() > 64 {
+        stem = stem.chars().take(64).collect();
+        stem = stem.trim_end_matches(['-', '_', '.']).to_owned();
+        if stem.is_empty() {
+            stem = "attachment".to_owned();
+        }
+    }
+
+    let ext = raw_ext
+        .map(str::to_ascii_lowercase)
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 12 && ext.chars().all(|ch| ch.is_ascii_alphanumeric())
+        })
+        .unwrap_or_else(|| detect_magic_extension(bytes).to_owned());
+
+    Ok((stem, ext))
+}
+
+fn sanitize_attachment_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    out.trim_matches(|ch: char| ch == '-' || ch == '.')
+        .to_owned()
+}
+
+fn detect_magic_extension(bytes: &[u8]) -> &'static str {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.starts_with(PNG) {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "gif"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else if bytes.starts_with(b"%PDF-") {
+        "pdf"
+    } else {
+        "bin"
+    }
+}
 /// Parses a strict `YYYY-MM-DD` calendar date.
 pub fn parse_daily_date(raw: &str) -> Result<NaiveDate, VaultError> {
     let bytes = raw.as_bytes();

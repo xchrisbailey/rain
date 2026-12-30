@@ -425,6 +425,13 @@ impl RainServer {
             .route("/v1/todos/toggle", post(routes::toggle_todo))
             .route("/v1/search", get(routes::search))
             .route("/v1/backlinks/{*path}", get(routes::backlinks))
+            .route(
+                "/v1/attachments",
+                get(routes::list_attachments)
+                    .post(routes::upload_attachment)
+                    .layer(DefaultBodyLimit::max(rain_core::MAX_ATTACHMENT_BYTES)),
+            )
+            .route("/v1/attachments/{*path}", get(routes::get_attachment))
             .route("/v1/calendar/status", get(routes::calendar_status))
             .route("/v1/calendar/sources", get(routes::calendar_sources))
             .route(

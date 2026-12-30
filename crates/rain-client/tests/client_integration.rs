@@ -28,6 +28,58 @@ fn parse_pairing_uri_validates_inputs() {
 }
 
 #[tokio::test]
+async fn client_attachments_upload_list_fetch_and_auth() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let png = b"\x89PNG\r\n\x1a\nclient-png".to_vec();
+    let info = client
+        .upload_attachment("Client Shot.png", png.clone())
+        .await
+        .unwrap();
+    assert!(info.path.as_str().starts_with("attachments/Client-Shot-"));
+    assert_eq!(info.mime_type, "image/png");
+    assert!(info.is_image);
+    assert_eq!(info.size_bytes, png.len() as u64);
+
+    let pdf = client
+        .upload_attachment("report.pdf", b"%PDF-1.7".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(pdf.mime_type, "application/pdf");
+    assert!(!pdf.is_image);
+
+    let listed = client.list_attachments().await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().any(|a| a.path == info.path));
+    assert!(listed.iter().any(|a| a.path == pdf.path));
+
+    let (bytes, content_type) = client.fetch_attachment(&info.path).await.unwrap();
+    assert_eq!(bytes, png);
+    assert_eq!(content_type, "image/png");
+
+    let missing = rain_core::AttachmentPath::new("attachments/missing.png").unwrap();
+    assert!(matches!(
+        client.fetch_attachment(&missing).await.unwrap_err(),
+        ClientError::NotFound(_)
+    ));
+
+    let bad = RainClient::new(handle.base_url(), "wrong-token");
+    assert!(matches!(
+        bad.list_attachments().await.unwrap_err(),
+        ClientError::Unauthorized(_)
+    ));
+    assert!(matches!(
+        bad.upload_attachment("x.png", vec![1, 2, 3])
+            .await
+            .unwrap_err(),
+        ClientError::Unauthorized(_)
+    ));
+
+    handle.shutdown().await;
+}
+#[tokio::test]
 async fn client_crud_spaces_conflict_pairing_and_ws() {
     let tmp = TempDir::new().unwrap();
     let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();

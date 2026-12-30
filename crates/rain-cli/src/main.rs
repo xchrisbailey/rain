@@ -32,8 +32,8 @@ use crate::backend::{
     Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
 };
 use crate::cli::{
-    CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd, SheetCmd,
-    SheetReadView, TagCmd, TodoCmd, TrashCmd, VaultCmd,
+    AttachmentCmd, CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd,
+    SheetCmd, SheetReadView, TagCmd, TodoCmd, TrashCmd, VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -398,6 +398,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Daily(args) => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_daily_cmd(&mut backend, args, json_out).await
+        }
+        Command::Attachment { cmd } => {
+            let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_attachment_cmd(&mut backend, cmd, json_out).await
         }
         Command::Mcp => {
             let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
@@ -1640,6 +1644,68 @@ async fn handle_page_cmd(
     }
 }
 
+async fn handle_attachment_cmd(
+    backend: &mut Backend,
+    cmd: AttachmentCmd,
+    json_out: bool,
+) -> Result<(), String> {
+    match cmd {
+        AttachmentCmd::List => {
+            let attachments = match backend {
+                Backend::Remote(client) => {
+                    client.list_attachments().await.map_err(|e| e.to_string())?
+                }
+                Backend::Local(vault) => vault.list_attachments().map_err(|e| e.to_string())?,
+            };
+            if json_out {
+                emit_json_ok(&json!({ "attachments": attachments }));
+            } else if attachments.is_empty() {
+                println!("No attachments.");
+            } else {
+                for a in attachments {
+                    println!(
+                        "{}  [{}]  {} bytes{}",
+                        a.path,
+                        a.mime_type,
+                        a.size_bytes,
+                        if a.is_image { "  image" } else { "" }
+                    );
+                }
+            }
+            Ok(())
+        }
+        AttachmentCmd::Add { file } => {
+            let suggested_name = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("invalid attachment filename: {}", file.display()))?
+                .to_owned();
+            let bytes =
+                fs::read(&file).map_err(|e| format!("failed to read {}: {e}", file.display()))?;
+            let info = match backend {
+                Backend::Remote(client) => client
+                    .upload_attachment(&suggested_name, bytes)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                Backend::Local(vault) => vault
+                    .save_attachment(&suggested_name, &bytes)
+                    .map_err(|e| e.to_string())?,
+            };
+            let markdown = info.markdown_snippet();
+            if json_out {
+                let mut value = serde_json::to_value(&info).map_err(|e| e.to_string())?;
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("markdown".to_owned(), json!(markdown));
+                }
+                emit_json_ok(&value);
+            } else {
+                println!("Added {}", info.path);
+                println!("{markdown}");
+            }
+            Ok(())
+        }
+    }
+}
 async fn handle_trash_cmd(
     backend: &mut Backend,
     cmd: TrashCmd,

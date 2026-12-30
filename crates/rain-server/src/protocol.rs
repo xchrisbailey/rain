@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 
 use rain_core::{
-    Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource, CalendarSyncStatus,
-    FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath, PageRevision,
-    PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetSummary, TagSummary, TodoItem, TrashItem,
+    AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
+    CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
+    PageRevision, PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,13 @@ pub struct VaultInfoResponse {
     /// Advertised or detected Tailscale host/IP, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailscale_host: Option<String>,
+}
+
+/// Response for `GET /v1/attachments`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentListResponse {
+    /// Stored attachments sorted by vault-relative path.
+    pub attachments: Vec<AttachmentInfo>,
 }
 
 /// Response for `GET /v1/pages`.

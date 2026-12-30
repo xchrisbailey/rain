@@ -8,6 +8,128 @@ use rain_server::{RainServer, ServerConfig};
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[test]
+fn cli_attachment_add_and_list_offline() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    let local = tmp.path().join("My Photo.PNG");
+    let png = b"\x89PNG\r\n\x1a\noffline-cli-png";
+    fs::write(&local, png).unwrap();
+
+    let (ok, added) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "attachment",
+            "add",
+            local.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(ok && added["ok"] == true, "{added}");
+    let path = added["data"]["path"].as_str().unwrap();
+    assert!(path.starts_with("attachments/My-Photo-"), "{path}");
+    assert_eq!(added["data"]["mime_type"], "image/png");
+    assert_eq!(added["data"]["is_image"], true);
+    assert_eq!(added["data"]["size_bytes"], png.len());
+    let markdown = added["data"]["markdown"].as_str().unwrap();
+    assert!(
+        markdown.starts_with("![") && markdown.contains(path),
+        "{markdown}"
+    );
+    assert_eq!(fs::read(tmp.path().join(path)).unwrap(), png.to_vec());
+
+    // Non-image files produce a standard link snippet.
+    let pdf_local = tmp.path().join("Doc.pdf");
+    fs::write(&pdf_local, b"%PDF-1.4 cli").unwrap();
+    let (ok, pdf) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "attachment",
+            "add",
+            pdf_local.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(ok);
+    assert_eq!(pdf["data"]["is_image"], false);
+    let pdf_md = pdf["data"]["markdown"].as_str().unwrap();
+    assert!(
+        pdf_md.starts_with("[Doc-")
+            && pdf_md.contains("](attachments/")
+            && pdf_md.ends_with(".pdf)"),
+        "{pdf_md}"
+    );
+
+    let (ok, listed) = run_json(&["--vault", v, "--json", "attachment", "list"], None);
+    assert!(ok && listed["ok"] == true);
+    assert_eq!(listed["data"]["attachments"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn cli_attachment_add_and_list_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+
+    let vault_dir = tmp.path().to_path_buf();
+    let local = tmp.path().join("live.png");
+    let png = b"\x89PNG\r\n\x1a\nlive-cli-png".to_vec();
+    fs::write(&local, &png).unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        let v = vault_dir.to_str().unwrap();
+        let (ok, added) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "attachment",
+                "add",
+                local.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(ok && added["ok"] == true, "{added}");
+        let path = added["data"]["path"].as_str().unwrap().to_owned();
+        assert!(path.starts_with("attachments/live-"));
+        assert_eq!(added["data"]["mime_type"], "image/png");
+        assert_eq!(fs::read(std::path::Path::new(v).join(&path)).unwrap(), png);
+
+        let (ok, listed) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "attachment",
+                "list",
+            ],
+            None,
+        );
+        assert!(ok && listed["ok"] == true, "{listed}");
+        let attachments = listed["data"]["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["path"], path);
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}
 fn rain_cmd() -> Command {
     Command::new(env!("CARGO_BIN_EXE_rain"))
 }

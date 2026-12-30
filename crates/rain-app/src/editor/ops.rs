@@ -124,6 +124,25 @@ pub fn split_block_on_enter(doc: &mut EditorDoc, idx: usize) -> usize {
     if idx >= doc.blocks.len() {
         return 0;
     }
+    if matches!(doc.blocks[idx].kind, EditorBlockKind::Image { .. }) {
+        let snap = doc.snapshot();
+        doc.undo.push_before_edit(snap);
+        let new_id = doc.fresh_block_id();
+        doc.blocks.insert(
+            idx + 1,
+            EditorBlock {
+                id: new_id,
+                indent: 0,
+                kind: EditorBlockKind::Paragraph,
+                edit: TextEdit::new("").rich(),
+            },
+        );
+        doc.focused_block = idx + 1;
+        doc.slash_menu = None;
+        doc.wikilink_menu = None;
+        doc.mark_dirty();
+        return idx + 1;
+    }
     let snap = doc.snapshot();
     doc.undo.push_before_edit(snap);
 
@@ -209,6 +228,30 @@ pub fn backspace_at_start(doc: &mut EditorDoc, idx: usize) -> Option<usize> {
     let block = doc.blocks.get(idx)?;
     if block.edit.anchor != 0 || block.edit.focus != 0 {
         return None;
+    }
+
+    if matches!(block.kind, EditorBlockKind::Image { .. }) {
+        if !block.edit.text.is_empty() {
+            return None;
+        }
+        let snap = doc.snapshot();
+        doc.undo.push_before_edit(snap);
+        doc.blocks.remove(idx);
+        if doc.blocks.is_empty() {
+            let new_id = doc.fresh_block_id();
+            doc.blocks.push(EditorBlock {
+                id: new_id,
+                indent: 0,
+                kind: EditorBlockKind::Paragraph,
+                edit: TextEdit::new("").rich(),
+            });
+        }
+        let focus = idx.min(doc.blocks.len().saturating_sub(1));
+        doc.focused_block = focus;
+        doc.slash_menu = None;
+        doc.wikilink_menu = None;
+        doc.mark_dirty();
+        return Some(focus);
     }
 
     let snap = doc.snapshot();
@@ -371,6 +414,10 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
         SlashCommand::Quote => EditorBlockKind::Quote,
         SlashCommand::Code => EditorBlockKind::Code { language: None },
         SlashCommand::Divider => EditorBlockKind::Divider,
+        SlashCommand::Image => EditorBlockKind::Image {
+            alt: String::new(),
+            url: String::new(),
+        },
     };
 
     doc.blocks[idx].kind = kind;

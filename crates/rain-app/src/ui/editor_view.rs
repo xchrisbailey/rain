@@ -1,12 +1,13 @@
 //! Centered per-block Notion-style Markdown editor view with live triggers,
 //! slash command menu, wikilink autocomplete, and non-destructive conflict banner.
 
+use rain_core::resolve_attachment_path;
 use rune::{
-    Color, El, Family, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, edit_access_opt, el, icon,
-    row, text, text_input,
+    ClipboardContent, Color, El, Family, Key, KeyEvent, ScrollSpec, SurfaceFit, TextStyle, Tx, col,
+    edit_access_opt, el, icon, row, text, text_input,
 };
 
-use crate::app::{RainApp, WindowChrome};
+use crate::app::{AttachmentImageState, RainApp, WindowChrome};
 use crate::editor::inline::apply_inline_shortcut;
 use crate::editor::model::{
     EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, compute_numbered_ordinals,
@@ -319,7 +320,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let ordinals = compute_numbered_ordinals(&doc.blocks);
     for (idx, block) in doc.blocks.iter().enumerate() {
         let ordinal = ordinals.get(idx).copied().unwrap_or(1);
-        column = column.child(render_block_row(block, idx, ordinal, palette));
+        column = column.child(render_block_row(state, block, idx, ordinal, palette));
 
         // Floating Slash Command Menu directly under its trigger block.
         if let Some(ref menu) = doc.slash_menu
@@ -357,6 +358,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .px(32.0)
                 .py(24.0)
                 .items_center()
+                .on_drop_files(|app: &mut RainApp, files, _tx| {
+                    app.attach_dropped_files_to_page(files);
+                })
                 .child(column),
         )
 }
@@ -428,11 +432,18 @@ fn conflict_banner(server_rev: u64, palette: &ThemePalette) -> El {
         )
 }
 
-fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &ThemePalette) -> El {
+fn render_block_row(
+    state: &RainApp,
+    block: &EditorBlock,
+    idx: usize,
+    ordinal: u64,
+    palette: &ThemePalette,
+) -> El {
     let indent_px = f32::from(block.indent) * 24.0;
     let id = block.id.clone();
 
     match &block.kind {
+        EditorBlockKind::Image { .. } => render_image_block(state, block, palette, indent_px),
         EditorBlockKind::Divider => el()
             .key(format!("editor-row-{id}"))
             .w_full()
@@ -464,6 +475,7 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
             let id_edit = id.clone();
             let id_key = id.clone();
             let id_chg = id.clone();
+            let id_paste = id.clone();
             palette
                 .style_well(
                     col()
@@ -497,6 +509,11 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
                                 .map(|b| &mut b.edit)
                         })
                     }))
+                    .on_input_paste(
+                        move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
+                            app.handle_editor_paste(&id_paste, content)
+                        },
+                    )
                     .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
                         handle_block_key(app, &id_key, ev, tx)
                     })
@@ -532,6 +549,7 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
             let id_focus = id.clone();
             let id_key = id.clone();
             let id_chg = id.clone();
+            let id_paste = id.clone();
             let id_toggle = id.clone();
 
             let text_color = match &block.kind {
@@ -575,6 +593,14 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
                     {
                         doc.focused_block = pos;
                     }
+                })
+                .on_input_paste(
+                    move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
+                        app.handle_editor_paste(&id_paste, content)
+                    },
+                )
+                .on_link(move |app: &mut RainApp, url: &str, _tx: &mut Tx| {
+                    app.open_attachment_link(url);
                 })
                 .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
                     handle_block_key(app, &id_key, ev, tx)
@@ -683,6 +709,206 @@ fn render_block_row(block: &EditorBlock, idx: usize, ordinal: u64, palette: &The
     }
 }
 
+fn render_image_block(
+    state: &RainApp,
+    block: &EditorBlock,
+    palette: &ThemePalette,
+    indent_px: f32,
+) -> El {
+    let EditorBlockKind::Image { url, .. } = &block.kind else {
+        return el();
+    };
+    let id = block.id.clone();
+    let resolved = state
+        .doc
+        .as_ref()
+        .and_then(|doc| resolve_attachment_path(&doc.path, url));
+    let key_str = resolved.as_ref().map(|p| p.as_str().to_owned());
+    let image_state = key_str
+        .as_ref()
+        .and_then(|key| state.loaded_images.get(key));
+
+    let small_style = palette.ui_font(11.5, 450.0);
+    let path_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
+    let caption_style = palette.ui_font(13.0, 400.0);
+
+    let mut frame = col()
+        .key(format!("editor-image-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .pl(indent_px + 10.0)
+        .pr(10.0)
+        .py(10.0)
+        .gap(6.0)
+        .radius(palette.well_radius)
+        .fill(palette.surface)
+        .border(1.0, palette.border);
+
+    let visual = match image_state {
+        Some(AttachmentImageState::Ready(img)) => {
+            if let Some(error) = img.error() {
+                el().w_full().min_h(48.0).center().child(
+                    text(format!("Could not decode image: {error}"))
+                        .font(small_style)
+                        .color(palette.danger)
+                        .w_full()
+                        .wrap(),
+                )
+            } else {
+                el().key(format!("editor-image-pixels-{id}"))
+                    .w_full()
+                    .max_h(420.0)
+                    .min_h(80.0)
+                    .radius(6.0)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit)
+            }
+        }
+        Some(AttachmentImageState::Loading) => el()
+            .key(format!("editor-image-loading-{id}"))
+            .w_full()
+            .min_h(48.0)
+            .center()
+            .child(
+                text("Loading image...")
+                    .font(small_style)
+                    .color(palette.fg_subtle),
+            ),
+        Some(AttachmentImageState::Error(message)) => el().w_full().min_h(48.0).center().child(
+            text(format!("Image unavailable: {message}"))
+                .font(small_style)
+                .color(palette.danger)
+                .w_full()
+                .wrap(),
+        ),
+        None => {
+            let label = if resolved.is_some() {
+                "Loading image...".to_owned()
+            } else if url.trim().is_empty() {
+                "Drop an image, paste from clipboard, or add a URL in Markdown".to_owned()
+            } else {
+                format!("Image unavailable: {}", url.trim())
+            };
+            el().key(format!("editor-image-placeholder-{id}"))
+                .w_full()
+                .min_h(48.0)
+                .center()
+                .child(
+                    text(label)
+                        .font(small_style)
+                        .color(palette.fg_subtle)
+                        .w_full()
+                        .wrap(),
+                )
+        }
+    };
+    frame = frame.child(visual);
+
+    let id_edit = id.clone();
+    let id_focus = id.clone();
+    let id_key = id.clone();
+    let id_chg = id.clone();
+    let id_paste = id.clone();
+    let input = text_input(&block.edit, caption_style)
+        .key(EditorDoc::block_key(&id))
+        .label("Image caption")
+        .w_full()
+        .min_w(0.0)
+        .color(palette.fg)
+        .placeholder("Add a caption", palette.fg_subtle)
+        .caret(palette.accent, palette.sel)
+        .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+            app.doc.as_mut().and_then(|d| {
+                d.blocks
+                    .iter_mut()
+                    .find(|b| b.id == id_edit)
+                    .map(|b| &mut b.edit)
+            })
+        }))
+        .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+            if focused
+                && let Some(doc) = app.doc.as_mut()
+                && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus)
+            {
+                doc.focused_block = pos;
+            }
+        })
+        .on_input_paste(
+            move |app: &mut RainApp, content: &ClipboardContent, _tx: &mut Tx| {
+                app.handle_editor_paste(&id_paste, content)
+            },
+        )
+        .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+            handle_block_key(app, &id_key, ev, tx)
+        })
+        .on_input_change(move |app: &mut RainApp, _tx| {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
+            {
+                let text_value = doc.blocks[pos].edit.text.clone();
+                if let EditorBlockKind::Image { alt, .. } = &mut doc.blocks[pos].kind {
+                    *alt = text_value;
+                }
+                doc.mark_dirty();
+            }
+        });
+    frame = frame.child(input);
+
+    let label_text = resolved
+        .as_ref()
+        .map(|path| path.as_str().to_owned())
+        .unwrap_or_else(|| url.trim().to_owned());
+    let mut left = row().grow(1.0).min_w(0.0).gap(6.0).center_y();
+    if let Some(path) = resolved.clone() {
+        let open_path = path.clone();
+        left = left.child(
+            el().key(format!("editor-image-open-{id}"))
+                .role("button")
+                .label("Open attachment")
+                .px(7.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_attachment(open_path.clone());
+                })
+                .child(text("Open").font(small_style).color(palette.fg_muted)),
+        );
+    }
+    left = left.child(
+        el().grow(1.0).min_w(0.0).clip_x().child(
+            text(label_text)
+                .font(path_style)
+                .color(palette.fg_subtle)
+                .truncate(),
+        ),
+    );
+    let id_remove = id.clone();
+    let meta = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(left)
+        .child(
+            el().key(format!("editor-image-remove-{id}"))
+                .role("button")
+                .label("Remove image")
+                .px(7.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.remove_image_block(&id_remove);
+                })
+                .child(text("Remove").font(small_style).color(palette.fg_muted)),
+        );
+    frame.child(meta)
+}
 fn render_slash_menu(query: &str, selected: usize, palette: &ThemePalette) -> El {
     let cmds = SlashCommand::filter(query);
     let label_style = TextStyle::new(13.0, 500.0).family(Family::Sans);

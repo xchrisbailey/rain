@@ -58,6 +58,8 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 - `rain trash restore <id> [--to <path>] [--rename-on-conflict] --json` (never overwrites; refuses with an existing-destination error unless `--rename-on-conflict` picks a ` (restored)` name)
 - `rain trash delete <id> --json` (permanently deletes one Trash item)
 - `rain trash empty --confirm --json` (permanently deletes every Trash item; requires `--confirm`)
+- `rain attachment list --json` (lists stored files under `attachments/` with MIME type, byte size and image flag)
+- `rain attachment add <local-file> --json` (copies a local file into `attachments/` with a collision-free sanitized name; returns the attachment info and a ready-to-paste Markdown `markdown` snippet: `![alt](attachments/...)` for images or `[file](attachments/...)` for other files)
 
 ### Spreadsheets
 

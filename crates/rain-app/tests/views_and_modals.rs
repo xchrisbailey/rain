@@ -1,3 +1,6 @@
+use rain_app::app::AttachmentImageState;
+use rain_app::editor::model::EditorBlockKind;
+use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -667,12 +670,15 @@ fn calendar_home_card_modal_agenda_and_meeting_notes() {
     );
 
     // Each day header offers a subtle Daily note button that opens or creates that day's note.
-    let today = chrono::Local::now().date_naive();
-    let daily_key = format!("calendar-daily-note-{today}");
+    let event_day = chrono::DateTime::parse_from_rfc3339(&rt.state.calendar.events[0].start_at)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    let daily_key = format!("calendar-daily-note-{event_day}");
     assert!(rt.find(&daily_key).is_some(), "missing {daily_key}");
     rt.click(&daily_key);
     rt.frame(1.0 / 60.0);
-    let daily_path = format!("Daily/{}.md", today.format("%Y-%m-%d"));
+    let daily_path = format!("Daily/{}.md", event_day.format("%Y-%m-%d"));
     pump_until(&mut rt, |app| {
         app.active_view == ActiveView::Editor
             && app
@@ -1359,4 +1365,121 @@ fn sidebar_todos_and_palette_tag_filters_stay_overflow_free() {
     assert!(!rt.state.palette_open);
     rt.frame(1.0 / 60.0);
     assert!(rt.overflow_warnings().is_empty());
+}
+
+#[test]
+fn editor_pastes_image_and_renders_without_overflow() {
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x04, 0x00, 0x00, 0x00, 0xb5,
+        0x1c, 0x0c, 0x02, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0xf8, 0x0f, 0x00, 0x01, 0x05, 0x01, 0x01, 0x27, 0x18, 0xe3, 0x66, 0x00, 0x00, 0x00, 0x00,
+        0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let path = PagePath::new("Images.md").unwrap();
+    let create_path = path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(create_path, Some("Images".into()), Some("Intro".into()));
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Images.md")
+    });
+
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let block_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    rt.update(move |_app, tx| {
+        tx.focus(
+            rain_app::editor::model::EditorDoc::block_key(&block_id),
+            false,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    // Normal text paste still reaches the focused TextEdit.
+    clipboard.set_content(ClipboardContent::new(" hello"));
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.blocks[0].edit.text.contains("hello"))
+    });
+
+    // Pasting a clipboard image uploads it and inserts an image block.
+    let image = ClipboardImage::from_png(TINY_PNG.to_vec()).unwrap();
+    let content = ClipboardContent::default().with_image(image);
+    clipboard.set_content(content);
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.blocks.iter().any(|b| {
+                matches!(&b.kind, EditorBlockKind::Image { url, .. } if url.starts_with("attachments/"))
+            })
+        })
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            !doc.dirty
+                && !doc.save_in_flight
+                && doc.blocks.iter().any(|b| match &b.kind {
+                    EditorBlockKind::Image { url, .. } => {
+                        rain_core::resolve_attachment_path(&doc.path, url).is_some_and(|path| {
+                            matches!(
+                                app.loaded_images.get(path.as_str()),
+                                Some(AttachmentImageState::Ready(img)) if img.size().is_some()
+                            )
+                        })
+                    }
+                    _ => false,
+                })
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let image_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| b.is_image())
+                .map(|b| b.id.clone())
+        })
+        .unwrap();
+    assert!(rt.find(&format!("editor-image-{image_id}")).is_some());
+    assert!(
+        rt.find(&format!("editor-image-pixels-{image_id}"))
+            .is_some()
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "image editor overflows: {:?}",
+        rt.overflow_warnings()
+    );
+    let markdown = fs::read_to_string(tmp.path().join("Images.md")).unwrap();
+    assert!(
+        markdown.contains("![pasted-image](attachments/pasted-image-"),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("<!--"));
 }

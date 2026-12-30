@@ -20,6 +20,7 @@ pub enum EditorBlockKind {
     Quote,
     Code { language: Option<String> },
     Divider,
+    Image { alt: String, url: String },
     RawExtension { kind: String, body: String },
 }
 
@@ -62,6 +63,13 @@ impl EditorBlock {
                 TextEdit::new(code.clone()),
             ),
             BlockKind::Divider => (EditorBlockKind::Divider, TextEdit::new("")),
+            BlockKind::Image { alt, url } => (
+                EditorBlockKind::Image {
+                    alt: alt.clone(),
+                    url: url.clone(),
+                },
+                TextEdit::new(alt.clone()).rich(),
+            ),
             BlockKind::RawExtension { kind, body } => (
                 EditorBlockKind::RawExtension {
                     kind: kind.clone(),
@@ -108,6 +116,10 @@ impl EditorBlock {
                 code: self.edit.text.clone(),
             },
             EditorBlockKind::Divider => BlockKind::Divider,
+            EditorBlockKind::Image { url, .. } => BlockKind::Image {
+                alt: self.edit.text.clone(),
+                url: url.clone(),
+            },
             EditorBlockKind::RawExtension { kind, body } => BlockKind::RawExtension {
                 kind: kind.clone(),
                 body: body.clone(),
@@ -136,6 +148,21 @@ impl EditorBlock {
             self.kind,
             EditorBlockKind::Todo { .. } | EditorBlockKind::Bullet | EditorBlockKind::Numbered
         )
+    }
+
+    /// Returns `true` when this block renders an image attachment.
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        matches!(self.kind, EditorBlockKind::Image { .. })
+    }
+
+    /// Returns the image URL when this block is an image.
+    #[must_use]
+    pub fn image_url(&self) -> Option<&str> {
+        match &self.kind {
+            EditorBlockKind::Image { url, .. } => Some(url.as_str()),
+            _ => None,
+        }
     }
 }
 
@@ -182,6 +209,7 @@ pub enum SlashCommand {
     Quote,
     Code,
     Divider,
+    Image,
 }
 
 impl SlashCommand {
@@ -197,6 +225,7 @@ impl SlashCommand {
         Self::Quote,
         Self::Code,
         Self::Divider,
+        Self::Image,
     ];
 
     /// Display label.
@@ -213,6 +242,7 @@ impl SlashCommand {
             Self::Quote => "Quote",
             Self::Code => "Code block",
             Self::Divider => "Divider",
+            Self::Image => "Image",
         }
     }
 
@@ -230,6 +260,7 @@ impl SlashCommand {
             Self::Quote => "> ",
             Self::Code => "```",
             Self::Divider => "---",
+            Self::Image => "![]",
         }
     }
 

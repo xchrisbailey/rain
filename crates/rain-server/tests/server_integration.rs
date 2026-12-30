@@ -25,6 +25,121 @@ fn ephemeral_config(tmp: &TempDir) -> ServerConfig {
 }
 
 #[tokio::test]
+async fn attachments_upload_fetch_list_auth_and_headers() {
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = Client::new();
+    let base = handle.base_url();
+    let tok = handle.local_token();
+
+    // Unauthenticated calls are rejected.
+    assert_eq!(
+        client
+            .get(format!("{base}/v1/attachments"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/v1/attachments?name=x.png"))
+            .body(vec![1u8, 2, 3])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\npng-body";
+    let uploaded: rain_core::AttachmentInfo = client
+        .post(format!("{base}/v1/attachments?name=shot.png"))
+        .bearer_auth(tok)
+        .body(PNG.to_vec())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(uploaded.path.as_str().starts_with("attachments/shot-"));
+    assert_eq!(uploaded.mime_type, "image/png");
+    assert!(uploaded.is_image);
+    assert_eq!(uploaded.size_bytes, PNG.len() as u64);
+
+    let svg_bytes =
+        b"<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"4\" height=\"4\"/></svg>"
+            .to_vec();
+    let svg_resp = client
+        .post(format!("{base}/v1/attachments?name=icon.svg"))
+        .bearer_auth(tok)
+        .body(svg_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svg_resp.status(), StatusCode::CREATED);
+    let svg_info: rain_core::AttachmentInfo = svg_resp.json().await.unwrap();
+    assert_eq!(svg_info.mime_type, "image/svg+xml");
+
+    let listed: rain_server::protocol::AttachmentListResponse = client
+        .get(format!("{base}/v1/attachments"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.attachments.len(), 2);
+
+    let resp = client
+        .get(format!("{base}/v1/attachments/{}", svg_info.path.as_str()))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("content-type").unwrap(), "image/svg+xml");
+    assert_eq!(
+        resp.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        resp.headers().get("content-security-policy").unwrap(),
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), svg_bytes.as_slice());
+
+    // Traversal and disallowed extensions are rejected with 400.
+    for bad in [
+        "..%2F..%2Fetc%2Fpasswd",
+        "attachments%2F..%2F..%2Fsecret.png",
+        "attachments%2Fnote.md",
+        "attachments%2Fbook.sheet",
+    ] {
+        let resp = client
+            .get(format!("{base}/v1/attachments/{bad}"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "bad path {bad}");
+    }
+    let missing = client
+        .get(format!("{base}/v1/attachments/attachments/missing.png"))
+        .bearer_auth(tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    handle.shutdown().await;
+}
+#[tokio::test]
 async fn rest_lifecycle_and_optimistic_conflict() {
     let tmp = TempDir::new().unwrap();
     let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();

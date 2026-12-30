@@ -1,6 +1,6 @@
 //! Core `RainApp` state, background Tokio/WebSocket bridge, connection modes, and Rune `AppSpec`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -10,17 +10,20 @@ use std::time::{Duration, Instant};
 use chrono::NaiveDate;
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
-    AppSettings, CalendarEvent, CalendarPermission, CalendarPreferences, CalendarSource,
-    CalendarSyncStatus, ConnectionMode, CreateSpreadsheetResponse, ExportedSpreadsheet, FolderPath,
-    FolderSummary, ImportPlan, Page, PagePath, PageRevision, PageSummary, RestoreOutcome,
-    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetStats, SpreadsheetSummary, TagSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem,
-    TrashItem, VaultEvent, VaultItemPath, default_settings_path, resolve_vault_path_from_env,
+    AppSettings, AttachmentInfo, AttachmentPath, CalendarEvent, CalendarPermission,
+    CalendarPreferences, CalendarSource, CalendarSyncStatus, ConnectionMode,
+    CreateSpreadsheetResponse, ExportedSpreadsheet, FolderPath, FolderSummary, ImportPlan, Page,
+    PagePath, PageRevision, PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells,
+    SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
+    SpreadsheetSummary, TagSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem,
+    VaultEvent, VaultItemPath, default_settings_path, resolve_attachment_path,
+    resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
 use rune::{
-    AppHandle, AppSpec, Color, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx, Waker, el, row,
+    AppHandle, AppSpec, ClipboardContent, Color, Cx, El, ImageCache, Key, KeyEvent, TextEdit,
+    Titlebar, Tx, Waker, el, row,
 };
 
 /// Unified custom titlebar height in points across macOS chrome bands.
@@ -70,8 +73,8 @@ pub fn titlebar_for_state(state: &RainApp, env_dark: bool) -> Titlebar {
 }
 use tokio::runtime::{Builder, Runtime};
 
-use crate::editor::inline::WIKILINK_PILL_PREFIX;
-use crate::editor::model::{ConflictBanner, EditorDoc};
+use crate::editor::inline::{WIKILINK_PILL_PREFIX, markdown_to_text_edit};
+use crate::editor::model::{ConflictBanner, EditorBlock, EditorBlockKind, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
 use crate::organize::PendingSheetTarget;
 use crate::persistence::Persistence;
@@ -180,6 +183,17 @@ pub struct ConnectionInfo {
     pub server_url: String,
     pub ws_connected: bool,
     pub embedded_server: Option<ServerHandle>,
+}
+
+/// Cached load state for an image attachment rendered inside the editor.
+#[derive(Clone)]
+pub enum AttachmentImageState {
+    /// Bytes are being fetched from the server.
+    Loading,
+    /// Decoded image handle owned by Rune's image cache.
+    Ready(rune::Image),
+    /// Fetch or decode failed with a user-readable message.
+    Error(String),
 }
 
 /// Async messages sent from background Tokio tasks to the Rune UI thread.
@@ -364,6 +378,20 @@ pub enum AppMsg {
         sheet: Option<String>,
         result: Result<ExportedSpreadsheet, String>,
     },
+    AttachmentUploaded {
+        page_path: PagePath,
+        anchor_block_id: Option<String>,
+        attachment: AttachmentInfo,
+        default_alt: Option<String>,
+    },
+    AttachmentBytesLoaded {
+        key: String,
+        bytes: Vec<u8>,
+    },
+    AttachmentLoadFailed {
+        key: String,
+        message: String,
+    },
     Notice(String),
 }
 
@@ -382,6 +410,8 @@ pub struct RainApp {
     pub todos_tag_filter: Option<String>,
     pub tag_filtered_pages: Vec<PageSummary>,
     pub doc: Option<EditorDoc>,
+    pub image_cache: Option<ImageCache>,
+    pub loaded_images: HashMap<String, AttachmentImageState>,
     pub active_view: ActiveView,
     pub sidebar_open: bool,
     pub backlinks_open: bool,
@@ -614,6 +644,8 @@ impl RainApp {
             todos_tag_filter: None,
             tag_filtered_pages: Vec::new(),
             doc,
+            image_cache: None,
+            loaded_images: HashMap::new(),
             active_view: initial_view,
             sidebar_open,
             backlinks_open,
@@ -715,7 +747,265 @@ impl RainApp {
 
     /// Re-attaches the Rune waker (called from `AppSpec::setup`).
     pub fn attach_waker(&mut self, waker: Waker) {
+        self.image_cache = Some(ImageCache::new(waker.clone()));
         self.waker = Some(waker);
+    }
+
+    /// Loads attachment bytes into Rune's image cache and stores the ready handle.
+    fn store_attachment_image(&mut self, key: String, bytes: Vec<u8>) {
+        if self.image_cache.is_none() {
+            let noop: Waker = Arc::new(|| {});
+            self.image_cache = Some(ImageCache::new(noop));
+        }
+        if let Some(cache) = self.image_cache.as_ref() {
+            let image = cache.load(bytes);
+            self.loaded_images
+                .insert(key, AttachmentImageState::Ready(image));
+        }
+    }
+
+    /// Starts a background fetch of one attachment image keyed by its vault-relative path.
+    fn start_attachment_fetch(&mut self, key: String, path: AttachmentPath) {
+        self.loaded_images
+            .insert(key.clone(), AttachmentImageState::Loading);
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.fetch_attachment(&path).await {
+                Ok((bytes, _content_type)) => {
+                    let _ = tx.send(AppMsg::AttachmentBytesLoaded { key, bytes });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppMsg::AttachmentLoadFailed {
+                        key,
+                        message: error.to_string(),
+                    });
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Ensures every image block in the active Page has a cached or in-flight image load.
+    pub fn ensure_doc_images_loaded(&mut self) -> bool {
+        let Some(doc) = self.doc.as_ref() else {
+            return false;
+        };
+        let mut to_fetch: Vec<(String, AttachmentPath)> = Vec::new();
+        for block in &doc.blocks {
+            if let EditorBlockKind::Image { url, .. } = &block.kind
+                && let Some(path) = resolve_attachment_path(&doc.path, url)
+            {
+                let key = path.as_str().to_owned();
+                if !self.loaded_images.contains_key(&key) {
+                    to_fetch.push((key, path));
+                }
+            }
+        }
+        let any = !to_fetch.is_empty();
+        for (key, path) in to_fetch {
+            self.start_attachment_fetch(key, path);
+        }
+        any
+    }
+
+    /// Uploads dropped files as attachments and inserts them after the focused block.
+    pub fn attach_dropped_files_to_page(&mut self, files: &[PathBuf]) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let page_path = doc.path.clone();
+        let anchor = doc.blocks.get(doc.focused_block).map(|b| b.id.clone());
+        self.spawn_file_uploads(page_path, anchor, files.to_vec());
+    }
+
+    fn spawn_file_uploads(
+        &mut self,
+        page_path: PagePath,
+        anchor_block_id: Option<String>,
+        files: Vec<PathBuf>,
+    ) {
+        for file in files {
+            let Some(name) = file.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let default_alt = file.file_stem().and_then(|s| s.to_str()).map(str::to_owned);
+            let client = self.client.clone();
+            let tx = self.msg_tx.clone();
+            let waker = self.waker.clone();
+            let page_path = page_path.clone();
+            let anchor = anchor_block_id.clone();
+            self.rt.spawn(async move {
+                let result = match std::fs::read(&file) {
+                    Ok(bytes) => client
+                        .upload_attachment(&name, bytes)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(error) => Err(format!("failed to read {}: {error}", file.display())),
+                };
+                match result {
+                    Ok(attachment) => {
+                        let _ = tx.send(AppMsg::AttachmentUploaded {
+                            page_path,
+                            anchor_block_id: anchor,
+                            attachment,
+                            default_alt,
+                        });
+                    }
+                    Err(message) => {
+                        let _ = tx.send(AppMsg::Notice(format!("attachment failed: {message}")));
+                    }
+                }
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        }
+    }
+
+    fn spawn_pasted_image_upload(&mut self, anchor_block_id: Option<String>, png_bytes: Vec<u8>) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let page_path = doc.path.clone();
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client
+                .upload_attachment("pasted-image.png", png_bytes)
+                .await
+            {
+                Ok(attachment) => {
+                    let _ = tx.send(AppMsg::AttachmentUploaded {
+                        page_path,
+                        anchor_block_id,
+                        attachment,
+                        default_alt: Some("pasted-image".to_owned()),
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send(AppMsg::Notice(format!(
+                        "pasted image upload failed: {error}"
+                    )));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Handles clipboard paste on an editor block; returns `false` to keep default text paste.
+    pub fn handle_editor_paste(&mut self, block_id: &str, content: &ClipboardContent) -> bool {
+        if let Some(image) = content.image() {
+            self.spawn_pasted_image_upload(Some(block_id.to_owned()), image.png().to_vec());
+            return true;
+        }
+        if !content.files().is_empty() {
+            let Some(doc) = self.doc.as_ref() else {
+                return false;
+            };
+            let page_path = doc.path.clone();
+            let files = content.files().to_vec();
+            self.spawn_file_uploads(page_path, Some(block_id.to_owned()), files);
+            return true;
+        }
+        false
+    }
+
+    /// Removes an image block (or any block) by its in-memory ID and flushes the save.
+    pub fn remove_image_block(&mut self, block_id: &str) {
+        let removed = {
+            let Some(doc) = self.doc.as_mut() else {
+                return;
+            };
+            let Some(pos) = doc.blocks.iter().position(|b| b.id == block_id) else {
+                return;
+            };
+            let snap = doc.snapshot();
+            doc.undo.push_before_edit(snap);
+            doc.blocks.remove(pos);
+            if doc.blocks.is_empty() {
+                let new_id = doc.fresh_block_id();
+                doc.blocks.push(EditorBlock {
+                    id: new_id,
+                    indent: 0,
+                    kind: EditorBlockKind::Paragraph,
+                    edit: TextEdit::new("").rich(),
+                });
+            }
+            doc.focused_block = pos.min(doc.blocks.len().saturating_sub(1));
+            doc.slash_menu = None;
+            doc.wikilink_menu = None;
+            doc.mark_dirty();
+            true
+        };
+        if removed {
+            self.flush_save(false);
+        }
+    }
+
+    /// Opens a vault attachment link in the OS default handler after fetching its bytes.
+    pub fn open_attachment_link(&mut self, raw_url: &str) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let Some(path) = resolve_attachment_path(&doc.path, raw_url) else {
+            return;
+        };
+        self.open_attachment(path);
+    }
+
+    /// Fetches an attachment into a temp file and opens it with the platform handler.
+    pub fn open_attachment(&mut self, path: AttachmentPath) {
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            match client.fetch_attachment(&path).await {
+                Ok((bytes, _content_type)) => {
+                    let dir = std::env::temp_dir().join("rain-attachments");
+                    if let Err(error) = std::fs::create_dir_all(&dir) {
+                        let _ = tx.send(AppMsg::Notice(format!("cannot open attachment: {error}")));
+                    } else {
+                        let dest = dir.join(path.file_name());
+                        if let Err(error) = std::fs::write(&dest, &bytes) {
+                            let _ =
+                                tx.send(AppMsg::Notice(format!("cannot open attachment: {error}")));
+                        } else {
+                            let mut command = if cfg!(target_os = "macos") {
+                                let mut c = std::process::Command::new("open");
+                                c.arg(&dest);
+                                c
+                            } else if cfg!(target_os = "windows") {
+                                let mut c = std::process::Command::new("cmd");
+                                c.args(["/C", "start", ""]).arg(&dest);
+                                c
+                            } else {
+                                let mut c = std::process::Command::new("xdg-open");
+                                c.arg(&dest);
+                                c
+                            };
+                            if let Err(error) = command.spawn() {
+                                let _ = tx.send(AppMsg::Notice(format!(
+                                    "cannot open attachment: {error}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(AppMsg::Notice(format!("cannot open attachment: {error}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
     }
 
     /// Total open todo count aggregated across the cached page summaries.
@@ -2848,6 +3138,61 @@ impl RainApp {
                 AppMsg::PairError(msg) => {
                     self.pair_modal.status_msg = Some(msg);
                 }
+                AppMsg::AttachmentUploaded {
+                    page_path,
+                    anchor_block_id,
+                    attachment,
+                    default_alt,
+                } => {
+                    let mut inserted = false;
+                    if let Some(doc) = self.doc.as_mut()
+                        && doc.path == page_path
+                    {
+                        let insert_idx = anchor_block_id
+                            .as_ref()
+                            .and_then(|id| doc.blocks.iter().position(|b| b.id == *id))
+                            .map_or(doc.blocks.len(), |pos| pos + 1);
+                        let alt = default_alt
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| attachment.path.file_stem().to_owned());
+                        let block = if attachment.is_image {
+                            EditorBlock {
+                                id: doc.fresh_block_id(),
+                                indent: 0,
+                                kind: EditorBlockKind::Image {
+                                    alt: alt.clone(),
+                                    url: attachment.path.as_str().to_owned(),
+                                },
+                                edit: TextEdit::new(alt).rich(),
+                            }
+                        } else {
+                            let snippet = attachment.markdown_snippet();
+                            EditorBlock {
+                                id: doc.fresh_block_id(),
+                                indent: 0,
+                                kind: EditorBlockKind::Paragraph,
+                                edit: markdown_to_text_edit(&snippet),
+                            }
+                        };
+                        doc.blocks.insert(insert_idx, block);
+                        doc.focused_block = insert_idx.min(doc.blocks.len().saturating_sub(1));
+                        doc.slash_menu = None;
+                        doc.wikilink_menu = None;
+                        doc.mark_dirty();
+                        inserted = true;
+                    }
+                    if inserted {
+                        self.flush_save(false);
+                        self.ensure_doc_images_loaded();
+                    }
+                }
+                AppMsg::AttachmentBytesLoaded { key, bytes } => {
+                    self.store_attachment_image(key, bytes);
+                }
+                AppMsg::AttachmentLoadFailed { key, message } => {
+                    self.loaded_images
+                        .insert(key, AttachmentImageState::Error(message));
+                }
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
@@ -2860,6 +3205,9 @@ impl RainApp {
             }
         }
         if self.advance_pending_sheet_load() {
+            changed = true;
+        }
+        if self.ensure_doc_images_loaded() {
             changed = true;
         }
         changed
@@ -3067,6 +3415,9 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
         }
     }
     let mut changed = app.drain_messages();
+    if app.ensure_doc_images_loaded() {
+        changed = true;
+    }
     app.pump_sheet_edits();
     if app.tick_file_transfer(tx) {
         changed = true;

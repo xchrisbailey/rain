@@ -276,6 +276,129 @@ fn main() {
 }
 
 #[test]
+fn attachment_path_validation_and_metadata() {
+    use rain_core::{AttachmentPath, resolve_attachment_path};
+
+    for good in [
+        "attachments/photo.png",
+        "attachments/nested/Doc.PDF",
+        "attachments/noext",
+    ] {
+        assert!(AttachmentPath::new(good).is_ok(), "expected {good:?} valid");
+    }
+    let png = AttachmentPath::new("attachments/Photo.PNG").unwrap();
+    assert!(png.is_image());
+    assert_eq!(png.mime_type(), "image/png");
+    assert_eq!(png.file_name(), "Photo.PNG");
+    assert_eq!(png.file_stem(), "Photo");
+
+    let pdf = AttachmentPath::new("attachments/Doc.pdf").unwrap();
+    assert!(!pdf.is_image());
+    assert_eq!(pdf.mime_type(), "application/pdf");
+    let bin = AttachmentPath::new("attachments/archive.bin").unwrap();
+    assert_eq!(bin.mime_type(), "application/octet-stream");
+    let svg = AttachmentPath::new("attachments/icon.svg").unwrap();
+    assert_eq!(svg.mime_type(), "image/svg+xml");
+    assert!(svg.is_image());
+
+    for bad in [
+        "",
+        "/abs/photo.png",
+        "attachments/photo.png/",
+        "attachments\\photo.png",
+        "../photo.png",
+        "attachments/../photo.png",
+        "attachments/./photo.png",
+        "C:/photo.png",
+        ".rain/photo.png",
+        "attachments/.git/photo.png",
+        "attachments/null\0byte.png",
+        "attachments/note.md",
+        "note.MD",
+        "Sheet.sheet",
+        "Nested/Book.SHEET",
+    ] {
+        assert!(
+            AttachmentPath::new(bad).is_err(),
+            "expected {bad:?} rejected"
+        );
+    }
+
+    let page = PagePath::new("sub/Note.md").unwrap();
+    let root_att = |u: &str| resolve_attachment_path(&page, u).map(|p| p.as_str().to_owned());
+    assert_eq!(
+        root_att("attachments/a.png").as_deref(),
+        Some("attachments/a.png")
+    );
+    assert_eq!(
+        root_att("../attachments/a.png").as_deref(),
+        Some("attachments/a.png")
+    );
+    assert_eq!(root_att("./img.png").as_deref(), Some("sub/img.png"));
+    assert_eq!(
+        root_att("images/a.png").as_deref(),
+        Some("sub/images/a.png")
+    );
+    assert_eq!(
+        root_att("/attachments/a.png").as_deref(),
+        Some("attachments/a.png")
+    );
+    assert_eq!(root_att("../../../etc/passwd"), None);
+    assert_eq!(root_att("https://example.com/a.png"), None);
+    assert_eq!(root_att("http://example.com/a.png"), None);
+    assert_eq!(root_att("data:image/png;base64,abc"), None);
+    assert_eq!(root_att("mailto:me@example.com"), None);
+    assert_eq!(root_att("attachments/note.md"), None);
+    assert_eq!(root_att("attachments\\evil.png"), None);
+}
+
+#[test]
+fn image_block_parse_serialize_round_trip() {
+    let path = PagePath::new("Gallery.md").unwrap();
+    let page = parse_markdown(
+        path.clone(),
+        PageRevision::new(1),
+        "![Sunset](attachments/sunset.png)\n",
+    );
+    assert_eq!(
+        page.blocks[0].kind,
+        BlockKind::Image {
+            alt: "Sunset".into(),
+            url: "attachments/sunset.png".into(),
+        }
+    );
+    let md = serialize_page(&page);
+    assert_eq!(md, "![Sunset](attachments/sunset.png)\n");
+
+    // Inline images mixed with prose stay ordinary paragraph Markdown.
+    let inline = parse_markdown(
+        path.clone(),
+        PageRevision::new(1),
+        "Look ![Sunset](attachments/sunset.png) here\n",
+    );
+    assert_eq!(
+        inline.blocks[0].kind,
+        BlockKind::Paragraph {
+            text: "Look ![Sunset](attachments/sunset.png) here".into()
+        }
+    );
+
+    // Escaped alt brackets and URLs with spaces/parentheses round-trip canonically.
+    let blocks = vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Image {
+            alt: "A [b] \\ c".into(),
+            url: "attachments/my (photo) 1.png".into(),
+        },
+    }];
+    let once = serialize_markdown(&Frontmatter::default(), &blocks);
+    let parsed = parse_markdown(path.clone(), PageRevision::new(1), &once);
+    assert_eq!(parsed.blocks[0].kind, blocks[0].kind);
+    let twice = serialize_markdown(&Frontmatter::default(), &parsed.blocks);
+    assert_eq!(twice, once);
+}
+#[test]
 fn frontmatter_with_only_extra_keys_is_not_empty() {
     let mut extra = BTreeMap::new();
     extra.insert("tag".into(), "focus".into());

@@ -15,12 +15,13 @@ pub mod watcher;
 
 pub use config::{AppSettings, ConnectionMode, ThemeMode, ThemePreset};
 pub use domain::{
-    Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarPermission,
-    CalendarPreferences, CalendarProviderKind, CalendarSource, CalendarSyncStatus,
-    DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary, Frontmatter,
-    OutgoingLink, Page, PagePath, PageRevision, PageSearchHit, RestoreOutcome, SearchHit,
-    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit, TagSummary, TodoItem, TrashItem,
-    TrashItemKind, VaultEvent, VaultItemPath, Wikilink,
+    AttachmentInfo, AttachmentPath, Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus,
+    CalendarPermission, CalendarPreferences, CalendarProviderKind, CalendarSource,
+    CalendarSyncStatus, DailyNotesPreferences, DomainError, FolderMeta, FolderPath, FolderSummary,
+    Frontmatter, MAX_ATTACHMENT_BYTES, OutgoingLink, Page, PagePath, PageRevision, PageSearchHit,
+    RestoreOutcome, SearchHit, SpreadsheetPath, SpreadsheetRevision, SpreadsheetSearchHit,
+    TagSummary, TodoItem, TrashItem, TrashItemKind, VaultEvent, VaultItemPath, Wikilink,
+    resolve_attachment_path,
 };
 pub use index::{PageSummary, SyncReport, TodoFilter, VaultIndex};
 pub use markdown::{
