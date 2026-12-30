@@ -236,6 +236,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 42: Obsidian / Markdown folder importer modal, preview, import, and themes.
     scenario_39_markdown_importer(&mut rt, tmp.path())?;
 
+    // Scenario 43: Git Backups & Snapshots in Settings Vault tab.
+    scenario_42_git_backups(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -6871,6 +6874,189 @@ fn scenario_39_markdown_importer(
     });
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 41 (done)")?;
+    Ok(())
+}
+
+fn scenario_42_git_backups(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    rt.enable_key_warnings();
+    rt.update(|app, _tx| {
+        app.close_overlays();
+        app.open_settings_modal();
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 42: settings git status loaded", |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.loading_prefs && !modal.git.busy && modal.git.status.is_some()
+        })
+    })?;
+    let initialized = rt
+        .state
+        .settings_modal
+        .as_ref()
+        .and_then(|modal| modal.git.status.as_ref())
+        .is_some_and(|status| status.initialized);
+    if initialized {
+        return Err("scenario 42: expected fresh vault without Git repository".into());
+    }
+    for key in ["settings-git-card", "settings-git-init-btn"] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 42: missing {key}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 42 (git card before init)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 42: key warnings before init: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    rt.click("settings-git-init-btn");
+    pump_until(rt, "scenario 42: git repository initialized", |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.git.busy
+                && modal
+                    .git
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.initialized)
+        })
+    })?;
+    rt.frame(1.0 / 60.0);
+    if !vault.join(".git").is_dir() {
+        return Err("scenario 42: .git directory missing after init".into());
+    }
+    let ignore = fs::read_to_string(vault.join(".gitignore"))
+        .map_err(|err| format!("scenario 42: read .gitignore: {err}"))?;
+    for entry in [
+        ".rain/index.db*",
+        ".rain/local.token",
+        ".rain/activity.jsonl",
+        ".rain/history/",
+    ] {
+        if !ignore.lines().any(|line| line.trim() == entry) {
+            return Err(format!(
+                "scenario 42: missing {entry} in .gitignore:\n{ignore}"
+            ));
+        }
+    }
+    for key in [
+        "settings-git-card",
+        "settings-git-branch",
+        "settings-git-dirty",
+        "settings-git-msg-input",
+        "settings-git-commit-btn",
+    ] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 42: missing {key} after init"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 42 (git card initialized)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 42: key warnings after init: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    rt.update(|_app, tx| {
+        tx.scroll_to_instant_f64("settings-panel", 0.0, 480.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    fill_text_input(rt, "settings-git-msg-input", "Smoke snapshot");
+    rt.click("settings-git-commit-btn");
+    pump_until(rt, "scenario 42: snapshot committed", |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.git.busy
+                && modal.git.status.as_ref().is_some_and(|status| {
+                    status.recent_commits.first().map(|c| c.message.as_str())
+                        == Some("Smoke snapshot")
+                })
+        })
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("settings-git-commit-0").is_none() || rt.find("settings-git-message").is_none() {
+        return Err("scenario 42: snapshot row or status message missing".into());
+    }
+    let log = std::process::Command::new("git")
+        .current_dir(vault)
+        .args(["log", "-1", "--format=%s"])
+        .output()
+        .map_err(|err| format!("scenario 42: run git log: {err}"))?;
+    if !log.status.success() {
+        return Err(format!(
+            "scenario 42: git log failed: {}",
+            String::from_utf8_lossy(&log.stderr)
+        ));
+    }
+    let message = String::from_utf8_lossy(&log.stdout).trim().to_owned();
+    if message != "Smoke snapshot" {
+        return Err(format!(
+            "scenario 42: unexpected git log message: {message}"
+        ));
+    }
+    let tracked = std::process::Command::new("git")
+        .current_dir(vault)
+        .args(["ls-files"])
+        .output()
+        .map_err(|err| format!("scenario 42: run git ls-files: {err}"))?;
+    let tracked = String::from_utf8_lossy(&tracked.stdout);
+    if !tracked.lines().any(|line| line == "Welcome.md") {
+        return Err(format!("scenario 42: Welcome.md not tracked:\n{tracked}"));
+    }
+    for excluded in [
+        ".rain/index.db",
+        ".rain/local.token",
+        ".rain/activity.jsonl",
+    ] {
+        if tracked.lines().any(|line| line == excluded) {
+            return Err(format!("scenario 42: derived file tracked: {excluded}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 42 (snapshot committed)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 42: key warnings after commit: {:?}",
+            rt.key_warnings()
+        ));
+    }
+
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 42 (git card {preset:?} {mode:?})"))?;
+            if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                return Err(format!(
+                    "scenario 42: key warnings in git card {preset:?} {mode:?}: {:?}",
+                    rt.key_warnings()
+                ));
+            }
+            if rt.find("settings-git-card").is_none() || rt.find("settings-git-commit-0").is_none()
+            {
+                return Err(format!(
+                    "scenario 42: git card missing in {preset:?} {mode:?}"
+                ));
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    send_key(rt, Key::Escape, Mods::default());
+    if rt.state.settings_modal.is_some() {
+        return Err("scenario 42: Escape did not close Settings".into());
+    }
+    assert_no_overflows(rt, "scenario 42 (done)")?;
     Ok(())
 }
 

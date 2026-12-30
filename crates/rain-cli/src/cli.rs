@@ -157,6 +157,11 @@ pub enum Command {
         #[command(subcommand)]
         cmd: TemplateCmd,
     },
+    /// Inspect, initialize, snapshot, and sync the vault with Git.
+    Git {
+        #[command(subcommand)]
+        cmd: GitCmd,
+    },
     /// Run the stdio JSON-RPC 2.0 MCP server bridge.
     Mcp,
 }
@@ -176,6 +181,22 @@ pub enum DevicesCmd {
 pub enum VaultCmd {
     /// Show vault path, page count, and todo totals.
     Info,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum GitCmd {
+    /// Show Git repository, branch, remote, dirty state, and recent snapshots.
+    Status,
+    /// Initialize a Git repository and Rain .gitignore for the vault.
+    Init,
+    /// Commit local vault changes as a snapshot.
+    Commit {
+        /// Optional snapshot message (defaults to a timestamped Rain snapshot message).
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Snapshot local changes, pull remote commits, and push the vault.
+    Sync,
 }
 
 #[derive(Subcommand, Debug)]

@@ -480,6 +480,10 @@ impl RainServer {
                 "/v1/import-markdown/execute",
                 post(routes::execute_markdown_import),
             )
+            .route("/v1/git/status", get(routes::git_status))
+            .route("/v1/git/init", post(routes::git_init))
+            .route("/v1/git/commit", post(routes::git_commit))
+            .route("/v1/git/sync", post(routes::git_sync))
             .route("/v1/events", get(routes::ws_events))
             .route("/v1/pair/start", post(routes::pair_start))
             .route("/v1/devices", get(routes::list_devices))

@@ -809,6 +809,9 @@ pub enum VaultError {
     /// A Markdown folder import source or destination was rejected.
     #[error("invalid markdown import: {0}")]
     InvalidImport(String),
+    /// Git snapshot or sync operation failed.
+    #[error("{0}")]
+    Git(String),
 }
 
 /// On-disk envelope for saved database views in `.rain/views.json`.

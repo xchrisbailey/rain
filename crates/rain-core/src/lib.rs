@@ -6,6 +6,7 @@ pub mod clipper;
 pub mod config;
 pub mod domain;
 pub mod export;
+pub mod git_sync;
 pub mod graph;
 pub mod history;
 pub mod import_md;
@@ -34,6 +35,10 @@ pub use domain::{
     TrashItemKind, VaultEvent, VaultItemPath, Wikilink, render_template, resolve_attachment_path,
 };
 pub use export::{PageExportFormat, PageExportOptions, export_page_html, export_page_pdf};
+pub use git_sync::{
+    GitCommitResult, GitCommitSummary, GitStatus, GitSyncResult, RAIN_GITIGNORE_ENTRIES,
+    git_commit_snapshot, git_init, git_status, git_sync,
+};
 pub use graph::{GraphEdge, GraphNode, VaultGraph};
 pub use history::{
     ActivityEntry, ActivitySource, DiffLine, DiffLineKind, MAX_ACTIVITY_ENTRIES,

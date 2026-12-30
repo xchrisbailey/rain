@@ -14,14 +14,14 @@ use rain_core::{
     ActivityEntry, AppSettings, AttachmentInfo, AttachmentPath, Block, BlockKind, CalendarEvent,
     CalendarPermission, CalendarPreferences, CalendarSource, CalendarSyncStatus, CellRange,
     ConnectionMode, CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet,
-    FolderPath, FolderSummary, Frontmatter, ImportPlan, Page, PageExportFormat, PageHistoryDiff,
-    PagePath, PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary, RestoreOutcome,
-    SavedView, SavedViewLayout, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences,
-    TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent,
-    VaultGraph, VaultItemPath, column_letters, default_settings_path, extract_tags, normalize_tag,
-    parse_markdown, parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
-    resolve_vault_path_from_env,
+    FolderPath, FolderSummary, Frontmatter, GitCommitResult, GitStatus, GitSyncResult, ImportPlan,
+    Page, PageExportFormat, PageHistoryDiff, PagePath, PageQueryRow, PageRevision,
+    PageSnapshotSummary, PageSummary, RestoreOutcome, SavedView, SavedViewLayout, SearchHit,
+    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision, SpreadsheetStats,
+    SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary, ThemeMode, ThemePreset,
+    TodoFilter, TodoItem, TrashItem, VaultEvent, VaultGraph, VaultItemPath, column_letters,
+    default_settings_path, extract_tags, normalize_tag, parse_markdown, parse_rain_query_spec,
+    parse_rain_sheet_spec, resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -223,6 +223,28 @@ pub enum SettingsTab {
     Connection,
 }
 
+/// Git backup and snapshot state for the Settings modal Vault tab.
+#[derive(Debug)]
+pub struct GitSettingsState {
+    pub status: Option<GitStatus>,
+    pub busy: bool,
+    pub message: Option<String>,
+    pub error: Option<String>,
+    pub commit_msg: TextEdit,
+}
+
+impl Default for GitSettingsState {
+    fn default() -> Self {
+        Self {
+            status: None,
+            busy: false,
+            message: None,
+            error: None,
+            commit_msg: TextEdit::new(""),
+        }
+    }
+}
+
 /// Editable state for the Settings modal (`Cmd+,`).
 #[derive(Debug)]
 pub struct SettingsModalState {
@@ -240,6 +262,7 @@ pub struct SettingsModalState {
     pub switching_vault: bool,
     pub loading_prefs: bool,
     pub prefs_generation: u64,
+    pub git: GitSettingsState,
 }
 
 impl SettingsModalState {
@@ -272,6 +295,7 @@ impl SettingsModalState {
             switching_vault: false,
             loading_prefs: true,
             prefs_generation: 0,
+            git: GitSettingsState::default(),
         }
     }
 }
@@ -650,6 +674,9 @@ pub enum AppMsg {
     SettingsFoldersSaved {
         result: Result<SavedFolderPreferences, String>,
     },
+    GitStatusLoaded(Result<GitStatus, String>),
+    GitCommitted(Result<GitCommitResult, String>),
+    GitSynced(Result<GitSyncResult, String>),
     UpdateCheckFinished(Result<Option<AvailableUpdate>, String>),
     SplitPaneLoaded {
         generation: u64,
@@ -4858,6 +4885,7 @@ impl RainApp {
         );
         self.settings_modal = Some(state);
         self.load_settings_preferences();
+        self.refresh_git_status();
     }
 
     /// Closes the Settings modal.
@@ -4915,6 +4943,89 @@ impl RainApp {
                 event_template,
                 error,
             });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Refreshes Vault Git backup status from the active server in the background.
+    pub fn refresh_git_status(&mut self) {
+        let Some(modal) = self.settings_modal.as_mut() else {
+            return;
+        };
+        modal.git.busy = true;
+        modal.git.error = None;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client.git_status().await.map_err(|err| err.to_string());
+            let _ = tx.send(AppMsg::GitStatusLoaded(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Initializes a Git repository, ignore rules, and local author for the Vault.
+    pub fn init_vault_git(&mut self) {
+        let Some(modal) = self.settings_modal.as_mut() else {
+            return;
+        };
+        modal.git.busy = true;
+        modal.git.error = None;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client.git_init().await.map_err(|err| err.to_string());
+            let _ = tx.send(AppMsg::GitStatusLoaded(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Commits the current Vault state as a snapshot using the optional message field.
+    pub fn commit_vault_snapshot(&mut self) {
+        let Some(modal) = self.settings_modal.as_mut() else {
+            return;
+        };
+        let message = {
+            let trimmed = modal.git.commit_msg.text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        modal.git.busy = true;
+        modal.git.error = None;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client
+                .git_commit(message.as_deref())
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx.send(AppMsg::GitCommitted(result));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    /// Snapshots, pulls, and pushes the Vault Git repository through the active server.
+    pub fn sync_vault_git(&mut self) {
+        let Some(modal) = self.settings_modal.as_mut() else {
+            return;
+        };
+        modal.git.busy = true;
+        modal.git.error = None;
+        let client = self.client.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = client.git_sync().await.map_err(|err| err.to_string());
+            let _ = tx.send(AppMsg::GitSynced(result));
             if let Some(w) = waker {
                 w();
             }
@@ -7103,6 +7214,71 @@ impl RainApp {
                         }
                     }
                 },
+                AppMsg::GitStatusLoaded(result) => {
+                    if let Some(modal) = self.settings_modal.as_mut() {
+                        modal.git.busy = false;
+                        match result {
+                            Ok(status) => {
+                                modal.git.status = Some(status);
+                                modal.git.error = None;
+                            }
+                            Err(message) => {
+                                modal.git.message = None;
+                                modal.git.error = Some(message);
+                            }
+                        }
+                    }
+                }
+                AppMsg::GitCommitted(result) => {
+                    let mut refresh_status = false;
+                    if let Some(modal) = self.settings_modal.as_mut() {
+                        modal.git.busy = false;
+                        match result {
+                            Ok(committed) => {
+                                modal.git.error = None;
+                                modal.git.message = Some(committed.summary.clone());
+                                modal.git.commit_msg.replace_text("");
+                                if let Some(commit) = committed.commit
+                                    && let Some(status) = modal.git.status.as_mut()
+                                {
+                                    status.recent_commits.insert(0, commit);
+                                    status.recent_commits.truncate(10);
+                                    status.modified_count = 0;
+                                    status.untracked_count = 0;
+                                    refresh_status = true;
+                                }
+                            }
+                            Err(message) => {
+                                modal.git.message = None;
+                                modal.git.error = Some(message);
+                            }
+                        }
+                    }
+                    if refresh_status {
+                        self.refresh_git_status();
+                    }
+                }
+                AppMsg::GitSynced(result) => {
+                    let mut refresh_vault = false;
+                    if let Some(modal) = self.settings_modal.as_mut() {
+                        modal.git.busy = false;
+                        match result {
+                            Ok(synced) => {
+                                modal.git.error = None;
+                                modal.git.message = Some(synced.summary);
+                                modal.git.status = Some(synced.status);
+                                refresh_vault = true;
+                            }
+                            Err(message) => {
+                                modal.git.message = None;
+                                modal.git.error = Some(message);
+                            }
+                        }
+                    }
+                    if refresh_vault {
+                        self.refresh_all();
+                    }
+                }
                 AppMsg::UpdateCheckFinished(result) => {
                     self.update_state.checking = false;
                     let manual = self.update_state.manual_check;

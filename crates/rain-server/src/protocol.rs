@@ -602,3 +602,11 @@ pub struct ApplyTemplateRequest {
     #[serde(default)]
     pub title: Option<String>,
 }
+
+/// Request body for `POST /v1/git/commit`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitCommitRequest {
+    /// Optional snapshot commit message; defaults to a timestamped Rain snapshot message.
+    #[serde(default)]
+    pub message: Option<String>,
+}

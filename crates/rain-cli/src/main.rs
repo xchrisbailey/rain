@@ -35,8 +35,9 @@ use crate::backend::{
     Backend, require_remote_client, resolve_backend, resolve_vault_dir, try_remote_client,
 };
 use crate::cli::{
-    AttachmentCmd, CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, PageCmd,
-    PageExportFormatArg, SheetCmd, SheetReadView, TagCmd, TemplateCmd, TodoCmd, TrashCmd, VaultCmd,
+    AttachmentCmd, CalCmd, Cli, Command, DailyArgs, DailyCmd, DevicesCmd, FolderCmd, GitCmd,
+    PageCmd, PageExportFormatArg, SheetCmd, SheetReadView, TagCmd, TemplateCmd, TodoCmd, TrashCmd,
+    VaultCmd,
 };
 use crate::output::{emit_json_err, emit_json_ok, render_qr_unicode};
 
@@ -238,6 +239,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         Command::Page { cmd } => {
             let mut backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
             handle_page_cmd(&mut backend, cmd, json_out).await
+        }
+        Command::Git { cmd } => {
+            let backend = resolve_backend(vault_flag, server_flag, token_flag).await?;
+            handle_git_cmd(backend, cmd, json_out).await
         }
         Command::Export {
             page,
@@ -1768,6 +1773,123 @@ async fn handle_folder_cmd(
                 );
             }
             Ok(())
+        }
+    }
+}
+
+async fn handle_git_cmd(backend: Backend, cmd: GitCmd, json_out: bool) -> Result<(), String> {
+    let data: Value = match backend {
+        Backend::Remote(client) => match cmd {
+            GitCmd::Status => {
+                serde_json::to_value(client.git_status().await.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?
+            }
+            GitCmd::Init => {
+                serde_json::to_value(client.git_init().await.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?
+            }
+            GitCmd::Commit { message } => serde_json::to_value(
+                client
+                    .git_commit(message.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?,
+            GitCmd::Sync => {
+                serde_json::to_value(client.git_sync().await.map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?
+            }
+        },
+        Backend::Local(vault) => {
+            let root = vault.root().to_path_buf();
+            match cmd {
+                GitCmd::Status => {
+                    let status = tokio::task::spawn_blocking(move || rain_core::git_status(&root))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(status).map_err(|e| e.to_string())?
+                }
+                GitCmd::Init => {
+                    let status = tokio::task::spawn_blocking(move || rain_core::git_init(&root))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(status).map_err(|e| e.to_string())?
+                }
+                GitCmd::Commit { message } => {
+                    let result = tokio::task::spawn_blocking(move || {
+                        rain_core::git_commit_snapshot(&root, message.as_deref())
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                    serde_json::to_value(result).map_err(|e| e.to_string())?
+                }
+                GitCmd::Sync => {
+                    let result = tokio::task::spawn_blocking(move || rain_core::git_sync(&root))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                    serde_json::to_value(result).map_err(|e| e.to_string())?
+                }
+            }
+        }
+    };
+
+    if json_out {
+        emit_json_ok(&data);
+        return Ok(());
+    }
+
+    match data.get("summary").and_then(Value::as_str) {
+        Some(summary) => {
+            println!("{summary}");
+            if let Some(status) = data.get("status") {
+                print_git_status(status);
+            }
+        }
+        None => print_git_status(&data),
+    }
+    Ok(())
+}
+
+fn print_git_status(status: &Value) {
+    if !status["git_available"].as_bool().unwrap_or(false) {
+        println!("Git is not installed or not on PATH.");
+        return;
+    }
+    if !status["initialized"].as_bool().unwrap_or(false) {
+        println!("Vault is not a Git repository (run `rain git init`).");
+        return;
+    }
+    println!(
+        "Branch: {}",
+        status["branch"].as_str().unwrap_or("(detached)")
+    );
+    println!("Remote: {}", status["remote"].as_str().unwrap_or("(none)"));
+    println!(
+        "Changes: {} modified, {} untracked",
+        status["modified_count"].as_u64().unwrap_or(0),
+        status["untracked_count"].as_u64().unwrap_or(0)
+    );
+    let ahead = status["ahead"].as_u64().unwrap_or(0);
+    let behind = status["behind"].as_u64().unwrap_or(0);
+    if ahead > 0 || behind > 0 {
+        println!("Upstream: {ahead} ahead, {behind} behind");
+    }
+    if let Some(commits) = status["recent_commits"].as_array() {
+        if commits.is_empty() {
+            println!("No snapshots yet.");
+        } else {
+            println!("Recent snapshots:");
+            for commit in commits {
+                println!(
+                    "  {} {}",
+                    commit["short_sha"].as_str().unwrap_or(""),
+                    commit["message"].as_str().unwrap_or("")
+                );
+            }
         }
     }
 }

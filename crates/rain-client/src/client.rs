@@ -4,11 +4,12 @@ use rain_core::{
     ActivityEntry, ActivitySource, AttachmentInfo, AttachmentPath, Block, CalendarSource,
     CellRange, CellRef, CreateSpreadsheetResponse, DailyNotesPreferences, EditBatch,
     EditSpreadsheetResponse, ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet,
-    FolderPath, FolderSummary, Frontmatter, MarkdownImportOptions, MarkdownImportPlan,
-    MarkdownImportResult, Page, PageHistoryDiff, PagePath, PageQuery, PageQueryRow, PageRevision,
-    PageSnapshotSummary, PageSummary, RestoreOutcome, SavedView, SearchHit, SpreadsheetCells,
-    SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary, TagSummary,
-    TemplatePreferences, TodoFilter, TodoItem, TrashItem, VaultGraph,
+    FolderPath, FolderSummary, Frontmatter, GitCommitResult, GitStatus, GitSyncResult,
+    MarkdownImportOptions, MarkdownImportPlan, MarkdownImportResult, Page, PageHistoryDiff,
+    PagePath, PageQuery, PageQueryRow, PageRevision, PageSnapshotSummary, PageSummary,
+    RestoreOutcome, SavedView, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TodoFilter, TodoItem,
+    TrashItem, VaultGraph,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -23,14 +24,14 @@ use crate::types::{
     CalendarSourcesEnvelope, CalendarStatusBundle, ClipUrlBody, ConflictEnvelope,
     CreateEventNoteBody, CreateFolderBody, CreatePageBody, CreateSpreadsheetBody,
     DailyNoteResponse, DeleteViewEnvelope, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope,
-    ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, MarkdownImportBody,
-    OpenDailyNoteBody, PageHistoryEnvelope, PageListEnvelope, PairClaimBody, PairClaimInfo,
-    PairStartBody, PairStartInfo, QueryResponseEnvelope, RenameFolderBody, RenamePageBody,
-    RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
-    SetPagePropertyBody, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope,
-    TemplatesBundle, TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
-    UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody, UpdateFolderMetaBody,
-    UpdateMarkdownBody, VaultInfo, ViewListEnvelope,
+    ErrorEnvelope, FolderListEnvelope, GitCommitBody, HealthInfo, ImportSpreadsheetBody,
+    MarkdownImportBody, OpenDailyNoteBody, PageHistoryEnvelope, PageListEnvelope, PairClaimBody,
+    PairClaimInfo, PairStartBody, PairStartInfo, QueryResponseEnvelope, RenameFolderBody,
+    RenamePageBody, RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope,
+    SearchResults, SetPagePropertyBody, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope,
+    TagListEnvelope, TemplatesBundle, TodoListEnvelope, ToggleTodoBody, TrashListEnvelope,
+    UpdateBlocksBody, UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody,
+    UpdateFolderMetaBody, UpdateMarkdownBody, VaultInfo, ViewListEnvelope,
 };
 use crate::ws::EventSubscription;
 
@@ -437,6 +438,40 @@ impl RainClient {
             .await?;
         let env: DeleteViewEnvelope = decode_response(resp).await?;
         Ok(env.deleted)
+    }
+
+    /// `GET /v1/git/status` inspects the Vault's local Git repository.
+    pub async fn git_status(&self) -> Result<GitStatus, ClientError> {
+        let url = self.endpoint(&["v1", "git", "status"])?;
+        let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/git/init` initializes the Vault Git repository and ignore rules.
+    pub async fn git_init(&self) -> Result<GitStatus, ClientError> {
+        let url = self.endpoint(&["v1", "git", "init"])?;
+        let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/git/commit` creates a snapshot commit when the working tree is dirty.
+    pub async fn git_commit(&self, message: Option<&str>) -> Result<GitCommitResult, ClientError> {
+        let url = self.endpoint(&["v1", "git", "commit"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(&GitCommitBody { message })
+            .send()
+            .await?;
+        decode_response(resp).await
+    }
+
+    /// `POST /v1/git/sync` snapshots local changes, pulls remote commits, and pushes.
+    pub async fn git_sync(&self) -> Result<GitSyncResult, ClientError> {
+        let url = self.endpoint(&["v1", "git", "sync"])?;
+        let resp = self.http.post(url).bearer_auth(&self.token).send().await?;
+        decode_response(resp).await
     }
 
     /// `PATCH /v1/pages/{*path}/property` sets or removes a custom frontmatter property.

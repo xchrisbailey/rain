@@ -1,5 +1,7 @@
+use rain_core::{GitCommitResult, GitStatus, GitSyncResult};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::Command;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -3173,6 +3175,213 @@ async fn import_markdown_plan_execute_events_and_refusals() {
     assert_eq!(
         renamed.imported_pages[0].as_str(),
         "Imported/Guides/Welcome (2).md"
+    );
+
+    handle.shutdown().await;
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn git_endpoints_init_commit_sync_and_rescan_on_pull() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let mut events = handle.subscribe_events();
+    let base = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let http = Client::new();
+
+    let status: GitStatus = http
+        .get(format!("{base}/v1/git/status"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status.git_available);
+    assert!(!status.initialized);
+
+    let initialized: GitStatus = http
+        .post(format!("{base}/v1/git/init"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(initialized.initialized);
+    assert_eq!(initialized.branch.as_deref(), Some("main"));
+    assert!(tmp.path().join(".git").is_dir());
+    let ignore = fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    assert!(ignore.contains(".rain/local.token"), "{ignore}");
+    assert!(ignore.contains(".rain/index.db*"), "{ignore}");
+
+    fs::write(tmp.path().join("Git Note.md"), "# Git Note\n").unwrap();
+    let committed: GitCommitResult = http
+        .post(format!("{base}/v1/git/commit"))
+        .bearer_auth(&tok)
+        .json(&json!({ "message": "Server snapshot" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(committed.committed);
+    let commit = committed.commit.expect("commit");
+    assert_eq!(commit.message, "Server snapshot");
+    let tracked = run_git(tmp.path(), &["ls-files"]);
+    assert!(
+        tracked.lines().any(|line| line == "Git Note.md"),
+        "{tracked}"
+    );
+    assert!(
+        !tracked.lines().any(|line| line.contains("local.token")),
+        "{tracked}"
+    );
+    assert!(
+        !tracked.lines().any(|line| line.contains("index.db")),
+        "{tracked}"
+    );
+
+    let clean: GitCommitResult = http
+        .post(format!("{base}/v1/git/commit"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!clean.committed);
+    assert_eq!(clean.summary, "Nothing to commit — working tree clean");
+
+    let remote = TempDir::new().unwrap();
+    run_git(remote.path(), &["init", "--bare"]);
+    run_git(
+        tmp.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    let pushed: GitSyncResult = http
+        .post(format!("{base}/v1/git/sync"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!pushed.pulled);
+    assert!(pushed.pushed);
+    assert_eq!(pushed.status.remote.as_deref(), Some("origin"));
+
+    let other = TempDir::new().unwrap();
+    let clone = other.path().join("clone");
+    run_git(
+        other.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            remote.path().to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    run_git(&clone, &["config", "user.name", "Remote"]);
+    run_git(&clone, &["config", "user.email", "remote@example.com"]);
+    fs::write(clone.join("Pulled Note.md"), "# Pulled Note\n").unwrap();
+    run_git(&clone, &["add", "-A"]);
+    run_git(&clone, &["commit", "-m", "Remote sync commit"]);
+    run_git(&clone, &["push", "origin", "main"]);
+
+    let synced: GitSyncResult = http
+        .post(format!("{base}/v1/git/sync"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(synced.pulled);
+    assert!(synced.pushed);
+    assert!(
+        synced
+            .status
+            .recent_commits
+            .iter()
+            .any(|commit| commit.message == "Remote sync commit"),
+        "{:?}",
+        synced.status.recent_commits
+    );
+    assert!(tmp.path().join("Pulled Note.md").is_file());
+
+    let mut saw_rescanned = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(Duration::from_secs(2), events.recv()).await {
+            Ok(Ok(VaultEvent::VaultRescanned)) => {
+                saw_rescanned = true;
+                break;
+            }
+            Ok(Ok(_)) => {}
+            other => panic!("expected VaultRescanned, got {other:?}"),
+        }
+    }
+    assert!(saw_rescanned, "sync pull should broadcast VaultRescanned");
+
+    let pages: PageListResponse = http
+        .get(format!("{base}/v1/pages"))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        pages
+            .pages
+            .iter()
+            .any(|page| page.path.as_str() == "Pulled Note.md"),
+        "{:?}",
+        pages
+            .pages
+            .iter()
+            .map(|page| page.path.as_str())
+            .collect::<Vec<_>>()
     );
 
     handle.shutdown().await;

@@ -7465,3 +7465,186 @@ fn import_markdown_modal_preview_execute_open_and_themes() {
     });
     rt.frame(1.0 / 60.0);
 }
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn settings_git_backups_init_snapshot_sync_and_theme_layout() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+    rt.update(|app, _tx| app.open_settings_modal());
+    pump_until(&mut rt, |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.loading_prefs
+                && !modal.git.busy
+                && modal
+                    .git
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| !status.initialized)
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-git-card").is_some());
+    assert!(rt.find("settings-git-init-btn").is_some());
+    assert!(rt.find("settings-git-msg-input").is_none());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in git card before init: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    rt.click("settings-git-init-btn");
+    pump_until(&mut rt, |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.git.busy
+                && modal
+                    .git
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.initialized)
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(tmp.path().join(".git").is_dir());
+    let ignore = fs::read_to_string(tmp.path().join(".gitignore")).unwrap();
+    assert!(ignore.contains(".rain/index.db*"), "{ignore}");
+    assert!(ignore.contains(".rain/local.token"), "{ignore}");
+    for key in [
+        "settings-git-card",
+        "settings-git-branch",
+        "settings-git-dirty",
+        "settings-git-msg-input",
+        "settings-git-commit-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key} in git card");
+    }
+    assert!(rt.find("settings-git-sync-btn").is_none());
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    rt.update(|_app, tx| {
+        tx.scroll_to_instant_f64("settings-panel", 0.0, 480.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    fill_input(&mut rt, "settings-git-msg-input", "UI snapshot");
+    rt.click("settings-git-commit-btn");
+    pump_until(&mut rt, |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.git.busy
+                && modal
+                    .git
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| !status.recent_commits.is_empty())
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    let modal = rt.state.settings_modal.as_ref().unwrap();
+    assert_eq!(
+        modal.git.status.as_ref().unwrap().recent_commits[0].message,
+        "UI snapshot"
+    );
+    assert!(
+        modal
+            .git
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("Committed"))
+    );
+    assert!(rt.find("settings-git-commit-0").is_some());
+    assert!(rt.find("settings-git-message").is_some());
+    assert_eq!(
+        run_git(tmp.path(), &["log", "-1", "--format=%s"]),
+        "UI snapshot"
+    );
+    let tracked = run_git(tmp.path(), &["ls-files"]);
+    assert!(
+        tracked.lines().any(|line| line == "Welcome.md"),
+        "{tracked}"
+    );
+    assert!(
+        !tracked.lines().any(|line| line.contains("local.token")),
+        "{tracked}"
+    );
+    assert!(
+        !tracked.lines().any(|line| line.contains("index.db")),
+        "{tracked}"
+    );
+    assert!(rt.overflow_warnings().is_empty());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    let remote = TempDir::new().unwrap();
+    run_git(remote.path(), &["init", "--bare"]);
+    run_git(
+        tmp.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    rt.click("settings-tab-vault");
+    pump_until(&mut rt, |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.git.busy
+                && modal
+                    .git
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.remote.as_deref() == Some("origin"))
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-git-sync-btn").is_some());
+    rt.click("settings-git-sync-btn");
+    pump_until(&mut rt, |app| {
+        app.settings_modal.as_ref().is_some_and(|modal| {
+            !modal.git.busy
+                && modal
+                    .git
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("pushed"))
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-git-sync-btn").is_some());
+    assert!(rt.find("settings-git-message").is_some());
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in git card ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "key warnings in git card ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+            assert!(rt.find("settings-git-card").is_some());
+            assert!(rt.find("settings-git-commit-0").is_some());
+        }
+    }
+}

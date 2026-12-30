@@ -3988,3 +3988,182 @@ async fn cli_import_vault_against_live_server() {
 
     handle.shutdown().await;
 }
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[test]
+fn cli_git_init_commit_and_status_offline() {
+    let tmp = TempDir::new().unwrap();
+    let v = tmp.path().to_str().unwrap();
+    fs::write(tmp.path().join("Index.md"), "# Index\n").unwrap();
+    fs::write(
+        tmp.path().join("Budget.sheet"),
+        "# rain-spreadsheet 1\n\n@sheet Sheet1\n@rows 1\nA\tB\n1\t2\n",
+    )
+    .unwrap();
+
+    let (ok, status) = run_json(&["--vault", v, "--json", "git", "status"], None);
+    assert!(ok && status["ok"] == true, "{status}");
+    assert_eq!(status["data"]["initialized"], false);
+
+    let (ok, init) = run_json(&["--vault", v, "--json", "git", "init"], None);
+    assert!(ok && init["ok"] == true, "{init}");
+    assert_eq!(init["data"]["initialized"], true);
+    assert_eq!(init["data"]["branch"], "main");
+
+    fs::create_dir_all(tmp.path().join(".rain/history")).unwrap();
+    fs::write(tmp.path().join(".rain/local.token"), "secret-token").unwrap();
+    fs::write(tmp.path().join(".rain/activity.jsonl"), "{}\n").unwrap();
+    fs::write(tmp.path().join(".rain/history/old.md"), "old").unwrap();
+    fs::write(tmp.path().join(".rain/settings.json"), "{}\n").unwrap();
+    fs::write(tmp.path().join(".rain/folders.json"), "{}\n").unwrap();
+
+    let (ok, commit) = run_json(
+        &[
+            "--vault",
+            v,
+            "--json",
+            "git",
+            "commit",
+            "--message",
+            "CLI snapshot",
+        ],
+        None,
+    );
+    assert!(ok && commit["ok"] == true, "{commit}");
+    assert_eq!(commit["data"]["committed"], true);
+    assert_eq!(commit["data"]["commit"]["message"], "CLI snapshot");
+    assert!(
+        commit["data"]["commit"]["short_sha"]
+            .as_str()
+            .is_some_and(|sha| !sha.is_empty())
+    );
+
+    let tracked = run_git(tmp.path(), &["ls-files"]);
+    for expected in [
+        "Index.md",
+        "Budget.sheet",
+        ".gitignore",
+        ".rain/folders.json",
+    ] {
+        assert!(tracked.lines().any(|line| line == expected), "{tracked}");
+    }
+    for excluded in [
+        ".rain/index.db",
+        ".rain/local.token",
+        ".rain/activity.jsonl",
+        ".rain/history/old.md",
+        ".rain/settings.json",
+    ] {
+        assert!(!tracked.lines().any(|line| line == excluded), "{tracked}");
+    }
+
+    let (ok, clean) = run_json(&["--vault", v, "--json", "git", "commit"], None);
+    assert!(ok && clean["ok"] == true, "{clean}");
+    assert_eq!(clean["data"]["committed"], false);
+    assert_eq!(
+        clean["data"]["summary"],
+        "Nothing to commit — working tree clean"
+    );
+
+    let (ok, status) = run_json(&["--vault", v, "--json", "git", "status"], None);
+    assert!(ok && status["ok"] == true, "{status}");
+    assert_eq!(status["data"]["initialized"], true);
+    assert_eq!(status["data"]["modified_count"], 0);
+    assert_eq!(status["data"]["untracked_count"], 0);
+    assert_eq!(
+        status["data"]["recent_commits"][0]["message"],
+        "CLI snapshot"
+    );
+}
+
+#[tokio::test]
+async fn cli_git_init_status_commit_and_sync_against_live_server() {
+    let tmp = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    run_git(remote.path(), &["init", "--bare"]);
+    let mut cfg = ServerConfig::new(tmp.path().to_path_buf());
+    cfg.bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let url = handle.base_url().to_owned();
+    let tok = handle.local_token().to_owned();
+    let vault_dir = tmp.path().to_path_buf();
+    let remote_path = remote.path().to_str().unwrap().to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        let v = vault_dir.to_str().unwrap();
+        let (ok, init) = run_json(
+            &[
+                "--vault", v, "--server", &url, "--token", &tok, "--json", "git", "init",
+            ],
+            None,
+        );
+        assert!(ok && init["ok"] == true, "{init}");
+        assert_eq!(init["data"]["initialized"], true);
+
+        fs::write(vault_dir.join("Live Git.md"), "# Live Git\n").unwrap();
+        let (ok, commit) = run_json(
+            &[
+                "--vault",
+                v,
+                "--server",
+                &url,
+                "--token",
+                &tok,
+                "--json",
+                "git",
+                "commit",
+                "--message",
+                "Live CLI snapshot",
+            ],
+            None,
+        );
+        assert!(ok && commit["ok"] == true, "{commit}");
+        assert_eq!(commit["data"]["committed"], true);
+        assert_eq!(commit["data"]["commit"]["message"], "Live CLI snapshot");
+
+        let (ok, status) = run_json(
+            &[
+                "--vault", v, "--server", &url, "--token", &tok, "--json", "git", "status",
+            ],
+            None,
+        );
+        assert!(ok && status["ok"] == true, "{status}");
+        assert_eq!(status["data"]["initialized"], true);
+        assert_eq!(status["data"]["modified_count"], 0);
+        assert_eq!(
+            status["data"]["recent_commits"][0]["message"],
+            "Live CLI snapshot"
+        );
+
+        run_git(&vault_dir, &["remote", "add", "origin", &remote_path]);
+        let (ok, sync) = run_json(
+            &[
+                "--vault", v, "--server", &url, "--token", &tok, "--json", "git", "sync",
+            ],
+            None,
+        );
+        assert!(ok && sync["ok"] == true, "{sync}");
+        assert_eq!(sync["data"]["pushed"], true);
+        assert_eq!(sync["data"]["status"]["remote"], "origin");
+    })
+    .await
+    .unwrap();
+
+    handle.shutdown().await;
+}

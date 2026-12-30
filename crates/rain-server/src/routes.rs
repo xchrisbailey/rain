@@ -31,12 +31,12 @@ use crate::protocol::{
     CreateFolderRequest, CreatePageRequest, CreateSpreadsheetRequest, DailyNoteResponse,
     DeleteFolderResponse, DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse,
     DeleteViewResponse, DeviceListResponse, EmptyTrashResponse, ErrorResponse, FolderListResponse,
-    HealthResponse, ImportSpreadsheetRequest, MarkdownImportRequest, OpenDailyNoteRequest,
-    PageHistoryResponse, PageListResponse, PairClaimRequest, PairClaimResponse, PairStartRequest,
-    QueryResponse, RenameFolderRequest, RenamePageRequest, RenameSpreadsheetRequest,
-    RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse, SearchResponse,
-    SetPagePropertyRequest, SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse,
-    TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
+    GitCommitRequest, HealthResponse, ImportSpreadsheetRequest, MarkdownImportRequest,
+    OpenDailyNoteRequest, PageHistoryResponse, PageListResponse, PairClaimRequest,
+    PairClaimResponse, PairStartRequest, QueryResponse, RenameFolderRequest, RenamePageRequest,
+    RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
+    SearchResponse, SetPagePropertyRequest, SpreadsheetConflictResponse, SpreadsheetListResponse,
+    TagListResponse, TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
     UpdateCalendarPreferencesRequest, UpdateDailyPreferencesRequest, UpdateFolderMetaRequest,
     UpdatePageRequest, VaultInfoResponse, ViewListResponse,
 };
@@ -153,6 +153,7 @@ fn map_vault_error(err: VaultError) -> Response {
         ),
         VaultError::InvalidAttachment(message) => json_error(StatusCode::BAD_REQUEST, message),
         VaultError::InvalidImport(message) => json_error(StatusCode::BAD_REQUEST, message),
+        VaultError::Git(message) => json_error(StatusCode::BAD_REQUEST, message),
         other => json_error(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
     }
 }
@@ -1943,4 +1944,76 @@ pub(crate) async fn apply_template(
         }
         Err(e) => map_vault_error(e),
     }
+}
+
+pub(crate) async fn git_status(State(state): State<Arc<AppState>>) -> Response {
+    let root = { state.vault.lock().await.root().to_path_buf() };
+    let result = tokio::task::spawn_blocking(move || rain_core::git_status(&root)).await;
+    match result {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(err)) => map_vault_error(err),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "git status task failed"),
+    }
+}
+
+pub(crate) async fn git_init(State(state): State<Arc<AppState>>) -> Response {
+    let root = { state.vault.lock().await.root().to_path_buf() };
+    let result = tokio::task::spawn_blocking(move || rain_core::git_init(&root)).await;
+    match result {
+        Ok(Ok(status)) => Json(status).into_response(),
+        Ok(Err(err)) => map_vault_error(err),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "git init task failed"),
+    }
+}
+
+pub(crate) async fn git_commit(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let req: GitCommitRequest = if body.is_empty() {
+        GitCommitRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(err) => return json_error(StatusCode::BAD_REQUEST, err.to_string()),
+        }
+    };
+    let root = { state.vault.lock().await.root().to_path_buf() };
+    let message = req.message;
+    let result = tokio::task::spawn_blocking(move || {
+        rain_core::git_commit_snapshot(&root, message.as_deref())
+    })
+    .await;
+    match result {
+        Ok(Ok(commit)) => Json(commit).into_response(),
+        Ok(Err(err)) => map_vault_error(err),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "git commit task failed"),
+    }
+}
+
+pub(crate) async fn git_sync(State(state): State<Arc<AppState>>) -> Response {
+    let root = { state.vault.lock().await.root().to_path_buf() };
+    let result = tokio::task::spawn_blocking(move || rain_core::git_sync(&root)).await;
+    let sync = match result {
+        Ok(Ok(sync)) => sync,
+        Ok(Err(err)) => return map_vault_error(err),
+        Err(_) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "git sync task failed");
+        }
+    };
+    if sync.pulled {
+        let mut vault = state.vault.lock().await;
+        let _ = vault.resync_all();
+        let mut events = vault.resync_all_spreadsheets().unwrap_or_default();
+        events.push(VaultEvent::VaultRescanned);
+        drop(vault);
+        for event in events {
+            match &event {
+                VaultEvent::SpreadsheetCreated { path, .. }
+                | VaultEvent::SpreadsheetUpdated { path, .. } => {
+                    state.spreadsheet_indexer.schedule_full(path.clone());
+                }
+                _ => {}
+            }
+            let _ = state.events_tx.send(event);
+        }
+    }
+    Json(sync).into_response()
 }

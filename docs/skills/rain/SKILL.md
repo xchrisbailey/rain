@@ -33,6 +33,10 @@ Spreadsheet revisions are positive integers (usually large; do not assume they s
 ### Vault, Pages, Todos, Search, Backlinks
 
 - `rain vault info --json`
+- `rain git status --json` (branch, remote, dirty counts, ahead/behind, recent snapshots)
+- `rain git init --json` (initializes Git and writes Rain's `.gitignore` so derived `.rain/` state is never committed)
+- `rain git commit [--message <msg>] --json` (commits vault changes as a snapshot; defaults to a timestamped Rain snapshot message)
+- `rain git sync --json` (snapshots local changes, pulls with rebase/autostash, and pushes to the configured remote)
 - `rain page list [--folder <dir>] [--tag <tag>] --json`
 - `rain page read <target> [--blocks] --json`
 - `rain page create <path> [--title <t>] [--body <md> | --stdin] --json`

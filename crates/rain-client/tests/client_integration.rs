@@ -1,4 +1,6 @@
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::process::Command;
 use std::time::Duration;
 
 use rain_client::{ClientError, RainClient, parse_pairing_uri};
@@ -4672,6 +4674,108 @@ custom_key: kept
         .await
         .unwrap_err();
     assert!(matches!(err, ClientError::BadRequest(_)), "{err}");
+
+    handle.shutdown().await;
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn client_git_status_init_commit_and_sync() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.enable_watcher = false;
+    let handle = RainServer::start(cfg).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let status = client.git_status().await.unwrap();
+    assert!(status.git_available);
+    assert!(!status.initialized);
+
+    let initialized = client.git_init().await.unwrap();
+    assert!(initialized.initialized);
+    assert_eq!(initialized.branch.as_deref(), Some("main"));
+
+    fs::write(tmp.path().join("Client Note.md"), "# Client Note\n").unwrap();
+    let committed = client.git_commit(Some("Client snapshot")).await.unwrap();
+    assert!(committed.committed);
+    assert_eq!(
+        committed.commit.as_ref().map(|c| c.message.as_str()),
+        Some("Client snapshot")
+    );
+    let clean = client.git_commit(None).await.unwrap();
+    assert!(!clean.committed);
+    assert_eq!(clean.summary, "Nothing to commit — working tree clean");
+
+    let status = client.git_status().await.unwrap();
+    assert_eq!(status.recent_commits[0].message, "Client snapshot");
+    assert_eq!(status.modified_count, 0);
+    assert_eq!(status.untracked_count, 0);
+
+    let remote = TempDir::new().unwrap();
+    run_git(remote.path(), &["init", "--bare"]);
+    run_git(
+        tmp.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    let pushed = client.git_sync().await.unwrap();
+    assert!(!pushed.pulled);
+    assert!(pushed.pushed);
+    assert_eq!(pushed.status.remote.as_deref(), Some("origin"));
+
+    let other = TempDir::new().unwrap();
+    let clone = other.path().join("clone");
+    run_git(
+        other.path(),
+        &[
+            "clone",
+            "--branch",
+            "main",
+            remote.path().to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    run_git(&clone, &["config", "user.name", "Remote"]);
+    run_git(&clone, &["config", "user.email", "remote@example.com"]);
+    fs::write(clone.join("Pulled.md"), "# Pulled\n").unwrap();
+    run_git(&clone, &["add", "-A"]);
+    run_git(&clone, &["commit", "-m", "Remote client pull"]);
+    run_git(&clone, &["push", "origin", "main"]);
+
+    let synced = client.git_sync().await.unwrap();
+    assert!(synced.pulled);
+    assert!(synced.pushed);
+    assert!(tmp.path().join("Pulled.md").is_file());
+    assert!(
+        synced
+            .status
+            .recent_commits
+            .iter()
+            .any(|commit| commit.message == "Remote client pull")
+    );
+    let pages = client.list_pages(None).await.unwrap();
+    assert!(
+        pages.iter().any(|page| page.path.as_str() == "Pulled.md"),
+        "{:?}",
+        pages
+            .iter()
+            .map(|page| page.path.as_str())
+            .collect::<Vec<_>>()
+    );
 
     handle.shutdown().await;
 }

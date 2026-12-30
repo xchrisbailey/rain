@@ -99,6 +99,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
                     if let Some(modal) = app.settings_modal.as_mut() {
                         modal.active_tab = tab;
                     }
+                    if matches!(tab, SettingsTab::Vault | SettingsTab::Connection) {
+                        app.refresh_git_status();
+                    }
                 })
                 .child(text(label).font(small_style).color(if active {
                     palette.fg
@@ -434,6 +437,370 @@ fn vault_tab(
                 .color(palette.fg_subtle),
         )
         .child(recent)
+        .child(git_card(
+            &modal.git,
+            palette,
+            body_style,
+            small_style,
+            mono_style,
+        ))
+}
+
+fn git_card(
+    git: &crate::app::GitSettingsState,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    small_style: TextStyle,
+    mono_style: TextStyle,
+) -> El {
+    let mut card = col()
+        .key("settings-git-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(palette.well)
+        .border(1.0, palette.border)
+        .child(
+            el().key("settings-git-header").w_full().min_w(0.0).child(
+                text("Git Backups & Snapshots")
+                    .font(palette.ui_font(12.5, 620.0))
+                    .color(palette.fg)
+                    .truncate(),
+            ),
+        );
+
+    let Some(status) = git.status.as_ref() else {
+        return card.child(
+            el().key("settings-git-loading").w_full().min_w(0.0).child(
+                text("Checking Git backup status…")
+                    .font(small_style)
+                    .color(palette.fg_subtle)
+                    .wrap(),
+            ),
+        );
+    };
+
+    if !status.git_available {
+        return card.child(
+            el().key("settings-git-unavailable")
+                .w_full()
+                .min_w(0.0)
+                .child(
+                    text("Git is not installed or not available on PATH.")
+                        .font(small_style)
+                        .color(palette.danger)
+                        .wrap(),
+                ),
+        );
+    }
+
+    if !status.initialized {
+        card = card
+            .child(
+                el().key("settings-git-explainer").w_full().min_w(0.0).child(
+                    text("Back up plain Markdown pages and Spreadsheets to any Git remote. Rain keeps derived .rain/ state and tokens out of Git.")
+                        .font(small_style)
+                        .color(palette.fg_muted)
+                        .wrap(),
+                ),
+            )
+            .child(
+                palette
+                    .style_cta(
+                        el().key("settings-git-init-btn")
+                            .role("button")
+                            .label("Initialize Git Repo")
+                            .px(11.0)
+                            .py(6.0)
+                            .shrink()
+                            .disabled(git.busy),
+                    )
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.init_vault_git();
+                    })
+                    .child(
+                        text(if git.busy {
+                            "Initializing…"
+                        } else {
+                            "Initialize Git Repo"
+                        })
+                        .font(small_style)
+                        .color(if git.busy {
+                            palette.cta_fg_muted
+                        } else {
+                            palette.cta_fg
+                        }),
+                    ),
+            );
+        if let Some(error) = git.error.as_deref() {
+            card = card.child(
+                el().key("settings-git-error")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(palette.danger_soft)
+                    .border(1.0, palette.danger)
+                    .child(text(error).font(small_style).color(palette.danger).wrap()),
+            );
+        }
+        return card;
+    }
+
+    let branch = status
+        .branch
+        .clone()
+        .unwrap_or_else(|| "detached".to_owned());
+    let dirty_total = status.modified_count + status.untracked_count;
+    let dirty_label = if dirty_total == 0 {
+        "Clean".to_owned()
+    } else {
+        format!("{dirty_total} changed")
+    };
+    let dirty_color = if dirty_total == 0 {
+        palette.success
+    } else {
+        palette.warning
+    };
+
+    card = card
+        .child(
+            row()
+                .key("settings-git-info-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    el().key("settings-git-branch-wrap")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .clip_x()
+                        .child(
+                            row()
+                                .key("settings-git-branch-row")
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    el().key("settings-git-branch")
+                                        .min_w(0.0)
+                                        .px(7.0)
+                                        .py(2.0)
+                                        .radius(6.0)
+                                        .fill(palette.accent_soft)
+                                        .child(
+                                            text(branch)
+                                                .font(mono_style)
+                                                .color(palette.accent)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    el().key("settings-git-dirty").shrink().child(
+                                        text(dirty_label).font(small_style).color(dirty_color),
+                                    ),
+                                ),
+                        ),
+                ),
+        )
+        .child(
+            el().key("settings-git-remote").w_full().min_w(0.0).child(
+                text(match status.remote.as_deref() {
+                    Some(remote) => format!("Remote: {remote}"),
+                    None => "No remote configured — add one with git remote add origin <url>."
+                        .to_owned(),
+                })
+                .font(small_style)
+                .color(palette.fg_muted)
+                .wrap(),
+            ),
+        );
+
+    let msg_input = palette
+        .style_well(
+            text_input(&git.commit_msg, body_style)
+                .key("settings-git-msg-input")
+                .label("Snapshot message")
+                .w_full()
+                .min_w(0.0)
+                .px(9.0)
+                .py(6.0),
+        )
+        .color(palette.fg)
+        .placeholder("Snapshot message (optional)", palette.fg_subtle)
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .on_edit(|app: &mut RainApp| {
+            &mut app
+                .settings_modal
+                .as_mut()
+                .expect("settings modal open")
+                .git
+                .commit_msg
+        })
+        .on_submit(|app: &mut RainApp, _tx: &mut Tx| {
+            app.commit_vault_snapshot();
+        });
+    card = card.child(msg_input);
+
+    let mut actions = row()
+        .key("settings-git-actions")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            palette
+                .style_cta(
+                    el().key("settings-git-commit-btn")
+                        .role("button")
+                        .label("Create Snapshot")
+                        .px(11.0)
+                        .py(6.0)
+                        .shrink()
+                        .disabled(git.busy),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.commit_vault_snapshot();
+                })
+                .child(
+                    text("Create Snapshot")
+                        .font(small_style)
+                        .color(if git.busy {
+                            palette.cta_fg_muted
+                        } else {
+                            palette.cta_fg
+                        }),
+                ),
+        );
+    if status.remote.is_some() {
+        actions = actions.child(
+            palette
+                .style_control(
+                    el().key("settings-git-sync-btn")
+                        .role("button")
+                        .label("Sync Remote")
+                        .px(10.0)
+                        .py(6.0)
+                        .fill(palette.well)
+                        .border(1.0, palette.border)
+                        .hover(palette.surface_hover)
+                        .shrink()
+                        .disabled(git.busy),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.sync_vault_git();
+                })
+                .child(
+                    text(if git.busy {
+                        "Syncing…"
+                    } else {
+                        "Sync Remote"
+                    })
+                    .font(small_style)
+                    .color(if git.busy {
+                        palette.fg_subtle
+                    } else {
+                        palette.fg
+                    }),
+                ),
+        );
+    }
+    card = card.child(actions);
+
+    if let Some(error) = git.error.as_deref() {
+        card = card.child(
+            el().key("settings-git-error")
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(palette.danger_soft)
+                .border(1.0, palette.danger)
+                .child(text(error).font(small_style).color(palette.danger).wrap()),
+        );
+    } else if let Some(message) = git.message.as_deref() {
+        card = card.child(
+            el().key("settings-git-message")
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(palette.accent_soft)
+                .border(1.0, palette.accent)
+                .child(text(message).font(small_style).color(palette.accent).wrap()),
+        );
+    }
+
+    let mut commits = col()
+        .key("settings-git-commits")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            el().key("settings-git-commits-heading")
+                .w_full()
+                .min_w(0.0)
+                .child(
+                    text("RECENT SNAPSHOTS")
+                        .font(palette.ui_font(10.0, 620.0).tracking(0.8))
+                        .color(palette.fg_subtle),
+                ),
+        );
+    if status.recent_commits.is_empty() {
+        commits = commits.child(
+            el().key("settings-git-commits-empty")
+                .w_full()
+                .min_w(0.0)
+                .child(
+                    text("No snapshots yet.")
+                        .font(small_style)
+                        .color(palette.fg_subtle)
+                        .wrap(),
+                ),
+        );
+    } else {
+        for (index, commit) in status.recent_commits.iter().take(5).enumerate() {
+            commits = commits.child(
+                row()
+                    .key(format!("settings-git-commit-{index}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().key(format!("settings-git-commit-sha-{index}"))
+                            .shrink()
+                            .child(
+                                text(commit.short_sha.clone())
+                                    .font(mono_style)
+                                    .color(palette.fg_subtle),
+                            ),
+                    )
+                    .child(
+                        el().key(format!("settings-git-commit-msg-{index}"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .clip_x()
+                            .child(
+                                text(commit.message.clone())
+                                    .font(small_style)
+                                    .color(palette.fg)
+                                    .truncate(),
+                            ),
+                    ),
+            );
+        }
+    }
+    card = card.child(commits);
+    card
 }
 
 fn folders_tab(

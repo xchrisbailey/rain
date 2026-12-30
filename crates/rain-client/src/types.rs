@@ -239,6 +239,12 @@ pub(crate) struct SetPagePropertyBody<'a> {
     pub(crate) value: Option<&'a str>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct GitCommitBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) message: Option<&'a str>,
+}
+
 /// Search hits plus whether more Spreadsheet indexing is still in progress.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchResults {
