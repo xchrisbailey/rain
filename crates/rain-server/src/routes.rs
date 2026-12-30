@@ -13,9 +13,10 @@ use axum::response::{IntoResponse, Response};
 use rain_core::{
     AttachmentPath, CellRange, CellRef, DailyNotesPreferences, EdgeDirection, EditBatch,
     ExportFormat, ExportOptions, FolderPath, Frontmatter, MAX_EDIT_BODY_BYTES,
-    MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageRevision,
-    PreparedSpreadsheetExportOutcome, SpreadsheetPath, TemplatePreferences, TodoFilter,
-    TrashItemKind, VaultError, VaultEvent, VaultItemPath, parse_daily_date, parse_markdown,
+    MAX_IMPORT_BODY_BYTES, MAX_IMPORT_TEXT_BYTES, MAX_READ_CELLS, PagePath, PageQuery,
+    PageRevision, PreparedSpreadsheetExportOutcome, SpreadsheetPath, TemplatePreferences,
+    TodoFilter, TrashItemKind, VaultError, VaultEvent, VaultItemPath, parse_daily_date,
+    parse_markdown,
 };
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
@@ -31,7 +32,7 @@ use crate::protocol::{
     DeletePageResponse, DeleteSpreadsheetResponse, DeleteTrashItemResponse, DeviceListResponse,
     EmptyTrashResponse, ErrorResponse, FolderListResponse, HealthResponse,
     ImportSpreadsheetRequest, OpenDailyNoteRequest, PageListResponse, PairClaimRequest,
-    PairClaimResponse, PairStartRequest, RenameFolderRequest, RenamePageRequest,
+    PairClaimResponse, PairStartRequest, QueryResponse, RenameFolderRequest, RenamePageRequest,
     RenameSpreadsheetRequest, RestoreTrashRequest, ResultChangeResponse, RevokeDeviceResponse,
     SearchResponse, SpreadsheetConflictResponse, SpreadsheetListResponse, TagListResponse,
     TemplateListResponse, TodoListResponse, ToggleTodoRequest, TrashListResponse,
@@ -260,6 +261,17 @@ pub(crate) async fn vault_info(State(state): State<Arc<AppState>>) -> Response {
 pub(crate) struct ListPagesQuery {
     folder: Option<String>,
     tag: Option<String>,
+}
+
+pub(crate) async fn query_pages(
+    State(state): State<Arc<AppState>>,
+    Json(query): Json<PageQuery>,
+) -> Response {
+    let vault = state.vault.lock().await;
+    match vault.query_pages(&query) {
+        Ok(rows) => Json(QueryResponse { rows }).into_response(),
+        Err(e) => map_vault_error(e),
+    }
 }
 
 pub(crate) async fn list_pages(

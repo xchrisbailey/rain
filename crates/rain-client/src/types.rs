@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use rain_core::{
     AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageRevision, PageSummary, ResultChange, SearchHit, SheetCellRef, SpreadsheetPath,
-    SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary,
-    TodoItem, TrashItem,
+    PageQueryRow, PageRevision, PageSummary, ResultChange, SearchHit, SheetCellRef,
+    SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences,
+    TemplateSummary, TodoItem, TrashItem,
 };
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +199,11 @@ pub(crate) struct RestoreTrashBody<'a> {
 #[derive(Deserialize)]
 pub(crate) struct EmptyTrashEnvelope {
     pub(crate) deleted: usize,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct QueryResponseEnvelope {
+    pub(crate) rows: Vec<PageQueryRow>,
 }
 
 #[derive(Deserialize)]

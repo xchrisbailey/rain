@@ -295,6 +295,8 @@ pub enum SlashCommand {
     Divider,
     Image,
     Table,
+    EmbedSheet,
+    EmbedQuery,
 }
 
 impl SlashCommand {
@@ -312,6 +314,8 @@ impl SlashCommand {
         Self::Divider,
         Self::Image,
         Self::Table,
+        Self::EmbedSheet,
+        Self::EmbedQuery,
     ];
 
     /// Display label.
@@ -330,6 +334,8 @@ impl SlashCommand {
             Self::Divider => "Divider",
             Self::Image => "Image",
             Self::Table => "Table",
+            Self::EmbedSheet => "Sheet embed",
+            Self::EmbedQuery => "Query embed",
         }
     }
 
@@ -349,6 +355,17 @@ impl SlashCommand {
             Self::Divider => "---",
             Self::Image => "![]",
             Self::Table => "| a | b |",
+            Self::EmbedSheet => "/embed-sheet",
+            Self::EmbedQuery => "/query",
+        }
+    }
+
+    /// Extra slash-menu search aliases for commands with multiple names.
+    const fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::EmbedSheet => &["sheet-embed", "embed-sheet", "rain-sheet"],
+            Self::EmbedQuery => &["query", "rain-query"],
+            _ => &[],
         }
     }
 
@@ -365,6 +382,7 @@ impl SlashCommand {
             .filter(|cmd| {
                 cmd.label().to_ascii_lowercase().contains(&q)
                     || cmd.hint().to_ascii_lowercase().contains(&q)
+                    || cmd.aliases().iter().any(|alias| alias.contains(&q))
             })
             .collect()
     }

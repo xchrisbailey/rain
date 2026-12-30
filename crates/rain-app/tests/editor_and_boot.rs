@@ -1550,3 +1550,60 @@ fn apply_inline_link_preserves_other_marks() {
         "[**Rain**](https://example.com) Guide"
     );
 }
+
+#[test]
+fn slash_commands_insert_live_embed_blocks_in_edit_mode() {
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph { text: "".into() },
+    }]);
+    doc.blocks[0].edit = TextEdit::new("/embed-sheet").rich();
+    sync_slash_menu(&mut doc, 0);
+    assert!(doc.slash_menu.is_some());
+    assert!(SlashCommand::filter("embed-sheet").contains(&SlashCommand::EmbedSheet));
+    assert!(SlashCommand::filter("sheet-embed").contains(&SlashCommand::EmbedSheet));
+    assert!(apply_slash_command(&mut doc, SlashCommand::EmbedSheet));
+    match &doc.blocks[0].kind {
+        EditorBlockKind::RawExtension {
+            kind,
+            body,
+            raw_edit_open,
+        } => {
+            assert_eq!(kind, "rain-sheet");
+            assert!(raw_edit_open);
+            assert_eq!(doc.blocks[0].edit.text, *body);
+            assert!(rain_core::parse_rain_sheet_spec(body).is_ok());
+        }
+        other => panic!("expected rain-sheet raw extension, got {other:?}"),
+    }
+
+    let mut query_doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph { text: "".into() },
+    }]);
+    query_doc.blocks[0].edit = TextEdit::new("/query").rich();
+    sync_slash_menu(&mut query_doc, 0);
+    assert_eq!(
+        SlashCommand::filter("query"),
+        vec![SlashCommand::EmbedQuery]
+    );
+    assert!(apply_slash_command(
+        &mut query_doc,
+        SlashCommand::EmbedQuery
+    ));
+    match &query_doc.blocks[0].kind {
+        EditorBlockKind::RawExtension {
+            kind,
+            body,
+            raw_edit_open,
+        } => {
+            assert_eq!(kind, "rain-query");
+            assert!(raw_edit_open);
+            assert_eq!(query_doc.blocks[0].edit.text, *body);
+            assert!(rain_core::parse_rain_query_spec(body).is_ok());
+        }
+        other => panic!("expected rain-query raw extension, got {other:?}"),
+    }
+}

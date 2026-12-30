@@ -4,9 +4,10 @@ use rain_core::{
     AttachmentInfo, AttachmentPath, Block, CalendarSource, CellRange, CellRef,
     CreateSpreadsheetResponse, DailyNotesPreferences, EditBatch, EditSpreadsheetResponse,
     ExportFormat, ExportOptions, ExportReport, ExportedSpreadsheet, FolderPath, FolderSummary,
-    Frontmatter, Page, PagePath, PageRevision, PageSummary, RestoreOutcome, SearchHit,
-    SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetStats, SpreadsheetSummary,
-    TagSummary, TemplatePreferences, TodoFilter, TodoItem, TrashItem,
+    Frontmatter, Page, PagePath, PageQuery, PageQueryRow, PageRevision, PageSummary,
+    RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TodoFilter, TodoItem,
+    TrashItem,
 };
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -21,10 +22,11 @@ use crate::types::{
     CalendarStatusBundle, ConflictEnvelope, CreateEventNoteBody, CreateFolderBody, CreatePageBody,
     CreateSpreadsheetBody, DailyNoteResponse, DeviceInfo, DeviceListEnvelope, EmptyTrashEnvelope,
     ErrorEnvelope, FolderListEnvelope, HealthInfo, ImportSpreadsheetBody, OpenDailyNoteBody,
-    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo, RenameFolderBody,
-    RenamePageBody, RenameSpreadsheetBody, RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope,
-    SearchResults, SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope,
-    TemplatesBundle, TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
+    PageListEnvelope, PairClaimBody, PairClaimInfo, PairStartBody, PairStartInfo,
+    QueryResponseEnvelope, RenameFolderBody, RenamePageBody, RenameSpreadsheetBody,
+    RestoreTrashBody, ResultChangeEnvelope, SearchEnvelope, SearchResults,
+    SpreadsheetConflictEnvelope, SpreadsheetListEnvelope, TagListEnvelope, TemplatesBundle,
+    TodoListEnvelope, ToggleTodoBody, TrashListEnvelope, UpdateBlocksBody,
     UpdateCalendarPreferencesBody, UpdateDailyPreferencesBody, UpdateFolderMetaBody,
     UpdateMarkdownBody, VaultInfo,
 };
@@ -284,6 +286,35 @@ impl RainClient {
         }
         let resp = self.http.get(url).bearer_auth(&self.token).send().await?;
         decode_response(resp).await
+    }
+
+    /// `GET /v1/spreadsheets/{*path}/read` for an embedded block, defaulting to `A1:F12`.
+    pub async fn read_spreadsheet_range(
+        &self,
+        path: &SpreadsheetPath,
+        sheet: Option<&str>,
+        range: Option<CellRange>,
+    ) -> Result<SpreadsheetCells, ClientError> {
+        let range = match range {
+            Some(range) => range,
+            None => CellRange::parse_a1("A1:F12").expect("default embed range is valid"),
+        };
+        self.read_spreadsheet_cells(path, sheet, Some(range), None, None)
+            .await
+    }
+
+    /// `POST /v1/query` runs a structured Page query.
+    pub async fn query_pages(&self, query: &PageQuery) -> Result<Vec<PageQueryRow>, ClientError> {
+        let url = self.endpoint(&["v1", "query"])?;
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(&self.token)
+            .json(query)
+            .send()
+            .await?;
+        let env: QueryResponseEnvelope = decode_response(resp).await?;
+        Ok(env.rows)
     }
 
     /// `GET /v1/spreadsheets/{*path}/stats` sum, average and filled count for a range.

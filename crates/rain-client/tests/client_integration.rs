@@ -4160,3 +4160,83 @@ async fn client_lists_tags_and_filters_pages_and_todos() {
 
     handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn client_query_pages_round_trip() {
+    use rain_core::{FilterOp, PageQuery, PropertyFilter};
+
+    let tmp = TempDir::new().unwrap();
+    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+
+    let alpha = PagePath::new("Work/Alpha.md").unwrap();
+    let beta = PagePath::new("Work/Beta.md").unwrap();
+    let other = PagePath::new("Other/Gamma.md").unwrap();
+    client
+        .update_page_markdown(
+            &alpha,
+            "---\ntitle: Alpha\ntags: [project]\nstatus: active\ndue: 2026-02-01\n---\n\n# Alpha\n",
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .update_page_markdown(
+            &beta,
+            "---\ntitle: Beta\ntags: [project]\nstatus: archived\n---\n\n# Beta\n",
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .update_page_markdown(
+            &other,
+            "---\ntitle: Gamma\ntags: [project]\nstatus: active\n---\n\n# Gamma\n",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let query = PageQuery {
+        folder: Some("Work".into()),
+        tag: Some("project".into()),
+        filters: vec![PropertyFilter {
+            key: "status".into(),
+            op: FilterOp::Eq,
+            value: "active".into(),
+        }],
+        columns: vec!["status".into(), "due".into()],
+        sort_by: Some("title".into()),
+        sort_desc: false,
+        limit: Some(10),
+    };
+    let rows = client.query_pages(&query).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].path, alpha);
+    assert_eq!(rows[0].title, "Alpha");
+    assert_eq!(rows[0].folder.as_deref(), Some("Work"));
+    assert_eq!(
+        rows[0].properties.get("status").map(String::as_str),
+        Some("active")
+    );
+    assert_eq!(
+        rows[0].properties.get("due").map(String::as_str),
+        Some("2026-02-01")
+    );
+
+    let all = client
+        .query_pages(&PageQuery {
+            tag: Some("project".into()),
+            sort_by: Some("title".into()),
+            limit: Some(2),
+            ..PageQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        all.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(),
+        vec!["Alpha", "Beta"]
+    );
+
+    handle.shutdown().await;
+}

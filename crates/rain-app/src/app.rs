@@ -1,7 +1,7 @@
 //! Core `RainApp` state, background Tokio/WebSocket bridge, connection modes, and Rune `AppSpec`.
 
 use std::cell::Cell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -12,13 +12,14 @@ use chrono::NaiveDate;
 use rain_client::{BacklinksBundle, ClientError, DeviceInfo, PairStartInfo, RainClient};
 use rain_core::{
     AppSettings, AttachmentInfo, AttachmentPath, Block, CalendarEvent, CalendarPermission,
-    CalendarPreferences, CalendarSource, CalendarSyncStatus, ConnectionMode,
+    CalendarPreferences, CalendarSource, CalendarSyncStatus, CellRange, ConnectionMode,
     CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet, FolderPath,
-    FolderSummary, Frontmatter, ImportPlan, Page, PagePath, PageRevision, PageSummary,
-    RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    FolderSummary, Frontmatter, ImportPlan, Page, PagePath, PageQueryRow, PageRevision,
+    PageSummary, RestoreOutcome, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
     SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences,
     TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent,
-    VaultItemPath, default_settings_path, resolve_attachment_path, resolve_vault_path_from_env,
+    VaultItemPath, column_letters, default_settings_path, parse_rain_query_spec,
+    parse_rain_sheet_spec, resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -296,6 +297,52 @@ pub enum AttachmentImageState {
     Error(String),
 }
 
+/// Cached load state for a live ```rain-sheet embedded block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SheetEmbedState {
+    /// Cells are being fetched from the server.
+    Loading,
+    /// Cells evaluated from the target Spreadsheet range.
+    Loaded {
+        spreadsheet_path: SpreadsheetPath,
+        sheet_name: String,
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
+    /// Spec parsing or fetching failed.
+    Error(String),
+}
+
+/// Cached load state for a live ```rain-query embedded block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueryEmbedState {
+    /// Query results are being fetched from the server.
+    Loading,
+    /// Matching Pages with the requested frontmatter columns.
+    Loaded {
+        columns: Vec<String>,
+        rows: Vec<PageQueryRow>,
+    },
+    /// Spec parsing or querying failed.
+    Error(String),
+}
+
+/// Payload returned by a background `rain-sheet` embed fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedSheetEmbed {
+    pub spreadsheet_path: SpreadsheetPath,
+    pub sheet_name: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// Payload returned by a background `rain-query` embed fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedQueryEmbed {
+    pub columns: Vec<String>,
+    pub rows: Vec<PageQueryRow>,
+}
+
 /// Async messages sent from background Tokio tasks to the Rune UI thread.
 pub enum AppMsg {
     PagesLoaded {
@@ -510,6 +557,16 @@ pub enum AppMsg {
         key: String,
         message: String,
     },
+    SheetEmbedLoaded {
+        generation: u64,
+        block_id: String,
+        result: Result<LoadedSheetEmbed, String>,
+    },
+    QueryEmbedLoaded {
+        generation: u64,
+        block_id: String,
+        result: Result<LoadedQueryEmbed, String>,
+    },
     SettingsPrefsLoaded {
         generation: u64,
         daily_folder: Option<String>,
@@ -551,6 +608,10 @@ pub struct RainApp {
     pub observed_env_dark: Cell<bool>,
     pub image_cache: Option<ImageCache>,
     pub loaded_images: HashMap<String, AttachmentImageState>,
+    pub sheet_embeds: BTreeMap<String, SheetEmbedState>,
+    pub query_embeds: BTreeMap<String, QueryEmbedState>,
+    pub(crate) sheet_embed_generation: u64,
+    pub(crate) query_embed_generation: u64,
     pub active_view: ActiveView,
     pub nav_history: NavHistory,
     pub nav_suppress_record: bool,
@@ -815,6 +876,10 @@ impl RainApp {
             observed_env_dark: Cell::new(false),
             image_cache: None,
             loaded_images: HashMap::new(),
+            sheet_embeds: BTreeMap::new(),
+            query_embeds: BTreeMap::new(),
+            sheet_embed_generation: 0,
+            query_embed_generation: 0,
             active_view: initial_view,
             nav_history,
             nav_suppress_record: false,
@@ -882,6 +947,7 @@ impl RainApp {
         }
         app.start_ws_forwarder();
         app.refresh_tags();
+        app.refresh_live_embeds();
         Ok(app)
     }
 
@@ -964,6 +1030,129 @@ impl RainApp {
                 w();
             }
         });
+    }
+
+    /// Refreshes every live embedded block on the active Page.
+    pub fn refresh_live_embeds(&mut self) {
+        self.refresh_sheet_embeds();
+        self.refresh_query_embeds();
+    }
+
+    /// Re-fetches all live `rain-sheet` embedded blocks on the active Page.
+    pub fn refresh_sheet_embeds(&mut self) {
+        self.sheet_embed_generation = self.sheet_embed_generation.wrapping_add(1);
+        let generation = self.sheet_embed_generation;
+        let blocks: Vec<(String, String)> = self
+            .doc
+            .as_ref()
+            .map(|doc| {
+                doc.blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        EditorBlockKind::RawExtension { kind, body, .. }
+                            if kind == "rain-sheet" =>
+                        {
+                            Some((block.id.clone(), body.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.sheet_embeds.clear();
+        for (block_id, body) in blocks {
+            match parse_rain_sheet_spec(&body) {
+                Ok(spec) => {
+                    self.sheet_embeds
+                        .insert(block_id.clone(), SheetEmbedState::Loading);
+                    let client = self.client.clone();
+                    let tx = self.msg_tx.clone();
+                    let waker = self.waker.clone();
+                    self.rt.spawn(async move {
+                        let range = spec
+                            .range
+                            .as_deref()
+                            .and_then(|raw| CellRange::parse_a1(raw).ok());
+                        let result = match client
+                            .read_spreadsheet_range(&spec.path, spec.sheet.as_deref(), range)
+                            .await
+                        {
+                            Ok(cells) => match cells.problem {
+                                Some(problem) => Err(format!("{}: {}", spec.path, problem.message)),
+                                None => Ok(sheet_embed_from_cells(cells)),
+                            },
+                            Err(error) => Err(error.to_string()),
+                        };
+                        let _ = tx.send(AppMsg::SheetEmbedLoaded {
+                            generation,
+                            block_id,
+                            result,
+                        });
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    });
+                }
+                Err(message) => {
+                    self.sheet_embeds
+                        .insert(block_id, SheetEmbedState::Error(message));
+                }
+            }
+        }
+    }
+
+    /// Re-fetches all live `rain-query` embedded blocks on the active Page.
+    pub fn refresh_query_embeds(&mut self) {
+        self.query_embed_generation = self.query_embed_generation.wrapping_add(1);
+        let generation = self.query_embed_generation;
+        let blocks: Vec<(String, String)> = self
+            .doc
+            .as_ref()
+            .map(|doc| {
+                doc.blocks
+                    .iter()
+                    .filter_map(|block| match &block.kind {
+                        EditorBlockKind::RawExtension { kind, body, .. }
+                            if kind == "rain-query" =>
+                        {
+                            Some((block.id.clone(), body.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.query_embeds.clear();
+        for (block_id, body) in blocks {
+            match parse_rain_query_spec(&body) {
+                Ok(query) => {
+                    self.query_embeds
+                        .insert(block_id.clone(), QueryEmbedState::Loading);
+                    let columns = query.columns.clone();
+                    let client = self.client.clone();
+                    let tx = self.msg_tx.clone();
+                    let waker = self.waker.clone();
+                    self.rt.spawn(async move {
+                        let result = match client.query_pages(&query).await {
+                            Ok(rows) => Ok(LoadedQueryEmbed { columns, rows }),
+                            Err(error) => Err(error.to_string()),
+                        };
+                        let _ = tx.send(AppMsg::QueryEmbedLoaded {
+                            generation,
+                            block_id,
+                            result,
+                        });
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    });
+                }
+                Err(message) => {
+                    self.query_embeds
+                        .insert(block_id, QueryEmbedState::Error(message));
+                }
+            }
+        }
     }
 
     /// Ensures every image block in the active Page has a cached or in-flight image load.
@@ -3820,6 +4009,7 @@ impl RainApp {
             self.find.matches.clear();
             self.find.current = 0;
         }
+        self.refresh_live_embeds();
     }
 
     /// Recomputes in-page find matches for the active document.
@@ -4339,6 +4529,7 @@ impl RainApp {
                     if self.backlinks_open {
                         self.refresh_backlinks();
                     }
+                    self.refresh_query_embeds();
                 }
                 AppMsg::PageConflict {
                     path,
@@ -4395,6 +4586,22 @@ impl RainApp {
                     self.refresh_home_todos();
                 }
                 AppMsg::WsEvent(ev) => {
+                    let refresh_sheets = matches!(
+                        &ev,
+                        VaultEvent::SpreadsheetCreated { .. }
+                            | VaultEvent::SpreadsheetUpdated { .. }
+                            | VaultEvent::SpreadsheetDeleted { .. }
+                            | VaultEvent::SpreadsheetRenamed { .. }
+                            | VaultEvent::VaultRescanned
+                    );
+                    let refresh_queries = matches!(
+                        &ev,
+                        VaultEvent::PageCreated { .. }
+                            | VaultEvent::PageUpdated { .. }
+                            | VaultEvent::PageDeleted { .. }
+                            | VaultEvent::PageRenamed { .. }
+                            | VaultEvent::VaultRescanned
+                    );
                     match &ev {
                         VaultEvent::PageCreated { .. }
                         | VaultEvent::PageDeleted { .. }
@@ -4521,6 +4728,12 @@ impl RainApp {
                         VaultEvent::TrashChanged => {
                             self.refresh_trash();
                         }
+                    }
+                    if refresh_sheets {
+                        self.refresh_sheet_embeds();
+                    }
+                    if refresh_queries {
+                        self.refresh_query_embeds();
                     }
                 }
                 AppMsg::WsStatus(connected) => {
@@ -4900,6 +5113,62 @@ impl RainApp {
                 AppMsg::AttachmentLoadFailed { key, message } => {
                     self.loaded_images
                         .insert(key, AttachmentImageState::Error(message));
+                }
+                AppMsg::SheetEmbedLoaded {
+                    generation,
+                    block_id,
+                    result,
+                } => {
+                    let still_present = generation == self.sheet_embed_generation
+                        && self.doc.as_ref().is_some_and(|doc| {
+                            doc.blocks.iter().any(|block| {
+                                block.id == block_id
+                                    && matches!(
+                                        &block.kind,
+                                        EditorBlockKind::RawExtension { kind, .. }
+                                            if kind == "rain-sheet"
+                                    )
+                            })
+                        });
+                    if still_present {
+                        let state = match result {
+                            Ok(data) => SheetEmbedState::Loaded {
+                                spreadsheet_path: data.spreadsheet_path,
+                                sheet_name: data.sheet_name,
+                                columns: data.columns,
+                                rows: data.rows,
+                            },
+                            Err(message) => SheetEmbedState::Error(message),
+                        };
+                        self.sheet_embeds.insert(block_id, state);
+                    }
+                }
+                AppMsg::QueryEmbedLoaded {
+                    generation,
+                    block_id,
+                    result,
+                } => {
+                    let still_present = generation == self.query_embed_generation
+                        && self.doc.as_ref().is_some_and(|doc| {
+                            doc.blocks.iter().any(|block| {
+                                block.id == block_id
+                                    && matches!(
+                                        &block.kind,
+                                        EditorBlockKind::RawExtension { kind, .. }
+                                            if kind == "rain-query"
+                                    )
+                            })
+                        });
+                    if still_present {
+                        let state = match result {
+                            Ok(data) => QueryEmbedState::Loaded {
+                                columns: data.columns,
+                                rows: data.rows,
+                            },
+                            Err(message) => QueryEmbedState::Error(message),
+                        };
+                        self.query_embeds.insert(block_id, state);
+                    }
                 }
                 AppMsg::SettingsPrefsLoaded {
                     generation,
@@ -5548,5 +5817,52 @@ pub fn app_spec(init: fn() -> RainApp) -> AppSpec<RainApp> {
         poll: Some(poll),
         on_key: Some(on_key),
         ..AppSpec::new("Rain", (1280.0, 820.0), init, view)
+    }
+}
+
+fn sheet_embed_from_cells(cells: SpreadsheetCells) -> LoadedSheetEmbed {
+    let range = cells.range;
+    let mut grid: BTreeMap<(u32, u32), String> = BTreeMap::new();
+    let mut max_row = range.start.row;
+    let mut max_col = range.start.column;
+    for cell in &cells.cells {
+        if !range.contains(cell.cell) {
+            continue;
+        }
+        max_row = max_row.max(cell.cell.row);
+        max_col = max_col.max(cell.cell.column);
+        let displayed = if let Some(error) = &cell.error
+            && cell.displayed.is_empty()
+        {
+            format!("#{error}")
+        } else {
+            cell.displayed.clone()
+        };
+        if !displayed.is_empty() {
+            grid.insert((cell.cell.row, cell.cell.column), displayed);
+        }
+    }
+    if grid.is_empty() {
+        return LoadedSheetEmbed {
+            spreadsheet_path: cells.path,
+            sheet_name: cells.sheet,
+            columns: Vec::new(),
+            rows: Vec::new(),
+        };
+    }
+    let columns: Vec<String> = (range.start.column..=max_col).map(column_letters).collect();
+    let mut rows = Vec::new();
+    for row_idx in range.start.row..=max_row {
+        let mut row = Vec::with_capacity(columns.len());
+        for col_idx in range.start.column..=max_col {
+            row.push(grid.get(&(row_idx, col_idx)).cloned().unwrap_or_default());
+        }
+        rows.push(row);
+    }
+    LoadedSheetEmbed {
+        spreadsheet_path: cells.path,
+        sheet_name: cells.sheet,
+        columns,
+        rows,
     }
 }

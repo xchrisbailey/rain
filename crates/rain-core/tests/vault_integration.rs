@@ -1637,3 +1637,139 @@ fn daily_and_event_templates_apply_with_fallback_and_event_uid() {
         "{fallback_event_disk}"
     );
 }
+
+#[test]
+fn query_pages_filters_columns_sorts_and_limits() {
+    use rain_core::{FilterOp, PageQuery, PropertyFilter};
+
+    let tmp = TempDir::new().unwrap();
+    let mut vault = Vault::open(tmp.path()).unwrap();
+
+    let pages = [
+        (
+            "Work/Active/Alpha.md",
+            "---\ntitle: Alpha\ntags: [project, work/active]\nstatus: active\ndue: 2026-02-01\nsummary: Launch checklist\ncreated: 2026-01-01\nupdated: 2026-02-10\n---\n\n# Alpha\n",
+        ),
+        (
+            "Work/Active/Beta.md",
+            "---\ntitle: Beta\ntags: [project]\nstatus: paused\ndue: 2026-03-01\nsummary: RAIN roadmap notes\ncreated: 2026-01-02\nupdated: 2026-02-20\n---\n\n# Beta\n",
+        ),
+        (
+            "Work/Done/Gamma.md",
+            "---\ntitle: Gamma\ntags: [project]\nstatus: archived\nsummary: finished\ncreated: 2026-01-03\nupdated: 2026-03-05\n---\n\n# Gamma\n",
+        ),
+        (
+            "Personal/Delta.md",
+            "---\ntitle: Delta\ntags: [personal]\nstatus: active\nsummary: home list\nupdated: 2026-01-15\n---\n\n# Delta\n",
+        ),
+        (
+            "Root.md",
+            "---\ntitle: Root\nstatus: active\n---\n\n#project notes\n",
+        ),
+    ];
+    for (path, content) in pages {
+        let page_path = PagePath::new(path).unwrap();
+        vault.write_raw_markdown(&page_path, content, None).unwrap();
+    }
+
+    // Folder + tag + equality filter.
+    let active = vault
+        .query_pages(&PageQuery {
+            folder: Some("work".into()),
+            tag: Some("project".into()),
+            filters: vec![PropertyFilter {
+                key: "status".into(),
+                op: FilterOp::Eq,
+                value: "ACTIVE".into(),
+            }],
+            columns: vec!["status".into(), "due".into()],
+            ..PageQuery::default()
+        })
+        .unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].path.as_str(), "Work/Active/Alpha.md");
+    assert_eq!(active[0].title, "Alpha");
+    assert_eq!(active[0].folder.as_deref(), Some("Work/Active"));
+    assert!(active[0].tags.contains(&"project".to_owned()));
+    assert!(active[0].tags.contains(&"work/active".to_owned()));
+    assert_eq!(active[0].updated_at, "2026-02-10");
+    assert_eq!(
+        active[0].properties.get("status").map(String::as_str),
+        Some("active")
+    );
+    assert_eq!(
+        active[0].properties.get("due").map(String::as_str),
+        Some("2026-02-01")
+    );
+    assert_eq!(
+        active[0].properties.get("summary").map(String::as_str),
+        Some("Launch checklist")
+    );
+
+    // Inequality keeps pages without the property too.
+    let not_active_work = vault
+        .query_pages(&PageQuery {
+            folder: Some("Work/Active".into()),
+            filters: vec![PropertyFilter {
+                key: "status".into(),
+                op: FilterOp::NotEq,
+                value: "active".into(),
+            }],
+            ..PageQuery::default()
+        })
+        .unwrap();
+    assert_eq!(not_active_work.len(), 1);
+    assert_eq!(not_active_work[0].title, "Beta");
+
+    // Contains is case-insensitive.
+    let roadmap = vault
+        .query_pages(&PageQuery {
+            filters: vec![PropertyFilter {
+                key: "Summary".into(),
+                op: FilterOp::Contains,
+                value: "rain".into(),
+            }],
+            ..PageQuery::default()
+        })
+        .unwrap();
+    assert_eq!(roadmap.len(), 1);
+    assert_eq!(roadmap[0].title, "Beta");
+
+    // Inline tags are searchable too.
+    let inline_tag = vault
+        .query_pages(&PageQuery {
+            tag: Some("project".into()),
+            ..PageQuery::default()
+        })
+        .unwrap();
+    assert_eq!(inline_tag.len(), 4);
+    assert!(inline_tag.iter().any(|row| row.path.as_str() == "Root.md"));
+
+    // Sort by property, then deterministic limit.
+    let sorted = vault
+        .query_pages(&PageQuery {
+            sort_by: Some("updated".into()),
+            sort_desc: true,
+            limit: Some(2),
+            ..PageQuery::default()
+        })
+        .unwrap();
+    assert_eq!(sorted.len(), 2);
+    assert_eq!(sorted[0].title, "Gamma");
+    assert_eq!(sorted[1].title, "Beta");
+
+    let by_title = vault
+        .query_pages(&PageQuery {
+            sort_by: Some("title".into()),
+            limit: Some(2),
+            ..PageQuery::default()
+        })
+        .unwrap();
+    assert_eq!(
+        by_title
+            .iter()
+            .map(|row| row.title.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alpha", "Beta"]
+    );
+}

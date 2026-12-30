@@ -7,6 +7,7 @@ pub mod domain;
 pub mod index;
 pub mod markdown;
 pub mod paths;
+pub mod query;
 pub mod seed;
 pub mod sheet_index;
 pub mod spreadsheet;
@@ -32,6 +33,10 @@ pub use markdown::{
 pub use paths::{
     default_config_dir, default_settings_path, default_vault_dir, resolve_vault_path,
     resolve_vault_path_from_env,
+};
+pub use query::{
+    DEFAULT_QUERY_LIMIT, FilterOp, MAX_QUERY_LIMIT, PageQuery, PageQueryRow, PropertyFilter,
+    RainSheetEmbedSpec, parse_rain_query_spec, parse_rain_sheet_spec,
 };
 pub use seed::seed_starter_vault;
 pub use spreadsheet::export::{

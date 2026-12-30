@@ -23,7 +23,10 @@ use rune::{
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 
-use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, titlebar_for_state};
+use crate::app::{
+    ActiveView, ConnectionInfo, QueryEmbedState, RainApp, SheetEmbedState, app_spec,
+    titlebar_for_state,
+};
 use crate::editor::model::{EditorBlockKind, EditorDoc, SlashCommand};
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
@@ -193,6 +196,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 30: Settings modal tabs, folders, appearance and Vault switcher.
     scenario_23_settings_and_vault_switcher(&mut rt, tmp.path())?;
+
+    // Scenario 31: Live rain-sheet and rain-query embedded blocks.
+    scenario_24_live_embeds(&mut rt, tmp.path(), &tokio_rt)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -5787,6 +5793,149 @@ fn scenario_23_properties(
         })
     })?;
     assert_no_overflows(rt, "scenario 28 (properties reloaded)")
+}
+
+fn scenario_24_live_embeds(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    let client = rt.state.client.clone();
+    let client = &client;
+    let alpha = PagePath::new("Embed Alpha.md").map_err(|e| e.to_string())?;
+    let beta = PagePath::new("Embed Beta.md").map_err(|e| e.to_string())?;
+    tokio_rt
+        .block_on(client.update_page_markdown(
+            &alpha,
+            "---\ntitle: Embed Alpha\ntags: [embedtest]\nstatus: active\ndue: 2026-04-01\n---\n\n# Embed Alpha\n",
+            None,
+        ))
+        .map_err(|e| format!("scenario 31: seed embed alpha: {e}"))?;
+    tokio_rt
+        .block_on(client.update_page_markdown(
+            &beta,
+            "---\ntitle: Embed Beta\ntags: [embedtest]\nstatus: active\ndue: 2026-05-01\n---\n\n# Embed Beta\n",
+            None,
+        ))
+        .map_err(|e| format!("scenario 31: seed embed beta: {e}"))?;
+
+    let embeds_page = PagePath::new("Live Embeds.md").map_err(|e| e.to_string())?;
+    let markdown = "---\ntitle: Live Embeds\n---\n\n```rain-sheet\npath: Moved.sheet\nsheet: Budget\nrange: A1:C3\n```\n\n```rain-query\ntag: embedtest\nwhere: status = active\ncolumns: status, due\nsort: title asc\nlimit: 10\n```\n";
+    tokio_rt
+        .block_on(client.update_page_markdown(&embeds_page, markdown, None))
+        .map_err(|e| format!("scenario 31: seed live embeds page: {e}"))?;
+
+    rt.update(|app, _tx| app.open_page("Live Embeds.md"));
+    pump_until(rt, "scenario 31: live embeds loaded", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Live Embeds.md")
+            && app.sheet_embeds.values().any(|state| {
+                matches!(
+                    state,
+                    SheetEmbedState::Loaded { rows, .. }
+                        if rows.iter().flatten().any(|value| value == "Category")
+                            && rows.iter().flatten().any(|value| value == "Rent")
+                )
+            })
+            && app.query_embeds.values().any(|state| {
+                matches!(
+                    state,
+                    QueryEmbedState::Loaded { rows, .. }
+                        if rows.len() == 2
+                            && rows[0].title == "Embed Alpha"
+                            && rows[1].title == "Embed Beta"
+                )
+            })
+    })?;
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 31 (live embeds loaded)")?;
+
+    let (sheet_id, query_id) = {
+        let doc = rt.state.doc.as_ref().ok_or("scenario 31: missing doc")?;
+        let mut sheet_id = None;
+        let mut query_id = None;
+        for block in &doc.blocks {
+            if let EditorBlockKind::RawExtension { kind, .. } = &block.kind {
+                if kind == "rain-sheet" {
+                    sheet_id = Some(block.id.clone());
+                } else if kind == "rain-query" {
+                    query_id = Some(block.id.clone());
+                }
+            }
+        }
+        (
+            sheet_id.ok_or("scenario 31: missing rain-sheet block")?,
+            query_id.ok_or("scenario 31: missing rain-query block")?,
+        )
+    };
+    if rt.find(&format!("embed-sheet-card-{sheet_id}")).is_none()
+        || rt.find(&format!("embed-query-card-{query_id}")).is_none()
+    {
+        return Err("scenario 31: embed cards did not render".into());
+    }
+    if !rt
+        .elements()
+        .iter()
+        .any(|el| el.text.as_deref() == Some("Category"))
+    {
+        return Err("scenario 31: evaluated sheet cell missing".into());
+    }
+
+    // Clicking a query result navigates to that Page.
+    rt.click(&format!("embed-query-row-{query_id}-0"));
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 31: query row opens page", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Embed Alpha.md")
+    })?;
+
+    // Reopen and check all themes for layout overflows.
+    rt.update(|app, _tx| app.open_page("Live Embeds.md"));
+    pump_until(rt, "scenario 31: reopen embeds", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Live Embeds.md")
+            && app.sheet_embeds.values().any(
+                |state| matches!(state, SheetEmbedState::Loaded { rows, .. } if !rows.is_empty()),
+            )
+            && app.query_embeds.values().any(
+                |state| matches!(state, QueryEmbedState::Loaded { rows, .. } if rows.len() == 2),
+            )
+    })?;
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 31 (live embeds {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    // Open jumps to the referenced Spreadsheet.
+    rt.click(&format!("embed-sheet-open-{sheet_id}"));
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 31: open sheet from embed", |app| {
+        app.active_view == ActiveView::Spreadsheet
+            && app
+                .spreadsheet
+                .path
+                .as_ref()
+                .is_some_and(|path| path.as_str() == "Moved.sheet")
+    })?;
+    assert_no_overflows(rt, "scenario 31 (sheet opened from embed)")?;
+
+    let disk = fs::read_to_string(vault.join("Live Embeds.md"))
+        .map_err(|e| format!("scenario 31: read embeds page: {e}"))?;
+    if !disk.contains("```rain-sheet\npath: Moved.sheet")
+        || !disk.contains("```rain-query\ntag: embedtest")
+    {
+        return Err(format!(
+            "scenario 31: raw fenced blocks changed on disk:\n{disk}"
+        ));
+    }
+    Ok(())
 }
 
 fn move_caret_to_end(edit: &mut TextEdit) {

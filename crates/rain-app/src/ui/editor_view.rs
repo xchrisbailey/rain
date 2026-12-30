@@ -1,13 +1,16 @@
 //! Centered per-block Notion-style Markdown editor view with live triggers,
 //! slash command menu, wikilink autocomplete, and non-destructive conflict banner.
 
-use rain_core::resolve_attachment_path;
+use rain_core::{parse_rain_sheet_spec, resolve_attachment_path};
 use rune::{
     ClipboardContent, Color, El, Family, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit,
     TextStyle, Tx, col, edit_access_opt, el, icon, row, text, text_input,
 };
 
-use crate::app::{AttachmentImageState, COPY_FEEDBACK_DURATION, RainApp, WindowChrome};
+use crate::app::{
+    AttachmentImageState, COPY_FEEDBACK_DURATION, QueryEmbedState, RainApp, SheetEmbedState,
+    WindowChrome,
+};
 use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::apply_inline_shortcut;
 use crate::editor::model::{
@@ -1236,13 +1239,16 @@ fn render_block_row(
             body,
             raw_edit_open,
         } => render_raw_extension_block(
+            state,
             block,
             kind,
             body,
             *raw_edit_open,
-            palette,
-            indent_px,
-            selected,
+            EmbedRenderCtx {
+                palette,
+                indent_px,
+                selected,
+            },
         ),
         EditorBlockKind::Code { language } => {
             let lang_label = language.as_deref().unwrap_or("plain");
@@ -1597,15 +1603,28 @@ fn render_block_row(
     }
 }
 
+struct EmbedRenderCtx<'a> {
+    palette: &'a ThemePalette,
+    indent_px: f32,
+    selected: bool,
+}
+
 fn render_raw_extension_block(
+    state: &RainApp,
     block: &EditorBlock,
     kind: &str,
     body: &str,
     raw_edit_open: bool,
-    palette: &ThemePalette,
-    indent_px: f32,
-    selected: bool,
+    ctx: EmbedRenderCtx<'_>,
 ) -> El {
+    if kind == "rain-sheet" || kind == "rain-query" {
+        return render_live_embed(state, block, kind, body, raw_edit_open, ctx);
+    }
+    let EmbedRenderCtx {
+        palette,
+        indent_px,
+        selected,
+    } = ctx;
     let id = block.id.clone();
     let mono_label = TextStyle::new(11.0, 600.0).family(Family::Mono);
     let button_style = TextStyle::new(10.5, 550.0).family(Family::Mono);
@@ -1703,54 +1722,7 @@ fn render_raw_extension_block(
     card = card.child(header);
 
     if raw_edit_open {
-        let id_edit = id.clone();
-        let id_focus = id.clone();
-        let id_key = id.clone();
-        let id_chg = id.clone();
-        let input_key = format!("raw-ext-input-{id}");
-        let focus_key = input_key.clone();
-        let change_key = input_key.clone();
-        let input = text_input(&block.edit, mono_body)
-            .key(input_key)
-            .label("Raw block content")
-            .w_full()
-            .min_w(0.0)
-            .color(palette.fg)
-            .caret(palette.accent, palette.sel)
-            .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
-                app.doc.as_mut().and_then(|d| {
-                    d.blocks
-                        .iter_mut()
-                        .find(|b| b.id == id_edit)
-                        .map(|b| &mut b.edit)
-                })
-            }))
-            .on_focus_change(move |app: &mut RainApp, focused, _tx| {
-                if focused {
-                    app.code_lang_picker = None;
-                    if let Some(doc) = app.doc.as_mut() {
-                        if let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus) {
-                            doc.focused_block = pos;
-                        }
-                        doc.begin_interactive_edit(&focus_key);
-                    }
-                }
-            })
-            .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, _tx: &mut Tx| {
-                handle_raw_ext_key(app, &id_key, ev)
-            })
-            .on_input_change(move |app: &mut RainApp, _tx| {
-                if let Some(doc) = app.doc.as_mut()
-                    && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
-                {
-                    doc.clear_block_selection();
-                    doc.commit_interactive_edit(&change_key);
-                    sync_raw_extension_body(doc, pos);
-                    doc.mark_dirty();
-                }
-                app.sync_find_matches_after_edit();
-            });
-        card = card.child(input);
+        card = card.child(raw_extension_input(block, mono_body, palette));
     } else {
         card = card.child(
             text(body)
@@ -2147,10 +2119,503 @@ fn handle_table_cell_key(
 
 fn block_focus_key(doc: &EditorDoc, idx: usize) -> String {
     let block = &doc.blocks[idx];
-    if matches!(block.kind, EditorBlockKind::Table(_)) {
-        format!("table-hdr-{}-0", block.id)
+    match &block.kind {
+        EditorBlockKind::Table(_) => format!("table-hdr-{}-0", block.id),
+        EditorBlockKind::RawExtension {
+            raw_edit_open: true,
+            ..
+        } => format!("raw-ext-input-{}", block.id),
+        _ => EditorDoc::block_key(&block.id),
+    }
+}
+
+fn raw_extension_input(block: &EditorBlock, mono_body: TextStyle, palette: &ThemePalette) -> El {
+    let id = block.id.clone();
+    let id_edit = id.clone();
+    let id_focus = id.clone();
+    let id_key = id.clone();
+    let id_chg = id.clone();
+    let input_key = format!("raw-ext-input-{id}");
+    let focus_key = input_key.clone();
+    let change_key = input_key.clone();
+    text_input(&block.edit, mono_body)
+        .key(input_key)
+        .label("Raw block content")
+        .w_full()
+        .min_w(0.0)
+        .color(palette.fg)
+        .caret(palette.accent, palette.sel)
+        .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+            app.doc.as_mut().and_then(|d| {
+                d.blocks
+                    .iter_mut()
+                    .find(|b| b.id == id_edit)
+                    .map(|b| &mut b.edit)
+            })
+        }))
+        .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+            if focused {
+                app.code_lang_picker = None;
+                if let Some(doc) = app.doc.as_mut() {
+                    if let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus) {
+                        doc.focused_block = pos;
+                    }
+                    doc.begin_interactive_edit(&focus_key);
+                }
+            }
+        })
+        .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, _tx: &mut Tx| {
+            handle_raw_ext_key(app, &id_key, ev)
+        })
+        .on_input_change(move |app: &mut RainApp, _tx| {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
+            {
+                doc.clear_block_selection();
+                doc.commit_interactive_edit(&change_key);
+                sync_raw_extension_body(doc, pos);
+                doc.mark_dirty();
+            }
+            app.sync_find_matches_after_edit();
+        })
+}
+
+fn render_live_embed(
+    state: &RainApp,
+    block: &EditorBlock,
+    kind: &str,
+    body: &str,
+    raw_edit_open: bool,
+    ctx: EmbedRenderCtx<'_>,
+) -> El {
+    let EmbedRenderCtx {
+        palette,
+        indent_px,
+        selected,
+    } = ctx;
+    let id = block.id.clone();
+    let badge_style = TextStyle::new(10.0, 700.0).family(Family::Mono);
+    let info_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
+    let button_style = TextStyle::new(10.5, 550.0).family(Family::Mono);
+    let mono_body = TextStyle::new(12.0, 400.0).family(Family::Mono);
+
+    let parsed_sheet = if kind == "rain-sheet" {
+        parse_rain_sheet_spec(body).ok()
     } else {
-        EditorDoc::block_key(&block.id)
+        None
+    };
+    let badge_label = if kind == "rain-sheet" {
+        "SHEET"
+    } else {
+        "QUERY"
+    };
+    let badge = palette
+        .style_control(
+            el().px(5.0)
+                .py(1.0)
+                .fill(palette.accent_soft)
+                .border(1.0, palette.border),
+        )
+        .child(text(badge_label).font(badge_style).color(palette.accent));
+
+    let info_text = if kind == "rain-sheet" {
+        match &parsed_sheet {
+            Some(spec) => {
+                let mut label = spec.path.as_str().to_owned();
+                if let Some(sheet) = &spec.sheet {
+                    label.push_str(" · ");
+                    label.push_str(sheet);
+                }
+                if let Some(range) = &spec.range {
+                    label.push(' ');
+                    label.push_str(range);
+                }
+                label
+            }
+            None => "Configure path, sheet, range".to_owned(),
+        }
+    } else {
+        match state.query_embeds.get(&id) {
+            Some(QueryEmbedState::Loaded { rows, .. }) => {
+                let count = rows.len();
+                format!("{count} match{}", if count == 1 { "" } else { "es" })
+            }
+            Some(QueryEmbedState::Error(_)) => "Query error".to_owned(),
+            Some(QueryEmbedState::Loading) | None => "Loading...".to_owned(),
+        }
+    };
+
+    let mut header = row()
+        .key(format!("embed-header-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(badge)
+        .child(
+            el().grow(1.0).min_w(0.0).clip_x().child(
+                text(info_text)
+                    .font(info_style)
+                    .color(palette.fg_muted)
+                    .truncate(),
+            ),
+        );
+
+    if kind == "rain-sheet" {
+        let open_path = parsed_sheet.as_ref().map(|spec| spec.path.clone());
+        let open_btn = palette
+            .style_control(
+                el().key(format!("embed-sheet-open-{id}"))
+                    .role("button")
+                    .label("Open Spreadsheet")
+                    .px(6.0)
+                    .py(2.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover),
+            )
+            .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                if let Some(path) = open_path.clone() {
+                    app.open_spreadsheet(path);
+                }
+            })
+            .child(text("Open").font(button_style).color(palette.accent));
+        header = header.child(open_btn);
+    }
+
+    let toggle_id = id.clone();
+    let focus_id = id.clone();
+    let toggle_btn = palette
+        .style_control(
+            el().key(format!("raw-edit-toggle-{id}"))
+                .role("button")
+                .label(if raw_edit_open {
+                    "Finish editing embedded block"
+                } else {
+                    "Edit embedded block"
+                })
+                .px(6.0)
+                .py(2.0)
+                .fill(if raw_edit_open {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                })
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover),
+        )
+        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+            let mut opened = false;
+            let mut closed = false;
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(pos) = doc.blocks.iter().position(|b| b.id == toggle_id)
+            {
+                let was_open = matches!(
+                    &doc.blocks[pos].kind,
+                    EditorBlockKind::RawExtension {
+                        raw_edit_open: true,
+                        ..
+                    }
+                );
+                if toggle_raw_edit(doc, pos)
+                    && let EditorBlockKind::RawExtension { raw_edit_open, .. } =
+                        &doc.blocks[pos].kind
+                {
+                    if *raw_edit_open {
+                        opened = true;
+                    } else if was_open {
+                        sync_raw_extension_body(doc, pos);
+                        closed = true;
+                    }
+                }
+            }
+            if opened {
+                tx.focus(format!("raw-ext-input-{focus_id}"), false);
+            }
+            if closed {
+                app.flush_save(false);
+                app.refresh_live_embeds();
+            }
+        })
+        .child(
+            text(if raw_edit_open { "Done" } else { "Edit" })
+                .font(button_style)
+                .color(if raw_edit_open {
+                    palette.accent
+                } else {
+                    palette.fg_muted
+                }),
+        );
+    header = header.child(toggle_btn);
+
+    let delete_id = id.clone();
+    let delete_btn = palette
+        .style_control(
+            el().key(format!("raw-ext-delete-{id}"))
+                .role("button")
+                .label("Remove embedded block")
+                .px(6.0)
+                .py(2.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover),
+        )
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            app.remove_image_block(&delete_id);
+        })
+        .child(text("Remove").font(button_style).color(palette.fg_muted));
+    header = header.child(delete_btn);
+
+    let mut card = palette.style_well(
+        col()
+            .key(format!("editor-row-{id}"))
+            .w_full()
+            .min_w(0.0)
+            .pl(indent_px + 12.0)
+            .pr(12.0)
+            .py(8.0)
+            .gap(6.0),
+    );
+    if selected {
+        card = card.fill(palette.accent_soft).radius(palette.well_radius);
+    }
+    card = card.child(header);
+
+    if raw_edit_open {
+        card = card.child(raw_extension_input(block, mono_body, palette));
+    } else if kind == "rain-sheet" {
+        card = card.child(render_sheet_embed_body(state, &id, palette));
+    } else {
+        card = card.child(render_query_embed_body(state, &id, palette));
+    }
+    card
+}
+
+fn render_sheet_embed_body(state: &RainApp, id: &str, palette: &ThemePalette) -> El {
+    let msg_style = palette.ui_font(11.5, 450.0);
+    let header_style = TextStyle::new(10.0, 650.0).family(Family::Mono);
+    let cell_style = palette.ui_font(11.5, 450.0);
+    let outer = col()
+        .key(format!("embed-sheet-card-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    match state.sheet_embeds.get(id) {
+        Some(SheetEmbedState::Loaded { columns, rows, .. })
+            if !rows.is_empty() && !columns.is_empty() =>
+        {
+            let mut table = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(0.0)
+                .radius(palette.well_radius)
+                .fill(palette.surface)
+                .border(1.0, palette.border);
+            let mut header = row().w_full().min_w(0.0).gap(0.0).fill(palette.well);
+            for column in columns {
+                header = header.child(
+                    el().grow(1.0).min_w(0.0).clip_x().px(6.0).py(3.0).child(
+                        text(column)
+                            .font(header_style)
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    ),
+                );
+            }
+            table = table.child(header);
+            const MAX_EMBED_ROWS: usize = 50;
+            for cell_row in rows.iter().take(MAX_EMBED_ROWS) {
+                table = table.child(el().w_full().h(1.0).fill(palette.border));
+                let mut body_row = row().w_full().min_w(0.0).gap(0.0);
+                for index in 0..columns.len() {
+                    let value = cell_row.get(index).map(String::as_str).unwrap_or("");
+                    let shown = if value.is_empty() { " " } else { value };
+                    body_row = body_row.child(
+                        el().grow(1.0)
+                            .min_w(0.0)
+                            .clip_x()
+                            .px(6.0)
+                            .py(3.0)
+                            .child(text(shown).font(cell_style).color(palette.fg).truncate()),
+                    );
+                }
+                table = table.child(body_row);
+            }
+            if rows.len() > MAX_EMBED_ROWS {
+                table = table.child(el().w_full().h(1.0).fill(palette.border));
+                table = table.child(
+                    el().w_full().min_w(0.0).px(6.0).py(3.0).child(
+                        text(format!("… {} more rows", rows.len() - MAX_EMBED_ROWS))
+                            .font(msg_style)
+                            .color(palette.fg_subtle)
+                            .truncate(),
+                    ),
+                );
+            }
+            outer.child(table)
+        }
+        Some(SheetEmbedState::Loaded { sheet_name, .. }) => outer.child(
+            text(format!("No data in {sheet_name}."))
+                .font(msg_style)
+                .color(palette.fg_subtle)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        ),
+        Some(SheetEmbedState::Error(message)) => outer.child(
+            text(message)
+                .font(msg_style)
+                .color(palette.danger)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        ),
+        Some(SheetEmbedState::Loading) | None => outer.child(
+            text("Loading spreadsheet...")
+                .font(msg_style)
+                .color(palette.fg_subtle)
+                .truncate(),
+        ),
+    }
+}
+
+fn query_row_property(row: &rain_core::PageQueryRow, key: &str) -> Option<String> {
+    row.properties
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.clone())
+}
+
+fn render_query_embed_body(state: &RainApp, id: &str, palette: &ThemePalette) -> El {
+    let msg_style = palette.ui_font(11.5, 450.0);
+    let header_style = TextStyle::new(10.0, 650.0).family(Family::Mono);
+    let cell_style = palette.ui_font(11.5, 450.0);
+    let title_style = palette.ui_font(11.5, 550.0);
+    let outer = col()
+        .key(format!("embed-query-card-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    match state.query_embeds.get(id) {
+        Some(QueryEmbedState::Loaded { columns, rows }) if !rows.is_empty() => {
+            let extra_columns: Vec<&String> = columns
+                .iter()
+                .filter(|column| {
+                    !column.eq_ignore_ascii_case("title") && !column.eq_ignore_ascii_case("tags")
+                })
+                .collect();
+            let mut table = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(0.0)
+                .radius(palette.well_radius)
+                .fill(palette.surface)
+                .border(1.0, palette.border);
+            let mut header = row().w_full().min_w(0.0).gap(0.0).fill(palette.well);
+            header = header.child(
+                el().grow(1.4).min_w(0.0).clip_x().px(6.0).py(3.0).child(
+                    text("Page")
+                        .font(header_style)
+                        .color(palette.fg_muted)
+                        .truncate(),
+                ),
+            );
+            for column in &extra_columns {
+                header = header.child(
+                    el().grow(1.0).min_w(0.0).clip_x().px(6.0).py(3.0).child(
+                        text(column.as_str())
+                            .font(header_style)
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    ),
+                );
+            }
+            header = header.child(
+                el().grow(1.0).min_w(0.0).clip_x().px(6.0).py(3.0).child(
+                    text("Tags")
+                        .font(header_style)
+                        .color(palette.fg_muted)
+                        .truncate(),
+                ),
+            );
+            table = table.child(header);
+            for (index, result) in rows.iter().enumerate() {
+                table = table.child(el().w_full().h(1.0).fill(palette.border));
+                let target = result.path.as_str().to_owned();
+                let title = result.title.clone();
+                let mut row_el = row()
+                    .key(format!("embed-query-row-{id}-{index}"))
+                    .role("button")
+                    .label(format!("Open {title}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(0.0)
+                    .hover(palette.surface_hover)
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.open_page(&target);
+                    });
+                row_el = row_el.child(
+                    el().grow(1.4).min_w(0.0).clip_x().px(6.0).py(3.0).child(
+                        text(&result.title)
+                            .font(title_style)
+                            .color(palette.accent)
+                            .truncate(),
+                    ),
+                );
+                for column in &extra_columns {
+                    let value = query_row_property(result, column);
+                    let shown = value
+                        .as_deref()
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or("—");
+                    row_el = row_el.child(
+                        el().grow(1.0).min_w(0.0).clip_x().px(6.0).py(3.0).child(
+                            text(shown)
+                                .font(cell_style)
+                                .color(palette.fg_muted)
+                                .truncate(),
+                        ),
+                    );
+                }
+                let tags = if result.tags.is_empty() {
+                    "—".to_owned()
+                } else {
+                    result.tags.join(", ")
+                };
+                row_el = row_el.child(
+                    el().grow(1.0).min_w(0.0).clip_x().px(6.0).py(3.0).child(
+                        text(tags)
+                            .font(cell_style)
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    ),
+                );
+                table = table.child(row_el);
+            }
+            outer.child(table)
+        }
+        Some(QueryEmbedState::Loaded { .. }) => outer.child(
+            text("No matching pages.")
+                .font(msg_style)
+                .color(palette.fg_subtle)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        ),
+        Some(QueryEmbedState::Error(message)) => outer.child(
+            text(message)
+                .font(msg_style)
+                .color(palette.danger)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        ),
+        Some(QueryEmbedState::Loading) | None => outer.child(
+            text("Running query...")
+                .font(msg_style)
+                .color(palette.fg_subtle)
+                .truncate(),
+        ),
     }
 }
 

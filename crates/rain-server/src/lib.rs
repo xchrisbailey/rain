@@ -424,6 +424,7 @@ impl RainServer {
             .route("/v1/todos", get(routes::list_todos).post(routes::add_todo))
             .route("/v1/todos/toggle", post(routes::toggle_todo))
             .route("/v1/search", get(routes::search))
+            .route("/v1/query", post(routes::query_pages))
             .route("/v1/backlinks/{*path}", get(routes::backlinks))
             .route(
                 "/v1/attachments",

@@ -24,6 +24,8 @@ use crate::index::{
     IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
     resolve_link_against,
 };
+use crate::markdown::extract_page_tags;
+use crate::query::{FilterOp, PageQuery, PageQueryRow, PropertyFilter};
 use crate::sheet_index::SpreadsheetIndexer;
 use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ClipboardBlock,
@@ -2865,6 +2867,116 @@ impl Vault {
         self.index.list_pages_filtered(folder, tag)
     }
 
+    /// Runs a structured Page query over indexed Pages and their frontmatter.
+    pub fn query_pages(&self, query: &PageQuery) -> Result<Vec<PageQueryRow>, VaultError> {
+        let folder_filter = match query.folder.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim().trim_matches('/');
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    let folder = FolderPath::new(trimmed)?;
+                    Some(format!("{}/", folder.as_str().to_ascii_lowercase()))
+                }
+            }
+            None => None,
+        };
+        let summaries = self.index.list_pages_filtered(None, query.tag.as_deref())?;
+        let mut candidates: Vec<(PageQueryRow, Option<String>)> = Vec::new();
+        for summary in summaries {
+            let page_lower = summary.path.as_str().to_ascii_lowercase();
+            if let Some(prefix) = &folder_filter
+                && !page_lower.starts_with(prefix)
+            {
+                continue;
+            }
+            let page = match self.read_page_by_path(&summary.path) {
+                Ok(page) => page,
+                Err(VaultError::NotFound(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            let tags = extract_page_tags(&page);
+            if !query
+                .filters
+                .iter()
+                .all(|filter| matches_property_filter(&page, &tags, filter))
+            {
+                continue;
+            }
+
+            let mut properties = BTreeMap::new();
+            for (key, value) in &page.frontmatter.extra {
+                if !value.contains('\n') {
+                    properties.insert(key.clone(), value.trim().to_owned());
+                }
+            }
+            for column in &query.columns {
+                if let Some(value) = query_property_value(&page, &tags, column) {
+                    let key = properties
+                        .keys()
+                        .find(|existing| existing.eq_ignore_ascii_case(column))
+                        .cloned()
+                        .unwrap_or_else(|| column.clone());
+                    properties.insert(key, value);
+                }
+            }
+
+            let updated_at = page
+                .frontmatter
+                .updated
+                .clone()
+                .or_else(|| summary.updated_at.clone())
+                .unwrap_or_default();
+            let created = page.frontmatter.created.clone();
+            let row = PageQueryRow {
+                path: summary.path.clone(),
+                title: summary.title.clone(),
+                folder: summary.path.folder().map(str::to_owned),
+                tags,
+                updated_at,
+                properties,
+            };
+            candidates.push((row, created));
+        }
+
+        let sort_key = query
+            .sort_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned);
+        candidates.sort_by(|(row_a, created_a), (row_b, created_b)| {
+            let primary = match sort_key.as_deref() {
+                None => std::cmp::Ordering::Equal,
+                Some(key) if key.eq_ignore_ascii_case("title") => row_a
+                    .title
+                    .to_ascii_lowercase()
+                    .cmp(&row_b.title.to_ascii_lowercase()),
+                Some(key) if key.eq_ignore_ascii_case("updated") => {
+                    row_a.updated_at.cmp(&row_b.updated_at)
+                }
+                Some(key) if key.eq_ignore_ascii_case("created") => created_a.cmp(created_b),
+                Some(key) => {
+                    let value_a = row_property(row_a, key).unwrap_or_default();
+                    let value_b = row_property(row_b, key).unwrap_or_default();
+                    value_a
+                        .to_ascii_lowercase()
+                        .cmp(&value_b.to_ascii_lowercase())
+                }
+            };
+            let primary = if query.sort_desc {
+                primary.reverse()
+            } else {
+                primary
+            };
+            primary.then_with(|| row_a.path.as_str().cmp(row_b.path.as_str()))
+        });
+
+        let limit = query.effective_limit();
+        candidates.truncate(limit);
+        Ok(candidates.into_iter().map(|(row, _)| row).collect())
+    }
+
     /// Lists all indexed tags with Page counts.
     pub fn list_tags(&self) -> Result<Vec<TagSummary>, VaultError> {
         self.index.list_tags()
@@ -4784,6 +4896,48 @@ fn detect_magic_extension(bytes: &[u8]) -> &'static str {
         "bin"
     }
 }
+fn query_property_value(page: &Page, tags: &[String], key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.eq_ignore_ascii_case("title") {
+        return Some(page.title.clone());
+    }
+    if key.eq_ignore_ascii_case("created") {
+        return page.frontmatter.created.clone();
+    }
+    if key.eq_ignore_ascii_case("updated") {
+        return page.frontmatter.updated.clone();
+    }
+    if key.eq_ignore_ascii_case("tags") || key.eq_ignore_ascii_case("tag") {
+        return Some(tags.join(" "));
+    }
+    page.frontmatter
+        .extra
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.trim().to_owned())
+}
+
+fn row_property(row: &PageQueryRow, key: &str) -> Option<String> {
+    row.properties
+        .iter()
+        .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value.clone())
+}
+
+fn matches_property_filter(page: &Page, tags: &[String], filter: &PropertyFilter) -> bool {
+    let actual = query_property_value(page, tags, &filter.key);
+    let needle = filter.value.trim();
+    match filter.op {
+        FilterOp::Eq => actual.is_some_and(|value| value.trim().eq_ignore_ascii_case(needle)),
+        FilterOp::NotEq => actual.is_none_or(|value| !value.trim().eq_ignore_ascii_case(needle)),
+        FilterOp::Contains => actual.is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        }),
+    }
+}
+
 /// Parses a strict `YYYY-MM-DD` calendar date.
 pub fn parse_daily_date(raw: &str) -> Result<NaiveDate, VaultError> {
     let bytes = raw.as_bytes();

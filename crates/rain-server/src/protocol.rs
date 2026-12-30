@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use rain_core::{
     AttachmentInfo, Backlink, Block, CalendarEvent, CalendarPreferences, CalendarSource,
     CalendarSyncStatus, FolderPath, FolderSummary, Frontmatter, OutgoingLink, Page, PagePath,
-    PageRevision, PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef,
+    PageQueryRow, PageRevision, PageSummary, RestoreOutcome, ResultChange, SearchHit, SheetCellRef,
     SpreadsheetPath, SpreadsheetRevision, SpreadsheetSummary, TagSummary, TemplatePreferences,
     TemplateSummary, TodoItem, TrashItem,
 };
@@ -56,6 +56,13 @@ pub struct PageListResponse {
     /// Spreadsheet summaries in the same folder scope.
     #[serde(default)]
     pub spreadsheets: Vec<SpreadsheetSummary>,
+}
+
+/// Response for `POST /v1/query`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryResponse {
+    /// Matching Pages projected with requested properties.
+    pub rows: Vec<PageQueryRow>,
 }
 
 /// Response for `GET /v1/tags`.

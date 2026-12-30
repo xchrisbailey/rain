@@ -9,11 +9,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rain_app::app::{ActiveView, ConnectionInfo, RainApp, app_spec, app_titlebar};
+use rain_app::app::{
+    ActiveView, ConnectionInfo, QueryEmbedState, RainApp, SheetEmbedState, app_spec, app_titlebar,
+};
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
 use rain_client::{ClientError, RainClient};
 use rain_core::{
-    AppSettings, ConnectionMode, PagePath, ThemeMode, ThemePreset, TodoFilter, parse_frontmatter,
+    AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp,
+    PagePath, SpreadsheetPath, ThemeMode, ThemePreset, TodoFilter, parse_frontmatter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{App, Env, Runtime};
@@ -4399,4 +4402,326 @@ fn settings_vault_switch_flushes_dirty_page_and_tracks_recent_vaults() {
     assert_eq!(switched_back.vault_path, Some(vault_a.clone()));
     assert_eq!(switched_back.recent_vaults.first(), Some(&vault_a));
     assert_eq!(switched_back.recent_vaults.get(1), Some(&vault_b));
+}
+
+#[test]
+fn live_sheet_embed_renders_updates_edits_and_opens_spreadsheet() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+
+    let sheet = SpreadsheetPath::new("Budget.sheet").unwrap();
+    let created = rt
+        .state
+        .rt
+        .block_on(client.create_spreadsheet(&sheet, Some("Summary")))
+        .unwrap();
+    let set_cells = |cells: Vec<(&str, &str)>| {
+        CellAssignments(
+            cells
+                .into_iter()
+                .map(|(addr, value)| CellAssignment {
+                    cell: CellRef::parse_a1(addr).unwrap(),
+                    value: value.to_owned().into(),
+                    kept: None,
+                })
+                .collect(),
+        )
+    };
+    let initial_edit = rt
+        .state
+        .rt
+        .block_on(client.edit_spreadsheet(
+            &sheet,
+            &EditBatch {
+                base_rev: created.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "Summary".into(),
+                    cells: set_cells(vec![
+                        ("A1", "Item"),
+                        ("B1", "Cost"),
+                        ("A2", "Coffee"),
+                        ("B2", "3.5"),
+                        ("A3", "Tea"),
+                        ("B3", "=B2*2"),
+                    ]),
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        ))
+        .unwrap();
+
+    let page = PagePath::new("Budget Embed.md").unwrap();
+    let markdown = "---\ntitle: Budget Embed\n---\n\nBefore embed.\n\n```rain-sheet\npath: Budget.sheet\nsheet: Summary\nrange: A1:B3\n```\n\nAfter embed.\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&page, markdown, None))
+        .unwrap();
+
+    rt.update(|app, _tx| app.open_page("Budget Embed.md"));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Budget Embed.md")
+            && app.sheet_embeds.values().any(|state| {
+                matches!(
+                    state,
+                    SheetEmbedState::Loaded { rows, .. }
+                        if rows.iter().flatten().any(|value| value == "Coffee")
+                            && rows.iter().flatten().any(|value| value == "7")
+                )
+            })
+    });
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .find(|block| {
+            matches!(
+                &block.kind,
+                EditorBlockKind::RawExtension { kind, .. } if kind == "rain-sheet"
+            )
+        })
+        .unwrap()
+        .id
+        .clone();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("embed-sheet-card-{block_id}")).is_some());
+    assert!(rt.find(&format!("embed-sheet-open-{block_id}")).is_some());
+    assert!(rt.find(&format!("raw-edit-toggle-{block_id}")).is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Coffee")),
+        "cell value not rendered"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("7")),
+        "formula result not rendered"
+    );
+
+    let disk = fs::read_to_string(tmp.path().join("Budget Embed.md")).unwrap();
+    assert!(
+        disk.contains("```rain-sheet\npath: Budget.sheet\nsheet: Summary\nrange: A1:B3\n```"),
+        "raw fenced markdown must stay verbatim on disk: {disk}"
+    );
+
+    // Live update from the Spreadsheet arrives over WebSocket.
+    std::thread::sleep(Duration::from_millis(150));
+    rt.state
+        .rt
+        .block_on(client.edit_spreadsheet(
+            &sheet,
+            &EditBatch {
+                base_rev: initial_edit.rev,
+                ops: vec![EditOp::SetCells {
+                    sheet: "Summary".into(),
+                    cells: set_cells(vec![("A2", "Espresso")]),
+                }],
+                allow_changed_results: false,
+                origin: None,
+            },
+        ))
+        .unwrap();
+    pump_until(&mut rt, |app| {
+        app.sheet_embeds.values().any(|state| {
+            matches!(
+                state,
+                SheetEmbedState::Loaded { rows, .. }
+                    if rows.iter().flatten().any(|value| value == "Espresso")
+            )
+        })
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Espresso")),
+        "updated cell value not rendered"
+    );
+
+    // Edit the raw block spec and click Done to save and re-fetch.
+    rt.click(&format!("raw-edit-toggle-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("raw-ext-input-{block_id}")).is_some());
+    assert!(rt.find(&format!("embed-sheet-card-{block_id}")).is_none());
+    fill_input(
+        &mut rt,
+        &format!("raw-ext-input-{block_id}"),
+        "path: Budget.sheet\nsheet: Summary\nrange: A1:B2",
+    );
+    rt.click(&format!("raw-edit-toggle-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+            && app.sheet_embeds.values().any(|state| {
+                matches!(
+                    state,
+                    SheetEmbedState::Loaded { rows, .. }
+                        if rows.len() == 2 && rows.iter().flatten().all(|value| value != "Tea")
+                )
+            })
+    });
+    let disk = fs::read_to_string(tmp.path().join("Budget Embed.md")).unwrap();
+    assert!(
+        disk.contains("```rain-sheet\npath: Budget.sheet\nsheet: Summary\nrange: A1:B2\n```"),
+        "edited embed spec not saved: {disk}"
+    );
+    assert!(
+        disk.contains("Before embed.") && disk.contains("After embed."),
+        "{disk}"
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "sheet embed overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "sheet embed traffic overlaps ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
+
+    // Open jumps to the Spreadsheet.
+    rt.click(&format!("embed-sheet-open-{block_id}"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_view, ActiveView::Spreadsheet);
+    assert_eq!(rt.state.spreadsheet.path.as_ref(), Some(&sheet));
+}
+
+#[test]
+fn live_query_embed_renders_matches_navigates_and_fits_all_themes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+
+    let alpha = PagePath::new("Work/Alpha.md").unwrap();
+    let beta = PagePath::new("Work/Beta.md").unwrap();
+    let gamma = PagePath::new("Personal/Gamma.md").unwrap();
+    for (path, title, tags, due) in [
+        (&alpha, "Alpha", "project", "2026-02-01"),
+        (&beta, "Beta", "project", "2026-03-01"),
+        (&gamma, "Gamma", "personal", "2026-01-01"),
+    ] {
+        let markdown = format!(
+            "---\ntitle: {title}\ntags: [{tags}]\nstatus: active\ndue: {due}\n---\n\n# {title}\n"
+        );
+        rt.state
+            .rt
+            .block_on(client.update_page_markdown(path, &markdown, None))
+            .unwrap();
+    }
+
+    let page = PagePath::new("Query Embed.md").unwrap();
+    let query =
+        "tag: project\nwhere: status = active\ncolumns: status, due\nsort: title asc\nlimit: 10";
+    let markdown = format!("---\ntitle: Query Embed\n---\n\n```rain-query\n{query}\n```\n");
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&page, &markdown, None))
+        .unwrap();
+    rt.update(|app, _tx| app.open_page("Query Embed.md"));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Query Embed.md")
+            && app.query_embeds.values().any(|state| {
+                matches!(
+                    state,
+                    QueryEmbedState::Loaded { rows, .. }
+                        if rows.len() == 2
+                            && rows[0].title == "Alpha"
+                            && rows[1].title == "Beta"
+                )
+            })
+    });
+    let block_id = rt
+        .state
+        .doc
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .find(|block| {
+            matches!(
+                &block.kind,
+                EditorBlockKind::RawExtension { kind, .. } if kind == "rain-query"
+            )
+        })
+        .unwrap()
+        .id
+        .clone();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("embed-query-card-{block_id}")).is_some());
+    assert!(rt.find(&format!("raw-edit-toggle-{block_id}")).is_some());
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|el| el.text).collect();
+    assert!(texts.iter().any(|text| text == "Alpha"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Beta"), "{texts:?}");
+    assert!(
+        texts.iter().any(|text| text == "2026-02-01"),
+        "requested column value missing: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "2 matches"),
+        "match count missing: {texts:?}"
+    );
+
+    // Clicking a result row navigates to that Page.
+    rt.click(&format!("embed-query-row-{block_id}-0"));
+    rt.frame(1.0 / 60.0);
+    let target = alpha.as_str().to_owned();
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == target)
+    });
+
+    // Reopen the embedding Page and verify zero overflows across all themes.
+    rt.update(|app, _tx| app.open_page("Query Embed.md"));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Query Embed.md")
+            && app.query_embeds.values().any(
+                |state| matches!(state, QueryEmbedState::Loaded { rows, .. } if rows.len() == 2),
+            )
+    });
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "query embed overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "query embed traffic overlaps ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
 }

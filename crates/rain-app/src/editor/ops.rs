@@ -13,6 +13,10 @@ use crate::editor::model::{
 };
 use crate::editor::table::EditableTable;
 
+const SHEET_EMBED_STARTER: &str = "path: Budget.sheet\nsheet: Sheet1\nrange: A1:F12";
+const QUERY_EMBED_STARTER: &str =
+    "tag: project\ncolumns: status, due\nsort: updated desc\nlimit: 20";
+
 /// Checks if a `Paragraph` block begins with a live Markdown prefix trigger
 /// (`# `, `## `, `### `, `- [ ] `, `[] `, `[x] `, `- `, `1. `, `> `, ```` ``` ````, `---`)
 /// and converts the block in place.
@@ -549,15 +553,29 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
             url: String::new(),
         },
         SlashCommand::Table => EditorBlockKind::Table(EditableTable::default_empty()),
+        SlashCommand::EmbedSheet => EditorBlockKind::RawExtension {
+            kind: "rain-sheet".to_owned(),
+            body: SHEET_EMBED_STARTER.to_owned(),
+            raw_edit_open: true,
+        },
+        SlashCommand::EmbedQuery => EditorBlockKind::RawExtension {
+            kind: "rain-query".to_owned(),
+            body: QUERY_EMBED_STARTER.to_owned(),
+            raw_edit_open: true,
+        },
     };
 
-    let is_code = matches!(kind, EditorBlockKind::Code { .. });
-    doc.blocks[idx].kind = kind;
-    doc.blocks[idx].edit = if is_code {
-        TextEdit::new("").allow_color(true)
-    } else {
-        TextEdit::new("").rich()
+    let edit = match &kind {
+        EditorBlockKind::Code { .. } => TextEdit::new("").allow_color(true),
+        EditorBlockKind::RawExtension {
+            body,
+            raw_edit_open: true,
+            ..
+        } => TextEdit::new(body.clone()),
+        _ => TextEdit::new("").rich(),
     };
+    doc.blocks[idx].kind = kind;
+    doc.blocks[idx].edit = edit;
     if matches!(cmd, SlashCommand::Divider) {
         let new_id = doc.fresh_block_id();
         doc.blocks.insert(
