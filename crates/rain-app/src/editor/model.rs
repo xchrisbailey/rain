@@ -7,6 +7,7 @@ use rune::TextEdit;
 
 use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::{markdown_to_text_edit, text_edit_to_markdown};
+use crate::editor::table::EditableTable;
 
 const MAX_UNDO_ENTRIES: usize = 100;
 
@@ -52,18 +53,32 @@ pub struct CodeLangPickerState {
 }
 
 /// UI block variant stored inside [`EditorDoc`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EditorBlockKind {
     Paragraph,
-    Heading { level: u8 },
-    Todo { checked: bool },
+    Heading {
+        level: u8,
+    },
+    Todo {
+        checked: bool,
+    },
     Bullet,
     Numbered,
     Quote,
-    Code { language: Option<String> },
+    Code {
+        language: Option<String>,
+    },
     Divider,
-    Image { alt: String, url: String },
-    RawExtension { kind: String, body: String },
+    Image {
+        alt: String,
+        url: String,
+    },
+    Table(EditableTable),
+    RawExtension {
+        kind: String,
+        body: String,
+        raw_edit_open: bool,
+    },
 }
 
 /// A single editable block row inside [`EditorDoc`].
@@ -112,13 +127,22 @@ impl EditorBlock {
                 },
                 TextEdit::new(alt.clone()).rich(),
             ),
-            BlockKind::RawExtension { kind, body } => (
-                EditorBlockKind::RawExtension {
-                    kind: kind.clone(),
-                    body: body.clone(),
-                },
-                TextEdit::new(""),
-            ),
+            BlockKind::RawExtension { kind, body } => {
+                if kind == "table"
+                    && let Some(table) = EditableTable::parse_gfm(body)
+                {
+                    (EditorBlockKind::Table(table), TextEdit::new(""))
+                } else {
+                    (
+                        EditorBlockKind::RawExtension {
+                            kind: kind.clone(),
+                            body: body.clone(),
+                            raw_edit_open: false,
+                        },
+                        TextEdit::new(body.clone()),
+                    )
+                }
+            }
         };
         Self {
             id: block.id.clone(),
@@ -162,7 +186,11 @@ impl EditorBlock {
                 alt: self.edit.text.clone(),
                 url: url.clone(),
             },
-            EditorBlockKind::RawExtension { kind, body } => BlockKind::RawExtension {
+            EditorBlockKind::Table(table) => BlockKind::RawExtension {
+                kind: "table".to_owned(),
+                body: table.to_gfm(),
+            },
+            EditorBlockKind::RawExtension { kind, body, .. } => BlockKind::RawExtension {
                 kind: kind.clone(),
                 body: body.clone(),
             },
@@ -179,7 +207,9 @@ impl EditorBlock {
     pub fn is_text_editable(&self) -> bool {
         !matches!(
             self.kind,
-            EditorBlockKind::Divider | EditorBlockKind::RawExtension { .. }
+            EditorBlockKind::Divider
+                | EditorBlockKind::Table(_)
+                | EditorBlockKind::RawExtension { .. }
         )
     }
 
@@ -252,6 +282,7 @@ pub enum SlashCommand {
     Code,
     Divider,
     Image,
+    Table,
 }
 
 impl SlashCommand {
@@ -268,6 +299,7 @@ impl SlashCommand {
         Self::Code,
         Self::Divider,
         Self::Image,
+        Self::Table,
     ];
 
     /// Display label.
@@ -285,6 +317,7 @@ impl SlashCommand {
             Self::Code => "Code block",
             Self::Divider => "Divider",
             Self::Image => "Image",
+            Self::Table => "Table",
         }
     }
 
@@ -303,6 +336,7 @@ impl SlashCommand {
             Self::Code => "```",
             Self::Divider => "---",
             Self::Image => "![]",
+            Self::Table => "| a | b |",
         }
     }
 
@@ -413,6 +447,9 @@ pub struct EditorDoc {
     pub conflict: Option<ConflictBanner>,
     /// Light/dark scheme currently reflected by code block syntax marks.
     pub highlight_dark: Option<bool>,
+    /// Baseline snapshot captured when an interactive input gains focus, pushed lazily on the
+    /// first actual edit so one focus session undoes as a single step.
+    pub edit_baseline: Option<(String, EditorSnapshot)>,
 }
 
 impl EditorDoc {
@@ -445,6 +482,7 @@ impl EditorDoc {
             wikilink_menu: None,
             conflict: None,
             highlight_dark: None,
+            edit_baseline: None,
         };
         apply_code_highlights(&mut doc, false);
         doc
@@ -527,6 +565,7 @@ impl EditorDoc {
         }
         self.slash_menu = None;
         self.wikilink_menu = None;
+        self.edit_baseline = None;
         apply_code_highlights(self, highlight_dark);
         self.mark_dirty();
     }
@@ -535,5 +574,23 @@ impl EditorDoc {
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
         self.dirty_since = Some(Instant::now());
+    }
+
+    /// Records the pre-edit document state for an interactive input key.
+    pub fn begin_interactive_edit(&mut self, key: &str) {
+        let snapshot = self.snapshot();
+        self.edit_baseline = Some((key.to_owned(), snapshot));
+    }
+
+    /// Pushes the recorded baseline onto the undo stack on the first edit for `key`.
+    pub fn commit_interactive_edit(&mut self, key: &str) {
+        if self
+            .edit_baseline
+            .as_ref()
+            .is_some_and(|(baseline_key, _)| baseline_key == key)
+            && let Some((_, snapshot)) = self.edit_baseline.take()
+        {
+            self.undo.push_before_edit(snapshot);
+        }
     }
 }

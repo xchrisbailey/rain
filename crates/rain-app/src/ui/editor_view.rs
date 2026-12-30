@@ -3,8 +3,8 @@
 
 use rain_core::resolve_attachment_path;
 use rune::{
-    ClipboardContent, Color, El, Family, Key, KeyEvent, ScrollSpec, SurfaceFit, TextStyle, Tx, col,
-    edit_access_opt, el, icon, row, text, text_input,
+    ClipboardContent, Color, El, Family, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit,
+    TextStyle, Tx, col, edit_access_opt, el, icon, row, text, text_input,
 };
 
 use crate::app::{AttachmentImageState, COPY_FEEDBACK_DURATION, RainApp, WindowChrome};
@@ -16,9 +16,11 @@ use crate::editor::model::{
 };
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
-    indent_block, reorder_block, split_block_on_enter, sync_slash_menu, sync_wikilink_menu,
-    toggle_todo_block,
+    indent_block, reorder_block, split_block_on_enter, sync_raw_extension_body, sync_slash_menu,
+    sync_wikilink_menu, table_add_column, table_add_row, table_cycle_alignment,
+    table_remove_column, table_remove_row, toggle_raw_edit, toggle_todo_block,
 };
+use crate::editor::table::{EditableTable, TableAlign};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
 
@@ -693,26 +695,14 @@ fn render_block_row(
             .pl(indent_px)
             .py(10.0)
             .child(el().w_full().h(1.0).fill(palette.border_strong)),
-        EditorBlockKind::RawExtension { kind, body } => palette
-            .style_well(
-                col()
-                    .key(format!("editor-row-{id}"))
-                    .w_full()
-                    .pl(indent_px)
-                    .px(12.0)
-                    .py(8.0)
-                    .gap(4.0),
-            )
-            .child(
-                text(kind)
-                    .font(TextStyle::new(11.0, 600.0).family(Family::Mono))
-                    .color(palette.accent),
-            )
-            .child(
-                text(body)
-                    .font(TextStyle::new(12.0, 400.0).family(Family::Mono))
-                    .color(palette.fg_muted),
-            ),
+        EditorBlockKind::Table(table) => {
+            render_table_block(state, block, table, palette, indent_px)
+        }
+        EditorBlockKind::RawExtension {
+            kind,
+            body,
+            raw_edit_open,
+        } => render_raw_extension_block(block, kind, body, *raw_edit_open, palette, indent_px),
         EditorBlockKind::Code { language } => {
             let lang_label = language.as_deref().unwrap_or("plain");
             let id_edit = id.clone();
@@ -1055,6 +1045,567 @@ fn render_block_row(
 
             r.child(input)
         }
+    }
+}
+
+fn render_raw_extension_block(
+    block: &EditorBlock,
+    kind: &str,
+    body: &str,
+    raw_edit_open: bool,
+    palette: &ThemePalette,
+    indent_px: f32,
+) -> El {
+    let id = block.id.clone();
+    let mono_label = TextStyle::new(11.0, 600.0).family(Family::Mono);
+    let button_style = TextStyle::new(10.5, 550.0).family(Family::Mono);
+    let mono_body = TextStyle::new(12.0, 400.0).family(Family::Mono);
+
+    let toggle_id = id.clone();
+    let focus_id = id.clone();
+    let toggle_btn = el()
+        .key(format!("raw-ext-toggle-{id}"))
+        .role("button")
+        .label(if raw_edit_open {
+            "Finish editing raw block"
+        } else {
+            "Edit raw block"
+        })
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(if raw_edit_open {
+            palette.accent_soft
+        } else {
+            palette.surface
+        })
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+            let opened = if let Some(doc) = app.doc.as_mut()
+                && let Some(pos) = doc.blocks.iter().position(|b| b.id == toggle_id)
+                && toggle_raw_edit(doc, pos)
+            {
+                matches!(
+                    &doc.blocks[pos].kind,
+                    EditorBlockKind::RawExtension {
+                        raw_edit_open: true,
+                        ..
+                    }
+                )
+            } else {
+                false
+            };
+            if opened {
+                tx.focus(format!("raw-ext-input-{focus_id}"), false);
+            }
+        })
+        .child(
+            text(if raw_edit_open { "Done" } else { "Edit" })
+                .font(button_style)
+                .color(if raw_edit_open {
+                    palette.accent
+                } else {
+                    palette.fg_muted
+                }),
+        );
+
+    let delete_id = id.clone();
+    let delete_btn = el()
+        .key(format!("raw-ext-delete-{id}"))
+        .role("button")
+        .label("Remove raw block")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            app.remove_image_block(&delete_id);
+        })
+        .child(text("Remove").font(button_style).color(palette.fg_muted));
+
+    let header = row()
+        .key(format!("raw-ext-header-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(text(kind).font(mono_label).color(palette.accent).truncate())
+        .child(el().grow(1.0).min_w(0.0))
+        .child(toggle_btn)
+        .child(delete_btn);
+
+    let mut card = palette.style_well(
+        col()
+            .key(format!("editor-row-{id}"))
+            .w_full()
+            .min_w(0.0)
+            .pl(indent_px + 12.0)
+            .pr(12.0)
+            .py(8.0)
+            .gap(6.0),
+    );
+    card = card.child(header);
+
+    if raw_edit_open {
+        let id_edit = id.clone();
+        let id_focus = id.clone();
+        let id_key = id.clone();
+        let id_chg = id.clone();
+        let input_key = format!("raw-ext-input-{id}");
+        let focus_key = input_key.clone();
+        let change_key = input_key.clone();
+        let input = text_input(&block.edit, mono_body)
+            .key(input_key)
+            .label("Raw block content")
+            .w_full()
+            .min_w(0.0)
+            .color(palette.fg)
+            .caret(palette.accent, palette.sel)
+            .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                app.doc.as_mut().and_then(|d| {
+                    d.blocks
+                        .iter_mut()
+                        .find(|b| b.id == id_edit)
+                        .map(|b| &mut b.edit)
+                })
+            }))
+            .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+                if focused {
+                    app.code_lang_picker = None;
+                    if let Some(doc) = app.doc.as_mut() {
+                        if let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus) {
+                            doc.focused_block = pos;
+                        }
+                        doc.begin_interactive_edit(&focus_key);
+                    }
+                }
+            })
+            .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, _tx: &mut Tx| {
+                handle_raw_ext_key(app, &id_key, ev)
+            })
+            .on_input_change(move |app: &mut RainApp, _tx| {
+                if let Some(doc) = app.doc.as_mut()
+                    && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
+                {
+                    doc.commit_interactive_edit(&change_key);
+                    sync_raw_extension_body(doc, pos);
+                    doc.mark_dirty();
+                }
+                app.sync_find_matches_after_edit();
+            });
+        card = card.child(input);
+    } else {
+        card = card.child(
+            text(body)
+                .font(mono_body)
+                .color(palette.fg_muted)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
+    }
+    card
+}
+
+fn render_table_block(
+    _state: &RainApp,
+    block: &EditorBlock,
+    table: &EditableTable,
+    palette: &ThemePalette,
+    indent_px: f32,
+) -> El {
+    let id = block.id.clone();
+    let cols = table.headers.len().max(1);
+    let name_style = TextStyle::new(11.0, 600.0).family(Family::Mono);
+    let button_style = TextStyle::new(10.5, 550.0).family(Family::Mono);
+    let fallback = TextEdit::new("");
+
+    let add_row_id = id.clone();
+    let add_row_btn = el()
+        .key(format!("table-add-row-{id}"))
+        .role("button")
+        .label("Add table row")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(pos) = doc.blocks.iter().position(|b| b.id == add_row_id)
+            {
+                table_add_row(doc, pos);
+            }
+        })
+        .child(text("+ Row").font(button_style).color(palette.fg_muted));
+
+    let add_col_id = id.clone();
+    let add_col_btn = el()
+        .key(format!("table-add-col-{id}"))
+        .role("button")
+        .label("Add table column")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            if let Some(doc) = app.doc.as_mut()
+                && let Some(pos) = doc.blocks.iter().position(|b| b.id == add_col_id)
+            {
+                table_add_column(doc, pos);
+            }
+        })
+        .child(text("+ Col").font(button_style).color(palette.fg_muted));
+
+    let delete_id = id.clone();
+    let delete_btn = el()
+        .key(format!("table-delete-{id}"))
+        .role("button")
+        .label("Delete table")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            app.remove_image_block(&delete_id);
+        })
+        .child(text("Delete").font(button_style).color(palette.fg_muted));
+
+    let toolbar = row()
+        .key(format!("table-toolbar-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y()
+        .px(8.0)
+        .py(5.0)
+        .child(text("Table").font(name_style).color(palette.accent))
+        .child(el().grow(1.0).min_w(0.0))
+        .child(add_row_btn)
+        .child(add_col_btn)
+        .child(delete_btn);
+
+    let mut header_row = row()
+        .key(format!("table-hdr-row-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .px(8.0)
+        .py(5.0);
+    for c in 0..cols {
+        let header_edit = table.headers.get(c).unwrap_or(&fallback);
+        let input = table_cell_input(
+            &id,
+            format!("table-hdr-{id}-{c}"),
+            format!("Table column {} header", c + 1),
+            header_edit,
+            true,
+            None,
+            c,
+            palette,
+        );
+        let align = table.alignments.get(c).copied().unwrap_or(TableAlign::None);
+        let align_id = id.clone();
+        let align_btn = el()
+            .key(format!("table-align-{id}-{c}"))
+            .role("button")
+            .label(format!("Cycle alignment for column {}", c + 1))
+            .px(5.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(palette.well)
+            .border(1.0, palette.border)
+            .hover(palette.surface_hover)
+            .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                if let Some(doc) = app.doc.as_mut()
+                    && let Some(pos) = doc.blocks.iter().position(|b| b.id == align_id)
+                {
+                    table_cycle_alignment(doc, pos, c);
+                }
+            })
+            .child(
+                text(table_align_glyph(align))
+                    .font(button_style)
+                    .color(palette.fg_muted),
+            );
+        let mut controls = row().min_w(0.0).gap(2.0).center_y().child(align_btn);
+        if cols > 1 {
+            let del_id = id.clone();
+            controls = controls.child(
+                el().key(format!("table-del-col-{id}-{c}"))
+                    .role("button")
+                    .label(format!("Remove table column {}", c + 1))
+                    .px(4.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover)
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        if let Some(doc) = app.doc.as_mut()
+                            && let Some(pos) = doc.blocks.iter().position(|b| b.id == del_id)
+                        {
+                            table_remove_column(doc, pos, c);
+                        }
+                    })
+                    .child(text("×").font(button_style).color(palette.fg_muted)),
+            );
+        }
+        header_row = header_row.child(
+            col()
+                .key(format!("table-hdr-cell-{id}-{c}"))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(input)
+                .child(controls),
+        );
+    }
+    header_row = header_row.child(el().w(18.0));
+
+    let mut card = col()
+        .key(format!("table-card-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(0.0)
+        .radius(palette.well_radius)
+        .fill(palette.surface)
+        .border(1.0, palette.border)
+        .child(toolbar)
+        .child(el().w_full().h(1.0).fill(palette.border))
+        .child(header_row);
+
+    if !table.rows.is_empty() {
+        card = card.child(el().w_full().h(1.0).fill(palette.border));
+    }
+    for r in 0..table.rows.len() {
+        let mut body_row = row()
+            .key(format!("table-row-{id}-{r}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .px(8.0)
+            .py(4.0);
+        for c in 0..cols {
+            let cell_edit = table
+                .rows
+                .get(r)
+                .and_then(|row| row.get(c))
+                .unwrap_or(&fallback);
+            let input = table_cell_input(
+                &id,
+                format!("table-cell-{id}-{r}-{c}"),
+                format!("Table cell row {} column {}", r + 1, c + 1),
+                cell_edit,
+                false,
+                Some(r),
+                c,
+                palette,
+            );
+            body_row = body_row.child(
+                col()
+                    .key(format!("table-cell-wrap-{id}-{r}-{c}"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(input),
+            );
+        }
+        let del_id = id.clone();
+        body_row = body_row.child(
+            el().key(format!("table-del-row-{id}-{r}"))
+                .role("button")
+                .label(format!("Remove table row {}", r + 1))
+                .px(4.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    if let Some(doc) = app.doc.as_mut()
+                        && let Some(pos) = doc.blocks.iter().position(|b| b.id == del_id)
+                    {
+                        table_remove_row(doc, pos, r);
+                    }
+                })
+                .child(text("×").font(button_style).color(palette.fg_muted)),
+        );
+        card = card.child(body_row);
+    }
+
+    col()
+        .key(format!("editor-table-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .pl(indent_px)
+        .child(card)
+}
+
+fn table_align_glyph(align: TableAlign) -> &'static str {
+    match align {
+        TableAlign::None => "·",
+        TableAlign::Left => "←",
+        TableAlign::Center => "↔",
+        TableAlign::Right => "→",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_cell_input(
+    block_id: &str,
+    key: String,
+    label: String,
+    edit: &TextEdit,
+    header: bool,
+    row: Option<usize>,
+    col: usize,
+    palette: &ThemePalette,
+) -> El {
+    let id_edit = block_id.to_owned();
+    let id_focus = block_id.to_owned();
+    let id_key = block_id.to_owned();
+    let focus_key = key.clone();
+    let change_key = key.clone();
+    let style = if header {
+        palette.ui_font(12.5, 600.0)
+    } else {
+        palette.ui_font(13.0, 450.0)
+    };
+    text_input(edit, style)
+        .key(key)
+        .label(label)
+        .w_full()
+        .min_w(0.0)
+        .px(6.0)
+        .py(3.0)
+        .color(palette.fg)
+        .caret(palette.accent, palette.sel)
+        .single_line()
+        .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+            app.doc.as_mut().and_then(|d| {
+                d.blocks
+                    .iter_mut()
+                    .find(|b| b.id == id_edit)
+                    .and_then(|b| match &mut b.kind {
+                        EditorBlockKind::Table(t) => {
+                            if header {
+                                t.headers.get_mut(col)
+                            } else {
+                                t.rows
+                                    .get_mut(row.unwrap_or(0))
+                                    .and_then(|r| r.get_mut(col))
+                            }
+                        }
+                        _ => None,
+                    })
+            })
+        }))
+        .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+            if focused {
+                app.code_lang_picker = None;
+                if let Some(doc) = app.doc.as_mut() {
+                    if let Some(pos) = doc.blocks.iter().position(|b| b.id == id_focus) {
+                        doc.focused_block = pos;
+                    }
+                    doc.begin_interactive_edit(&focus_key);
+                }
+            }
+        })
+        .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+            handle_table_cell_key(app, &id_key, row, col, ev, tx)
+        })
+        .on_input_change(move |app: &mut RainApp, _tx| {
+            if let Some(doc) = app.doc.as_mut() {
+                doc.commit_interactive_edit(&change_key);
+                doc.mark_dirty();
+            }
+            app.sync_find_matches_after_edit();
+        })
+}
+
+fn handle_table_cell_key(
+    app: &mut RainApp,
+    block_id: &str,
+    row: Option<usize>,
+    col: usize,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    match ev.key {
+        Key::Command('z') => {
+            if ev.mods.shift {
+                app.redo_active_doc();
+            } else {
+                app.undo_active_doc();
+            }
+            true
+        }
+        Key::Tab => {
+            let Some(doc) = app.doc.as_ref() else {
+                return true;
+            };
+            let Some(block) = doc.blocks.iter().find(|b| b.id == block_id) else {
+                return true;
+            };
+            let EditorBlockKind::Table(table) = &block.kind else {
+                return true;
+            };
+            let cols = table.headers.len();
+            if cols == 0 {
+                return true;
+            }
+            let current = match row {
+                None => col,
+                Some(r) => cols + r * cols + col,
+            };
+            let total = cols + table.rows.len() * cols;
+            let delta = if ev.mods.shift { -1 } else { 1 };
+            let next = current as isize + delta;
+            if next < 0 || next as usize >= total {
+                return true;
+            }
+            let idx = next as usize;
+            let target = if idx < cols {
+                format!("table-hdr-{block_id}-{idx}")
+            } else {
+                let rem = idx - cols;
+                format!("table-cell-{block_id}-{}-{}", rem / cols, rem % cols)
+            };
+            tx.focus(target, false);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn block_focus_key(doc: &EditorDoc, idx: usize) -> String {
+    let block = &doc.blocks[idx];
+    if matches!(block.kind, EditorBlockKind::Table(_)) {
+        format!("table-hdr-{}-0", block.id)
+    } else {
+        EditorDoc::block_key(&block.id)
+    }
+}
+
+fn handle_raw_ext_key(app: &mut RainApp, _block_id: &str, ev: &KeyEvent) -> bool {
+    match ev.key {
+        Key::Command('z') => {
+            if ev.mods.shift {
+                app.redo_active_doc();
+            } else {
+                app.undo_active_doc();
+            }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -1472,8 +2023,8 @@ fn render_slash_menu(query: &str, selected: usize, palette: &ThemePalette) -> El
                         if let Some(doc) = app.doc.as_mut()
                             && apply_slash_command(doc, chosen)
                         {
-                            let focus_id = doc.blocks[doc.focused_block].id.clone();
-                            tx.focus(EditorDoc::block_key(&focus_id), false);
+                            let key = block_focus_key(doc, doc.focused_block);
+                            tx.focus(key, false);
                         }
                     })
                     .child(text(cmd.label()).font(label_style).color(palette.fg))
@@ -1603,8 +2154,8 @@ fn handle_block_key(app: &mut RainApp, block_id: &str, ev: &KeyEvent, tx: &mut T
                 if let Some(doc) = app.doc.as_mut()
                     && apply_slash_command(doc, chosen)
                 {
-                    let focus_id = doc.blocks[doc.focused_block].id.clone();
-                    tx.focus(EditorDoc::block_key(&focus_id), false);
+                    let key = block_focus_key(doc, doc.focused_block);
+                    tx.focus(key, false);
                 }
                 return true;
             }

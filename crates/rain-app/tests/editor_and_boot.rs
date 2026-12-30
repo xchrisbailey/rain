@@ -14,8 +14,11 @@ use rain_app::editor::model::{
 use rain_app::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
     indent_block, normalize_code_language, redo_doc, reorder_block, set_code_block_language,
-    split_block_on_enter, sync_slash_menu, sync_wikilink_menu, toggle_todo_block, undo_doc,
+    split_block_on_enter, sync_raw_extension_body, sync_slash_menu, sync_wikilink_menu,
+    table_add_column, table_add_row, table_cycle_alignment, table_remove_column, table_remove_row,
+    toggle_raw_edit, toggle_todo_block, undo_doc,
 };
+use rain_app::editor::table::{EditableTable, TableAlign};
 use rain_app::smoke::traffic_light_overlaps;
 use rain_client::RainClient;
 use rain_core::{
@@ -513,6 +516,255 @@ fn code_block_language_fences_normalize_and_undo() {
             language: Some("rust".into())
         }
     );
+}
+
+#[test]
+fn gfm_tables_parse_serialize_and_round_trip() {
+    let raw =
+        "| Name | Qty | Note |\n| :--- | ---: | :---: |\n| Apples | 3 | a \\| b |\n|  |  | empty |";
+    let table = EditableTable::parse_gfm(raw).expect("valid GFM table");
+    assert_eq!(table.headers.len(), 3);
+    assert_eq!(table.headers[0].text, "Name");
+    assert_eq!(table.headers[1].text, "Qty");
+    assert_eq!(table.headers[2].text, "Note");
+    assert_eq!(
+        table.alignments,
+        vec![TableAlign::Left, TableAlign::Right, TableAlign::Center]
+    );
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0][2].text, "a | b");
+    assert_eq!(table.rows[1][0].text, "");
+    assert_eq!(table.rows[1][2].text, "empty");
+
+    let gfm = table.to_gfm();
+    assert_eq!(
+        gfm,
+        "| Name | Qty | Note |\n| :--- | ---: | :---: |\n| Apples | 3 | a \\| b |\n|  |  | empty |"
+    );
+    let reparsed = EditableTable::parse_gfm(&gfm).expect("reparse");
+    assert_eq!(reparsed.to_gfm(), gfm);
+    assert_eq!(reparsed.rows[0][2].text, "a | b");
+
+    // Newlines inside cells become spaces and pipes get escaped so GFM never breaks.
+    let mut cells = table;
+    cells.rows[0][0].replace_text("line1\nline2 | x");
+    let gfm = cells.to_gfm();
+    assert!(gfm.contains("| line1 line2 \\| x | 3 |"), "{gfm}");
+    assert!(EditableTable::parse_gfm(&gfm).is_some());
+
+    // Malformed tables decline parsing so callers fall back to raw editing.
+    assert!(EditableTable::parse_gfm("just text").is_none());
+    assert!(EditableTable::parse_gfm("| a | b |\n| --- |").is_none());
+    assert!(EditableTable::parse_gfm("| a | b |\n| nope | --- |").is_none());
+    assert!(EditableTable::parse_gfm("| a |\n| --- |\n| 1 | 2 |").is_none());
+}
+
+#[test]
+fn table_operations_slash_command_and_undo() {
+    let raw = "| A | B |\n| --- | ---: |\n| 1 | 2 |";
+    let mut doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::RawExtension {
+            kind: "table".into(),
+            body: raw.into(),
+        },
+    }]);
+    let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+        panic!("expected parsed table block, got {:?}", doc.blocks[0].kind);
+    };
+    assert_eq!(table.headers.len(), 2);
+    assert_eq!(table.alignments, vec![TableAlign::None, TableAlign::Right]);
+
+    // Row and column operations update the table and serialize to valid GFM.
+    assert!(table_add_row(&mut doc, 0));
+    assert!(table_add_column(&mut doc, 0));
+    assert!(table_cycle_alignment(&mut doc, 0, 0));
+    {
+        let EditorBlockKind::Table(table) = &mut doc.blocks[0].kind else {
+            panic!("table");
+        };
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.headers.len(), 3);
+        assert_eq!(table.alignments[0], TableAlign::Left);
+        assert_eq!(table.rows[1].len(), 3);
+        table.headers[2].replace_text("C");
+        table.rows[0][2].replace_text("3");
+        table.rows[1][0].replace_text("x");
+    }
+    let gfm = match &doc.blocks[0].kind {
+        EditorBlockKind::Table(table) => table.to_gfm(),
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        gfm,
+        "| A | B | C |\n| :--- | ---: | --- |\n| 1 | 2 | 3 |\n| x |  |  |"
+    );
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(markdown.contains(&gfm), "{markdown}");
+
+    // Remove row, then remove columns while keeping at least one.
+    assert!(table_remove_row(&mut doc, 0, 0));
+    assert!(table_remove_column(&mut doc, 0, 2));
+    {
+        let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("table");
+        };
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(table.headers.len(), 2);
+    }
+    while match &doc.blocks[0].kind {
+        EditorBlockKind::Table(t) => t.columns() > 1,
+        _ => false,
+    } {
+        assert!(table_remove_column(&mut doc, 0, 0));
+    }
+    assert_eq!(
+        match &doc.blocks[0].kind {
+            EditorBlockKind::Table(t) => t.columns(),
+            _ => 0,
+        },
+        1
+    );
+    assert!(!table_remove_column(&mut doc, 0, 0));
+
+    // Undo restores earlier table states including cell edits and alignment.
+    let mut undone = 0;
+    while undo_doc(&mut doc) {
+        undone += 1;
+        if undone > 20 {
+            panic!("undo loop did not converge");
+        }
+    }
+    assert!(undone >= 5);
+    let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+        panic!("table");
+    };
+    assert_eq!(table.to_gfm(), raw);
+    assert!(redo_doc(&mut doc));
+
+    // /table slash command inserts an editable 2x2 starter table.
+    let mut slash_doc = sample_doc(vec![Block {
+        id: "b0".into(),
+        indent: 0,
+        kind: BlockKind::Paragraph {
+            text: "/table".into(),
+        },
+    }]);
+    slash_doc.blocks[0].edit = TextEdit::new("/table").rich();
+    sync_slash_menu(&mut slash_doc, 0);
+    assert!(slash_doc.slash_menu.is_some());
+    assert_eq!(SlashCommand::filter("table"), vec![SlashCommand::Table]);
+    assert_eq!(SlashCommand::Table.label(), "Table");
+    assert_eq!(SlashCommand::Table.hint(), "| a | b |");
+    assert!(apply_slash_command(&mut slash_doc, SlashCommand::Table));
+    let EditorBlockKind::Table(table) = &slash_doc.blocks[0].kind else {
+        panic!("expected table from /table");
+    };
+    assert_eq!(table.headers[0].text, "Column 1");
+    assert_eq!(table.headers[1].text, "Column 2");
+    assert_eq!(table.alignments, vec![TableAlign::None, TableAlign::None]);
+    assert_eq!(table.rows.len(), 1);
+    assert_eq!(table.rows[0].len(), 2);
+    assert!(slash_doc.blocks[0].edit.text.is_empty());
+}
+
+#[test]
+fn raw_extension_blocks_edit_without_touching_untouched_blocks() {
+    let footnote = "[^1]: Original note";
+    let html = "<div>\n  raw <b>HTML</b>\n</div>";
+    let habit = "- name: stretch\n  cadence: daily";
+    let mut doc = sample_doc(vec![
+        Block {
+            id: "b0".into(),
+            indent: 0,
+            kind: BlockKind::Paragraph {
+                text: "Intro".into(),
+            },
+        },
+        Block {
+            id: "b1".into(),
+            indent: 0,
+            kind: BlockKind::RawExtension {
+                kind: "footnote".into(),
+                body: footnote.into(),
+            },
+        },
+        Block {
+            id: "b2".into(),
+            indent: 0,
+            kind: BlockKind::RawExtension {
+                kind: "html".into(),
+                body: html.into(),
+            },
+        },
+        Block {
+            id: "b3".into(),
+            indent: 0,
+            kind: BlockKind::RawExtension {
+                kind: "rain-habit".into(),
+                body: habit.into(),
+            },
+        },
+    ]);
+    assert!(matches!(
+        &doc.blocks[1].kind,
+        EditorBlockKind::RawExtension {
+            kind,
+            raw_edit_open: false,
+            ..
+        } if kind == "footnote"
+    ));
+    assert_eq!(doc.blocks[2].edit.text, html);
+    assert!(!doc.blocks[1].is_text_editable());
+
+    // Unread raw blocks serialize back verbatim.
+    let habit_fence = format!("```rain-habit\n{habit}\n```");
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(markdown.contains(footnote), "{markdown}");
+    assert!(markdown.contains(html), "{markdown}");
+    assert!(markdown.contains(&habit_fence), "{markdown}");
+
+    // Open and edit the footnote through the raw editor input.
+    assert!(toggle_raw_edit(&mut doc, 1));
+    assert!(matches!(
+        &doc.blocks[1].kind,
+        EditorBlockKind::RawExtension {
+            raw_edit_open: true,
+            ..
+        }
+    ));
+    doc.begin_interactive_edit("raw-ext-input-b1");
+    doc.blocks[1].edit.replace_text("[^1]: Edited note");
+    doc.commit_interactive_edit("raw-ext-input-b1");
+    assert!(sync_raw_extension_body(&mut doc, 1));
+    doc.mark_dirty();
+    // Untouched raw extension blocks remain byte-for-byte identical.
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(markdown.contains("[^1]: Edited note"), "{markdown}");
+    assert!(!markdown.contains(footnote), "{markdown}");
+    assert!(markdown.contains(html), "{markdown}");
+    assert!(markdown.contains(&habit_fence), "{markdown}");
+
+    // Toggling edits on the rain-habit fenced block preserves unknown content verbatim.
+    assert!(toggle_raw_edit(&mut doc, 3));
+    doc.begin_interactive_edit("raw-ext-input-b3");
+    doc.blocks[3]
+        .edit
+        .replace_text("- name: walk\n  cadence: weekly");
+    doc.commit_interactive_edit("raw-ext-input-b3");
+    assert!(sync_raw_extension_body(&mut doc, 3));
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(
+        markdown.contains("```rain-habit\n- name: walk\n  cadence: weekly\n```"),
+        "{markdown}"
+    );
+    assert!(markdown.contains(html), "{markdown}");
+
+    // Undo restores the previous rain-habit body from the snapshot.
+    assert!(undo_doc(&mut doc));
+    let markdown = rain_core::serialize_markdown(&doc.build_frontmatter(), &doc.to_core_blocks());
+    assert!(markdown.contains(&habit_fence), "{markdown}");
 }
 
 #[test]

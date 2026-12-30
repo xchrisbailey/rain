@@ -1,6 +1,7 @@
 use rain_app::app::AttachmentImageState;
 use rain_app::editor::highlight::CodeSyntaxPalette;
 use rain_app::editor::model::{EditorBlockKind, EditorDoc};
+use rain_app::editor::table::TableAlign;
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -2050,6 +2051,446 @@ fn code_block_language_picker_copy_and_highlighting() {
                 rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
                 "traffic-light overlaps ({preset:?}, {mode:?}): {:?}",
                 rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
+}
+
+fn type_text(rt: &mut Runtime<RainApp>, text: &str) {
+    for ch in text.chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn fill_input(rt: &mut Runtime<RainApp>, key: &str, text: &str) {
+    rt.update(|_app, tx| {
+        tx.focus(key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    type_text(rt, text);
+}
+
+#[test]
+fn editor_table_insert_edit_save_reopen_and_undo() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let path = PagePath::new("Tables.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.create_page(path, Some("Tables".into()), Some("".into()));
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Tables.md" && !doc.save_in_flight)
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Tables.md" && !doc.dirty && !doc.save_in_flight
+        })
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Type /table and accept the slash command to insert an editable table.
+    let para_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let para_key = EditorDoc::block_key(&para_id);
+    rt.update(move |_app, tx| {
+        tx.focus(para_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "/table");
+    assert!(rt.state.doc.as_ref().unwrap().slash_menu.is_some());
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let table_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                .map(|b| b.id.clone())
+        })
+        .expect("table inserted via /table");
+    assert!(rt.find(&format!("editor-table-{table_id}")).is_some());
+    assert!(rt.find(&format!("table-add-row-{table_id}")).is_some());
+    assert!(rt.find(&format!("table-add-col-{table_id}")).is_some());
+    assert!(rt.find(&format!("table-hdr-{table_id}-0")).is_some());
+    assert!(rt.find(&format!("table-cell-{table_id}-0-0")).is_some());
+
+    // Edit header and body cells through the cell text inputs.
+    fill_input(&mut rt, &format!("table-hdr-{table_id}-0"), "Name");
+    fill_input(&mut rt, &format!("table-hdr-{table_id}-1"), "Count");
+    fill_input(&mut rt, &format!("table-cell-{table_id}-0-0"), "Apples");
+    fill_input(&mut rt, &format!("table-cell-{table_id}-0-1"), "3");
+
+    // Add a row and a column from the toolbar, then edit the new cells.
+    rt.click(&format!("table-add-row-{table_id}"));
+    rt.frame(1.0 / 60.0);
+    rt.click(&format!("table-add-col-{table_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("table-cell-{table_id}-1-0")).is_some());
+    fill_input(&mut rt, &format!("table-hdr-{table_id}-2"), "Note");
+    fill_input(&mut rt, &format!("table-cell-{table_id}-0-2"), "fresh");
+    fill_input(&mut rt, &format!("table-cell-{table_id}-1-0"), "Pears");
+    fill_input(&mut rt, &format!("table-cell-{table_id}-1-1"), "5");
+
+    // Cycle alignments: col 0 None -> Left, col 1 None -> Left -> Center.
+    rt.click(&format!("table-align-{table_id}-0"));
+    rt.frame(1.0 / 60.0);
+    rt.click(&format!("table-align-{table_id}-1"));
+    rt.frame(1.0 / 60.0);
+    rt.click(&format!("table-align-{table_id}-1"));
+    rt.frame(1.0 / 60.0);
+    {
+        let doc = rt.state.doc.as_ref().unwrap();
+        let EditorBlockKind::Table(table) = &doc.blocks[0].kind else {
+            panic!("expected table block");
+        };
+        assert_eq!(table.alignments[0], TableAlign::Left);
+        assert_eq!(table.alignments[1], TableAlign::Center);
+    }
+
+    // Wait for the debounced save, then confirm GFM round-trip on disk.
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Tables.md")).unwrap();
+    let expected =
+        "| Name | Count | Note |\n| :--- | :---: | --- |\n| Apples | 3 | fresh |\n| Pears | 5 |  |";
+    assert!(disk.contains(expected), "disk markdown:\n{disk}");
+    assert!(!disk.contains("<!--"));
+
+    // Reload the page from the server and verify the table round-trips.
+    let reopened = PagePath::new("Tables.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.open_page(reopened.as_str());
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Tables.md"
+                && !doc.save_in_flight
+                && doc.blocks.iter().any(|b| {
+                    matches!(&b.kind, EditorBlockKind::Table(t) if t.headers[0].text == "Name" && t.rows.len() == 2)
+                })
+        })
+    });
+
+    let reopened_table_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                .map(|b| b.id.clone())
+        })
+        .expect("table after reopen");
+    assert!(
+        rt.find(&format!("editor-table-{reopened_table_id}"))
+            .is_some()
+    );
+
+    // Tab moves focus across table cells in order and Shift+Tab moves back.
+    rt.update(|_app, tx| {
+        tx.focus(format!("table-hdr-{reopened_table_id}-0"), false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let next_cell_key = format!("table-hdr-{reopened_table_id}-1");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(next_cell_key.as_str()) && e.focused),
+        "Tab should focus the next table cell"
+    );
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    let prev_cell_key = format!("table-hdr-{reopened_table_id}-0");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(prev_cell_key.as_str()) && e.focused),
+        "Shift+Tab should focus the previous table cell"
+    );
+
+    // A final alignment toggle saves and Cmd+Z undoes it back to plain alignment.
+    rt.click(&format!("table-align-{reopened_table_id}-2"));
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Tables.md")).unwrap();
+    assert!(
+        disk.contains("| :--- | :---: | :--- |"),
+        "expected col 2 left alignment: {disk}"
+    );
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Tables.md")).unwrap();
+    assert!(
+        disk.contains("| :--- | :---: | --- |"),
+        "Cmd+Z should restore col 2 alignment: {disk}"
+    );
+    assert!(disk.contains("| Apples | 3 | fresh |"), "{disk}");
+
+    // Editing a table cell saves, and Cmd+Z / Cmd+Shift+Z undo and redo that edit.
+    fill_input(
+        &mut rt,
+        &format!("table-cell-{reopened_table_id}-0-0"),
+        "Cherries",
+    );
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Tables.md")).unwrap();
+    assert!(disk.contains("| Cherries | 3 | fresh |"), "{disk}");
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Tables.md")).unwrap();
+    assert!(
+        disk.contains("| Apples | 3 | fresh |"),
+        "Cmd+Z should undo the cell edit: {disk}"
+    );
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Tables.md")).unwrap();
+    assert!(
+        disk.contains("| Cherries | 3 | fresh |"),
+        "Cmd+Shift+Z should redo the cell edit: {disk}"
+    );
+
+    // Zero overflows across all presets in light and dark.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "table overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
+}
+
+#[test]
+fn editor_raw_extension_edit_saves_and_preserves_surrounding_blocks() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let source = "Intro paragraph\n\n[^1]: Original note\n\n<div>\nraw html\n</div>\n\n```rain-habit\n- name: stretch\n  cadence: daily\n```\n\nOutro paragraph\n";
+    let path = PagePath::new("Raw Blocks.md").unwrap();
+    rt.update(move |app, _tx| {
+        app.create_page(path, Some("Raw Blocks".into()), Some(source.into()));
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Raw Blocks.md" && !doc.save_in_flight)
+    });
+    pump_until(&mut rt, |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Raw Blocks.md" && !doc.dirty && !doc.save_in_flight
+        })
+    });
+    rt.frame(1.0 / 60.0);
+
+    let footnote_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| {
+                    matches!(
+                        &b.kind,
+                        EditorBlockKind::RawExtension { kind, .. } if kind == "footnote"
+                    )
+                })
+                .map(|b| b.id.clone())
+        })
+        .expect("footnote raw extension");
+    let html_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| {
+                    matches!(
+                        &b.kind,
+                        EditorBlockKind::RawExtension { kind, .. } if kind == "html"
+                    )
+                })
+                .map(|b| b.id.clone())
+        })
+        .expect("html raw extension");
+    let habit_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| {
+                    matches!(
+                        &b.kind,
+                        EditorBlockKind::RawExtension { kind, .. } if kind == "rain-habit"
+                    )
+                })
+                .map(|b| b.id.clone())
+        })
+        .expect("rain-habit raw extension");
+
+    // Collapsed by default: body text shown, no text input yet.
+    assert!(rt.find(&format!("raw-ext-toggle-{footnote_id}")).is_some());
+    assert!(rt.find(&format!("raw-ext-input-{footnote_id}")).is_none());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "raw extension collapsed overflow: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Toggle Edit and replace the footnote body.
+    rt.click(&format!("raw-ext-toggle-{footnote_id}"));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("raw-ext-input-{footnote_id}")).is_some());
+    fill_input(
+        &mut rt,
+        &format!("raw-ext-input-{footnote_id}"),
+        "[^1]: Updated note",
+    );
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Raw Blocks.md")).unwrap();
+    assert!(disk.contains("[^1]: Updated note"), "{disk}");
+    assert!(!disk.contains("Original note"), "{disk}");
+    assert!(disk.contains("<div>\nraw html\n</div>"), "{disk}");
+    assert!(
+        disk.contains("```rain-habit\n- name: stretch\n  cadence: daily\n```"),
+        "{disk}"
+    );
+    assert!(disk.contains("Intro paragraph"), "{disk}");
+    assert!(disk.contains("Outro paragraph"), "{disk}");
+
+    // Toggle Done collapses the editor back to formatted text.
+    rt.click(&format!("raw-ext-toggle-{footnote_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("raw-ext-input-{footnote_id}")).is_none());
+
+    // The untouched html and rain-habit raw blocks expose Edit buttons too.
+    assert!(rt.find(&format!("raw-ext-toggle-{html_id}")).is_some());
+    assert!(rt.find(&format!("raw-ext-toggle-{habit_id}")).is_some());
+    rt.click(&format!("raw-ext-toggle-{habit_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&format!("raw-ext-input-{habit_id}")).is_some());
+    // Opening raw edit does not change the saved markdown.
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let disk = fs::read_to_string(tmp.path().join("Raw Blocks.md")).unwrap();
+    assert!(
+        disk.contains("```rain-habit\n- name: stretch\n  cadence: daily\n```"),
+        "{disk}"
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "raw extension overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
             );
         }
     }

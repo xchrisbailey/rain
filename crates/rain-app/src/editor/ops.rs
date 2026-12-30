@@ -6,6 +6,7 @@ use crate::editor::inline::{WIKILINK_PILL_PREFIX, markdown_to_text_edit, text_ed
 use crate::editor::model::{
     EditorBlock, EditorBlockKind, EditorDoc, SlashCommand, SlashMenuState, WikilinkMenuState,
 };
+use crate::editor::table::EditableTable;
 
 /// Checks if a `Paragraph` block begins with a live Markdown prefix trigger
 /// (`# `, `## `, `### `, `- [ ] `, `[] `, `[x] `, `- `, `1. `, `> `, ```` ``` ````, `---`)
@@ -390,6 +391,98 @@ pub fn toggle_todo_block(doc: &mut EditorDoc, idx: usize) -> bool {
     }
 }
 
+/// Applies a mutation to a `Table` block, recording an undo snapshot when it changes.
+fn with_table(doc: &mut EditorDoc, idx: usize, f: impl FnOnce(&mut EditableTable) -> bool) -> bool {
+    let Some(block) = doc.blocks.get(idx) else {
+        return false;
+    };
+    if !matches!(block.kind, EditorBlockKind::Table(_)) {
+        return false;
+    }
+    let snap = doc.snapshot();
+    let changed = match &mut doc.blocks[idx].kind {
+        EditorBlockKind::Table(table) => f(table),
+        _ => false,
+    };
+    if changed {
+        doc.undo.push_before_edit(snap);
+        doc.mark_dirty();
+    }
+    changed
+}
+
+/// Appends an empty row to the table block at `idx`.
+pub fn table_add_row(doc: &mut EditorDoc, idx: usize) -> bool {
+    with_table(doc, idx, |table| {
+        table.add_row();
+        true
+    })
+}
+
+/// Removes body row `row` from the table block at `idx`.
+pub fn table_remove_row(doc: &mut EditorDoc, idx: usize, row: usize) -> bool {
+    with_table(doc, idx, |table| table.remove_row(row))
+}
+
+/// Appends an empty column to the table block at `idx`.
+pub fn table_add_column(doc: &mut EditorDoc, idx: usize) -> bool {
+    with_table(doc, idx, |table| {
+        table.add_column();
+        true
+    })
+}
+
+/// Removes column `col` from the table block at `idx`, keeping at least one column.
+pub fn table_remove_column(doc: &mut EditorDoc, idx: usize, col: usize) -> bool {
+    with_table(doc, idx, |table| table.remove_column(col))
+}
+
+/// Cycles alignment for column `col` of the table block at `idx`.
+pub fn table_cycle_alignment(doc: &mut EditorDoc, idx: usize, col: usize) -> bool {
+    with_table(doc, idx, |table| table.cycle_alignment(col))
+}
+
+/// Toggles inline raw editing for a `RawExtension` block, syncing its `TextEdit` with `body`.
+pub fn toggle_raw_edit(doc: &mut EditorDoc, idx: usize) -> bool {
+    let Some(block) = doc.blocks.get_mut(idx) else {
+        return false;
+    };
+    let EditorBlock { kind, edit, .. } = block;
+    if let EditorBlockKind::RawExtension {
+        body,
+        raw_edit_open,
+        ..
+    } = kind
+    {
+        *raw_edit_open = !*raw_edit_open;
+        *edit = TextEdit::new(body.clone());
+        true
+    } else {
+        false
+    }
+}
+
+/// Copies the raw extension's `TextEdit` into its `body` while raw editing is open.
+///
+/// Returns `true` when the body changed.
+pub fn sync_raw_extension_body(doc: &mut EditorDoc, idx: usize) -> bool {
+    let Some(block) = doc.blocks.get_mut(idx) else {
+        return false;
+    };
+    let value = block.edit.text.clone();
+    if let EditorBlockKind::RawExtension {
+        body,
+        raw_edit_open: true,
+        ..
+    } = &mut block.kind
+        && *body != value
+    {
+        *body = value;
+        return true;
+    }
+    false
+}
+
 /// Updates the active `/` slash menu based on block `idx`'s current text.
 pub fn sync_slash_menu(doc: &mut EditorDoc, idx: usize) {
     let Some(block) = doc.blocks.get(idx) else {
@@ -450,6 +543,7 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
             alt: String::new(),
             url: String::new(),
         },
+        SlashCommand::Table => EditorBlockKind::Table(EditableTable::default_empty()),
     };
 
     let is_code = matches!(kind, EditorBlockKind::Code { .. });

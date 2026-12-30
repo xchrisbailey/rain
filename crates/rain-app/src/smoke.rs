@@ -168,6 +168,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 22: Code block language picker, copy button, and syntax highlighting.
     scenario_18_code_blocks(&mut rt, tmp.path(), &clipboard)?;
 
+    // Scenario 23: Editable GFM table and RawExtension editing.
+    scenario_19_tables_and_raw_blocks(&mut rt, tmp.path())?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -4528,6 +4531,226 @@ fn scenario_18_code_blocks(
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
         assert_no_overflows(rt, &format!("scenario 18 (code block {preset:?})"))?;
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+    Ok(())
+}
+
+fn type_text(rt: &mut Runtime<RainApp>, text: &str) {
+    for ch in text.chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn fill_text_input(rt: &mut Runtime<RainApp>, key: &str, text: &str) {
+    rt.update(|_app, tx| {
+        tx.focus(key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Command('a'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    type_text(rt, text);
+}
+
+fn scenario_19_tables_and_raw_blocks(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    let source = "Placeholder\n\n[^1]: Original note\n\n<div>\nraw html\n</div>\n\n```rain-habit\n- name: stretch\n  cadence: daily\n```\n";
+    let page = PagePath::new("Tables Raw Smoke.md").unwrap();
+    let create_path = page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Tables Raw Smoke".into()),
+            Some(source.into()),
+        );
+    });
+    pump_until(rt, "scenario 19: page created", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Tables Raw Smoke.md" && !doc.dirty && !doc.save_in_flight
+            })
+    })?;
+    rt.frame(1.0 / 60.0);
+
+    // Replace the placeholder paragraph with a table via the /table slash command.
+    let first_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.first().map(|b| b.id.clone()))
+        .ok_or_else(|| "scenario 19: missing initial block".to_owned())?;
+    fill_text_input(rt, &EditorDoc::block_key(&first_id), "/table");
+    send_key(rt, Key::Enter, Mods::default());
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let table_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                .map(|b| b.id.clone())
+        })
+        .ok_or_else(|| "scenario 19: /table did not insert a table".to_owned())?;
+    if rt.find(&format!("editor-table-{table_id}")).is_none()
+        || rt.find(&format!("table-add-row-{table_id}")).is_none()
+    {
+        return Err("scenario 19: table controls missing".into());
+    }
+    assert_no_overflows(rt, "scenario 19 (table inserted)")?;
+
+    fill_text_input(rt, &format!("table-hdr-{table_id}-0"), "Name");
+    fill_text_input(rt, &format!("table-hdr-{table_id}-1"), "Count");
+    fill_text_input(rt, &format!("table-cell-{table_id}-0-0"), "Apples");
+    fill_text_input(rt, &format!("table-cell-{table_id}-0-1"), "3");
+    rt.click(&format!("table-add-row-{table_id}"));
+    rt.frame(1.0 / 60.0);
+    rt.click(&format!("table-add-col-{table_id}"));
+    rt.frame(1.0 / 60.0);
+    fill_text_input(rt, &format!("table-hdr-{table_id}-2"), "Note");
+    fill_text_input(rt, &format!("table-cell-{table_id}-0-2"), "fresh");
+    fill_text_input(rt, &format!("table-cell-{table_id}-1-0"), "Pears");
+    fill_text_input(rt, &format!("table-cell-{table_id}-1-1"), "5");
+    rt.click(&format!("table-align-{table_id}-0"));
+    rt.frame(1.0 / 60.0);
+    pump_until(rt, "scenario 19: table saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let disk = fs::read_to_string(vault.join("Tables Raw Smoke.md"))
+        .map_err(|e| format!("scenario 19: read page failed: {e}"))?;
+    for expected in [
+        "| Name | Count | Note |",
+        "| :--- | --- | --- |",
+        "| Apples | 3 | fresh |",
+        "| Pears | 5 |  |",
+        "[^1]: Original note",
+        "<div>\nraw html\n</div>",
+        "```rain-habit\n- name: stretch\n  cadence: daily\n```",
+    ] {
+        if !disk.contains(expected) {
+            return Err(format!(
+                "scenario 19: expected {expected:?} on disk:\n{disk}"
+            ));
+        }
+    }
+
+    // Reopen the page from a different page and confirm the saved table round-trips.
+    rt.update(|app, _tx| {
+        app.open_page("Welcome.md");
+    });
+    pump_until(rt, "scenario 19: opened Welcome.md", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Welcome.md")
+    })?;
+    rt.update(|app, _tx| {
+        app.open_page("Tables Raw Smoke.md");
+    });
+    pump_until(rt, "scenario 19: reopened saved table", |app| {
+        app.doc.as_ref().is_some_and(|doc| {
+            doc.path.as_str() == "Tables Raw Smoke.md"
+                && !doc.save_in_flight
+                && doc.blocks.iter().any(|b| match &b.kind {
+                    EditorBlockKind::Table(t) => {
+                        t.headers.first().is_some_and(|h| h.text == "Name")
+                            && t.rows.len() == 2
+                            && t.rows[0].first().is_some_and(|c| c.text == "Apples")
+                    }
+                    _ => false,
+                })
+        })
+    })?;
+    let reopened_table_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| matches!(b.kind, EditorBlockKind::Table(_)))
+                .map(|b| b.id.clone())
+        })
+        .ok_or_else(|| "scenario 19: table missing after reopen".to_owned())?;
+    fill_text_input(rt, &format!("table-cell-{reopened_table_id}-0-2"), "crisp");
+    rt.click(&format!("table-del-row-{reopened_table_id}-1"));
+    rt.frame(1.0 / 60.0);
+
+    // Edit a raw extension footnote, leaving html and rain-habit blocks verbatim.
+    let footnote_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| {
+            doc.blocks
+                .iter()
+                .find(|b| {
+                    matches!(
+                        &b.kind,
+                        EditorBlockKind::RawExtension { kind, .. } if kind == "footnote"
+                    )
+                })
+                .map(|b| b.id.clone())
+        })
+        .ok_or_else(|| "scenario 19: missing footnote raw block".to_owned())?;
+    rt.click(&format!("raw-ext-toggle-{footnote_id}"));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    if rt.find(&format!("raw-ext-input-{footnote_id}")).is_none() {
+        return Err("scenario 19: raw extension editor did not open".into());
+    }
+    fill_text_input(
+        rt,
+        &format!("raw-ext-input-{footnote_id}"),
+        "[^1]: Updated smoke note",
+    );
+    pump_until(rt, "scenario 19: raw edit saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let disk = fs::read_to_string(vault.join("Tables Raw Smoke.md"))
+        .map_err(|e| format!("scenario 19: read page failed: {e}"))?;
+    for expected in [
+        "[^1]: Updated smoke note",
+        "<div>\nraw html\n</div>",
+        "```rain-habit\n- name: stretch\n  cadence: daily\n```",
+        "| Apples | 3 | crisp |",
+    ] {
+        if !disk.contains(expected) {
+            return Err(format!(
+                "scenario 19: expected {expected:?} after edit:\n{disk}"
+            ));
+        }
+    }
+    if disk.contains("| Pears |") {
+        return Err(format!(
+            "scenario 19: removed table row still on disk:\n{disk}"
+        ));
+    }
+
+    // Table plus open raw extension editor stay overflow-free across presets.
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 19 ({preset:?})"))?;
     }
     rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
     rt.frame(1.0 / 60.0);

@@ -5,3 +5,4 @@ pub mod highlight;
 pub mod inline;
 pub mod model;
 pub mod ops;
+pub mod table;
