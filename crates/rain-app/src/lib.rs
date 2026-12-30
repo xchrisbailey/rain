@@ -28,4 +28,5 @@ pub mod spreadsheet;
 pub mod spreadsheet_edit;
 pub mod spreadsheet_formats;
 pub mod ui;
+pub mod updater;
 pub mod vault_items;

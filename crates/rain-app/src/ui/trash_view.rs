@@ -431,25 +431,28 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
 
     column = column.child(el().w_full().h(64.0));
 
-    col()
+    let mut shell = col()
         .key("trash-shell")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .child(topbar)
-        .child(el().w_full().h(1.0).fill(palette.border))
-        .child(
-            col()
-                .key("trash-view")
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .px(32.0)
-                .py(24.0)
-                .items_center()
-                .child(column),
-        )
+        .child(el().w_full().h(1.0).fill(palette.border));
+    if let Some(banner) = crate::ui::update_banner::view(state, palette) {
+        shell = shell.child(banner);
+    }
+    shell.child(
+        col()
+            .key("trash-view")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .px(32.0)
+            .py(24.0)
+            .items_center()
+            .child(column),
+    )
 }
 
 /// Renders the permanent-delete confirmation modal when one is pending.

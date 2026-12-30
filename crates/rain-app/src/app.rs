@@ -112,6 +112,7 @@ use crate::ui::palette::PaletteState;
 use crate::ui::quit_modal::QuitConfirmState;
 use crate::ui::template_modal::TemplateModalState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
+use crate::updater::{AvailableUpdate, CURRENT_VERSION, RELEASES_API_URL, fetch_latest_update};
 
 /// What a deferred close, quit or server switch is waiting for.
 #[derive(Clone, Debug)]
@@ -341,6 +342,33 @@ pub struct LoadedSheetEmbed {
 pub struct LoadedQueryEmbed {
     pub columns: Vec<String>,
     pub rows: Vec<PageQueryRow>,
+}
+
+/// In-app GitHub Releases update-checker state.
+#[derive(Clone, Debug)]
+pub struct UpdateCheckState {
+    pub checking: bool,
+    pub available: Option<AvailableUpdate>,
+    pub last_checked_status: Option<String>,
+    /// Automated runs and tests never phone home unless this is explicitly cleared.
+    pub suppress_update_check: bool,
+    /// Endpoint queried by the update checker; overridable for deterministic tests.
+    pub update_endpoint: String,
+    /// Whether the in-flight check was explicitly requested by the person.
+    pub manual_check: bool,
+}
+
+impl Default for UpdateCheckState {
+    fn default() -> Self {
+        Self {
+            checking: false,
+            available: None,
+            last_checked_status: None,
+            suppress_update_check: true,
+            update_endpoint: RELEASES_API_URL.to_owned(),
+            manual_check: false,
+        }
+    }
 }
 
 /// Async messages sent from background Tokio tasks to the Rune UI thread.
@@ -579,6 +607,7 @@ pub enum AppMsg {
     SettingsFoldersSaved {
         result: Result<SavedFolderPreferences, String>,
     },
+    UpdateCheckFinished(Result<Option<AvailableUpdate>, String>),
     Notice(String),
 }
 
@@ -589,6 +618,7 @@ pub struct RainApp {
     pub connection: ConnectionInfo,
     pub settings: AppSettings,
     pub settings_path: PathBuf,
+    pub update_state: UpdateCheckState,
     pub pages: Vec<PageSummary>,
     pub spreadsheets: Vec<SpreadsheetSummary>,
     pub folders: Vec<FolderSummary>,
@@ -745,7 +775,9 @@ impl RainApp {
             )
         };
 
-        Self::from_existing_client(rt, client, connection, settings, settings_path)
+        let mut app = Self::from_existing_client(rt, client, connection, settings, settings_path)?;
+        app.update_state.suppress_update_check = false;
+        Ok(app)
     }
 
     /// Constructs a [`RainApp`] connected to an already-started server via `client`.
@@ -859,6 +891,7 @@ impl RainApp {
             connection,
             settings,
             settings_path,
+            update_state: UpdateCheckState::default(),
             pages,
             spreadsheets,
             folders,
@@ -1554,28 +1587,102 @@ impl RainApp {
         }
     }
 
+    /// Starts a background check against GitHub Releases unless automatic checks are disabled.
+    pub fn check_for_updates(&mut self, manual: bool) {
+        if !manual && (!self.settings.check_for_updates || self.update_state.suppress_update_check)
+        {
+            return;
+        }
+        if self.update_state.checking {
+            return;
+        }
+        self.update_state.checking = true;
+        self.update_state.manual_check = manual;
+        self.update_state.last_checked_status = Some("Checking for updates…".to_owned());
+        let endpoint = self.update_state.update_endpoint.clone();
+        let current_version = CURRENT_VERSION.to_owned();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.rt.spawn(async move {
+            let result = fetch_latest_update(&endpoint, &current_version).await;
+            let _ = tx.send(AppMsg::UpdateCheckFinished(result));
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    }
+
+    /// Dismisses the banner for the available version until a newer version is published.
+    pub fn dismiss_available_update(&mut self) {
+        let Some(update) = self.update_state.available.take() else {
+            return;
+        };
+        self.settings.dismissed_update_version = Some(update.version);
+        self.persist_settings();
+    }
+
+    /// Toggles automatic update checks on launch and persists the choice.
+    pub fn toggle_check_for_updates(&mut self) {
+        self.settings.check_for_updates = !self.settings.check_for_updates;
+        self.persist_settings();
+    }
+
+    /// Opens the validated DMG download URL for the available update (or its release page).
+    pub fn open_update_download(&mut self) {
+        let Some(update) = self.update_state.available.as_ref() else {
+            return;
+        };
+        let dmg_url = update.dmg_url.clone();
+        let release_url = update.release_url.clone();
+        if let Some(dmg_url) = dmg_url
+            && self.open_external_url(&dmg_url)
+        {
+            return;
+        }
+        self.open_external_url(&release_url);
+    }
+
+    /// Opens the validated GitHub Release page for the available update.
+    pub fn open_update_release(&mut self) {
+        let Some(update) = self.update_state.available.as_ref() else {
+            return;
+        };
+        let release_url = update.release_url.clone();
+        self.open_external_url(&release_url);
+    }
+
+    /// Opens a sanitized external URL in the OS browser, recording it for headless tests.
+    pub fn open_external_url(&mut self, raw_url: &str) -> bool {
+        let Some(safe_url) = sanitize_external_url(raw_url) else {
+            self.status_notice = Some(format!("blocked unsafe link: {}", raw_url.trim()));
+            return false;
+        };
+        self.last_opened_external_url = Some(safe_url.clone());
+        if !self.suppress_external_open && !cfg!(test) {
+            let spawned = if cfg!(target_os = "macos") {
+                std::process::Command::new("open").arg(&safe_url).spawn()
+            } else if cfg!(target_os = "windows") {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", ""])
+                    .arg(&safe_url)
+                    .spawn()
+            } else {
+                std::process::Command::new("xdg-open")
+                    .arg(&safe_url)
+                    .spawn()
+            };
+            if let Err(error) = spawned {
+                self.status_notice = Some(format!("cannot open link: {error}"));
+            }
+        }
+        true
+    }
+
     /// Opens a clicked inline link: safe http(s) URLs dispatch to the OS browser, vault-relative
     /// attachment paths open as attachments, and unsafe schemes are rejected with a notice.
     pub fn open_editor_link(&mut self, raw_url: &str) {
-        if let Some(safe_url) = sanitize_external_url(raw_url) {
-            self.last_opened_external_url = Some(safe_url.clone());
-            if !self.suppress_external_open && !cfg!(test) {
-                let spawned = if cfg!(target_os = "macos") {
-                    std::process::Command::new("open").arg(&safe_url).spawn()
-                } else if cfg!(target_os = "windows") {
-                    std::process::Command::new("cmd")
-                        .args(["/C", "start", ""])
-                        .arg(&safe_url)
-                        .spawn()
-                } else {
-                    std::process::Command::new("xdg-open")
-                        .arg(&safe_url)
-                        .spawn()
-                };
-                if let Err(error) = spawned {
-                    self.status_notice = Some(format!("cannot open link: {error}"));
-                }
-            }
+        if sanitize_external_url(raw_url).is_some() {
+            self.open_external_url(raw_url);
             return;
         }
         if has_uri_scheme(raw_url) {
@@ -5249,6 +5356,34 @@ impl RainApp {
                         }
                     }
                 },
+                AppMsg::UpdateCheckFinished(result) => {
+                    self.update_state.checking = false;
+                    let manual = self.update_state.manual_check;
+                    self.update_state.manual_check = false;
+                    match result {
+                        Ok(Some(update)) => {
+                            self.update_state.last_checked_status =
+                                Some(format!("Update available: v{}", update.version));
+                            let dismissed = self
+                                .settings
+                                .dismissed_update_version
+                                .as_deref()
+                                .is_some_and(|version| version == update.version);
+                            if manual || !dismissed {
+                                self.update_state.available = Some(update);
+                            }
+                        }
+                        Ok(None) => {
+                            self.update_state.available = None;
+                            self.update_state.last_checked_status =
+                                Some(format!("Up to date (v{CURRENT_VERSION})"));
+                        }
+                        Err(error) => {
+                            self.update_state.last_checked_status =
+                                Some(format!("Update check failed: {error}"));
+                        }
+                    }
+                }
                 AppMsg::Notice(msg) => {
                     if let Some(doc) = self.doc.as_mut() {
                         doc.save_in_flight = false;
@@ -5575,6 +5710,7 @@ fn setup(app: &mut RainApp, waker: Waker) {
     });
     app.attach_waker(waker);
     app.start_ws_forwarder();
+    app.check_for_updates(false);
 }
 
 fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {

@@ -650,6 +650,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     if let Some(banner) = crate::ui::sheet_tools::hidden_warning(state, palette) {
         shell = shell.child(banner);
     }
+    if let Some(banner) = crate::ui::update_banner::view(state, palette) {
+        shell = shell.child(banner);
+    }
 
     let grid = state.build_spreadsheet_grid(palette);
     shell = shell.child(

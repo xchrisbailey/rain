@@ -385,6 +385,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .child(render_find_bar(state, palette))
             .child(el().w_full().h(1.0).fill(palette.border));
     }
+    if let Some(banner) = crate::ui::update_banner::view(state, palette) {
+        shell = shell.child(banner);
+    }
     shell.child(
         col()
             .key("editor-pane")

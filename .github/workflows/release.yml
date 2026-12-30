@@ -195,6 +195,25 @@ jobs:
           xcrun stapler validate "$dmg"
           "$app/Contents/MacOS/rain-app" --smoke
 
+      - name: Generate latest.json release metadata
+        run: |
+          dmg="dist/Rain-$VERSION-arm64.dmg"
+          sha256="$(awk '{print $1}' "$dmg.sha256")"
+          if [ -z "$sha256" ]; then
+            echo "::error::Could not read SHA-256 from $dmg.sha256"
+            exit 1
+          fi
+          cat > dist/latest.json <<EOF
+          {
+            "version": "$VERSION",
+            "tag": "v$VERSION",
+            "dmg": "Rain-$VERSION-arm64.dmg",
+            "sha256": "$sha256",
+            "url": "https://github.com/xchrisbailey/rain/releases/tag/v$VERSION",
+            "dmg_url": "https://github.com/xchrisbailey/rain/releases/download/v$VERSION/Rain-$VERSION-arm64.dmg"
+          }
+          EOF
+
       - name: Clean up ephemeral signing credentials
         if: always()
         run: |
@@ -216,7 +235,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v$VERSION" dist/*.dmg dist/*.sha256 \
+          gh release create "v$VERSION" dist/*.dmg dist/*.sha256 dist/latest.json \
             --target "$SHA" \
             --title "Rain $VERSION" \
             --prerelease \

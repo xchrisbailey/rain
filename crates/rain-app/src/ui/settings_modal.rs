@@ -10,6 +10,7 @@ use rune::{
 use crate::app::{RainApp, SettingsTab};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
+use crate::updater::CURRENT_VERSION;
 
 /// Renders the Settings modal overlay.
 pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
@@ -887,4 +888,185 @@ fn connection_tab(
                 .wrap(),
         )
         .child(actions)
+        .child(
+            text("UPDATES")
+                .key("settings-updates-heading")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(updates_card(state, palette, body_style, small_style))
+}
+
+fn updates_card(
+    state: &RainApp,
+    palette: &ThemePalette,
+    body_style: TextStyle,
+    small_style: TextStyle,
+) -> El {
+    let update_state = &state.update_state;
+    let status = update_state
+        .last_checked_status
+        .clone()
+        .unwrap_or_else(|| "Not checked yet".to_owned());
+    let status_color = if status.starts_with("Update check failed") {
+        palette.danger
+    } else if update_state.available.is_some() {
+        palette.accent
+    } else {
+        palette.fg_muted
+    };
+    let checked = state.settings.check_for_updates;
+    let checking = update_state.checking;
+
+    let toggle = palette
+        .style_control(
+            row()
+                .key("settings-auto-updates-toggle")
+                .role("checkbox")
+                .label("Check automatically on launch")
+                .gap(7.0)
+                .py(4.0)
+                .px(2.0)
+                .center_y()
+                .shrink()
+                .hover(palette.surface_hover),
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.toggle_check_for_updates();
+        })
+        .child(
+            el().w(16.0)
+                .h(16.0)
+                .radius(palette.checkbox_radius)
+                .fill(if checked {
+                    palette.checkbox_checked_bg
+                } else {
+                    palette.surface
+                })
+                .border(
+                    1.0,
+                    if checked {
+                        palette.checkbox_checked_bg
+                    } else {
+                        palette.border_strong
+                    },
+                )
+                .center()
+                .child(
+                    text(if checked { "✓" } else { "" })
+                        .font(TextStyle::new(11.0, 700.0).family(rune::Family::Sans))
+                        .color(rune::Color::WHITE),
+                ),
+        )
+        .child(
+            text("Check automatically on launch")
+                .font(small_style)
+                .color(palette.fg)
+                .shrink(),
+        );
+
+    let check_btn = palette
+        .style_control(
+            el().key("settings-check-updates-btn")
+                .role("button")
+                .label("Check for Updates")
+                .px(10.0)
+                .py(5.0)
+                .fill(palette.well)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover)
+                .disabled(checking)
+                .shrink(),
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.check_for_updates(true);
+        })
+        .child(
+            text(if checking {
+                "Checking…"
+            } else {
+                "Check for Updates"
+            })
+            .font(small_style)
+            .color(if checking {
+                palette.fg_subtle
+            } else {
+                palette.fg
+            }),
+        );
+
+    let mut card = col()
+        .key("settings-updates-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(palette.well)
+        .border(1.0, palette.border)
+        .child(
+            row()
+                .key("settings-updates-info")
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    text(format!("Rain v{CURRENT_VERSION}"))
+                        .key("settings-updates-version")
+                        .font(body_style)
+                        .color(palette.fg)
+                        .shrink(),
+                )
+                .child(
+                    el().key("settings-updates-status-wrap")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .clip_x()
+                        .child(
+                            text(status)
+                                .key("settings-updates-status")
+                                .font(small_style)
+                                .color(status_color)
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key("settings-updates-controls")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .justify_between()
+                .center_y()
+                .child(toggle)
+                .child(check_btn),
+        );
+
+    if let Some(update) = update_state.available.as_ref() {
+        let version = update.version.clone();
+        card = card.child(
+            palette
+                .style_cta(
+                    el().key("settings-download-update-btn")
+                        .role("button")
+                        .label(format!("Download v{version}"))
+                        .px(11.0)
+                        .py(6.0)
+                        .shrink(),
+                )
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.open_update_download();
+                })
+                .child(
+                    text(format!("Download v{version}"))
+                        .font(small_style)
+                        .color(palette.cta_fg),
+                ),
+        );
+    }
+
+    card
 }

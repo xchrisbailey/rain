@@ -193,25 +193,28 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(folders_card)
         .child(el().w_full().h(48.0));
 
-    col()
+    let mut shell = col()
         .key("home-shell")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .child(topbar)
-        .child(el().w_full().h(1.0).fill(palette.border))
-        .child(
-            col()
-                .key("home-view")
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .px(28.0)
-                .py(24.0)
-                .items_center()
-                .child(column),
-        )
+        .child(el().w_full().h(1.0).fill(palette.border));
+    if let Some(banner) = crate::ui::update_banner::view(state, palette) {
+        shell = shell.child(banner);
+    }
+    shell.child(
+        col()
+            .key("home-view")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .px(28.0)
+            .py(24.0)
+            .items_center()
+            .child(column),
+    )
 }
 
 fn build_topbar(

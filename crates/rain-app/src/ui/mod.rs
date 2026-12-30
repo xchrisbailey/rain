@@ -24,6 +24,7 @@ pub mod template_modal;
 pub mod theme;
 pub mod todos_view;
 pub mod trash_view;
+pub mod update_banner;
 
 use rune::{El, Family, TextStyle, Tx, el, row, text};
 

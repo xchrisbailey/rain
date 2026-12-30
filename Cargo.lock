@@ -1378,6 +1378,7 @@ dependencies = [
  "rain-client",
  "rain-core",
  "rain-server",
+ "reqwest",
  "rune",
  "rune-headless",
  "rune-markdown",

@@ -365,6 +365,8 @@ fn paths_config_and_seed_behavior() {
         pinned_pages: vec!["Welcome.md".to_owned()],
         recent_vaults: Vec::new(),
         inbox_page: None,
+        check_for_updates: true,
+        dismissed_update_version: None,
     };
 
     assert_eq!(

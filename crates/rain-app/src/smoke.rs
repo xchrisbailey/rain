@@ -200,6 +200,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 31: Live rain-sheet and rain-query embedded blocks.
     scenario_24_live_embeds(&mut rt, tmp.path(), &tokio_rt)?;
 
+    // Scenario 32: In-app update banner and Settings Updates card without network access.
+    scenario_30_update_banner_and_settings(&mut rt)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -4049,6 +4052,137 @@ fn scenario_23_settings_and_vault_switcher(
     }
     Ok(())
 }
+
+fn scenario_30_update_banner_and_settings(rt: &mut Runtime<RainApp>) -> Result<(), String> {
+    let dmg_url =
+        "https://github.com/xchrisbailey/rain/releases/download/v0.5.0/Rain-0.5.0-arm64.dmg"
+            .to_owned();
+    let release_url = "https://github.com/xchrisbailey/rain/releases/tag/v0.5.0".to_owned();
+    rt.update({
+        let dmg_url = dmg_url.clone();
+        let release_url = release_url.clone();
+        move |app, _tx| {
+            app.update_state.available = Some(crate::updater::AvailableUpdate {
+                version: "0.5.0".to_owned(),
+                tag_name: "v0.5.0".to_owned(),
+                release_url,
+                dmg_url: Some(dmg_url),
+                published_at: Some("2026-01-02T00:00:00Z".to_owned()),
+                is_prerelease: false,
+            });
+            app.update_state.last_checked_status = Some("Update available: v0.5.0".to_owned());
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| {
+            app.set_theme_preset(preset);
+        });
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            assert_no_overflows(rt, &format!("scenario 30 (banner {preset:?} {mode:?})"))?;
+            for key in [
+                "update-available-banner",
+                "update-banner-download",
+                "update-banner-notes",
+                "update-banner-dismiss",
+            ] {
+                if rt.find(key).is_none() {
+                    return Err(format!("scenario 30: missing {key} in update banner"));
+                }
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(rain_core::ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| app.open_settings_modal());
+    pump_until(rt, "scenario 30: settings modal opens", |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    })?;
+    rt.click("settings-tab-connection");
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "settings-updates-card",
+        "settings-updates-version",
+        "settings-updates-status",
+        "settings-auto-updates-toggle",
+        "settings-check-updates-btn",
+        "settings-download-update-btn",
+    ] {
+        if rt.find(key).is_none() {
+            return Err(format!("scenario 30: missing {key} in Updates card"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 30 (settings updates card)")?;
+
+    rt.click("settings-auto-updates-toggle");
+    rt.frame(1.0 / 60.0);
+    let saved = AppSettings::load(&rt.state.settings_path)
+        .map_err(|e| format!("scenario 30: load settings: {e}"))?;
+    if saved.check_for_updates {
+        return Err("scenario 30: auto-update toggle did not persist false".into());
+    }
+    rt.click("settings-auto-updates-toggle");
+    rt.frame(1.0 / 60.0);
+    let saved = AppSettings::load(&rt.state.settings_path)
+        .map_err(|e| format!("scenario 30: load settings: {e}"))?;
+    if !saved.check_for_updates {
+        return Err("scenario 30: auto-update toggle did not restore true".into());
+    }
+
+    rt.update(|app, _tx| app.close_settings_modal());
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| {
+        app.last_opened_external_url = None;
+    });
+    rt.click("update-banner-notes");
+    rt.frame(1.0 / 60.0);
+    if rt.state.last_opened_external_url.as_deref() != Some(release_url.as_str()) {
+        return Err(format!(
+            "scenario 30: release notes opened {:?}",
+            rt.state.last_opened_external_url
+        ));
+    }
+
+    rt.update(|app, _tx| {
+        app.last_opened_external_url = None;
+    });
+    rt.click("update-banner-download");
+    rt.frame(1.0 / 60.0);
+    if rt.state.last_opened_external_url.as_deref() != Some(dmg_url.as_str()) {
+        return Err(format!(
+            "scenario 30: download opened {:?}",
+            rt.state.last_opened_external_url
+        ));
+    }
+
+    rt.click("update-banner-dismiss");
+    rt.frame(1.0 / 60.0);
+    if rt.find("update-available-banner").is_some() || rt.state.update_state.available.is_some() {
+        return Err("scenario 30: dismissing did not hide the update banner".into());
+    }
+    let saved = AppSettings::load(&rt.state.settings_path)
+        .map_err(|e| format!("scenario 30: load settings: {e}"))?;
+    if saved.dismissed_update_version.as_deref() != Some("0.5.0") {
+        return Err(format!(
+            "scenario 30: dismissed version not persisted: {:?}",
+            saved.dismissed_update_version
+        ));
+    }
+    assert_no_overflows(rt, "scenario 30 (banner dismissed)")?;
+    Ok(())
+}
+
 fn scenario_16_trash(
     rt: &mut Runtime<RainApp>,
     vault: &std::path::Path,

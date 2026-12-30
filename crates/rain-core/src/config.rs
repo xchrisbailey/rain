@@ -159,6 +159,10 @@ pub enum ConnectionMode {
     Remote,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Persisted Rain client settings (`settings.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -201,6 +205,12 @@ pub struct AppSettings {
     /// Optional default Inbox Page path (defaults to `Inbox.md` when unset).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inbox_page: Option<String>,
+    /// Whether Rain checks GitHub Releases for updates on launch.
+    #[serde(default = "default_true")]
+    pub check_for_updates: bool,
+    /// Version tag the person dismissed from the update banner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -220,6 +230,8 @@ impl Default for AppSettings {
             pinned_pages: Vec::new(),
             recent_vaults: Vec::new(),
             inbox_page: None,
+            check_for_updates: true,
+            dismissed_update_version: None,
         }
     }
 }
@@ -355,5 +367,23 @@ mod tests {
         assert_eq!(loaded.inbox_page, None);
         assert!(loaded.recent_vaults.is_empty());
         assert_eq!(loaded.inbox_page_path().unwrap().as_str(), "Inbox.md");
+        assert!(loaded.check_for_updates);
+        assert_eq!(loaded.dismissed_update_version, None);
+
+        let dismissed = AppSettings {
+            dismissed_update_version: Some("0.5.0".to_owned()),
+            check_for_updates: false,
+            ..AppSettings::default()
+        };
+        dismissed.save(&path).unwrap();
+        let reloaded = AppSettings::load(&path).unwrap();
+        assert!(!reloaded.check_for_updates);
+        assert_eq!(reloaded.dismissed_update_version.as_deref(), Some("0.5.0"));
+
+        // Older settings files without the update fields keep checking enabled.
+        fs::write(&path, r#"{"theme":"light"}"#).unwrap();
+        let legacy = AppSettings::load(&path).unwrap();
+        assert!(legacy.check_for_updates);
+        assert_eq!(legacy.dismissed_update_version, None);
     }
 }

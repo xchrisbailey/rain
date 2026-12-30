@@ -10,9 +10,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rain_app::app::{
-    ActiveView, ConnectionInfo, QueryEmbedState, RainApp, SheetEmbedState, app_spec, app_titlebar,
+    ActiveView, AppMsg, ConnectionInfo, QueryEmbedState, RainApp, SheetEmbedState, app_spec,
+    app_titlebar,
 };
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
+use rain_app::updater::AvailableUpdate;
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode, EditBatch, EditOp,
@@ -4724,4 +4726,212 @@ fn live_query_embed_renders_matches_navigates_and_fits_all_themes() {
             );
         }
     }
+}
+
+fn start_mock_releases_server(rt: &Runtime<RainApp>, body: &'static str) -> String {
+    let listener = rt
+        .state
+        .rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    rt.state.rt.spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    format!("http://{addr}/releases")
+}
+
+#[test]
+fn update_checker_banner_download_dismiss_and_settings_persist() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    assert!(rt.state.update_state.suppress_update_check);
+    assert!(rt.state.settings.check_for_updates);
+
+    let dmg_url =
+        "https://github.com/xchrisbailey/rain/releases/download/v0.5.0/Rain-0.5.0-arm64.dmg";
+    let release_url = "https://github.com/xchrisbailey/rain/releases/tag/v0.5.0";
+    let mock_body = r#"[{
+        "tag_name": "v0.5.0",
+        "draft": false,
+        "prerelease": false,
+        "html_url": "https://github.com/xchrisbailey/rain/releases/tag/v0.5.0",
+        "published_at": "2026-01-02T00:00:00Z",
+        "assets": [
+            { "name": "Rain-0.5.0-arm64.dmg", "browser_download_url": "https://github.com/xchrisbailey/rain/releases/download/v0.5.0/Rain-0.5.0-arm64.dmg" }
+        ]
+    }]"#;
+    let endpoint = start_mock_releases_server(&rt, mock_body);
+    rt.update(move |app, _tx| {
+        app.update_state.update_endpoint = endpoint;
+    });
+
+    rt.update(|app, _tx| app.open_settings_modal());
+    pump_until(&mut rt, |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    });
+    rt.click("settings-tab-connection");
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "settings-updates-card",
+        "settings-updates-version",
+        "settings-updates-status",
+        "settings-auto-updates-toggle",
+        "settings-check-updates-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key} in Updates card");
+    }
+    assert!(rt.find("settings-download-update-btn").is_none());
+    assert!(rt.overflow_warnings().is_empty());
+
+    // Toggling automatic checks persists immediately.
+    rt.click("settings-auto-updates-toggle");
+    rt.frame(1.0 / 60.0);
+    let saved = AppSettings::load(&rt.state.settings_path).unwrap();
+    assert!(!saved.check_for_updates);
+    rt.click("settings-auto-updates-toggle");
+    rt.frame(1.0 / 60.0);
+    let saved = AppSettings::load(&rt.state.settings_path).unwrap();
+    assert!(saved.check_for_updates);
+
+    // Manual check hits the local mock endpoint and surfaces the banner + download button.
+    rt.click("settings-check-updates-btn");
+    pump_until(&mut rt, |app| {
+        !app.update_state.checking && app.update_state.available.is_some()
+    });
+    assert_eq!(
+        rt.state.update_state.last_checked_status.as_deref(),
+        Some("Update available: v0.5.0")
+    );
+    assert_eq!(
+        rt.state
+            .update_state
+            .available
+            .as_ref()
+            .and_then(|update| update.dmg_url.as_deref()),
+        Some(dmg_url)
+    );
+    assert!(rt.find("settings-download-update-btn").is_some());
+    assert!(rt.find("update-available-banner").is_some());
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.click("settings-tab-connection");
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("settings-updates-card").is_some());
+            assert!(rt.find("update-available-banner").is_some());
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "overflows in update UI ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| app.close_settings_modal());
+    rt.frame(1.0 / 60.0);
+    for key in [
+        "update-available-banner",
+        "update-banner-download",
+        "update-banner-notes",
+        "update-banner-dismiss",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key} in update banner");
+    }
+    assert!(rt.overflow_warnings().is_empty());
+
+    rt.update(|app, _tx| {
+        app.last_opened_external_url = None;
+    });
+    rt.click("update-banner-download");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.last_opened_external_url.as_deref(), Some(dmg_url));
+
+    rt.update(|app, _tx| {
+        app.last_opened_external_url = None;
+    });
+    rt.click("update-banner-notes");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.last_opened_external_url.as_deref(),
+        Some(release_url)
+    );
+
+    rt.click("update-banner-dismiss");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-available-banner").is_none());
+    assert!(rt.state.update_state.available.is_none());
+    let saved = AppSettings::load(&rt.state.settings_path).unwrap();
+    assert_eq!(saved.dismissed_update_version.as_deref(), Some("0.5.0"));
+    assert!(saved.check_for_updates);
+
+    // A dismissed version stays hidden on automatic checks but a newer release appears.
+    let dismissed_update = AvailableUpdate {
+        version: "0.5.0".to_owned(),
+        tag_name: "v0.5.0".to_owned(),
+        release_url: release_url.to_owned(),
+        dmg_url: Some(dmg_url.to_owned()),
+        published_at: None,
+        is_prerelease: false,
+    };
+    rt.update({
+        let dismissed_update = dismissed_update.clone();
+        move |app, _tx| {
+            app.update_state.manual_check = false;
+            app.msg_tx
+                .send(AppMsg::UpdateCheckFinished(Ok(Some(dismissed_update))))
+                .unwrap();
+            app.drain_messages();
+        }
+    });
+    assert!(rt.state.update_state.available.is_none());
+
+    let newer_update = AvailableUpdate {
+        version: "0.6.0".to_owned(),
+        tag_name: "v0.6.0".to_owned(),
+        release_url: "https://github.com/xchrisbailey/rain/releases/tag/v0.6.0".to_owned(),
+        dmg_url: None,
+        published_at: None,
+        is_prerelease: false,
+    };
+    rt.update(move |app, _tx| {
+        app.update_state.manual_check = false;
+        app.msg_tx
+            .send(AppMsg::UpdateCheckFinished(Ok(Some(newer_update))))
+            .unwrap();
+        app.drain_messages();
+    });
+    assert_eq!(
+        rt.state
+            .update_state
+            .available
+            .as_ref()
+            .map(|update| update.version.as_str()),
+        Some("0.6.0")
+    );
+
+    assert!(rt.state.update_state.suppress_update_check);
 }

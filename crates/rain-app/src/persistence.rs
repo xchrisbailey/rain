@@ -14,7 +14,7 @@ use crate::recent;
 enum Job {
     Settings {
         path: PathBuf,
-        settings: AppSettings,
+        settings: Box<AppSettings>,
     },
     Recent {
         settings_path: PathBuf,
@@ -77,7 +77,7 @@ impl Persistence {
             if tx
                 .send(Job::Settings {
                     path: path.to_path_buf(),
-                    settings: settings.clone(),
+                    settings: Box::new(settings.clone()),
                 })
                 .is_ok()
             {
