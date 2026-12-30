@@ -1372,7 +1372,7 @@ impl RainApp {
     /// Clears all file work when switching vaults, so late replies cannot land in the new vault.
     pub(crate) fn reset_file_transfer_for_switch(&mut self) {
         let menu_state = self.file_transfer.menu_export_enabled;
-        self.file_transfer = FileTransferState {
+        *self.file_transfer = FileTransferState {
             menu_export_enabled: menu_state,
             ..FileTransferState::default()
         };

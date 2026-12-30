@@ -987,7 +987,7 @@ impl RainApp {
         self.split_pane = crate::tabs::SplitPaneState::default();
         self.split_request = self.split_request.wrapping_add(1);
         self.active_view = ActiveView::Home;
-        self.spreadsheet = crate::spreadsheet::SpreadsheetState::default();
+        *self.spreadsheet = crate::spreadsheet::SpreadsheetState::default();
         self.pending_sheet_target = None;
         self.pending_focus_block = None;
         self.delete_modal = None;

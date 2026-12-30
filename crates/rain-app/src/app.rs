@@ -718,7 +718,7 @@ pub struct RainApp {
     pub todos_tag_filter: Option<String>,
     pub tag_filtered_pages: Vec<PageSummary>,
     pub doc: Option<EditorDoc>,
-    pub find: FindReplaceState,
+    pub find: Box<FindReplaceState>,
     pub code_lang_picker: Option<CodeLangPickerState>,
     pub link_popover: Option<LinkPopoverState>,
     pub last_opened_external_url: Option<String>,
@@ -744,8 +744,8 @@ pub struct RainApp {
     pub right_panel_tab: RightPanelTab,
     pub palette_open: bool,
     pub pair_modal_open: bool,
-    pub clip_modal: Option<ClipModalState>,
-    pub import_md_modal: Option<ImportMdModalState>,
+    pub clip_modal: Option<Box<ClipModalState>>,
+    pub import_md_modal: Option<Box<ImportMdModalState>>,
     pub folder_modal: Option<FolderModalState>,
     pub move_modal: Option<MovePageModalState>,
     pub(crate) persistence: Persistence,
@@ -756,25 +756,25 @@ pub struct RainApp {
     pub persistence_flush: Option<mpsc::Receiver<()>>,
     pub quit_discarding_sheets: bool,
     pub drag_over_target: Option<DropTarget>,
-    pub file_transfer: FileTransferState,
-    pub palette: PaletteState,
+    pub file_transfer: Box<FileTransferState>,
+    pub palette: Box<PaletteState>,
     pub templates: Vec<TemplateSummary>,
     pub template_preferences: TemplatePreferences,
-    pub template_modal: Option<TemplateModalState>,
-    pub capture_modal: Option<CaptureModalState>,
-    pub home: HomeViewState,
-    pub todos: TodosViewState,
-    pub views: DatabaseViewState,
+    pub template_modal: Option<Box<TemplateModalState>>,
+    pub capture_modal: Option<Box<CaptureModalState>>,
+    pub home: Box<HomeViewState>,
+    pub todos: Box<TodosViewState>,
+    pub views: Box<DatabaseViewState>,
     pub(crate) views_rows_request: u64,
-    pub spreadsheet: SpreadsheetState,
+    pub spreadsheet: Box<SpreadsheetState>,
     pub sheet_region: SheetRegion,
-    pub calendar: CalendarAppState,
-    pub trash: TrashViewState,
-    pub graph: GraphViewState,
+    pub calendar: Box<CalendarAppState>,
+    pub trash: Box<TrashViewState>,
+    pub graph: Box<GraphViewState>,
     pub backlinks: BacklinksState,
-    pub pair_modal: PairModalState,
-    pub settings_modal: Option<SettingsModalState>,
-    pub history_modal: Option<HistoryModalState>,
+    pub pair_modal: Box<PairModalState>,
+    pub settings_modal: Option<Box<SettingsModalState>>,
+    pub history_modal: Option<Box<HistoryModalState>>,
     pub pending_focus_block: Option<usize>,
     /// Number of the newest request to open a Page; replies to older ones are ignored.
     pub page_request: u64,
@@ -1004,7 +1004,7 @@ impl RainApp {
             todos_tag_filter: None,
             tag_filtered_pages: Vec::new(),
             doc,
-            find: FindReplaceState::default(),
+            find: Box::new(FindReplaceState::default()),
             code_lang_picker: None,
             link_popover: None,
             last_opened_external_url: None,
@@ -1040,27 +1040,27 @@ impl RainApp {
             persistence_flush: None,
             quit_discarding_sheets: false,
             drag_over_target: None,
-            file_transfer: FileTransferState::default(),
-            palette: PaletteState::default(),
+            file_transfer: Box::new(FileTransferState::default()),
+            palette: Box::new(PaletteState::default()),
             templates,
             template_preferences,
             template_modal: None,
             capture_modal: None,
-            home,
-            todos: TodosViewState::default(),
-            views: DatabaseViewState::default(),
+            home: Box::new(home),
+            todos: Box::new(TodosViewState::default()),
+            views: Box::new(DatabaseViewState::default()),
             views_rows_request: 0,
-            spreadsheet: SpreadsheetState::default(),
+            spreadsheet: Box::new(SpreadsheetState::default()),
             sheet_region: SheetRegion::from_system(),
-            calendar,
-            trash: TrashViewState {
+            calendar: Box::new(calendar),
+            trash: Box::new(TrashViewState {
                 items: trash_items,
                 loaded: true,
                 ..TrashViewState::default()
-            },
-            graph: GraphViewState::default(),
+            }),
+            graph: Box::new(GraphViewState::default()),
             backlinks: BacklinksState::default(),
-            pair_modal: PairModalState::default(),
+            pair_modal: Box::new(PairModalState::default()),
             settings_modal: None,
             history_modal: None,
             pending_focus_block: None,
@@ -3899,7 +3899,7 @@ impl RainApp {
         self.capture_modal = None;
         self.settings_modal = None;
         self.calendar.modal_open = false;
-        self.history_modal = Some(HistoryModalState::new(tab));
+        self.history_modal = Some(Box::new(HistoryModalState::new(tab)));
         self.refresh_history_data(true);
     }
 
@@ -4093,7 +4093,7 @@ impl RainApp {
         self.delete_modal = None;
         self.calendar.modal_open = false;
         self.settings_modal = None;
-        self.clip_modal = Some(ClipModalState::new());
+        self.clip_modal = Some(Box::new(ClipModalState::new()));
     }
 
     /// Closes the Clip Web Page modal.
@@ -4113,7 +4113,7 @@ impl RainApp {
         self.calendar.modal_open = false;
         self.settings_modal = None;
         self.history_modal = None;
-        self.import_md_modal = Some(ImportMdModalState::new());
+        self.import_md_modal = Some(Box::new(ImportMdModalState::new()));
     }
 
     /// Closes the Import Markdown / Obsidian Folder modal.
@@ -4536,7 +4536,7 @@ impl RainApp {
         self.calendar.modal_open = false;
         self.settings_modal = None;
         self.history_modal = None;
-        self.capture_modal = Some(CaptureModalState::default());
+        self.capture_modal = Some(Box::new(CaptureModalState::default()));
     }
 
     /// Opens Quick Capture pre-filled from a `rain://capture?...` deep link.
@@ -4561,7 +4561,7 @@ impl RainApp {
                 .join(" ");
             modal.tags_input.replace_text(joined);
         }
-        self.capture_modal = Some(modal);
+        self.capture_modal = Some(Box::new(modal));
     }
 
     /// Closes the Quick Capture modal.
@@ -4668,7 +4668,7 @@ impl RainApp {
         self.capture_modal = None;
         self.calendar.modal_open = false;
         self.settings_modal = None;
-        self.template_modal = Some(TemplateModalState::new(&self.templates));
+        self.template_modal = Some(Box::new(TemplateModalState::new(&self.templates)));
         self.refresh_templates();
     }
 
@@ -5009,7 +5009,7 @@ impl RainApp {
             &self.calendar.preferences,
             &self.template_preferences,
         );
-        self.settings_modal = Some(state);
+        self.settings_modal = Some(Box::new(state));
         self.load_settings_preferences();
         self.refresh_git_status();
     }
@@ -5398,17 +5398,17 @@ impl RainApp {
         self.doc = None;
         self.workspace_tabs.clear();
         self.clear_split_pane();
-        self.spreadsheet = SpreadsheetState::default();
-        self.find = FindReplaceState::default();
+        *self.spreadsheet = SpreadsheetState::default();
+        *self.find = FindReplaceState::default();
         self.code_lang_picker = None;
         self.link_popover = None;
         self.loaded_images.clear();
         self.pending_sheet_target = None;
         self.pending_focus_block = None;
         self.renaming_item = None;
-        self.palette = PaletteState::default();
+        *self.palette = PaletteState::default();
         self.palette_open = false;
-        self.pair_modal = PairModalState::default();
+        *self.pair_modal = PairModalState::default();
         self.pair_modal_open = false;
         self.clip_modal = None;
         self.import_md_modal = None;
@@ -5420,15 +5420,15 @@ impl RainApp {
         self.quit_confirm = None;
         self.pending_leave = None;
         self.persistence_flush = None;
-        self.calendar = CalendarAppState::default();
-        self.home = HomeViewState::default();
-        self.todos = TodosViewState::default();
-        self.views = DatabaseViewState::default();
+        *self.calendar = CalendarAppState::default();
+        *self.home = HomeViewState::default();
+        *self.todos = TodosViewState::default();
+        *self.views = DatabaseViewState::default();
         self.views_rows_request = 0;
         self.templates.clear();
         self.template_preferences = TemplatePreferences::default();
-        self.trash = TrashViewState::default();
-        self.graph = GraphViewState::default();
+        *self.trash = TrashViewState::default();
+        *self.graph = GraphViewState::default();
         self.backlinks = BacklinksState::default();
         self.reset_file_transfer_for_switch();
         self.status_notice = None;
@@ -8188,7 +8188,7 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
     if (app.active_view != ActiveView::Editor || app.doc.is_none())
         && (app.find.open || !app.find.matches.is_empty())
     {
-        app.find = FindReplaceState::default();
+        *app.find = FindReplaceState::default();
         changed = true;
     }
     let is_dark = app.effective_is_dark();
