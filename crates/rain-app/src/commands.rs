@@ -1,7 +1,7 @@
 //! Native macOS application menu bar and shortcut wiring for Rain.
 
 #[cfg(target_os = "macos")]
-use rune::{AboutPanel, App, MenuItem, Shortcut};
+use rune::{AboutPanel, App, MenuItem, Shortcut, Tx};
 
 #[cfg(target_os = "macos")]
 use crate::app::ActiveView;
@@ -20,6 +20,27 @@ fn menu_item(
     let mut item = MenuItem::with_action(title, move |state: &mut RainApp, _tx| action(state))
         .id(id)
         .menu(menu);
+    if let Some(sc) = shortcut
+        && let Ok(parsed) = sc.parse::<Shortcut>()
+    {
+        item = item.key_equivalent(parsed).keys_first();
+    }
+    item
+}
+
+#[cfg(target_os = "macos")]
+fn menu_item_with_tx(
+    id: &'static str,
+    menu: &'static str,
+    title: &'static str,
+    shortcut: Option<&'static str>,
+    action: fn(&mut RainApp, &mut Tx),
+) -> MenuItem<RainApp> {
+    let mut item = MenuItem::with_action(title, move |state: &mut RainApp, tx: &mut Tx| {
+        action(state, tx);
+    })
+    .id(id)
+    .menu(menu);
     if let Some(sc) = shortcut
         && let Ok(parsed) = sc.parse::<Shortcut>()
     {
@@ -88,6 +109,20 @@ pub fn menu_items(export_enabled: bool) -> Vec<MenuItem<RainApp>> {
         "Connect Device...",
         Some("mod+shift+p"),
         |s| s.open_pair_modal(),
+    ));
+    items.push(menu_item_with_tx(
+        "edit.find",
+        "Edit",
+        "Find in Page...",
+        Some("mod+f"),
+        |s, tx| s.open_find_bar(false, tx),
+    ));
+    items.push(menu_item_with_tx(
+        "edit.find_replace",
+        "Edit",
+        "Find and Replace...",
+        Some("mod+alt+f"),
+        |s, tx| s.open_find_bar(true, tx),
     ));
     items.push(menu_item(
         "nav.quick_switcher",

@@ -23,7 +23,7 @@ use tempfile::TempDir;
 use tokio::runtime::Builder;
 
 use crate::app::{ActiveView, ConnectionInfo, RainApp, app_spec, titlebar_for_state};
-use crate::editor::model::{EditorBlockKind, SlashCommand};
+use crate::editor::model::{EditorBlockKind, EditorDoc, SlashCommand};
 use crate::editor::ops::{
     apply_slash_command, apply_wikilink_selection, backspace_at_start, check_live_prefix,
     indent_block, split_block_on_enter, sync_slash_menu, sync_wikilink_menu,
@@ -159,6 +159,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 20: Images and attachments upload, GFM round-trip, and inline decode.
     scenario_17_attachments(&mut rt, tmp.path())?;
+
+    // Scenario 21: In-page find across blocks, navigation, replace, replace all, and undo.
+    scenario_18_find_replace(&mut rt, tmp.path())?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -4147,6 +4150,268 @@ fn scenario_17_attachments(
     }
     Ok(())
 }
+fn scenario_18_find_replace(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+) -> Result<(), String> {
+    let page = PagePath::new("Find Smoke.md").unwrap();
+    let create_path = page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Find Smoke".into()),
+            Some("Alpha one\n\nBeta alpha\n\nGamma ALPHA alpha".into()),
+        );
+    });
+    pump_until(rt, "scenario 18: find page created", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Find Smoke.md")
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.state.active_view != ActiveView::Editor {
+        return Err("scenario 18: find page did not open in editor".into());
+    }
+
+    // Cmd+F opens and focuses the find bar.
+    send_key(
+        rt,
+        Key::Command('f'),
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    rt.frame(1.0 / 60.0);
+    if !rt.state.find.open || rt.state.find.replace_open {
+        return Err("scenario 18: Cmd+F did not open find bar".into());
+    }
+    if rt.find("editor-find-input").is_none() {
+        return Err("scenario 18: find input element missing".into());
+    }
+    let input_focused = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("editor-find-input"))
+        .is_some_and(|e| e.focused);
+    if !input_focused {
+        return Err("scenario 18: find input did not receive focus".into());
+    }
+    assert_no_overflows(rt, "scenario 18 (find bar open)")?;
+
+    // Typing finds all four case-insensitive matches across three blocks.
+    for ch in "alpha".chars() {
+        send_key(rt, Key::Text(ch.to_string()), Mods::default());
+    }
+    if rt.state.find.matches.len() != 4 {
+        return Err(format!(
+            "scenario 18: expected 4 matches, got {}",
+            rt.state.find.matches.len()
+        ));
+    }
+    let first_selection = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.first())
+        .map(|b| b.edit.selected().to_owned());
+    if first_selection.as_deref() != Some("Alpha") {
+        return Err(format!(
+            "scenario 18: first match not selected, got {first_selection:?}"
+        ));
+    }
+
+    // Enter and Shift+Enter step with wrap-around.
+    send_key(rt, Key::Enter, Mods::default());
+    if rt.state.find.current != 1 {
+        return Err("scenario 18: Enter did not advance to match 1".into());
+    }
+    send_key(rt, Key::Enter, Mods::default());
+    if rt.state.find.current != 2 {
+        return Err("scenario 18: Enter did not advance to match 2".into());
+    }
+    send_key(
+        rt,
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    if rt.state.find.current != 1 {
+        return Err("scenario 18: Shift+Enter did not return to match 1".into());
+    }
+    send_key(rt, Key::Enter, Mods::default());
+    if rt.state.find.current != 2 {
+        return Err("scenario 18: Enter did not advance back to match 2".into());
+    }
+    send_key(rt, Key::Enter, Mods::default());
+    if rt.state.find.current != 3 {
+        return Err("scenario 18: Enter did not advance to match 3".into());
+    }
+    send_key(rt, Key::Enter, Mods::default());
+    if rt.state.find.current != 0 {
+        return Err("scenario 18: Enter did not wrap to match 0".into());
+    }
+
+    // Cmd+Alt+F reveals the replace row.
+    send_key(
+        rt,
+        Key::Command('f'),
+        Mods {
+            cmd: true,
+            alt: true,
+            ..Mods::default()
+        },
+    );
+    rt.frame(1.0 / 60.0);
+    if !rt.state.find.replace_open || rt.find("editor-replace-input").is_none() {
+        return Err("scenario 18: Cmd+Alt+F did not show replace row".into());
+    }
+    assert_no_overflows(rt, "scenario 18 (replace row open)")?;
+
+    // Replace the active match once from the replace field.
+    rt.update(|_app, tx| tx.focus("editor-replace-input", false));
+    rt.frame(1.0 / 60.0);
+    for ch in "omega".chars() {
+        send_key(rt, Key::Text(ch.to_string()), Mods::default());
+    }
+    send_key(rt, Key::Enter, Mods::default());
+    if rt
+        .state
+        .doc
+        .as_ref()
+        .map(|doc| doc.blocks[0].edit.text.as_str())
+        != Some("omega one")
+    {
+        return Err("scenario 18: Replace did not update first block".into());
+    }
+    if rt.state.find.matches.len() != 3 {
+        return Err("scenario 18: matches not recomputed after Replace".into());
+    }
+
+    // Escape closes the bar and refocuses the active block.
+    send_key(rt, Key::Escape, Mods::default());
+    rt.frame(1.0 / 60.0);
+    if rt.state.find.open || rt.find("editor-find-bar").is_some() {
+        return Err("scenario 18: Escape did not close find bar".into());
+    }
+    let active_idx = rt
+        .state
+        .doc
+        .as_ref()
+        .map(|doc| doc.focused_block)
+        .unwrap_or(0);
+    let active_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.get(active_idx))
+        .map(|b| b.id.clone())
+        .ok_or_else(|| "scenario 18: missing active block".to_owned())?;
+    let active_key = EditorDoc::block_key(&active_id);
+    let block_focused = rt
+        .elements()
+        .into_iter()
+        .any(|e| e.key.as_deref() == Some(active_key.as_str()) && e.focused);
+    if !block_focused {
+        return Err("scenario 18: Escape did not refocus active block".into());
+    }
+
+    // Cmd+Z undoes the single replacement.
+    send_cmd(rt, 'z', false);
+    if rt
+        .state
+        .doc
+        .as_ref()
+        .map(|doc| doc.blocks[0].edit.text.as_str())
+        != Some("Alpha one")
+    {
+        return Err("scenario 18: Cmd+Z did not undo Replace".into());
+    }
+
+    // Reopen find & replace and replace all four matches across blocks.
+    send_key(
+        rt,
+        Key::Command('f'),
+        Mods {
+            cmd: true,
+            alt: true,
+            ..Mods::default()
+        },
+    );
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        app.find.replacement.replace_text("beta");
+        app.recompute_find_matches();
+    });
+    rt.frame(1.0 / 60.0);
+    if rt.state.find.matches.len() != 4 {
+        return Err("scenario 18: expected 4 matches before Replace All".into());
+    }
+    rt.click("editor-replace-all-btn");
+    rt.frame(1.0 / 60.0);
+    let texts: Vec<String> = rt
+        .state
+        .doc
+        .as_ref()
+        .map(|doc| doc.blocks.iter().map(|b| b.edit.text.clone()).collect())
+        .unwrap_or_default();
+    if texts != vec!["beta one", "Beta beta", "Gamma beta beta"] {
+        return Err(format!(
+            "scenario 18: Replace All produced unexpected blocks: {texts:?}"
+        ));
+    }
+    if !rt.state.find.matches.is_empty() {
+        return Err("scenario 18: Replace All left stale matches".into());
+    }
+    pump_until(rt, "scenario 18: replaced page saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let markdown = fs::read_to_string(vault.join("Find Smoke.md"))
+        .map_err(|e| format!("scenario 18: read saved page failed: {e}"))?;
+    if !markdown.contains("beta one")
+        || !markdown.contains("Beta beta")
+        || !markdown.contains("Gamma beta beta")
+    {
+        return Err(format!(
+            "scenario 18: saved page missing replacements: {markdown:?}"
+        ));
+    }
+
+    // One Cmd+Z undoes all Replace All edits at once.
+    send_cmd(rt, 'z', false);
+    let restored: Vec<String> = rt
+        .state
+        .doc
+        .as_ref()
+        .map(|doc| doc.blocks.iter().map(|b| b.edit.text.clone()).collect())
+        .unwrap_or_default();
+    if restored != vec!["Alpha one", "Beta alpha", "Gamma ALPHA alpha"] {
+        return Err(format!(
+            "scenario 18: one Cmd+Z did not restore all blocks: {restored:?}"
+        ));
+    }
+
+    // No overflows across theme presets while both find and replace rows are visible.
+    for preset in [
+        ThemePreset::Sunshower,
+        ThemePreset::Cloudberry,
+        ThemePreset::Greenhouse,
+        ThemePreset::Atelier,
+    ] {
+        rt.update(|app, _tx| {
+            app.set_theme_preset(preset);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 18 (find replace {preset:?})"))?;
+    }
+    Ok(())
+}
+
 fn move_caret_to_end(edit: &mut TextEdit) {
     let end = edit.text.len();
     edit.anchor = end;

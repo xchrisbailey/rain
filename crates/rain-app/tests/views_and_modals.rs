@@ -1,5 +1,5 @@
 use rain_app::app::AttachmentImageState;
-use rain_app::editor::model::EditorBlockKind;
+use rain_app::editor::model::{EditorBlockKind, EditorDoc};
 use rune::{ClipboardContent, ClipboardImage, Key, KeyEvent, Mods};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1482,4 +1482,337 @@ fn editor_pastes_image_and_renders_without_overflow() {
         "{markdown}"
     );
     assert!(!markdown.contains("<!--"));
+}
+
+#[test]
+fn editor_find_and_replace_shortcuts_navigation_and_undo() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    let path = PagePath::new("Find UI.md").unwrap();
+    let create_path = path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Find UI".into()),
+            Some("Alpha one\n\nBeta alpha\n\nGamma ALPHA alpha".into()),
+        );
+    });
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| doc.path.as_str() == "Find UI.md")
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.active_view, ActiveView::Editor);
+    assert_eq!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|b| b.edit.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alpha one", "Beta alpha", "Gamma ALPHA alpha"]
+    );
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "initial find page overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Cmd+F opens the find bar, focuses its input, and does not show the replace row.
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.find.open);
+    assert!(!rt.state.find.replace_open);
+    assert!(rt.find("editor-find-bar").is_some());
+    assert!(rt.find("editor-replace-input").is_none());
+    let find_input = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("editor-find-input"))
+        .expect("find input element");
+    assert!(find_input.focused, "find input should receive focus");
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "find bar overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Typing the query finds matches across every block and selects the first match.
+    for ch in "alpha".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.find.query.text, "alpha");
+    assert_eq!(rt.state.find.matches.len(), 4);
+    assert_eq!(rt.state.find.current, 0);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[0].edit.selected(),
+        "Alpha"
+    );
+    assert_eq!(rt.state.doc.as_ref().unwrap().focused_block, 0);
+
+    // Enter and Shift+Enter step across blocks and wrap cleanly.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.find.current, 1);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[1].edit.selected(),
+        "alpha"
+    );
+    assert_eq!(rt.state.doc.as_ref().unwrap().focused_block, 1);
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.find.current, 0);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[0].edit.selected(),
+        "Alpha"
+    );
+
+    // Cmd+G / Cmd+Shift+G step next and previous while the bar is open.
+    rt.key(KeyEvent {
+        key: Key::Command('g'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.find.current, 1);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[1].edit.selected(),
+        "alpha"
+    );
+    rt.key(KeyEvent {
+        key: Key::Command('g'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.find.current, 0);
+
+    // Cmd+Alt+F shows the replace row and focuses the find input.
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.find.replace_open);
+    assert!(rt.find("editor-replace-input").is_some());
+    assert!(rt.find("editor-replace-one-btn").is_some());
+    assert!(rt.find("editor-replace-all-btn").is_some());
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "replace row overflows: {:?}",
+        rt.overflow_warnings()
+    );
+
+    // Focus replace input, type replacement, Enter replaces one match.
+    rt.update(|_app, tx| tx.focus("editor-replace-input", false));
+    rt.frame(1.0 / 60.0);
+    for ch in "omega".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.find.replacement.text, "omega");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[0].edit.text,
+        "omega one"
+    );
+    assert_eq!(rt.state.find.matches.len(), 3);
+    assert!(rt.state.doc.as_ref().unwrap().dirty);
+
+    // Escape closes the bar and returns focus to the active editor block.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.find.open);
+    assert!(rt.find("editor-find-bar").is_none());
+    let active_idx = rt.state.doc.as_ref().unwrap().focused_block;
+    let active_id = rt.state.doc.as_ref().unwrap().blocks[active_idx].id.clone();
+    let active_key = EditorDoc::block_key(&active_id);
+    let block_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(active_key.as_str()))
+        .expect("active block element");
+    assert!(block_el.focused, "Escape should refocus the active block");
+
+    // Cmd+Z undoes the single replacement from the editor.
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[0].edit.text,
+        "Alpha one"
+    );
+
+    // Reopen find, toggle case, and verify the match set narrows to exact-case only.
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.find.open);
+    assert_eq!(rt.state.find.matches.len(), 4);
+    rt.click("editor-find-case-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.find.case_sensitive);
+    assert_eq!(rt.state.find.matches.len(), 2);
+    rt.click("editor-find-case-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.find.case_sensitive);
+    assert_eq!(rt.state.find.matches.len(), 4);
+
+    // Replace All updates every block in one shot and one Cmd+Z restores them all.
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| {
+        app.find.replacement.replace_text("beta");
+    });
+    rt.frame(1.0 / 60.0);
+    rt.click("editor-replace-all-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|b| b.edit.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["beta one", "Beta beta", "Gamma beta beta"]
+    );
+    assert!(rt.state.find.matches.is_empty());
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .map(|b| b.edit.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alpha one", "Beta alpha", "Gamma ALPHA alpha"]
+    );
+    assert_eq!(rt.state.find.matches.len(), 4);
+
+    // Cmd+F pre-fills from a single-line selection in the focused block.
+    rt.update(|app, _tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            doc.blocks[0].edit.set_selection(6, 9);
+            doc.focused_block = 0;
+        }
+    });
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.find.replace_open);
+    assert_eq!(rt.state.find.query.text, "one");
+    assert_eq!(rt.state.find.matches.len(), 1);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Find bar (with replace row) stays overflow-free across all theme presets and modes.
+    rt.update(|app, _tx| {
+        app.find.open = true;
+        app.find.replace_open = true;
+        app.find.query.replace_text("alpha");
+        app.recompute_find_matches();
+    });
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "find bar overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rain_app::smoke::traffic_light_overlaps(&rt).is_empty(),
+                "traffic-light overlaps with find bar ({preset:?}, {mode:?}): {:?}",
+                rain_app::smoke::traffic_light_overlaps(&rt)
+            );
+        }
+    }
 }

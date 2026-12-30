@@ -341,28 +341,264 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     // Bottom breathing room for comfortable scrolling.
     column = column.child(el().w_full().h(120.0));
 
-    col()
+    let mut shell = col()
         .key("editor-shell")
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .child(topbar)
-        .child(el().w_full().h(1.0).fill(palette.border))
-        .child(
-            col()
-                .key("editor-pane")
-                .grow(1.0)
-                .min_h(0.0)
-                .w_full()
-                .scroll(ScrollSpec::default())
-                .px(32.0)
-                .py(24.0)
-                .items_center()
-                .on_drop_files(|app: &mut RainApp, files, _tx| {
-                    app.attach_dropped_files_to_page(files);
+        .child(el().w_full().h(1.0).fill(palette.border));
+    if state.find.open {
+        shell = shell
+            .child(render_find_bar(state, palette))
+            .child(el().w_full().h(1.0).fill(palette.border));
+    }
+    shell.child(
+        col()
+            .key("editor-pane")
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec::default())
+            .px(32.0)
+            .py(24.0)
+            .items_center()
+            .on_drop_files(|app: &mut RainApp, files, _tx| {
+                app.attach_dropped_files_to_page(files);
+            })
+            .child(column),
+    )
+}
+
+fn render_find_bar(state: &RainApp, palette: &ThemePalette) -> El {
+    let input_style = palette.ui_font(12.5, 450.0);
+    let button_style = palette.ui_font(12.0, 500.0);
+    let mono_style = TextStyle::new(12.0, 500.0).family(Family::Mono);
+    let query_empty = state.find.query.text.is_empty();
+    let count_label = if query_empty {
+        String::new()
+    } else if state.find.matches.is_empty() {
+        "0 matches".to_owned()
+    } else {
+        let active = state
+            .find
+            .current
+            .min(state.find.matches.len().saturating_sub(1))
+            + 1;
+        format!("{active} / {}", state.find.matches.len())
+    };
+    let case_active = state.find.case_sensitive;
+
+    let case_btn = palette
+        .style_control(
+            el().key("editor-find-case-btn")
+                .role("button")
+                .label("Match case")
+                .px(7.0)
+                .py(3.0)
+                .fill(if case_active {
+                    palette.accent_soft
+                } else {
+                    palette.surface
                 })
-                .child(column),
+                .border(
+                    1.0,
+                    if case_active {
+                        palette.accent
+                    } else {
+                        palette.border
+                    },
+                )
+                .hover(palette.surface_hover),
         )
+        .on_press(|app: &mut RainApp, tx: &mut Tx| {
+            app.toggle_find_case(tx);
+        })
+        .child(text("Aa").font(mono_style).color(if case_active {
+            palette.accent
+        } else {
+            palette.fg_muted
+        }));
+
+    let prev_btn = palette
+        .style_control(
+            el().key("editor-find-prev-btn")
+                .role("button")
+                .label("Previous match")
+                .px(7.0)
+                .py(3.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover),
+        )
+        .on_press(|app: &mut RainApp, tx: &mut Tx| {
+            app.step_find(-1, tx);
+        })
+        .child(text("↑").font(button_style).color(palette.fg_muted));
+
+    let next_btn = palette
+        .style_control(
+            el().key("editor-find-next-btn")
+                .role("button")
+                .label("Next match")
+                .px(7.0)
+                .py(3.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover),
+        )
+        .on_press(|app: &mut RainApp, tx: &mut Tx| {
+            app.step_find(1, tx);
+        })
+        .child(text("↓").font(button_style).color(palette.fg_muted));
+
+    let replace_toggle_btn = palette
+        .style_control(
+            el().key("editor-find-toggle-replace")
+                .role("button")
+                .label("Toggle replace")
+                .px(8.0)
+                .py(3.0)
+                .fill(if state.find.replace_open {
+                    palette.accent_soft
+                } else {
+                    palette.surface
+                })
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover),
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.find.replace_open = !app.find.replace_open;
+        })
+        .child(text("Replace").font(button_style).color(palette.fg_muted));
+
+    let close_btn = palette
+        .style_control(
+            el().key("editor-find-close-btn")
+                .role("button")
+                .label("Close find")
+                .px(7.0)
+                .py(3.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .hover(palette.surface_hover),
+        )
+        .on_press(|app: &mut RainApp, tx: &mut Tx| {
+            app.close_find_bar(tx);
+        })
+        .child(text("×").font(button_style).color(palette.fg_muted));
+
+    let find_row = row()
+        .key("editor-find-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text_input(&state.find.query, input_style)
+                .key("editor-find-input")
+                .label("Find in page")
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(4.0)
+                .color(palette.fg)
+                .placeholder("Find in page", palette.fg_subtle)
+                .caret(palette.accent, palette.sel)
+                .single_line()
+                .on_edit(|app: &mut RainApp| &mut app.find.query)
+                .on_input_change(|app: &mut RainApp, tx: &mut Tx| {
+                    app.on_find_query_changed(tx);
+                })
+                .on_input_key(|app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                    app.handle_find_key(ev, tx, false)
+                }),
+        )
+        .child(
+            el().min_w(62.0)
+                .justify_end()
+                .child(text(count_label).font(mono_style).color(palette.fg_muted)),
+        )
+        .child(case_btn)
+        .child(prev_btn)
+        .child(next_btn)
+        .child(replace_toggle_btn)
+        .child(close_btn);
+
+    let mut bar = col()
+        .key("editor-find-bar")
+        .w_full()
+        .min_w(0.0)
+        .px(16.0)
+        .py(6.0)
+        .gap(6.0)
+        .fill(palette.surface)
+        .child(find_row);
+
+    if state.find.replace_open {
+        let replace_btn = palette
+            .style_control(
+                el().key("editor-replace-one-btn")
+                    .role("button")
+                    .label("Replace current match")
+                    .px(8.0)
+                    .py(3.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover),
+            )
+            .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                app.replace_find_current(tx);
+            })
+            .child(text("Replace").font(button_style).color(palette.fg_muted));
+        let replace_all_btn = palette
+            .style_control(
+                el().key("editor-replace-all-btn")
+                    .role("button")
+                    .label("Replace all matches")
+                    .px(8.0)
+                    .py(3.0)
+                    .fill(palette.surface)
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover),
+            )
+            .on_press(|app: &mut RainApp, tx: &mut Tx| {
+                app.replace_find_all(tx);
+            })
+            .child(
+                text("Replace All")
+                    .font(button_style)
+                    .color(palette.fg_muted),
+            );
+        let replace_row = row()
+            .key("editor-replace-row")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text_input(&state.find.replacement, input_style)
+                    .key("editor-replace-input")
+                    .label("Replace with")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .color(palette.fg)
+                    .placeholder("Replace with", palette.fg_subtle)
+                    .caret(palette.accent, palette.sel)
+                    .single_line()
+                    .on_edit(|app: &mut RainApp| &mut app.find.replacement)
+                    .on_input_key(|app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                        app.handle_find_key(ev, tx, true)
+                    }),
+            )
+            .child(replace_btn)
+            .child(replace_all_btn);
+        bar = bar.child(replace_row);
+    }
+
+    bar
 }
 
 fn conflict_banner(server_rev: u64, palette: &ThemePalette) -> El {
@@ -523,6 +759,7 @@ fn render_block_row(
                         {
                             doc.mark_dirty();
                         }
+                        app.sync_find_matches_after_edit();
                     }),
                 )
         }
@@ -614,6 +851,7 @@ fn render_block_row(
                         sync_wikilink_menu(doc, pos);
                         doc.mark_dirty();
                     }
+                    app.sync_find_matches_after_edit();
                 });
 
             let mut r = row()
@@ -850,6 +1088,7 @@ fn render_image_block(
                 }
                 doc.mark_dirty();
             }
+            app.sync_find_matches_after_edit();
         });
     frame = frame.child(input);
 
@@ -1143,6 +1382,13 @@ fn handle_block_key(app: &mut RainApp, block_id: &str, ev: &KeyEvent, tx: &mut T
 
     // 4. Block-level keys
     match ev.key {
+        Key::Command('z') => {
+            if ev.mods.shift {
+                app.redo_active_doc()
+            } else {
+                app.undo_active_doc()
+            }
+        }
         Key::Enter if ev.mods.cmd => {
             if let Some(doc) = app.doc.as_mut()
                 && toggle_todo_block(doc, pos)

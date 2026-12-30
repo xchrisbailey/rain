@@ -73,6 +73,9 @@ pub fn titlebar_for_state(state: &RainApp, env_dark: bool) -> Titlebar {
 }
 use tokio::runtime::{Builder, Runtime};
 
+use crate::editor::find::{
+    FindReplaceState, recompute_matches, replace_all, replace_current, step_match,
+};
 use crate::editor::inline::{WIKILINK_PILL_PREFIX, markdown_to_text_edit};
 use crate::editor::model::{ConflictBanner, EditorBlock, EditorBlockKind, EditorDoc};
 use crate::editor::ops::{redo_doc, undo_doc};
@@ -410,6 +413,7 @@ pub struct RainApp {
     pub todos_tag_filter: Option<String>,
     pub tag_filtered_pages: Vec<PageSummary>,
     pub doc: Option<EditorDoc>,
+    pub find: FindReplaceState,
     pub image_cache: Option<ImageCache>,
     pub loaded_images: HashMap<String, AttachmentImageState>,
     pub active_view: ActiveView,
@@ -644,6 +648,7 @@ impl RainApp {
             todos_tag_filter: None,
             tag_filtered_pages: Vec::new(),
             doc,
+            find: FindReplaceState::default(),
             image_cache: None,
             loaded_images: HashMap::new(),
             active_view: initial_view,
@@ -1422,7 +1427,7 @@ impl RainApp {
     /// Reloads the latest server revision from an active conflict banner.
     pub fn resolve_conflict_reload(&mut self) {
         if let Some(banner) = self.doc.as_mut().and_then(|d| d.conflict.take()) {
-            self.doc = Some(EditorDoc::from_page(banner.current_page));
+            self.install_page_doc(banner.current_page);
         }
     }
 
@@ -1453,7 +1458,7 @@ impl RainApp {
             let title = format!("{} (Copy)", doc.title_edit.text);
             self.create_page(copy_path, Some(title), Some(body));
         }
-        self.doc = Some(EditorDoc::from_page(banner.current_page));
+        self.install_page_doc(banner.current_page);
     }
 
     /// Triggers an async refresh of the sidebar page summaries.
@@ -2432,6 +2437,214 @@ impl RainApp {
         self.set_theme_preset(self.settings.theme_preset.next());
     }
 
+    fn install_page_doc(&mut self, page: Page) {
+        self.doc = Some(EditorDoc::from_page(page));
+        if self.find.open {
+            self.find.current = 0;
+            self.recompute_find_matches();
+        } else {
+            self.find.matches.clear();
+            self.find.current = 0;
+        }
+    }
+
+    /// Recomputes in-page find matches for the active document.
+    pub fn recompute_find_matches(&mut self) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.find.matches.clear();
+            self.find.current = 0;
+            return;
+        };
+        recompute_matches(doc, &mut self.find);
+    }
+
+    /// Keeps find matches in sync after a block edit without disturbing the block selection.
+    pub fn sync_find_matches_after_edit(&mut self) {
+        if self.find.open {
+            self.recompute_find_matches();
+        }
+    }
+
+    /// Opens the in-page find bar (optionally with the replace row) and focuses its query field.
+    pub fn open_find_bar(&mut self, replace_open: bool, tx: &mut Tx) {
+        if self.active_view != ActiveView::Editor || self.doc.is_none() {
+            return;
+        }
+        self.find.open = true;
+        self.find.replace_open = replace_open;
+        if !replace_open {
+            let selection = self.doc.as_ref().and_then(|doc| {
+                let block = doc.blocks.get(doc.focused_block)?;
+                let (start, end) = block.edit.range();
+                (end > start)
+                    .then(|| block.edit.text[start..end].to_owned())
+                    .filter(|text| !text.contains('\n'))
+            });
+            if let Some(selection) = selection {
+                self.find.query.replace_text(selection);
+                self.find.current = 0;
+            }
+        }
+        self.recompute_find_matches();
+        self.select_active_find_match(tx);
+        tx.focus("editor-find-input", true);
+    }
+
+    /// Recomputes matches after the find query changed, selects the first match, and keeps focus.
+    pub fn on_find_query_changed(&mut self, tx: &mut Tx) {
+        self.find.current = 0;
+        self.recompute_find_matches();
+        self.select_active_find_match(tx);
+    }
+
+    /// Toggles case-sensitive matching and reselects from the first match.
+    pub fn toggle_find_case(&mut self, tx: &mut Tx) {
+        self.find.case_sensitive = !self.find.case_sensitive;
+        self.find.current = 0;
+        self.recompute_find_matches();
+        self.select_active_find_match(tx);
+    }
+
+    /// Steps to the next/previous find match and highlights it in its block.
+    pub fn step_find(&mut self, delta: isize, tx: &mut Tx) {
+        if step_match(&mut self.find, delta).is_some() {
+            self.select_active_find_match(tx);
+        }
+    }
+
+    /// Focuses and selects the active match in its editor block and reveals it in the pane.
+    pub fn select_active_find_match(&mut self, tx: &mut Tx) {
+        let Some(m) = self.find.matches.get(self.find.current).copied() else {
+            return;
+        };
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let block_id = {
+            let Some(block) = doc.blocks.get_mut(m.block_idx) else {
+                return;
+            };
+            if !block.is_text_editable()
+                || m.end > block.edit.text.len()
+                || !block.edit.text.is_char_boundary(m.start)
+                || !block.edit.text.is_char_boundary(m.end)
+            {
+                return;
+            }
+            block.edit.set_selection(m.start, m.end);
+            block.id.clone()
+        };
+        doc.focused_block = m.block_idx;
+        tx.scroll_into_view_in("editor-pane", EditorDoc::block_key(&block_id));
+    }
+
+    /// Closes the find bar and returns keyboard focus to the active editor block.
+    pub fn close_find_bar(&mut self, tx: &mut Tx) {
+        self.find.open = false;
+        self.find.replace_open = false;
+        let target = if self.active_view == ActiveView::Editor {
+            self.doc.as_ref().and_then(|doc| {
+                doc.blocks
+                    .get(doc.focused_block)
+                    .map(|block| block.id.clone())
+            })
+        } else {
+            None
+        };
+        if let Some(id) = target {
+            tx.focus(EditorDoc::block_key(&id), false);
+        }
+    }
+
+    /// Undoes the last page-level edit and keeps open find matches in sync.
+    pub fn undo_active_doc(&mut self) -> bool {
+        let undone = if let Some(doc) = self.doc.as_mut() {
+            undo_doc(doc)
+        } else {
+            false
+        };
+        if undone && self.find.open {
+            self.recompute_find_matches();
+        }
+        undone
+    }
+
+    /// Redoes the last undone page-level edit and keeps open find matches in sync.
+    pub fn redo_active_doc(&mut self) -> bool {
+        let redone = if let Some(doc) = self.doc.as_mut() {
+            redo_doc(doc)
+        } else {
+            false
+        };
+        if redone && self.find.open {
+            self.recompute_find_matches();
+        }
+        redone
+    }
+
+    /// Handles keys inside the find query or replace fields.
+    pub fn handle_find_key(&mut self, ev: &KeyEvent, tx: &mut Tx, replace_input: bool) -> bool {
+        match ev.key {
+            Key::Escape => {
+                self.close_find_bar(tx);
+                true
+            }
+            Key::Enter => {
+                if replace_input {
+                    self.replace_find_current(tx);
+                } else {
+                    let delta = if ev.mods.shift { -1 } else { 1 };
+                    self.step_find(delta, tx);
+                }
+                true
+            }
+            Key::Command('z') => {
+                if ev.mods.shift {
+                    self.redo_active_doc()
+                } else {
+                    self.undo_active_doc()
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Replaces the active match, leaving one undo step, and highlights the next match.
+    pub fn replace_find_current(&mut self, tx: &mut Tx) -> bool {
+        let replaced = if let Some(doc) = self.doc.as_mut() {
+            replace_current(doc, &mut self.find)
+        } else {
+            false
+        };
+        if replaced {
+            self.select_active_find_match(tx);
+        }
+        replaced
+    }
+
+    /// Replaces every match across the page in one undo step and returns the count.
+    pub fn replace_find_all(&mut self, tx: &mut Tx) -> usize {
+        let count = if let Some(doc) = self.doc.as_mut() {
+            replace_all(doc, &mut self.find)
+        } else {
+            0
+        };
+        if count > 0 {
+            self.select_active_find_match(tx);
+        }
+        count
+    }
+
+    fn has_modal_overlay(&self) -> bool {
+        self.palette_open
+            || self.pair_modal_open
+            || self.folder_modal.is_some()
+            || self.move_modal.is_some()
+            || self.delete_modal.is_some()
+            || self.calendar.modal_open
+            || self.renaming_item.is_some()
+    }
+
     /// Closes transient menus and overlays.
     pub fn close_overlays(&mut self) {
         self.palette_open = false;
@@ -2667,7 +2880,7 @@ impl RainApp {
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
-                    self.doc = Some(EditorDoc::from_page(page));
+                    self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
                     if self.backlinks_open {
                         self.refresh_backlinks();
@@ -2686,7 +2899,7 @@ impl RainApp {
                             self.remap_pins_exact(&old_path, page.path.as_str());
                             self.remap_recent_exact(&old_path, page.path.as_str());
                         }
-                        self.doc = Some(EditorDoc::from_page(page));
+                        self.install_page_doc(page);
                         if self.backlinks_open {
                             self.refresh_backlinks();
                         }
@@ -2697,7 +2910,7 @@ impl RainApp {
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
-                    self.doc = Some(EditorDoc::from_page(page));
+                    self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
                     self.refresh_pages();
                     self.refresh_tags();
@@ -2771,7 +2984,7 @@ impl RainApp {
                     self.remap_recent_exact(from.as_str(), page.path.as_str());
                     if self.doc.as_ref().is_some_and(|d| d.path == from) {
                         self.set_last_open(page.path.as_str());
-                        self.doc = Some(EditorDoc::from_page(page));
+                        self.install_page_doc(page);
                     }
                     self.refresh_pages();
                     self.refresh_home_todos();
@@ -2943,7 +3156,7 @@ impl RainApp {
                         && doc.path == page.path
                         && !doc.dirty
                     {
-                        self.doc = Some(EditorDoc::from_page(page));
+                        self.install_page_doc(page);
                     }
                     self.home.capture_feedback = Some(summary);
                     self.refresh_pages();
@@ -2957,7 +3170,7 @@ impl RainApp {
                         && doc.path == updated.path
                         && !doc.dirty
                     {
-                        self.doc = Some(EditorDoc::from_page(updated));
+                        self.install_page_doc(updated);
                     }
                     self.refresh_pages();
                     self.refresh_tags();
@@ -2980,7 +3193,7 @@ impl RainApp {
                     self.bump_pages_mutation();
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
-                    self.doc = Some(EditorDoc::from_page(page));
+                    self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
                     self.refresh_pages();
                     self.refresh_folders();
@@ -3005,7 +3218,7 @@ impl RainApp {
                     self.pending_sheet_target = None;
                     self.set_last_open(page.path.as_str());
                     self.record_recent(page.path.as_str());
-                    self.doc = Some(EditorDoc::from_page(page));
+                    self.install_page_doc(page);
                     self.active_view = ActiveView::Editor;
                     self.refresh_home_todos();
                     if self.backlinks_open {
@@ -3044,7 +3257,7 @@ impl RainApp {
                         self.pending_sheet_target = None;
                         self.set_last_open(page.path.as_str());
                         self.record_recent(page.path.as_str());
-                        self.doc = Some(EditorDoc::from_page(page));
+                        self.install_page_doc(page);
                         self.active_view = ActiveView::Editor;
                         if self.backlinks_open {
                             self.refresh_backlinks();
@@ -3214,13 +3427,18 @@ impl RainApp {
     }
 
     /// Global key shortcut handler.
-    pub fn handle_global_key(&mut self, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    pub fn handle_global_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.renaming_item.is_some() && ev.key == Key::Enter {
             sidebar::submit_rename_bar(self);
             return true;
         }
         if ev.key == Key::Escape {
-            self.close_overlays();
+            if self.find.open && self.active_view == ActiveView::Editor && !self.has_modal_overlay()
+            {
+                self.close_find_bar(tx);
+            } else {
+                self.close_overlays();
+            }
             return true;
         }
         let ch = match &ev.key {
@@ -3233,6 +3451,19 @@ impl RainApp {
         let Some(c) = ch else {
             return false;
         };
+        if c == 'f'
+            && !ev.mods.shift
+            && self.active_view == ActiveView::Editor
+            && self.doc.is_some()
+        {
+            self.open_find_bar(ev.mods.alt, tx);
+            return true;
+        }
+        if c == 'g' && self.find.open && self.active_view == ActiveView::Editor {
+            let delta = if ev.mods.shift { -1 } else { 1 };
+            self.step_find(delta, tx);
+            return true;
+        }
         match (c, ev.mods.shift) {
             ('n', false) => {
                 self.create_untitled_page();
@@ -3255,21 +3486,13 @@ impl RainApp {
                 if self.active_view == ActiveView::Spreadsheet {
                     return true;
                 }
-                if let Some(doc) = self.doc.as_mut() {
-                    undo_doc(doc)
-                } else {
-                    false
-                }
+                self.undo_active_doc()
             }
             ('z', true) => {
                 if self.active_view == ActiveView::Spreadsheet {
                     return true;
                 }
-                if let Some(doc) = self.doc.as_mut() {
-                    redo_doc(doc)
-                } else {
-                    false
-                }
+                self.redo_active_doc()
             }
             ('k', false) => {
                 if self.palette_open {
@@ -3415,6 +3638,12 @@ fn poll(app: &mut RainApp, _now_s: f64, tx: &mut Tx) -> bool {
         }
     }
     let mut changed = app.drain_messages();
+    if (app.active_view != ActiveView::Editor || app.doc.is_none())
+        && (app.find.open || !app.find.matches.is_empty())
+    {
+        app.find = FindReplaceState::default();
+        changed = true;
+    }
     if app.ensure_doc_images_loaded() {
         changed = true;
     }
