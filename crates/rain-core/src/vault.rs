@@ -3853,16 +3853,25 @@ impl Vault {
         found.sort();
         found.dedup();
         let meta = self.load_folder_meta();
-        let mut out = Vec::with_capacity(found.len());
-        for path in found {
-            let entry = meta.get(&path);
-            out.push(self.folder_summary(
-                path,
-                entry.and_then(|m| m.icon.clone()),
-                entry.and_then(|m| m.color.clone()),
-            )?);
-        }
-        Ok(out)
+        // Listing every folder's files separately would read the whole vault once per folder.
+        let pages = self.index.all_paths()?;
+        let page_counts = descendant_counts(pages.iter().map(PagePath::as_str));
+        let mut sheets = Vec::new();
+        collect_spreadsheet_paths(&self.root, &self.root, &mut sheets)?;
+        let sheet_counts = descendant_counts(sheets.iter().map(SpreadsheetPath::as_str));
+        Ok(found
+            .into_iter()
+            .map(|path| {
+                let entry = meta.get(&path);
+                FolderSummary {
+                    icon: entry.and_then(|m| m.icon.clone()),
+                    color: entry.and_then(|m| m.color.clone()),
+                    page_count: page_counts.get(path.as_str()).copied().unwrap_or(0),
+                    spreadsheet_count: sheet_counts.get(path.as_str()).copied().unwrap_or(0),
+                    path,
+                }
+            })
+            .collect())
     }
 
     /// Creates a real directory in the vault and optionally stores its icon/color metadata.
@@ -5588,6 +5597,17 @@ fn collect_template_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Vaul
         }
     }
     Ok(())
+}
+
+/// Counts the files below every folder, at any depth, keyed by folder path.
+fn descendant_counts<'a>(files: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for file in files {
+        for (slash, _) in file.match_indices('/') {
+            *counts.entry(&file[..slash]).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 fn collect_vault_folders(
