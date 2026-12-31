@@ -22,7 +22,7 @@ use crate::spreadsheet::{CellRef, CellValue, ChangedRange, Sheet, SheetCellRef, 
 use crate::vault::VaultError;
 
 /// Schema version stored in SQLite `PRAGMA user_version`.
-pub const INDEX_USER_VERSION: u32 = 6;
+pub const INDEX_USER_VERSION: u32 = 7;
 
 /// Maximum hits returned for one Spreadsheet so its many rows cannot crowd out Pages.
 pub const MAX_HITS_PER_SPREADSHEET: usize = 5;
@@ -31,7 +31,8 @@ const ROW_PREVIEW_CHARS: usize = 160;
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE pages (
-    path       TEXT PRIMARY KEY,
+    id         INTEGER PRIMARY KEY,
+    path       TEXT NOT NULL UNIQUE,
     title      TEXT NOT NULL,
     rev        INTEGER NOT NULL DEFAULT 1,
     mtime_ns   INTEGER NOT NULL,
@@ -255,8 +256,7 @@ impl VaultIndex {
                 .conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for path in &to_remove {
-                tx.execute("DELETE FROM pages WHERE path = ?1", params![path])?;
-                tx.execute("DELETE FROM pages_fts WHERE path = ?1", params![path])?;
+                delete_page_in_tx(&tx, path)?;
                 report.removed += 1;
             }
             tx.commit()?;
@@ -473,11 +473,7 @@ impl VaultIndex {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM pages WHERE path = ?1", params![path.as_str()])?;
-        tx.execute(
-            "DELETE FROM pages_fts WHERE path = ?1",
-            params![path.as_str()],
-        )?;
+        delete_page_in_tx(&tx, path.as_str())?;
         tx.commit()?;
         if let Some(old_title) = old_title {
             let names = page_link_names(path, &old_title);
@@ -1254,7 +1250,7 @@ impl VaultIndex {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute(
+        let page_id: i64 = tx.query_row(
             "INSERT INTO pages (path, title, rev, mtime_ns, size_bytes, body_plain, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET
@@ -1263,7 +1259,8 @@ impl VaultIndex {
                 mtime_ns = excluded.mtime_ns,
                 size_bytes = excluded.size_bytes,
                 body_plain = excluded.body_plain,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             RETURNING id",
             params![
                 page.path.as_str(),
                 page.title,
@@ -1273,15 +1270,13 @@ impl VaultIndex {
                 body_plain,
                 updated_at,
             ],
+            |row| row.get(0),
         )?;
 
+        tx.execute("DELETE FROM pages_fts WHERE rowid = ?1", params![page_id])?;
         tx.execute(
-            "DELETE FROM pages_fts WHERE path = ?1",
-            params![page.path.as_str()],
-        )?;
-        tx.execute(
-            "INSERT INTO pages_fts (path, title, body) VALUES (?1, ?2, ?3)",
-            params![page.path.as_str(), page.title, body_plain],
+            "INSERT INTO pages_fts (rowid, path, title, body) VALUES (?1, ?2, ?3, ?4)",
+            params![page_id, page.path.as_str(), page.title, body_plain],
         )?;
 
         tx.execute(
@@ -3102,6 +3097,23 @@ fn escape_like(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Deletes a page and its search row. `pages_fts.rowid` equals `pages.id`, because finding the
+/// row by its unindexed `path` column would read the whole search table.
+fn delete_page_in_tx(conn: &Connection, path: &str) -> Result<(), rusqlite::Error> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM pages WHERE path = ?1",
+            params![path],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = id {
+        conn.execute("DELETE FROM pages_fts WHERE rowid = ?1", params![id])?;
+        conn.execute("DELETE FROM pages WHERE id = ?1", params![id])?;
+    }
+    Ok(())
 }
 
 fn insert_fts_content(conn: &Connection, content: &str) -> Result<i64, rusqlite::Error> {
