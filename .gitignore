@@ -3,3 +3,5 @@
 .DS_Store
 .rain/
 .tear-failures/
+site/public/
+site/.rubric/

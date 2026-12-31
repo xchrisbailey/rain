@@ -1,0 +1,106 @@
+name: Deploy Site
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('site-pr-{0}', github.event.pull_request.number) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build Site
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        id: pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Install Rubric CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUBRIC_VERSION="v0.4.0"
+          mkdir -p "$RUNNER_TEMP/rubric"
+          curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/xchrisbailey/rubric/main/install.sh" \
+            | sh -s -- --version "$RUBRIC_VERSION" --dir "$RUNNER_TEMP/rubric" --no-modify-path --no-completions
+          echo "$RUNNER_TEMP/rubric" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/rubric/rubric" --version
+
+      - name: Configure site URL and base_path for Pages
+        if: github.event_name != 'pull_request'
+        shell: bash
+        env:
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          PAGES_ORIGIN: ${{ steps.pages.outputs.origin }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          base_path = (os.environ.get("PAGES_BASE_PATH") or "").rstrip("/")
+          origin = (os.environ.get("PAGES_ORIGIN") or "https://xchrisbailey.github.io").rstrip("/")
+          site_url = f"{origin}{base_path}/"
+
+          cfg_path = Path("site/rubric.toml")
+          text = cfg_path.read_text(encoding="utf-8")
+
+          text = re.sub(r'^base_path\s*=.*\n?', '', text, flags=re.M)
+          text = f'base_path = "{base_path}"\n' + text
+
+          text = re.sub(
+              r'(\[site\][^\[]*?^url\s*=\s*)"[^"]*"',
+              lambda m: f'{m.group(1)}"{site_url}"',
+              text,
+              count=1,
+              flags=re.M | re.S,
+          )
+          cfg_path.write_text(text, encoding="utf-8")
+          print(f"Configured base_path={base_path!r} url={site_url!r}")
+          PY
+
+      - name: Build and verify site
+        shell: bash
+        run: |
+          set -euo pipefail
+          rubric build -r site --clean --minify --strict --stats
+          rubric check -r site --strict
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/public
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

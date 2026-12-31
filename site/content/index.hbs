@@ -1,0 +1,395 @@
+---
+title: "Rain — A cozy plain-text second brain"
+summary: "A native macOS second brain where humans and AI agents share plain Markdown Pages and plain-text Spreadsheets over an authoritative local server and 38 MCP tools."
+body_class: "surface-paper"
+---
+{{#partial src="nav" surface="sky"}}
+
+<section class="hero">
+  <div class="hero-clouds" aria-hidden="true">
+    <div class="cloud-puff cloud-puff-1"></div>
+    <div class="cloud-puff cloud-puff-2"></div>
+  </div>
+
+  <div class="hero-inner">
+    <div class="hero-icon-wrap">
+      <span class="hero-drop hero-drop-1" aria-hidden="true"></span>
+      <span class="hero-drop hero-drop-2" aria-hidden="true"></span>
+      <span class="hero-drop hero-drop-3" aria-hidden="true"></span>
+      <span class="hero-drop hero-drop-4" aria-hidden="true"></span>
+      <rubric:image src="img/app-icon.png" widths="256,512" sizes="152px" loading="eager" fetchpriority="high" class="hero-icon" alt="Rain app icon showing a smiling pastel cloud dropping colorful raindrops into an open cream notebook" />
+    </div>
+
+    <h1 class="hero-title">A cozy second brain made of <span class="accent-word">plain text</span>.</h1>
+    <p class="hero-lead">Native macOS notes, real formula spreadsheets, and 38 MCP tools sharing one calm local folder. No Electron, no mystery database, and your AI agents play nicely right beside you.</p>
+
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="{{ $site.releases_url }}" rel="noopener">Download for Mac</a>
+      <a class="btn btn-secondary" href="{{ $site.base_path }}/docs/">Read the Handbook</a>
+      <a class="btn btn-soft" href="{{ $site.base_path }}/docs/mcp-and-skill/">MCP &amp; Skill Guide</a>
+    </div>
+
+    <div class="quickstart" data-quick-root>
+      <div class="quickstart-tabs" role="group" aria-label="Quickstart command">
+        <button type="button" class="quick-tab is-active" data-quick-btn data-cmd="rain mcp" aria-pressed="true">MCP</button>
+        <button type="button" class="quick-tab" data-quick-btn data-cmd="curl -fsSL https://raw.githubusercontent.com/xchrisbailey/rain/main/docs/skills/rain/SKILL.md" aria-pressed="false">Skill</button>
+        <button type="button" class="quick-tab" data-quick-btn data-cmd="{{ $site.build_cmd }}" aria-pressed="false">Build</button>
+      </div>
+      <div class="quickstart-row">
+        <code class="quickstart-cmd"><span class="quickstart-prompt">$</span><span data-quick-cmd>rain mcp</span></code>
+        <button type="button" class="copy-btn" data-quick-copy data-copy="rain mcp" data-label="Copy">Copy</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band band-tight" aria-label="At a glance">
+  <div class="glance-grid">
+    <div class="glance-card">
+      <span class="glance-dot" aria-hidden="true"></span>
+      <div class="glance-value">Plain-Text Vault</div>
+      <p class="glance-desc">GFM <code>.md</code> Pages and UTF-8 <code>.sheet</code> Spreadsheets live in <code>~/Documents/Rain</code>.</p>
+    </div>
+    <div class="glance-card">
+      <span class="glance-dot" aria-hidden="true"></span>
+      <div class="glance-value">38 MCP Tools</div>
+      <p class="glance-desc">Stdio <code>rain mcp</code>, Streamable HTTP <code>/mcp</code>, <code>--json</code> CLI, and a drop-in <code>SKILL.md</code>.</p>
+    </div>
+    <div class="glance-card">
+      <span class="glance-dot" aria-hidden="true"></span>
+      <div class="glance-value">Native Rust + Rune</div>
+      <p class="glance-desc">GPU-rendered macOS app with <code>unsafe_code = "forbid"</code> and zero Electron bloat.</p>
+    </div>
+    <div class="glance-card">
+      <span class="glance-dot" aria-hidden="true"></span>
+      <div class="glance-value">Disposable Index</div>
+      <p class="glance-desc">SQLite WAL + FTS5 at <code>.rain/index.db</code>. Delete it anytime—Rain rebuilds from disk.</p>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="peek" aria-labelledby="peek-title" data-notebook-root>
+  <div class="section-head">
+    <span class="pill-tag pill-sun">Open the notebook</span>
+    <h2 id="peek-title">Peek inside your vault</h2>
+    <p>Everything stays readable on disk, friendly in Git diffs, and instantly structured inside Rain and over MCP.</p>
+  </div>
+
+  <div class="notebook-controls" role="tablist" aria-label="Vault item previews">
+    <button type="button" class="notebook-tab is-active" role="tab" aria-selected="true" tabindex="0" data-notebook-btn="page">Markdown Page</button>
+    <button type="button" class="notebook-tab" role="tab" aria-selected="false" tabindex="-1" data-notebook-btn="sheet">Plain-Text Sheet</button>
+    <button type="button" class="notebook-tab" role="tab" aria-selected="false" tabindex="-1" data-notebook-btn="agent">MCP &amp; CLI</button>
+  </div>
+
+  <div class="notebook-cover">
+    <div class="notebook-ribbon" aria-hidden="true"></div>
+
+    <!-- Panel 1: Markdown Page -->
+    <div class="notebook-spread notebook-panel" role="tabpanel" data-notebook-panel="page">
+      <div class="notebook-page notebook-page-left">
+        <div class="page-label">
+          <span>Projects/Launch.md</span>
+          <span class="page-chip">On disk</span>
+        </div>
+        <pre class="notebook-code"><code><span class="c">---</span>
+<span class="k">title</span>: Launch Picnic
+<span class="k">tags</span>: [work/rain, summer]
+<span class="c">---</span>
+
+<span class="m"># Launch Picnic</span>
+
+Tracking snacks and budget in
+<span class="s">[[Household/Budget.sheet|Budget]]</span>.
+
+<span class="p">- [x]</span> Pick a sunny Saturday #work/rain
+<span class="p">- [ ]</span> Pack sparkling water
+<span class="p">- [ ]</span> Share playlist with the team</code></pre>
+      </div>
+      <div class="notebook-page notebook-page-right">
+        <div class="page-label">
+          <span>What Rain indexes</span>
+          <span class="page-chip page-chip-mint">Automatic</span>
+        </div>
+        <div class="preview-stack">
+          <div class="preview-card">
+            <div class="preview-card-title">Aggregated Todos</div>
+            <div class="preview-todo"><span class="todo-box is-done">✓</span><span>Pick a sunny Saturday</span></div>
+            <div class="preview-todo"><span class="todo-box"></span><span>Pack sparkling water</span></div>
+            <div class="preview-todo"><span class="todo-box"></span><span>Share playlist with the team</span></div>
+          </div>
+          <div class="preview-card">
+            <div class="preview-card-title">Links &amp; Tags</div>
+            <div>
+              <span class="preview-link-pill">→ Household/Budget.sheet</span>
+            </div>
+            <div style="margin-top:0.35rem;">
+              <span class="preview-tag-pill">#work/rain</span>
+              <span class="preview-tag-pill">#summer</span>
+            </div>
+          </div>
+          <p class="preview-note">No HTML-comment block IDs, ever. External frontmatter-free Markdown files stay untouched on read, and unknown GFM blocks round-trip cleanly.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Panel 2: Plain-Text Spreadsheet -->
+    <div class="notebook-spread notebook-panel" role="tabpanel" data-notebook-panel="sheet" hidden>
+      <div class="notebook-page notebook-page-left">
+        <div class="page-label">
+          <span>Household/Budget.sheet</span>
+          <span class="page-chip page-chip-sun">UTF-8 text</span>
+        </div>
+        <pre class="notebook-code"><code><span class="c"># rain-spreadsheet 1</span>
+
+<span class="k">@sheet</span> Budget
+<span class="k">@frozen</span> rows=1
+<span class="k">@format</span> B2:C4 num=<span class="s">"$#,##0.00"</span>
+<span class="k">@rows</span> 1
+Category	Planned	Actual
+Rent	1450	1450
+Groceries	600	512.4
+Total	<span class="m">=SUM(B2:B3)</span>	<span class="m">=SUM(C2:C3)</span></code></pre>
+      </div>
+      <div class="notebook-page notebook-page-right">
+        <div class="page-label">
+          <span>Calculated by Rain Server</span>
+          <span class="page-chip page-chip-mint">IronCalc</span>
+        </div>
+        <div class="preview-stack">
+          <div class="mini-sheet-wrap">
+            <table class="mini-sheet" aria-label="Calculated budget spreadsheet preview">
+              <thead>
+                <tr>
+                  <th class="col-idx"></th>
+                  <th>Category</th>
+                  <th class="num">Planned</th>
+                  <th class="num">Actual</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="col-idx">2</td>
+                  <td>Rent</td>
+                  <td class="num">$1,450.00</td>
+                  <td class="num">$1,450.00</td>
+                </tr>
+                <tr>
+                  <td class="col-idx">3</td>
+                  <td>Groceries</td>
+                  <td class="num">$600.00</td>
+                  <td class="num">$512.40</td>
+                </tr>
+                <tr class="total-row">
+                  <td class="col-idx">4</td>
+                  <td>Total</td>
+                  <td class="num">$2,050.00</td>
+                  <td class="num">$1,962.40</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="preview-note">Every edit lands as an atomic <strong>Edit Batch</strong> checked against <code>base_rev</code>. Two writers changing different cells don't even collide—only overlapping cells or structural shifts refuse.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Panel 3: MCP & CLI -->
+    <div class="notebook-spread notebook-panel" role="tabpanel" data-notebook-panel="agent" hidden>
+      <div class="notebook-page notebook-page-left">
+        <div class="page-label">
+          <span>Agent call</span>
+          <span class="page-chip page-chip-coral">MCP / CLI</span>
+        </div>
+        <pre class="notebook-code"><code><span class="c"># Toggle a todo or query by tag</span>
+rain todo list --tag work --open --json
+
+<span class="c"># Or batch-edit a sheet via MCP</span>
+{
+  <span class="k">"name"</span>: <span class="s">"edit_spreadsheet"</span>,
+  <span class="k">"arguments"</span>: {
+    <span class="k">"path"</span>: <span class="s">"Household/Budget.sheet"</span>,
+    <span class="k">"base_rev"</span>: 42,
+    <span class="k">"ops"</span>: [{
+      <span class="k">"op"</span>: <span class="s">"set_cells"</span>,
+      <span class="k">"sheet"</span>: <span class="s">"Budget"</span>,
+      <span class="k">"cells"</span>: { <span class="k">"C3"</span>: 498.75 }
+    }]
+  }
+}</code></pre>
+      </div>
+      <div class="notebook-page notebook-page-right">
+        <div class="page-label">
+          <span>Structured response</span>
+          <span class="page-chip page-chip-mint">Live sync</span>
+        </div>
+        <div class="preview-stack">
+          <pre class="notebook-code"><code>{
+  <span class="k">"rev"</span>: 43,
+  <span class="k">"changed"</span>: [
+    { <span class="k">"cell"</span>: <span class="s">"Budget!C3"</span>, <span class="k">"displayed"</span>: <span class="s">"$498.75"</span> },
+    { <span class="k">"cell"</span>: <span class="s">"Budget!C4"</span>, <span class="k">"displayed"</span>: <span class="s">"$1,948.75"</span> }
+  ],
+  <span class="k">"changed_total"</span>: 2,
+  <span class="k">"new_errors"</span>: []
+}</code></pre>
+          <p class="preview-note">Stale revisions return <code>kind:"conflict"</code> with the exact changed cells and <code>current_rev</code>, while fresh writes broadcast instantly over WebSocket <code>/v1/events</code> to your open Rain window.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="features-title">
+  <div class="section-head">
+    <span class="pill-tag pill-blue">What's inside</span>
+    <h2 id="features-title">Everything you want in one calm folder</h2>
+    <p>Thoughtful everyday tools without turning your notes into a bloated web app.</p>
+  </div>
+
+  <div class="feature-grid">
+    <article class="feature-card">
+      <div class="feature-icon fi-blue">[[ ]]</div>
+      <h3>Links, Backlinks &amp; Graph</h3>
+      <p>Connect notes and sheets with <code>[[Wikilinks]]</code>, explore connections in Graph View (<code>Cmd+Shift+G</code>), keep Daily Notes (<code>Cmd+D</code>), and spin up reusable Templates.</p>
+    </article>
+
+    <article class="feature-card">
+      <div class="feature-icon fi-sun">=SUM</div>
+      <h3>Plain-Text Spreadsheets</h3>
+      <p>Real IronCalc formulas, <code>fill</code>, <code>sort</code>, conditional formatting, bar/line/pie charts, Kept Values for imported formulas, and clean <code>.xlsx</code> / <code>.csv</code> import &amp; export.</p>
+    </article>
+
+    <article class="feature-card">
+      <div class="feature-icon fi-coral">MCP</div>
+      <h3>Agent-Native Tools &amp; Skill</h3>
+      <p>38 MCP tools over stdio or Streamable HTTP <code>/mcp</code>, <code>rain://page/&lt;path&gt;</code> resources, uniform <code>--json</code> CLI envelopes, and a ready-to-use <code>SKILL.md</code>.</p>
+    </article>
+
+    <article class="feature-card">
+      <div class="feature-icon fi-mint">QR</div>
+      <h3>Server &amp; Tailscale Pairing</h3>
+      <p>Runs embedded in-process locally or standalone via <code>rain serve --tailscale</code>. Pair other devices with single-use 128-bit QR codes and revocable SHA-256 tokens.</p>
+    </article>
+
+    <article class="feature-card">
+      <div class="feature-icon fi-lav">GIT</div>
+      <h3>Clip, Import, Export &amp; Git</h3>
+      <p>Clip web pages with <code>rain clip</code>, import Obsidian vaults via <code>rain import-vault</code>, export standalone HTML or pure-Rust PDFs, and snapshot with <code>rain git sync</code>.</p>
+    </article>
+
+    <article class="feature-card">
+      <div class="feature-icon fi-blue">CAL</div>
+      <h3>Calendars &amp; Soft Trash</h3>
+      <p>Sync macOS EventKit calendars straight into event notes, drop files into <code>attachments/</code>, and delete safely into <code>.rain/trash/</code> with one-step restore.</p>
+    </article>
+  </div>
+</section>
+
+<section class="band" aria-labelledby="themes-title">
+  <div class="section-head">
+    <span class="pill-tag pill-coral">Four moods</span>
+    <h2 id="themes-title">Pick your paper, light or dark</h2>
+    <p>Cycle between Rain's four built-in themes anytime with <code>Cmd+Shift+T</code>, each paired with both light and dark modes.</p>
+  </div>
+
+  <div class="theme-controls">
+    <div class="theme-group" role="group" aria-label="Theme preset">
+      <button type="button" class="theme-btn" data-theme-preset="atelier" aria-pressed="false">Atelier</button>
+      <button type="button" class="theme-btn is-active" data-theme-preset="sunshower" aria-pressed="true">Sunshower</button>
+      <button type="button" class="theme-btn" data-theme-preset="cloudberry" aria-pressed="false">Cloudberry</button>
+      <button type="button" class="theme-btn" data-theme-preset="greenhouse" aria-pressed="false">Greenhouse</button>
+    </div>
+    <div class="theme-group" role="group" aria-label="Appearance mode">
+      <button type="button" class="theme-btn is-active" data-theme-mode="light" aria-pressed="true">Light</button>
+      <button type="button" class="theme-btn" data-theme-mode="dark" aria-pressed="false">Dark</button>
+    </div>
+  </div>
+
+  <div class="theme-stage" data-theme-stage data-preset="sunshower" data-mode="light">
+    <div class="tm-window-bar">
+      <span class="tm-lights" aria-hidden="true"><span></span><span></span><span></span></span>
+      <span class="tm-status" data-theme-status>Sunshower Glass · light</span>
+    </div>
+    <div class="tm-body">
+      <div class="tm-sidebar" aria-hidden="true">
+        <div class="tm-side-item is-active">Daily · Dec 30</div>
+        <div class="tm-side-item">Projects / Launch</div>
+        <div class="tm-side-item">Household / Budget.sheet</div>
+        <div class="tm-side-item">All Todos</div>
+      </div>
+      <div class="tm-editor">
+        <div class="tm-card">
+          <h4>Good morning, Rain</h4>
+          <p>Fresh coffee, tidy inbox, and two backlinks waiting on your Launch note. Press <code>Cmd+K</code> to jump anywhere in milliseconds.</p>
+          <span class="tm-pill">[[Budget.sheet]] · 3 open todos</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="agents" aria-labelledby="agents-title">
+  <div class="section-head">
+    <span class="pill-tag pill-mint">For AI agents</span>
+    <h2 id="agents-title">Hook up your agent in 60 seconds</h2>
+    <p>Works whether <code>Rain.app</code> is open or closed. Auto-discovers a running server or falls back cleanly to local <code>rain-core</code>.</p>
+  </div>
+
+  <div class="agent-grid">
+    <div class="agent-card">
+      <h3>1. Connect MCP</h3>
+      <p>Point any MCP-compatible client at <code>rain mcp</code> over stdio, or call <code>POST http://127.0.0.1:7426/mcp</code> with your bearer token.</p>
+      <div class="code-card">
+        <div class="code-card-head">
+          <span>mcpServers config</span>
+          <button type="button" class="copy-btn" data-copy='{"mcpServers":{"rain":{"command":"rain","args":["mcp"]}}}' data-label="Copy">Copy</button>
+        </div>
+        <pre><code>{
+  "mcpServers": {
+    "rain": {
+      "command": "rain",
+      "args": ["mcp"]
+    }
+  }
+}</code></pre>
+      </div>
+      <div class="agent-links">
+        <a href="{{ $site.base_path }}/docs/mcp-and-skill/">See all 38 MCP tools &rarr;</a>
+      </div>
+    </div>
+
+    <div class="agent-card">
+      <h3>2. Give it the Rain Skill</h3>
+      <p>Rain ships a focused <code>SKILL.md</code> that teaches agents about <code>--json</code> envelopes, reading <code>base_rev</code> before editing, Edit Batches, and safe conflict recovery.</p>
+      <div class="code-card">
+        <div class="code-card-head">
+          <span>shell</span>
+          <button type="button" class="copy-btn" data-copy="mkdir -p ~/.agents/skills/rain && curl -fsSL https://raw.githubusercontent.com/xchrisbailey/rain/main/docs/skills/rain/SKILL.md -o ~/.agents/skills/rain/SKILL.md" data-label="Copy">Copy</button>
+        </div>
+        <pre><code>mkdir -p ~/.agents/skills/rain &amp;&amp; \
+curl -fsSL \
+  https://raw.githubusercontent.com/xchrisbailey/rain/main/docs/skills/rain/SKILL.md \
+  -o ~/.agents/skills/rain/SKILL.md</code></pre>
+      </div>
+      <div class="agent-links">
+        <a href="{{ $site.skill_url }}" rel="noopener">View SKILL.md on GitHub &rarr;</a>
+        <a href="{{ $site.base_path }}/docs/cli-reference/">CLI Reference &rarr;</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="cta-band">
+  <div class="cta-card">
+    <div>
+      <h2>Ready to dive into the handbook?</h2>
+      <p>Six short, searchable chapters covering setup, pages, spreadsheets, MCP &amp; skills, CLI, and architecture.</p>
+    </div>
+    <div style="display:flex; flex-wrap:wrap; gap:0.7rem;">
+      <a class="btn btn-primary" href="{{ $site.base_path }}/docs/">Browse Handbook &rarr;</a>
+      <a class="btn btn-secondary" href="{{ $site.repo }}" rel="noopener">GitHub Repo</a>
+    </div>
+  </div>
+</section>
+
+{{#partial src="footer"}}
