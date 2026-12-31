@@ -3,7 +3,13 @@ name: Verify
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "site/**"
+      - ".github/workflows/site.yml"
   pull_request:
+    paths-ignore:
+      - "site/**"
+      - ".github/workflows/site.yml"
 
 jobs:
   verify:

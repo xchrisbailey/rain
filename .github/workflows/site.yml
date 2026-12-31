@@ -7,6 +7,10 @@ on:
     paths:
       - "site/**"
       - ".github/workflows/site.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - ".github/workflows/site.yml"
   workflow_dispatch:
 
 permissions:
@@ -15,8 +19,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: "pages"
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('site-pr-{0}', github.event.pull_request.number) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -28,6 +32,7 @@ jobs:
 
       - name: Configure GitHub Pages
         id: pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Install Rubric CLI
@@ -42,6 +47,7 @@ jobs:
           "$RUNNER_TEMP/rubric/rubric" --version
 
       - name: Configure site URL and base_path for Pages
+        if: github.event_name != 'pull_request'
         shell: bash
         env:
           PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
@@ -81,6 +87,7 @@ jobs:
           rubric check -r site --strict
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: site/public
@@ -88,6 +95,7 @@ jobs:
   deploy:
     name: Deploy to GitHub Pages
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     environment:
       name: github-pages
