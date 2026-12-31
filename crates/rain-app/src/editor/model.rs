@@ -728,6 +728,7 @@ impl EditorDoc {
     /// Restores an [`EditorSnapshot`].
     pub fn restore_snapshot(&mut self, snap: EditorSnapshot) {
         let highlight_dark = self.highlight_dark.unwrap_or(false);
+        let had_block_focus = self.blocks.iter().any(|b| b.edit.focused);
         self.title_edit = TextEdit::new(snap.title);
         self.frontmatter = snap.frontmatter;
         self.properties.sync_editors_from(&self.frontmatter.extra);
@@ -747,6 +748,9 @@ impl EditorDoc {
             let c = snap.caret.min(b.edit.text.len());
             b.edit.anchor = c;
             b.edit.focus = c;
+            if had_block_focus && b.is_text_editable() {
+                b.edit.focused = true;
+            }
         }
         self.slash_menu = None;
         self.wikilink_menu = None;

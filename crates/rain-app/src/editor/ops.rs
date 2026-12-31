@@ -24,68 +24,85 @@ pub fn check_live_prefix(doc: &mut EditorDoc, idx: usize) -> bool {
     let Some(block) = doc.blocks.get(idx) else {
         return false;
     };
-    if !matches!(block.kind, EditorBlockKind::Paragraph) {
-        return false;
-    }
-
     let text = block.edit.text.clone();
-    let conversion: Option<(EditorBlockKind, usize)> = if let Some(rest) = text.strip_prefix("### ")
-    {
-        Some((
-            EditorBlockKind::Heading { level: 3 },
-            text.len() - rest.len(),
-        ))
-    } else if let Some(rest) = text.strip_prefix("## ") {
-        Some((
-            EditorBlockKind::Heading { level: 2 },
-            text.len() - rest.len(),
-        ))
-    } else if let Some(rest) = text.strip_prefix("# ") {
-        Some((
-            EditorBlockKind::Heading { level: 1 },
-            text.len() - rest.len(),
-        ))
-    } else if let Some(rest) = text.strip_prefix("- [ ] ") {
-        Some((
-            EditorBlockKind::Todo { checked: false },
-            text.len() - rest.len(),
-        ))
-    } else if let Some(rest) = text
-        .strip_prefix("- [x] ")
-        .or_else(|| text.strip_prefix("- [X] "))
-    {
-        Some((
-            EditorBlockKind::Todo { checked: true },
-            text.len() - rest.len(),
-        ))
-    } else if let Some(rest) = text.strip_prefix("[] ") {
-        Some((
-            EditorBlockKind::Todo { checked: false },
-            text.len() - rest.len(),
-        ))
-    } else if let Some(rest) = text
-        .strip_prefix("[x] ")
-        .or_else(|| text.strip_prefix("[X] "))
-    {
-        Some((
-            EditorBlockKind::Todo { checked: true },
-            text.len() - rest.len(),
-        ))
-    } else if let Some(rest) = text.strip_prefix("- ") {
-        Some((EditorBlockKind::Bullet, text.len() - rest.len()))
-    } else if let Some(rest) = text.strip_prefix("1. ") {
-        Some((EditorBlockKind::Numbered, text.len() - rest.len()))
-    } else if let Some(rest) = text.strip_prefix("> ") {
-        Some((EditorBlockKind::Quote, text.len() - rest.len()))
-    } else if text == "---" {
-        Some((EditorBlockKind::Divider, text.len()))
-    } else if let Some(lang) = text.strip_prefix("```") {
-        let trimmed = lang.trim();
-        let language = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        Some((EditorBlockKind::Code { language }, text.len()))
-    } else {
-        None
-    };
+    let conversion: Option<(EditorBlockKind, usize)> =
+        if matches!(block.kind, EditorBlockKind::Bullet) {
+            if let Some(rest) = text
+                .strip_prefix("[ ] ")
+                .or_else(|| text.strip_prefix("[] "))
+            {
+                Some((
+                    EditorBlockKind::Todo { checked: false },
+                    text.len() - rest.len(),
+                ))
+            } else {
+                text.strip_prefix("[x] ")
+                    .or_else(|| text.strip_prefix("[X] "))
+                    .map(|rest| {
+                        (
+                            EditorBlockKind::Todo { checked: true },
+                            text.len() - rest.len(),
+                        )
+                    })
+            }
+        } else if !matches!(block.kind, EditorBlockKind::Paragraph) {
+            return false;
+        } else if let Some(rest) = text.strip_prefix("### ") {
+            Some((
+                EditorBlockKind::Heading { level: 3 },
+                text.len() - rest.len(),
+            ))
+        } else if let Some(rest) = text.strip_prefix("## ") {
+            Some((
+                EditorBlockKind::Heading { level: 2 },
+                text.len() - rest.len(),
+            ))
+        } else if let Some(rest) = text.strip_prefix("# ") {
+            Some((
+                EditorBlockKind::Heading { level: 1 },
+                text.len() - rest.len(),
+            ))
+        } else if let Some(rest) = text.strip_prefix("- [ ] ") {
+            Some((
+                EditorBlockKind::Todo { checked: false },
+                text.len() - rest.len(),
+            ))
+        } else if let Some(rest) = text
+            .strip_prefix("- [x] ")
+            .or_else(|| text.strip_prefix("- [X] "))
+        {
+            Some((
+                EditorBlockKind::Todo { checked: true },
+                text.len() - rest.len(),
+            ))
+        } else if let Some(rest) = text.strip_prefix("[] ") {
+            Some((
+                EditorBlockKind::Todo { checked: false },
+                text.len() - rest.len(),
+            ))
+        } else if let Some(rest) = text
+            .strip_prefix("[x] ")
+            .or_else(|| text.strip_prefix("[X] "))
+        {
+            Some((
+                EditorBlockKind::Todo { checked: true },
+                text.len() - rest.len(),
+            ))
+        } else if let Some(rest) = text.strip_prefix("- ") {
+            Some((EditorBlockKind::Bullet, text.len() - rest.len()))
+        } else if let Some(rest) = text.strip_prefix("1. ") {
+            Some((EditorBlockKind::Numbered, text.len() - rest.len()))
+        } else if let Some(rest) = text.strip_prefix("> ") {
+            Some((EditorBlockKind::Quote, text.len() - rest.len()))
+        } else if text == "---" {
+            Some((EditorBlockKind::Divider, text.len()))
+        } else if let Some(lang) = text.strip_prefix("```") {
+            let trimmed = lang.trim();
+            let language = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            Some((EditorBlockKind::Code { language }, text.len()))
+        } else {
+            None
+        };
 
     let Some((new_kind, strip_len)) = conversion else {
         return false;
@@ -94,6 +111,7 @@ pub fn check_live_prefix(doc: &mut EditorDoc, idx: usize) -> bool {
     let snap = doc.snapshot();
     doc.undo.push_before_edit(snap);
 
+    let was_focused = doc.blocks[idx].edit.focused;
     let block = &mut doc.blocks[idx];
     let remainder = if strip_len <= block.edit.text.len() {
         block.edit.text[strip_len..].to_owned()
@@ -105,22 +123,30 @@ pub fn check_live_prefix(doc: &mut EditorDoc, idx: usize) -> bool {
         block.edit = TextEdit::new("");
         // Ensure user can keep typing right after a newly created divider.
         let new_id = doc.fresh_block_id();
+        let mut next_edit = TextEdit::new("").rich();
+        next_edit.focused = was_focused;
         doc.blocks.insert(
             idx + 1,
             EditorBlock {
                 id: new_id,
                 indent: 0,
                 kind: EditorBlockKind::Paragraph,
-                edit: TextEdit::new("").rich(),
+                edit: next_edit,
             },
         );
         doc.focused_block = idx + 1;
     } else if matches!(block.kind, EditorBlockKind::Code { .. }) {
-        block.edit = TextEdit::new("").allow_color(true);
+        let mut edit = TextEdit::new("").allow_color(true);
+        edit.focused = was_focused;
+        block.edit = edit;
+        doc.focused_block = idx;
     } else {
-        block.edit = markdown_to_text_edit(&remainder);
-        block.edit.anchor = 0;
-        block.edit.focus = 0;
+        let mut edit = markdown_to_text_edit(&remainder);
+        edit.anchor = 0;
+        edit.focus = 0;
+        edit.focused = was_focused;
+        block.edit = edit;
+        doc.focused_block = idx;
     }
     doc.slash_menu = None;
     doc.mark_dirty();
@@ -310,6 +336,7 @@ pub fn backspace_at_start(doc: &mut EditorDoc, idx: usize) -> Option<usize> {
     let clamped = clamp_boundary(&prev.edit.text, join_pos);
     prev.edit.anchor = clamped;
     prev.edit.focus = clamped;
+    prev.edit.focused = removed.edit.focused;
     doc.focused_block = idx - 1;
     doc.mark_dirty();
     Some(idx - 1)
@@ -565,7 +592,8 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
         },
     };
 
-    let edit = match &kind {
+    let was_focused = doc.blocks[idx].edit.focused;
+    let mut edit = match &kind {
         EditorBlockKind::Quote if matches!(cmd, SlashCommand::Callout) => {
             let mut edit = TextEdit::new("[!note] ").rich();
             let end = edit.text.len();
@@ -581,17 +609,25 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
         } => TextEdit::new(body.clone()),
         _ => TextEdit::new("").rich(),
     };
+    if !matches!(
+        cmd,
+        SlashCommand::Divider | SlashCommand::Table | SlashCommand::Image
+    ) {
+        edit.focused = was_focused;
+    }
     doc.blocks[idx].kind = kind;
     doc.blocks[idx].edit = edit;
     if matches!(cmd, SlashCommand::Divider) {
         let new_id = doc.fresh_block_id();
+        let mut next_edit = TextEdit::new("").rich();
+        next_edit.focused = was_focused;
         doc.blocks.insert(
             idx + 1,
             EditorBlock {
                 id: new_id,
                 indent: 0,
                 kind: EditorBlockKind::Paragraph,
-                edit: TextEdit::new("").rich(),
+                edit: next_edit,
             },
         );
         doc.focused_block = idx + 1;

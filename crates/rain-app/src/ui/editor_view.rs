@@ -1553,15 +1553,23 @@ fn render_block_row(
                 .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
                     handle_block_key(app, &id_key, ev, tx)
                 })
-                .on_input_change(move |app: &mut RainApp, _tx| {
+                .on_input_change(move |app: &mut RainApp, tx| {
+                    let mut converted_focus_key = None;
+                    let is_dark = app.effective_is_dark();
                     if let Some(doc) = app.doc.as_mut()
                         && let Some(pos) = doc.blocks.iter().position(|b| b.id == id_chg)
                     {
                         doc.clear_block_selection();
-                        check_live_prefix(doc, pos);
+                        if check_live_prefix(doc, pos) {
+                            apply_code_highlights(doc, is_dark);
+                            converted_focus_key = Some(block_focus_key(doc, doc.focused_block));
+                        }
                         sync_slash_menu(doc, pos);
                         sync_wikilink_menu(doc, pos);
                         doc.mark_dirty();
+                    }
+                    if let Some(key) = converted_focus_key {
+                        tx.focus(key, false);
                     }
                     app.sync_find_matches_after_edit();
                 });
@@ -1621,24 +1629,32 @@ fn render_block_row(
                 }
                 EditorBlockKind::Bullet => {
                     r = r.child(
-                        el().w(18.0).pt(2.0).center().child(
-                            text("•")
-                                .font(TextStyle::new(15.0, 700.0).family(Family::Sans))
-                                .color(palette.fg_muted),
-                        ),
+                        el().key(format!("bullet-marker-{id}"))
+                            .w(18.0)
+                            .pt(2.0)
+                            .center()
+                            .child(
+                                text("•")
+                                    .font(TextStyle::new(15.0, 700.0).family(Family::Sans))
+                                    .color(palette.fg_muted),
+                            ),
                     );
                 }
                 EditorBlockKind::Numbered => {
                     r = r.child(
-                        el().min_w(20.0).pt(3.0).child(
-                            text(format!("{ordinal}."))
-                                .font(TextStyle::new(13.5, 500.0).family(Family::Sans))
-                                .color(palette.fg_muted),
-                        ),
+                        el().key(format!("num-marker-{id}"))
+                            .min_w(20.0)
+                            .pt(3.0)
+                            .child(
+                                text(format!("{ordinal}."))
+                                    .font(TextStyle::new(13.5, 500.0).family(Family::Sans))
+                                    .color(palette.fg_muted),
+                            ),
                     );
                 }
                 EditorBlockKind::Quote => {
                     let mut bar = el()
+                        .key(format!("quote-bar-{id}"))
                         .w(3.0)
                         .min_h(20.0)
                         .radius(2.0)

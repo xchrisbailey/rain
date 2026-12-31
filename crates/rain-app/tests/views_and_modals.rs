@@ -8339,3 +8339,176 @@ fn settings_git_backups_init_snapshot_sync_and_theme_layout() {
         }
     }
 }
+
+#[test]
+fn editor_markdown_prefix_and_slash_commands_preserve_focus() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    let path = PagePath::new("List Focus.md").unwrap();
+    let create_path = path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(create_path, Some("List Focus".into()), Some(String::new()));
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "List Focus.md")
+    });
+    rt.frame(1.0 / 60.0);
+
+    // 1. Live Markdown prefixes: `- `, `1. `, `# `, `- [ ] `, `> `, ```` ``` ````, `---`
+    let cases: &[(&str, &str)] = &[
+        ("- ", "bullet item"),
+        ("1. ", "numbered item"),
+        ("# ", "heading item"),
+        ("- [ ] ", "todo item"),
+        ("> ", "quoted item"),
+        ("```", "let x = 1;"),
+        ("---", "after divider"),
+    ];
+    for &(prefix, follow_up) in cases {
+        let idx = rt.state.doc.as_ref().unwrap().blocks.len() - 1;
+        let block_id = rt.state.doc.as_ref().unwrap().blocks[idx].id.clone();
+        let block_key = EditorDoc::block_key(&block_id);
+        rt.click(&block_key);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some(block_key.as_str()) && e.focused),
+            "block should be focused before typing prefix {prefix:?}"
+        );
+
+        type_text(&mut rt, prefix);
+        rt.frame(1.0 / 60.0);
+
+        let focused_idx = rt.state.doc.as_ref().unwrap().focused_block;
+        let expected_id = rt.state.doc.as_ref().unwrap().blocks[focused_idx]
+            .id
+            .clone();
+        let expected_key = EditorDoc::block_key(&expected_id);
+        let focused_el = rt.elements().into_iter().find(|e| e.focused);
+        assert!(
+            focused_el
+                .as_ref()
+                .is_some_and(|e| e.key.as_deref() == Some(expected_key.as_str())),
+            "focus lost after typing prefix {prefix:?}: expected {expected_key:?}, got {:?}",
+            focused_el.map(|e| e.key)
+        );
+        assert!(
+            rt.state.doc.as_ref().unwrap().blocks[focused_idx]
+                .edit
+                .focused,
+            "TextEdit::focused should remain true after prefix {prefix:?}"
+        );
+
+        type_text(&mut rt, follow_up);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.doc.as_ref().unwrap().blocks[focused_idx].edit.text,
+            follow_up,
+            "typing after prefix {prefix:?} should land in the converted block"
+        );
+
+        // Press Enter twice (or once on code/paragraph) to get a fresh empty Paragraph for the next case.
+        rt.update(|app, tx| {
+            if let Some(doc) = app.doc.as_mut() {
+                let new_id = doc.fresh_block_id();
+                let next_idx = doc.blocks.len();
+                doc.blocks.push(rain_app::editor::model::EditorBlock {
+                    id: new_id.clone(),
+                    indent: 0,
+                    kind: EditorBlockKind::Paragraph,
+                    edit: rune::TextEdit::new("").rich(),
+                });
+                doc.focused_block = next_idx;
+                tx.focus(EditorDoc::block_key(&new_id), false);
+            }
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    // 2. Slash menu `/list` + Enter keeps focus in the converted Bullet block.
+    let idx = rt.state.doc.as_ref().unwrap().blocks.len() - 1;
+    let block_id = rt.state.doc.as_ref().unwrap().blocks[idx].id.clone();
+    let block_key = EditorDoc::block_key(&block_id);
+    rt.click(&block_key);
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "/list");
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let focused_el = rt.elements().into_iter().find(|e| e.focused);
+    assert!(
+        focused_el
+            .as_ref()
+            .is_some_and(|e| e.key.as_deref() == Some(block_key.as_str())),
+        "focus lost after /list + Enter: expected {block_key:?}, got {:?}",
+        focused_el.map(|e| e.key)
+    );
+    type_text(&mut rt, "from slash menu");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[idx].edit.text,
+        "from slash menu"
+    );
+
+    // 3. Backspace on empty bullet downgrades to paragraph without losing focus,
+    // and mouse-clicking a slash command item keeps focus in the converted block.
+    rt.update(|app, _tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            let b = &mut doc.blocks[idx];
+            b.edit.replace_text("");
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        rt.state.doc.as_ref().unwrap().blocks[idx].kind,
+        EditorBlockKind::Paragraph
+    ));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(block_key.as_str()) && e.focused),
+        "focus lost after Backspace downgrade to Paragraph"
+    );
+
+    type_text(&mut rt, "/to");
+    rt.frame(1.0 / 60.0);
+    rt.click("slash-item-Todo");
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        rt.state.doc.as_ref().unwrap().blocks[idx].kind,
+        EditorBlockKind::Todo { checked: false }
+    ));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(block_key.as_str()) && e.focused),
+        "focus lost after clicking slash-item-Todo"
+    );
+    type_text(&mut rt, "clicked todo");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.doc.as_ref().unwrap().blocks[idx].edit.text,
+        "clicked todo"
+    );
+
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings during block conversion: {:?}",
+        rt.key_warnings()
+    );
+}
