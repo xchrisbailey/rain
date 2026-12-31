@@ -5,7 +5,7 @@
 
 use std::f32::consts::FRAC_PI_4;
 
-use rain_core::{CondFormatTone, NamedColor, ThemeMode, ThemePreset};
+use rain_core::{CondFormatTone, NamedColor, ProseFont, ProseSize, ThemeMode, ThemePreset};
 use rune::{
     BackdropBlur, Color, ColorScheme, El, Family, RichStyle, Shadow, TextStyle, el, oklch, oklcha,
 };
@@ -16,6 +16,38 @@ pub struct BackdropOrb {
     pub center: [f32; 2],
     pub radius: [f32; 2],
     pub color: Color,
+}
+
+/// Editorial serif family used when the person chooses Serif prose typography.
+const SERIF_PROSE_FAMILY: Family = Family::Named("New York, Georgia, serif");
+
+/// Editorial prose typography scale for the Editor and Split View reading pane.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProseTypography {
+    /// Maximum reading measure width (~65–72 characters per line).
+    pub measure_max_w: f32,
+    /// Page title input style.
+    pub page_title: TextStyle,
+    /// Level-1 heading style.
+    pub h1: TextStyle,
+    /// Level-2 heading style.
+    pub h2: TextStyle,
+    /// Level-3 heading style.
+    pub h3: TextStyle,
+    /// Level-4 and deeper heading style.
+    pub h4_plus: TextStyle,
+    /// Paragraph body text style.
+    pub body: TextStyle,
+    /// List item text style.
+    pub list_item: TextStyle,
+    /// Blockquote text style.
+    pub quote: TextStyle,
+    /// Callout body text style.
+    pub callout: TextStyle,
+    /// Code block text style.
+    pub code: TextStyle,
+    /// Bullet and numbered list marker style.
+    pub list_marker: TextStyle,
 }
 
 /// Complete semantic color, surface, geometry, and typography palette for Rain's desktop UI.
@@ -1066,6 +1098,76 @@ impl ThemePalette {
         TextStyle::new(size, weight).family(self.ui_family)
     }
 
+    /// Prose body font family: explicit serif or the active theme's UI family.
+    #[must_use]
+    pub fn prose_family(&self, font: ProseFont) -> Family {
+        match font {
+            ProseFont::Serif => SERIF_PROSE_FAMILY,
+            ProseFont::Sans => self.ui_family,
+        }
+    }
+
+    fn prose_display_family(&self, font: ProseFont) -> Family {
+        match font {
+            ProseFont::Serif => SERIF_PROSE_FAMILY,
+            ProseFont::Sans => self.display_family,
+        }
+    }
+
+    /// Builds the editorial prose typography scale for the selected font and size.
+    #[must_use]
+    pub fn prose_typography(&self, font: ProseFont, size: ProseSize) -> ProseTypography {
+        let scale = size.scale();
+        let measure_max_w = match size {
+            ProseSize::Compact => 650.0,
+            ProseSize::Comfortable => 680.0,
+            ProseSize::Large => 720.0,
+        };
+        let prose_family = self.prose_family(font);
+        let display_family = self.prose_display_family(font);
+        ProseTypography {
+            measure_max_w,
+            page_title: TextStyle::new(32.0 * scale, 700.0)
+                .family(display_family)
+                .lh((39.0 * scale).round())
+                .tracking(-0.5),
+            h1: TextStyle::new(24.0 * scale, 700.0)
+                .family(display_family)
+                .lh((31.0 * scale).round())
+                .tracking(-0.35),
+            h2: TextStyle::new(20.0 * scale, 650.0)
+                .family(display_family)
+                .lh((27.0 * scale).round())
+                .tracking(-0.2),
+            h3: TextStyle::new(17.0 * scale, 620.0)
+                .family(prose_family)
+                .lh((24.0 * scale).round())
+                .tracking(-0.1),
+            h4_plus: TextStyle::new(15.5 * scale, 620.0)
+                .family(prose_family)
+                .lh((22.0 * scale).round()),
+            body: TextStyle::new(16.0 * scale, 400.0)
+                .family(prose_family)
+                .lh((27.0 * scale).round()),
+            list_item: TextStyle::new(15.75 * scale, 400.0)
+                .family(prose_family)
+                .lh((26.0 * scale).round()),
+            quote: TextStyle::new(15.5 * scale, 400.0)
+                .family(prose_family)
+                .lh((26.0 * scale).round())
+                .italic(),
+            callout: TextStyle::new(15.0 * scale, 420.0)
+                .family(prose_family)
+                .lh((24.0 * scale).round()),
+            code: TextStyle::new(13.5 * scale, 400.0)
+                .family(Family::Mono)
+                .lh((21.5 * scale).round()),
+            list_marker: TextStyle::new(14.5 * scale, 500.0)
+                .family(Family::Sans)
+                .lh((26.0 * scale).round()),
+        }
+    }
+
     /// Full-window atmospheric gradient + pastel orb layer placed behind floating glass panes.
     #[must_use]
     pub fn backdrop_layer(&self) -> Option<El> {
@@ -1546,5 +1648,74 @@ mod tests {
         assert_ne!(atelier, cloudberry);
         let dark = ThemePalette::atelier_dark().spreadsheet_fill(NamedColor::Blue);
         assert_ne!(atelier, dark);
+    }
+
+    #[test]
+    fn prose_typography_has_editorial_line_heights_scale_and_serif_family() {
+        let palette = ThemePalette::atelier_light();
+        let comfortable = palette.prose_typography(ProseFont::Sans, ProseSize::Comfortable);
+        assert!(comfortable.body.line_height >= comfortable.body.size * 1.6);
+        assert!(comfortable.list_item.line_height >= comfortable.list_item.size * 1.55);
+        assert!(comfortable.quote.line_height >= comfortable.quote.size * 1.6);
+        assert!(comfortable.quote.italic);
+        assert!(comfortable.h1.size > comfortable.h2.size);
+        assert!(comfortable.h2.size > comfortable.h3.size);
+        assert!(comfortable.h3.size > comfortable.body.size);
+        assert!(comfortable.page_title.size > comfortable.h1.size);
+        assert_eq!(comfortable.measure_max_w, 680.0);
+        assert_eq!(comfortable.body.family, palette.ui_family);
+        assert_eq!(comfortable.h1.family, palette.display_family);
+        assert_eq!(comfortable.code.family, Family::Mono);
+        assert!(comfortable.body.tracking == 0.0);
+        assert!(comfortable.h1.tracking < 0.0);
+
+        let compact = palette.prose_typography(ProseFont::Sans, ProseSize::Compact);
+        let large = palette.prose_typography(ProseFont::Sans, ProseSize::Large);
+        assert!(compact.body.size < comfortable.body.size);
+        assert!(comfortable.body.size < large.body.size);
+        assert!(compact.body.line_height < comfortable.body.line_height);
+        assert!(comfortable.body.line_height < large.body.line_height);
+        assert!(compact.measure_max_w < comfortable.measure_max_w);
+        assert!(comfortable.measure_max_w < large.measure_max_w);
+
+        let serif = palette.prose_typography(ProseFont::Serif, ProseSize::Comfortable);
+        assert_eq!(serif.body.family, SERIF_PROSE_FAMILY);
+        assert_eq!(serif.list_item.family, SERIF_PROSE_FAMILY);
+        assert_eq!(serif.quote.family, SERIF_PROSE_FAMILY);
+        assert_eq!(serif.page_title.family, SERIF_PROSE_FAMILY);
+        assert_eq!(serif.h1.family, SERIF_PROSE_FAMILY);
+        assert_eq!(serif.h2.family, SERIF_PROSE_FAMILY);
+        assert_eq!(serif.h3.family, SERIF_PROSE_FAMILY);
+        assert_eq!(serif.code.family, Family::Mono);
+        assert_eq!(serif.list_marker.family, Family::Sans);
+
+        for &preset in ThemePreset::ALL {
+            for dark in [false, true] {
+                let p = ThemePalette::for_theme(
+                    preset,
+                    if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    },
+                    false,
+                );
+                for &size in ProseSize::ALL {
+                    for &font in ProseFont::ALL {
+                        let t = p.prose_typography(font, size);
+                        assert!(t.body.line_height > 0.0);
+                        assert!(t.body.line_height >= t.body.size * 1.6);
+                        assert!(
+                            t.h1.size > t.h2.size
+                                && t.h2.size > t.h3.size
+                                && t.h3.size > t.body.size
+                        );
+                        if font == ProseFont::Serif {
+                            assert_eq!(t.body.family, SERIF_PROSE_FAMILY);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

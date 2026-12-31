@@ -4,10 +4,11 @@ use std::time::{Duration, Instant};
 
 use rain_core::{
     AppSettings, Block, BlockKind, CalendarEvent, CalendarEventStatus, CalendarSource,
-    ConnectionMode, DailyNotesPreferences, FolderPath, PagePath, PageRevision, SavedView,
-    SavedViewLayout, SpreadsheetPath, TemplatePreferences, TemplateVars, ThemeMode, ThemePreset,
-    TodoFilter, TrashItemKind, Vault, VaultError, VaultWatchEvent, VaultWatcher, parse_daily_date,
-    parse_frontmatter, render_template, resolve_vault_path, seed_starter_vault,
+    ConnectionMode, DailyNotesPreferences, FolderPath, PagePath, PageRevision, ProseFont,
+    ProseSize, SavedView, SavedViewLayout, SpreadsheetPath, TemplatePreferences, TemplateVars,
+    ThemeMode, ThemePreset, TodoFilter, TrashItemKind, Vault, VaultError, VaultWatchEvent,
+    VaultWatcher, parse_daily_date, parse_frontmatter, render_template, resolve_vault_path,
+    seed_starter_vault,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -550,6 +551,8 @@ fn paths_config_and_seed_behavior() {
         inbox_page: None,
         check_for_updates: true,
         dismissed_update_version: None,
+        prose_font: ProseFont::Sans,
+        prose_size: ProseSize::Comfortable,
     };
 
     assert_eq!(

@@ -16,13 +16,13 @@ use rain_core::{
     ConnectionMode, CreateSpreadsheetResponse, DailyNotesPreferences, ExportedSpreadsheet,
     FolderPath, FolderSummary, Frontmatter, GitCommitResult, GitStatus, GitSyncResult, ImportPlan,
     Page, PageExportFormat, PageHistoryDiff, PagePath, PageQueryRow, PageRevision,
-    PageSnapshotSummary, PageSummary, RestoreOutcome, RollupOp, SavedView, SavedViewLayout,
-    SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath, SpreadsheetRevision,
-    SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences, TemplateSummary,
-    ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent, VaultGraph, VaultItemPath,
-    column_letters, compute_rollups, default_settings_path, extract_tags, normalize_tag,
-    parse_markdown, parse_rain_query_spec, parse_rain_sheet_spec, resolve_attachment_path,
-    resolve_vault_path_from_env,
+    PageSnapshotSummary, PageSummary, ProseFont, ProseSize, RestoreOutcome, RollupOp, SavedView,
+    SavedViewLayout, SearchHit, SpreadsheetCells, SpreadsheetOverview, SpreadsheetPath,
+    SpreadsheetRevision, SpreadsheetStats, SpreadsheetSummary, TagSummary, TemplatePreferences,
+    TemplateSummary, ThemeMode, ThemePreset, TodoFilter, TodoItem, TrashItem, VaultEvent,
+    VaultGraph, VaultItemPath, column_letters, compute_rollups, default_settings_path,
+    extract_tags, normalize_tag, parse_markdown, parse_rain_query_spec, parse_rain_sheet_spec,
+    resolve_attachment_path, resolve_vault_path_from_env,
 };
 use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
@@ -5884,6 +5884,18 @@ impl RainApp {
     /// Cycles through all built-in aesthetic theme presets (`Atelier -> Sunshower -> Cloudberry -> Greenhouse`).
     pub fn cycle_theme_preset(&mut self) {
         self.set_theme_preset(self.settings.theme_preset.next());
+    }
+
+    /// Selects the persisted prose font family for reading views.
+    pub fn set_prose_font(&mut self, font: ProseFont) {
+        self.settings.prose_font = font;
+        self.persist_settings();
+    }
+
+    /// Selects the persisted prose text size for reading views.
+    pub fn set_prose_size(&mut self, size: ProseSize) {
+        self.settings.prose_size = size;
+        self.persist_settings();
     }
 
     /// Toggles the collapsible Page Properties inspector on the active page.

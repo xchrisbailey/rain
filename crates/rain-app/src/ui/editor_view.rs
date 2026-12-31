@@ -29,13 +29,14 @@ use crate::editor::ops::{
 use crate::editor::properties::{parse_frontmatter_tags, remove_page_property, remove_page_tag};
 use crate::editor::table::{EditableTable, TableAlign};
 use crate::ui::icons;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{ProseTypography, ThemePalette};
 
 /// Renders the main scrollable block editor column beneath a unified draggable top bar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
     let small_style = palette.ui_font(12.0, 450.0);
     let mono_small = TextStyle::new(12.0, 450.0).family(Family::Mono);
-    let title_style = palette.display_font(28.0, 700.0);
+    let typo = palette.prose_typography(state.settings.prose_font, state.settings.prose_size);
+    let title_style = typo.page_title;
 
     let leading_pad = if !state.sidebar_open && chrome.leading_inset > 0.0 {
         chrome.leading_inset + 16.0
@@ -341,7 +342,12 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .child(left_group)
         .child(right_group);
 
-    let mut column = col().key("editor-column").w_full().max_w(740.0).gap(6.0);
+    let mut column = col()
+        .key("editor-column")
+        .w_full()
+        .min_w(0.0)
+        .max_w(typo.measure_max_w)
+        .gap(2.0);
 
     // Non-destructive 409 Conflict banner
     if let Some(ref banner) = doc.conflict {
@@ -354,8 +360,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .key("editor-title")
             .label("Page title")
             .w_full()
-            .pt(12.0)
-            .pb(6.0)
+            .pt(22.0)
+            .pb(10.0)
             .color(palette.fg)
             .placeholder("Untitled", palette.fg_subtle)
             .caret(palette.accent, palette.sel)
@@ -391,7 +397,14 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let ordinals = compute_numbered_ordinals(&doc.blocks);
     for (idx, block) in doc.blocks.iter().enumerate() {
         let ordinal = ordinals.get(idx).copied().unwrap_or(1);
-        column = column.child(render_block_row(state, block, idx, ordinal, palette));
+        let prev_kind = idx
+            .checked_sub(1)
+            .and_then(|prev| doc.blocks.get(prev))
+            .map(|b| &b.kind);
+        let next_kind = doc.blocks.get(idx + 1).map(|b| &b.kind);
+        column = column.child(render_block_row(
+            state, block, idx, ordinal, palette, &typo, prev_kind, next_kind,
+        ));
 
         // Compact external Link Popover directly under the active block.
         if let Some(ref popover) = state.link_popover
@@ -441,7 +454,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             .min_h(0.0)
             .w_full()
             .scroll(ScrollSpec::default())
-            .px(32.0)
+            .px(36.0)
             .py(24.0)
             .items_center()
             .on_drop_files(|app: &mut RainApp, files, _tx| {
@@ -1249,12 +1262,62 @@ fn handle_property_input_key(app: &mut RainApp, ev: &KeyEvent, _tx: &mut Tx) -> 
     }
 }
 
+fn is_editor_list_kind(kind: &EditorBlockKind) -> bool {
+    matches!(
+        kind,
+        EditorBlockKind::Bullet | EditorBlockKind::Numbered | EditorBlockKind::Todo { .. }
+    )
+}
+
+fn editorial_block_spacing(
+    kind: &EditorBlockKind,
+    idx: usize,
+    prev_kind: Option<&EditorBlockKind>,
+    next_kind: Option<&EditorBlockKind>,
+) -> (f32, f32) {
+    match kind {
+        EditorBlockKind::Heading { level: 1 } => (if idx == 0 { 8.0 } else { 26.0 }, 6.0),
+        EditorBlockKind::Heading { level: 2 } => (if idx == 0 { 6.0 } else { 22.0 }, 4.0),
+        EditorBlockKind::Heading { level: 3 } => (if idx == 0 { 4.0 } else { 16.0 }, 3.0),
+        EditorBlockKind::Heading { .. } => (if idx == 0 { 4.0 } else { 12.0 }, 2.0),
+        EditorBlockKind::Paragraph => (4.0, 8.0),
+        EditorBlockKind::Bullet | EditorBlockKind::Numbered | EditorBlockKind::Todo { .. } => {
+            let prev_is_list = prev_kind.is_some_and(is_editor_list_kind);
+            let next_is_list = next_kind.is_some_and(is_editor_list_kind);
+            (
+                if prev_is_list { 2.0 } else { 6.0 },
+                if next_is_list { 2.0 } else { 8.0 },
+            )
+        }
+        EditorBlockKind::Quote
+        | EditorBlockKind::Code { .. }
+        | EditorBlockKind::Divider
+        | EditorBlockKind::Table(_)
+        | EditorBlockKind::Image { .. }
+        | EditorBlockKind::RawExtension { .. } => (8.0, 10.0),
+    }
+}
+
+fn pad_block_vertically(inner: El, pt: f32, pb: f32, id: &str) -> El {
+    col()
+        .key(format!("editor-rhythm-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .pt(pt)
+        .pb(pb)
+        .child(inner)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_block_row(
     state: &RainApp,
     block: &EditorBlock,
     idx: usize,
     ordinal: u64,
     palette: &ThemePalette,
+    typo: &ProseTypography,
+    prev_kind: Option<&EditorBlockKind>,
+    next_kind: Option<&EditorBlockKind>,
 ) -> El {
     let indent_px = f32::from(block.indent) * 24.0;
     let id = block.id.clone();
@@ -1262,17 +1325,23 @@ fn render_block_row(
         .doc
         .as_ref()
         .is_some_and(|doc| doc.is_block_selected(idx));
+    let (pt, pb) = editorial_block_spacing(&block.kind, idx, prev_kind, next_kind);
+    let is_quote = matches!(block.kind, EditorBlockKind::Quote);
 
     match &block.kind {
-        EditorBlockKind::Image { .. } => {
-            render_image_block(state, block, palette, indent_px, selected)
-        }
+        EditorBlockKind::Image { .. } => pad_block_vertically(
+            render_image_block(state, block, palette, indent_px, selected),
+            pt,
+            pb,
+            &id,
+        ),
         EditorBlockKind::Divider => {
             let mut divider = el()
                 .key(format!("editor-row-{id}"))
                 .w_full()
                 .pl(indent_px)
-                .py(10.0);
+                .pt(pt)
+                .pb(pb);
             if selected {
                 divider = divider
                     .radius(palette.well_radius)
@@ -1280,24 +1349,32 @@ fn render_block_row(
             }
             divider.child(el().w_full().h(1.0).fill(palette.border_strong))
         }
-        EditorBlockKind::Table(table) => {
-            render_table_block(state, block, table, palette, indent_px, selected)
-        }
+        EditorBlockKind::Table(table) => pad_block_vertically(
+            render_table_block(state, block, table, palette, indent_px, selected),
+            pt,
+            pb,
+            &id,
+        ),
         EditorBlockKind::RawExtension {
             kind,
             body,
             raw_edit_open,
-        } => render_raw_extension_block(
-            state,
-            block,
-            kind,
-            body,
-            *raw_edit_open,
-            EmbedRenderCtx {
-                palette,
-                indent_px,
-                selected,
-            },
+        } => pad_block_vertically(
+            render_raw_extension_block(
+                state,
+                block,
+                kind,
+                body,
+                *raw_edit_open,
+                EmbedRenderCtx {
+                    palette,
+                    indent_px,
+                    selected,
+                },
+            ),
+            pt,
+            pb,
+            &id,
         ),
         EditorBlockKind::Code { language } => {
             if language
@@ -1313,6 +1390,7 @@ fn render_block_row(
             let id_paste = id.clone();
             let id_lang = id.clone();
             let id_copy = id.clone();
+            let id_focus = id.clone();
             let picker_open = state
                 .code_lang_picker
                 .as_ref()
@@ -1405,9 +1483,9 @@ fn render_block_row(
                         .key(format!("editor-row-{id}"))
                         .w_full()
                         .min_w(0.0)
-                        .pl(indent_px)
-                        .px(12.0)
-                        .py(8.0)
+                        .pl(indent_px + 16.0)
+                        .pr(16.0)
+                        .py(12.0)
                         .gap(6.0),
                 )
                 .fill(palette.rich_style.code_block_bg)
@@ -1418,54 +1496,56 @@ fn render_block_row(
             if picker_open {
                 frame = frame.child(render_code_lang_picker(state, &id, palette));
             }
-            frame.child(
-                text_input(
-                    &block.edit,
-                    TextStyle::new(13.0, 400.0).family(Family::Mono),
-                )
-                .key(EditorDoc::block_key(&id))
-                .label("Code block")
-                .w_full()
-                .min_w(0.0)
-                .color(palette.fg)
-                .caret(palette.accent, palette.sel)
-                .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
-                    app.doc.as_mut().and_then(|d| {
-                        d.blocks
-                            .iter_mut()
-                            .find(|b| b.id == id_edit)
-                            .map(|b| &mut b.edit)
-                    })
-                }))
-                .on_focus_change(move |app: &mut RainApp, focused, _tx| {
-                    if focused
-                        && app
-                            .code_lang_picker
-                            .as_ref()
-                            .is_some_and(|picker| picker.block_id != id)
-                    {
-                        app.code_lang_picker = None;
-                    }
-                })
-                .on_input_paste(
-                    move |app: &mut RainApp, content: &ClipboardContent, tx: &mut Tx| {
-                        app.handle_editor_paste(&id_paste, content, tx)
-                    },
-                )
-                .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
-                    handle_block_key(app, &id_key, ev, tx)
-                })
-                .on_input_change(move |app: &mut RainApp, _tx| {
-                    let is_dark = app.effective_is_dark();
-                    if let Some(doc) = app.doc.as_mut()
-                        && doc.blocks.iter().any(|b| b.id == id_chg)
-                    {
-                        doc.clear_block_selection();
-                        apply_code_highlights(doc, is_dark);
-                        doc.mark_dirty();
-                    }
-                    app.sync_find_matches_after_edit();
-                }),
+            pad_block_vertically(
+                frame.child(
+                    text_input(&block.edit, typo.code)
+                        .key(EditorDoc::block_key(&id))
+                        .label("Code block")
+                        .w_full()
+                        .min_w(0.0)
+                        .color(palette.fg)
+                        .caret(palette.accent, palette.sel)
+                        .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                            app.doc.as_mut().and_then(|d| {
+                                d.blocks
+                                    .iter_mut()
+                                    .find(|b| b.id == id_edit)
+                                    .map(|b| &mut b.edit)
+                            })
+                        }))
+                        .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+                            if focused
+                                && app
+                                    .code_lang_picker
+                                    .as_ref()
+                                    .is_some_and(|picker| picker.block_id != id_focus)
+                            {
+                                app.code_lang_picker = None;
+                            }
+                        })
+                        .on_input_paste(
+                            move |app: &mut RainApp, content: &ClipboardContent, tx: &mut Tx| {
+                                app.handle_editor_paste(&id_paste, content, tx)
+                            },
+                        )
+                        .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                            handle_block_key(app, &id_key, ev, tx)
+                        })
+                        .on_input_change(move |app: &mut RainApp, _tx| {
+                            let is_dark = app.effective_is_dark();
+                            if let Some(doc) = app.doc.as_mut()
+                                && doc.blocks.iter().any(|b| b.id == id_chg)
+                            {
+                                doc.clear_block_selection();
+                                apply_code_highlights(doc, is_dark);
+                                doc.mark_dirty();
+                            }
+                            app.sync_find_matches_after_edit();
+                        }),
+                ),
+                pt,
+                pb,
+                &id,
             )
         }
         _ => {
@@ -1475,21 +1555,17 @@ fn render_block_row(
                 None
             };
             let (style, placeholder) = match &block.kind {
-                EditorBlockKind::Heading { level: 1 } => {
-                    (palette.display_font(22.0, 700.0), "Heading 1")
-                }
-                EditorBlockKind::Heading { level: 2 } => {
-                    (palette.display_font(18.0, 650.0), "Heading 2")
-                }
-                EditorBlockKind::Heading { level: 3 } => {
-                    (palette.ui_font(15.5, 650.0), "Heading 3")
-                }
-                EditorBlockKind::Heading { .. } => (palette.ui_font(14.0, 650.0), "Heading"),
-                EditorBlockKind::Quote if callout_info.is_some() => {
-                    (palette.ui_font(14.0, 420.0), "Callout")
-                }
+                EditorBlockKind::Heading { level: 1 } => (typo.h1, "Heading 1"),
+                EditorBlockKind::Heading { level: 2 } => (typo.h2, "Heading 2"),
+                EditorBlockKind::Heading { level: 3 } => (typo.h3, "Heading 3"),
+                EditorBlockKind::Heading { .. } => (typo.h4_plus, "Heading"),
+                EditorBlockKind::Quote if callout_info.is_some() => (typo.callout, "Callout"),
+                EditorBlockKind::Quote => (typo.quote, ""),
+                EditorBlockKind::Todo { .. }
+                | EditorBlockKind::Bullet
+                | EditorBlockKind::Numbered => (typo.list_item, ""),
                 _ => (
-                    palette.ui_font(14.5, 400.0),
+                    typo.body,
                     if idx == 0 {
                         "Type '/' for commands, '[[' to link..."
                     } else {
@@ -1582,16 +1658,21 @@ fn render_block_row(
                 });
 
             if let Some(info) = callout_info {
-                return render_callout_block(&id, &info, input, palette, indent_px, selected);
+                return render_callout_block(
+                    &id, &info, input, palette, indent_px, selected, pt, pb,
+                );
             }
 
             let mut r = row()
                 .key(format!("editor-row-{id}"))
                 .w_full()
                 .min_w(0.0)
-                .pl(indent_px)
-                .gap(8.0)
-                .py(2.0);
+                .gap(8.0);
+            if is_quote {
+                r = r.pl(indent_px + 14.0).pr(14.0).py(10.0);
+            } else {
+                r = r.pl(indent_px).py(2.0);
+            }
 
             match &block.kind {
                 EditorBlockKind::Todo { checked } => {
@@ -1602,7 +1683,7 @@ fn render_block_row(
                             .label("Toggle todo")
                             .w(18.0)
                             .h(18.0)
-                            .mt(2.0)
+                            .mt(5.0)
                             .radius(palette.checkbox_radius)
                             .fill(if *checked {
                                 palette.checkbox_checked_bg
@@ -1638,23 +1719,19 @@ fn render_block_row(
                     r = r.child(
                         el().key(format!("bullet-marker-{id}"))
                             .w(18.0)
-                            .pt(2.0)
+                            .pt(4.0)
                             .center()
-                            .child(
-                                text("•")
-                                    .font(TextStyle::new(15.0, 700.0).family(Family::Sans))
-                                    .color(palette.fg_muted),
-                            ),
+                            .child(text("•").font(typo.list_marker).color(palette.fg_muted)),
                     );
                 }
                 EditorBlockKind::Numbered => {
                     r = r.child(
                         el().key(format!("num-marker-{id}"))
-                            .min_w(20.0)
-                            .pt(3.0)
+                            .min_w(22.0)
+                            .pt(4.0)
                             .child(
                                 text(format!("{ordinal}."))
-                                    .font(TextStyle::new(13.5, 500.0).family(Family::Sans))
+                                    .font(typo.list_marker)
                                     .color(palette.fg_muted),
                             ),
                     );
@@ -1663,19 +1740,15 @@ fn render_block_row(
                     let mut bar = el()
                         .key(format!("quote-bar-{id}"))
                         .w(3.0)
-                        .min_h(20.0)
+                        .min_h(24.0)
                         .radius(2.0)
                         .fill(palette.rich_style.quote_bar);
                     if let Some(bot) = palette.quote_bar_bottom {
                         bar = bar.gradient(palette.rich_style.quote_bar, bot);
                     }
-                    r = r.child(bar).pl(indent_px + 8.0);
+                    r = r.child(bar);
                     if palette.quote_bg.a > 0.0 {
-                        r = r
-                            .pr(10.0)
-                            .py(6.0)
-                            .radius(palette.well_radius)
-                            .fill(palette.quote_bg);
+                        r = r.radius(palette.well_radius).fill(palette.quote_bg);
                     }
                 }
                 _ => {}
@@ -1684,11 +1757,12 @@ fn render_block_row(
             if selected {
                 r = r.radius(palette.well_radius).fill(palette.accent_soft);
             }
-            r.child(input)
+            pad_block_vertically(r.child(input), pt, pb, &id)
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_callout_block(
     id: &str,
     info: &CalloutInfo,
@@ -1696,6 +1770,8 @@ fn render_callout_block(
     palette: &ThemePalette,
     indent_px: f32,
     selected: bool,
+    pt: f32,
+    pb: f32,
 ) -> El {
     let style = callout_style(info.kind, palette);
     let badge_style = TextStyle::new(10.5, 700.0).family(Family::Sans);
@@ -1765,6 +1841,8 @@ fn render_callout_block(
         .w_full()
         .min_w(0.0)
         .pl(indent_px)
+        .pt(pt)
+        .pb(pb)
         .child(container)
 }
 

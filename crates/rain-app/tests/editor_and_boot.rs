@@ -874,8 +874,8 @@ fn headless_boot_renders_seeded_vault_with_zero_overflows() {
         editor_col[1]
     );
     assert!(
-        (editor_col[2] - 740.0).abs() < 1.0,
-        "expected 740 pt reading column, got w={}",
+        (editor_col[2] - 680.0).abs() < 1.0,
+        "expected 680 pt reading column, got w={}",
         editor_col[2]
     );
     let editor_pane_cx = editor_pane[0] + editor_pane[2] / 2.0;

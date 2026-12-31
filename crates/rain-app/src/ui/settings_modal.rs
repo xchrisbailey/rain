@@ -1,7 +1,7 @@
 //! Unified Settings modal (`Cmd+,`) with Vault switcher, default folders,
 //! appearance, and connection tabs.
 
-use rain_core::{ConnectionMode, ThemeMode, ThemePreset};
+use rain_core::{ConnectionMode, ProseFont, ProseSize, ThemeMode, ThemePreset};
 use rune::{
     El, FileDialogOptions, Key, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, text,
     text_input,
@@ -1114,6 +1114,114 @@ fn appearance_tab(
         );
     }
 
+    let current_font = state.settings.prose_font;
+    let mut font_buttons = row()
+        .key("settings-prose-font-control")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0);
+    for &font in ProseFont::ALL {
+        let active = font == current_font;
+        let key = format!("settings-prose-font-{}", font.as_str());
+        font_buttons = font_buttons.child(
+            palette
+                .style_segmented_item(
+                    el().key(key)
+                        .role("button")
+                        .label(format!("Use {} prose font", font.label()))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .justify_center()
+                        .px(8.0)
+                        .py(6.0),
+                    active,
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.set_prose_font(font);
+                })
+                .child(text(font.label()).font(small_style).color(if active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                })),
+        );
+    }
+    let font_track = palette.style_segmented_track(font_buttons);
+
+    let current_size = state.settings.prose_size;
+    let mut size_buttons = row()
+        .key("settings-prose-size-control")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0);
+    for &size in ProseSize::ALL {
+        let active = size == current_size;
+        let key = format!("settings-prose-size-{}", size.as_str());
+        size_buttons = size_buttons.child(
+            palette
+                .style_segmented_item(
+                    el().key(key)
+                        .role("button")
+                        .label(format!("Use {} text size", size.label()))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .justify_center()
+                        .px(8.0)
+                        .py(6.0),
+                    active,
+                )
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    app.set_prose_size(size);
+                })
+                .child(text(size.label()).font(small_style).color(if active {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                })),
+        );
+    }
+    let size_track = palette.style_segmented_track(size_buttons);
+
+    let typography_card = palette
+        .style_well(
+            col()
+                .key("settings-typography-card")
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .gap(10.0),
+        )
+        .child(
+            col()
+                .key("settings-prose-font-group")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    text("Prose Font")
+                        .key("settings-prose-font-label")
+                        .font(palette.ui_font(12.0, 560.0))
+                        .color(palette.fg)
+                        .truncate(),
+                )
+                .child(font_track),
+        )
+        .child(
+            col()
+                .key("settings-prose-size-group")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    text("Text Size")
+                        .key("settings-prose-size-label")
+                        .font(palette.ui_font(12.0, 560.0))
+                        .color(palette.fg)
+                        .truncate(),
+                )
+                .child(size_track),
+        );
+
     col()
         .key("settings-appearance-tab")
         .w_full()
@@ -1140,6 +1248,13 @@ fn appearance_tab(
                 .color(palette.fg_subtle)
                 .wrap(),
         )
+        .child(
+            text("READING TYPOGRAPHY")
+                .key("settings-typography-heading")
+                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                .color(palette.fg_subtle),
+        )
+        .child(typography_card)
 }
 
 fn connection_tab(

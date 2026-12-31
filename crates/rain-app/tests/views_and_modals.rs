@@ -4,6 +4,7 @@ use rain_app::editor::model::{EditorBlockKind, EditorDoc, extract_page_outline};
 use rain_app::editor::table::TableAlign;
 use rain_app::history::NavLocation;
 use rain_app::tabs::{SplitContent, TabTarget};
+use rain_core::{ProseFont, ProseSize};
 use rune::{ClipboardContent, ClipboardImage, FileDialogKind, Key, KeyEvent, Mods, SaveFileChoice};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -9170,4 +9171,142 @@ fn mermaid_diagrams_render_edit_save_split_and_themes() {
     });
     rt.frame(1.0 / 60.0);
     assert!(rt.overflow_warnings().is_empty());
+}
+
+#[test]
+fn prose_typography_settings_persist_and_render_across_fonts_sizes_and_themes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    let settings_path = tmp.path().join(".rain/settings.json");
+    rt.enable_key_warnings();
+
+    // Settings -> Appearance exposes Reading Typography controls and persists atomically.
+    send_cmd_comma(&mut rt);
+    pump_until(&mut rt, |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    });
+    rt.click("settings-tab-appearance");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-typography-card").is_some());
+    for key in [
+        "settings-prose-font-sans",
+        "settings-prose-font-serif",
+        "settings-prose-size-compact",
+        "settings-prose-size-comfortable",
+        "settings-prose-size-large",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key} in Appearance tab");
+    }
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in Settings Appearance typography card: {:?}",
+        rt.overflow_warnings()
+    );
+
+    rt.click("settings-prose-font-serif");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.settings.prose_font, ProseFont::Serif);
+    rt.click("settings-prose-size-large");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.settings.prose_size, ProseSize::Large);
+    rt.state.flush_persistence();
+    let saved = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(saved.prose_font, ProseFont::Serif);
+    assert_eq!(saved.prose_size, ProseSize::Large);
+
+    for &font in ProseFont::ALL {
+        rt.click(&format!("settings-prose-font-{}", font.as_str()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.prose_font, font);
+    }
+    for &size in ProseSize::ALL {
+        rt.click(&format!("settings-prose-size-{}", size.as_str()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.prose_size, size);
+    }
+    rt.state.flush_persistence();
+    let saved = AppSettings::load(&settings_path).unwrap();
+    assert_eq!(saved.prose_font, ProseFont::Serif);
+    assert_eq!(saved.prose_size, ProseSize::Large);
+
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.settings_modal.is_none());
+
+    // Seed a multi-section Page exercising every editorial block kind.
+    let client = rt.state.client.clone();
+    let markdown = "# Chapter One\n\nFirst paragraph with **bold** and *italic* text that is deliberately long enough to wrap across several lines inside the editorial measure so the reading line height and vertical rhythm are exercised.\n\nSecond paragraph with a [[Welcome]] link to verify inline link layout.\n\n## Section Two\n\n### Deep Dive\n\n#### Details\n\n- First bullet\n  - Nested bullet\n- Second bullet\n\n1. First step\n2. Second step\n\n- [ ] Open task\n- [x] Done task\n\n> A quoted paragraph that should render italic with generous padding.\n\n> [!tip] Fast workflow\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n";
+    rt.state.rt.block_on(async move {
+        client
+            .create_page(
+                &PagePath::new("Typography.md").unwrap(),
+                Some("Editorial Typography"),
+                Some(markdown),
+            )
+            .await
+            .unwrap();
+    });
+    rt.update(|app, _tx| app.open_page("Typography.md"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Typography.md" && doc.blocks.len() >= 10)
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Open the same Page in Split View so Editor and Split reading pane render together.
+    let page = PagePath::new("Typography.md").unwrap();
+    let split_page = page.clone();
+    rt.update(move |app, _tx| {
+        app.open_in_split(TabTarget::Page(split_page));
+    });
+    pump_until(&mut rt, |app| {
+        app.split_pane.open
+            && app.split_pane.target == Some(TabTarget::Page(page.clone()))
+            && matches!(app.split_pane.content, Some(SplitContent::Page(_)))
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("editor-column").is_some());
+    assert!(rt.find("split-pane-page").is_some());
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for &font in ProseFont::ALL {
+                for &size in ProseSize::ALL {
+                    rt.update(move |app, _tx| {
+                        app.settings.theme_preset = preset;
+                        app.settings.theme = mode;
+                        app.settings.prose_font = font;
+                        app.settings.prose_size = size;
+                        app.sidebar_open = true;
+                        app.backlinks_open = false;
+                        app.active_view = ActiveView::Editor;
+                    });
+                    rt.frame(1.0 / 60.0);
+                    rt.frame(1.0 / 60.0);
+                    assert!(
+                        rt.find("editor-column").is_some() && rt.find("split-pane-page").is_some(),
+                        "Editor or Split pane missing ({font:?}, {size:?}, {preset:?}, {mode:?})"
+                    );
+                    assert!(
+                        rt.overflow_warnings().is_empty(),
+                        "overflows in prose views ({font:?}, {size:?}, {preset:?}, {mode:?}): {:?}",
+                        rt.overflow_warnings()
+                    );
+                    assert!(
+                        rt.key_warnings().unwrap_or(&[]).is_empty(),
+                        "key warnings in prose views ({font:?}, {size:?}, {preset:?}, {mode:?}): {:?}",
+                        rt.key_warnings()
+                    );
+                }
+            }
+        }
+    }
 }

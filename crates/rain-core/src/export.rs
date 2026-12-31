@@ -511,22 +511,24 @@ pub fn export_page_html(page: &Page, options: &PageExportOptions) -> String {
     out.push_str(
         ":root{color-scheme:light dark}\n\
          *{box-sizing:border-box}\n\
-         body{margin:0;background:#fff;color:#1f2328;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.6}\n\
-         main.page{max-width:760px;margin:0 auto;padding:48px 32px 72px}\n\
-         h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.4em 0 .55em;font-weight:650}\n\
+         body{margin:0;background:#fff;color:#1f2328;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:1.7}\n\
+         main.page{max-width:680px;margin:0 auto;padding:48px 32px 72px}\n\
+         h1,h2,h3,h4,h5,h6{line-height:1.25;margin:1.8em 0 .55em;font-weight:650}\n\
+         h2{margin-top:1.5em}\n\
          main.page > h1:first-child{margin-top:0}\n\
          h1{font-size:2rem}h2{font-size:1.55rem}h3{font-size:1.28rem}h4{font-size:1.1rem}h5{font-size:1rem}h6{font-size:.9rem;text-transform:uppercase;letter-spacing:.04em}\n\
-         p{margin:.65em 0}\n\
+         p{margin:.45em 0 .95em}\n\
          a{color:#0b63ce;text-decoration:none}a:hover{text-decoration:underline}\n\
          code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;background:#f3f4f6;padding:.12em .35em;border-radius:4px}\n\
          pre{background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow:auto}\n\
          pre code{background:transparent;padding:0;font-size:.88em}\n\
          figure.mermaid-diagram{margin:1.2em 0;padding:14px;background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;overflow:auto;text-align:center}\n\
          figure.mermaid-diagram svg{max-width:100%;height:auto}\n\
-         blockquote{margin:1em 0;padding:.1em 1em;border-left:3px solid #d0d7de;color:#57606a}\n\
-         ul,ol{margin:.6em 0;padding-left:1.6em}\n\
+         blockquote{margin:1.1em 0;padding:.55em 1em;border-left:3px solid #d0d7de;color:#57606a;font-style:italic}\n\
+         ul,ol{margin:.35em 0 .95em;padding-left:1.6em}\n\
+         li{margin:.15em 0}\n\
          ul.todo-list{list-style:none;padding-left:.2em}\n\
-         li.todo-item{display:flex;gap:.5em;align-items:baseline}\n\
+         li.todo-item{display:flex;gap:.55em;align-items:baseline;margin:.2em 0}\n\
          li.todo-item.checked{color:#57606a;text-decoration:line-through}\n\
          hr{border:0;border-top:1px solid #d8dee4;margin:1.5em 0}\n\
          figure{margin:1.2em 0;text-align:center}\n\

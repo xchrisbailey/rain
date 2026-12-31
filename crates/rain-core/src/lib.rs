@@ -26,7 +26,7 @@ pub use clipper::{
     ClippedArticle, build_clipped_page_markdown, html_to_clipped_article, resolve_clip_path,
     suggest_clip_path, validate_clip_url,
 };
-pub use config::{AppSettings, ConnectionMode, ThemeMode, ThemePreset};
+pub use config::{AppSettings, ConnectionMode, ProseFont, ProseSize, ThemeMode, ThemePreset};
 pub use domain::{
     AttachmentInfo, AttachmentPath, Backlink, Block, BlockKind, CalendarEvent, CalendarEventStatus,
     CalendarPermission, CalendarPreferences, CalendarProviderKind, CalendarSource,

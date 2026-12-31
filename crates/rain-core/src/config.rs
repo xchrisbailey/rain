@@ -148,6 +148,88 @@ impl ThemePreset {
     }
 }
 
+/// Prose font family preference for reading views and exports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProseFont {
+    /// Follow the active theme's UI font family.
+    #[default]
+    Sans,
+    /// Editorial serif face for long-form reading.
+    Serif,
+}
+
+impl ProseFont {
+    /// Ordered list of all prose font choices.
+    pub const ALL: &'static [Self] = &[Self::Sans, Self::Serif];
+
+    /// Stable lowercase key used for persistence and tests.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sans => "sans",
+            Self::Serif => "serif",
+        }
+    }
+
+    /// Human-readable label for settings controls.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sans => "Sans",
+            Self::Serif => "Serif",
+        }
+    }
+}
+
+/// Prose text size preference for reading views.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProseSize {
+    /// Tighter reading scale for dense screens.
+    Compact,
+    /// Balanced default reading scale.
+    #[default]
+    Comfortable,
+    /// Larger reading scale for relaxed reading.
+    Large,
+}
+
+impl ProseSize {
+    /// Ordered list of all prose size choices.
+    pub const ALL: &'static [Self] = &[Self::Compact, Self::Comfortable, Self::Large];
+
+    /// Stable lowercase key used for persistence and tests.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Comfortable => "comfortable",
+            Self::Large => "large",
+        }
+    }
+
+    /// Human-readable label for settings controls.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+            Self::Large => "Large",
+        }
+    }
+
+    /// Multiplier applied to the editorial typography scale.
+    #[must_use]
+    pub const fn scale(self) -> f32 {
+        match self {
+            Self::Compact => 0.92,
+            Self::Comfortable => 1.0,
+            Self::Large => 1.12,
+        }
+    }
+}
+
 /// Server connection mode for `rain-app`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,6 +257,12 @@ pub struct AppSettings {
     /// Selected visual aesthetic preset.
     #[serde(default)]
     pub theme_preset: ThemePreset,
+    /// Preferred prose font family for reading views.
+    #[serde(default)]
+    pub prose_font: ProseFont,
+    /// Preferred prose text size for reading views.
+    #[serde(default)]
+    pub prose_size: ProseSize,
     /// Whether the left sidebar is open.
     pub sidebar_open: bool,
     /// Whether the right backlinks panel is open.
@@ -219,6 +307,8 @@ impl Default for AppSettings {
             vault_path: None,
             theme: ThemeMode::System,
             theme_preset: ThemePreset::Atelier,
+            prose_font: ProseFont::Sans,
+            prose_size: ProseSize::Comfortable,
             sidebar_open: true,
             backlinks_open: false,
             connection_mode: ConnectionMode::Local,
@@ -385,5 +475,60 @@ mod tests {
         let legacy = AppSettings::load(&path).unwrap();
         assert!(legacy.check_for_updates);
         assert_eq!(legacy.dismissed_update_version, None);
+        assert_eq!(legacy.prose_font, ProseFont::Sans);
+        assert_eq!(legacy.prose_size, ProseSize::Comfortable);
+    }
+
+    #[test]
+    fn prose_font_and_size_defaults_round_trip_and_scale() {
+        assert_eq!(ProseFont::default(), ProseFont::Sans);
+        assert_eq!(ProseSize::default(), ProseSize::Comfortable);
+        assert_eq!(
+            ProseFont::ALL
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>(),
+            vec!["sans", "serif"]
+        );
+        assert_eq!(
+            ProseSize::ALL
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>(),
+            vec!["compact", "comfortable", "large"]
+        );
+        assert_eq!(ProseFont::Sans.label(), "Sans");
+        assert_eq!(ProseFont::Serif.label(), "Serif");
+        assert_eq!(ProseSize::Compact.label(), "Compact");
+        assert_eq!(ProseSize::Comfortable.label(), "Comfortable");
+        assert_eq!(ProseSize::Large.label(), "Large");
+        assert!(ProseSize::Compact.scale() < ProseSize::Comfortable.scale());
+        assert!(ProseSize::Comfortable.scale() < ProseSize::Large.scale());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("settings.json");
+        let settings = AppSettings {
+            prose_font: ProseFont::Serif,
+            prose_size: ProseSize::Large,
+            ..AppSettings::default()
+        };
+        settings.save(&path).unwrap();
+        let loaded = AppSettings::load(&path).unwrap();
+        assert_eq!(loaded.prose_font, ProseFont::Serif);
+        assert_eq!(loaded.prose_size, ProseSize::Large);
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains(r#""prose_font": "serif""#), "{raw}");
+        assert!(raw.contains(r#""prose_size": "large""#), "{raw}");
+    }
+
+    #[test]
+    fn legacy_settings_without_typography_fields_use_editorial_defaults() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"theme":"dark","sidebar_open":false}"#).unwrap();
+        assert_eq!(legacy.theme, ThemeMode::Dark);
+        assert!(!legacy.sidebar_open);
+        assert_eq!(legacy.prose_font, ProseFont::Sans);
+        assert_eq!(legacy.prose_size, ProseSize::Comfortable);
     }
 }

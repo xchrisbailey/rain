@@ -6,7 +6,7 @@ use rune::{Color, El, Family, ScrollSpec, TextStyle, Tx, col, el, icon, row, tex
 use crate::app::{RainApp, WindowChrome};
 use crate::tabs::{SplitContent, TabTarget};
 use crate::ui::icons;
-use crate::ui::theme::ThemePalette;
+use crate::ui::theme::{ProseTypography, ThemePalette};
 
 /// Wraps the primary workspace and the secondary Split pane side by side.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome, primary: El) -> El {
@@ -224,17 +224,53 @@ fn body_message(key: &'static str, title: &str, message: &str, palette: &ThemePa
         )
 }
 
+fn is_split_list_kind(kind: &BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Bullet { .. } | BlockKind::Numbered { .. } | BlockKind::Todo { .. }
+    )
+}
+
+fn split_block_spacing(
+    kind: &BlockKind,
+    index: usize,
+    prev_kind: Option<&BlockKind>,
+    next_kind: Option<&BlockKind>,
+) -> (f32, f32) {
+    match kind {
+        BlockKind::Heading { level: 1, .. } => (if index == 0 { 8.0 } else { 26.0 }, 6.0),
+        BlockKind::Heading { level: 2, .. } => (if index == 0 { 6.0 } else { 22.0 }, 4.0),
+        BlockKind::Heading { level: 3, .. } => (if index == 0 { 4.0 } else { 16.0 }, 3.0),
+        BlockKind::Heading { .. } => (if index == 0 { 4.0 } else { 12.0 }, 2.0),
+        BlockKind::Paragraph { .. } => (4.0, 8.0),
+        BlockKind::Bullet { .. } | BlockKind::Numbered { .. } | BlockKind::Todo { .. } => {
+            let prev_is_list = prev_kind.is_some_and(is_split_list_kind);
+            let next_is_list = next_kind.is_some_and(is_split_list_kind);
+            (
+                if prev_is_list { 2.0 } else { 6.0 },
+                if next_is_list { 2.0 } else { 8.0 },
+            )
+        }
+        BlockKind::Quote { .. }
+        | BlockKind::Code { .. }
+        | BlockKind::Divider
+        | BlockKind::Image { .. }
+        | BlockKind::RawExtension { .. } => (8.0, 10.0),
+    }
+}
+
 fn page_body(page: &Page, state: &RainApp, palette: &ThemePalette) -> El {
+    let typo = palette.prose_typography(state.settings.prose_font, state.settings.prose_size);
     let mut content = col()
         .key("split-pane-page")
         .w_full()
         .min_w(0.0)
         .padding(18.0)
-        .gap(8.0)
+        .gap(2.0)
         .child(
             text(&page.title)
                 .key("split-page-title")
-                .font(palette.display_font(22.0, 700.0))
+                .font(typo.page_title)
                 .color(palette.fg)
                 .wrap(),
         )
@@ -254,78 +290,80 @@ fn page_body(page: &Page, state: &RainApp, palette: &ThemePalette) -> El {
         );
     } else {
         for (index, block) in page.blocks.iter().enumerate() {
-            content = content.child(render_block(block, index, state, palette));
+            let prev_kind = index
+                .checked_sub(1)
+                .and_then(|prev| page.blocks.get(prev))
+                .map(|b| &b.kind);
+            let next_kind = page.blocks.get(index + 1).map(|b| &b.kind);
+            content = content.child(render_block(
+                block, index, state, palette, &typo, prev_kind, next_kind,
+            ));
         }
     }
     content.child(el().key("split-page-spacer").w_full().h(24.0))
 }
 
-fn render_block(block: &Block, index: usize, state: &RainApp, palette: &ThemePalette) -> El {
+#[allow(clippy::too_many_arguments)]
+fn render_block(
+    block: &Block,
+    index: usize,
+    state: &RainApp,
+    palette: &ThemePalette,
+    typo: &ProseTypography,
+    prev_kind: Option<&BlockKind>,
+    next_kind: Option<&BlockKind>,
+) -> El {
     let key = format!("split-block-{index}");
-    match &block.kind {
+    let (pt, pb) = split_block_spacing(&block.kind, index, prev_kind, next_kind);
+    let inner = match &block.kind {
         BlockKind::Heading { level, text: raw } => {
-            let size = match level {
-                1 => 20.0,
-                2 => 17.0,
-                3 => 15.0,
-                _ => 13.5,
+            let style = match level {
+                1 => typo.h1,
+                2 => typo.h2,
+                3 => typo.h3,
+                _ => typo.h4_plus,
             };
-            render_inline(
-                raw,
-                palette.display_font(size, 700.0),
-                palette.fg,
-                palette,
-                state,
-                &key,
+            render_inline(raw, style, palette.fg, palette, state, &key)
+        }
+        BlockKind::Paragraph { text: raw } => {
+            render_inline(raw, typo.body, palette.fg, palette, state, &key)
+        }
+        BlockKind::Todo { checked, text: raw } => row()
+            .key(key.clone())
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .items_start()
+            .child(
+                text(if *checked { "☑" } else { "☐" })
+                    .key(format!("{key}-marker"))
+                    .font(typo.list_marker)
+                    .color(if *checked {
+                        palette.success
+                    } else {
+                        palette.fg_subtle
+                    }),
             )
-        }
-        BlockKind::Paragraph { text: raw } => render_inline(
-            raw,
-            palette.ui_font(13.0, 420.0),
-            palette.fg,
-            palette,
-            state,
-            &key,
-        ),
-        BlockKind::Todo { checked, text: raw } => {
-            let marker_style = palette.ui_font(13.0, 520.0);
-            row()
-                .key(key.clone())
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .items_start()
-                .child(
-                    text(if *checked { "☑" } else { "☐" })
-                        .key(format!("{key}-marker"))
-                        .font(marker_style)
-                        .color(if *checked {
-                            palette.success
-                        } else {
+            .child(
+                el().key(format!("{key}-body"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(render_inline(
+                        raw,
+                        typo.list_item,
+                        if *checked {
                             palette.fg_subtle
-                        }),
-                )
-                .child(
-                    el().key(format!("{key}-body"))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(render_inline(
-                            raw,
-                            palette.ui_font(13.0, 420.0),
-                            if *checked {
-                                palette.fg_subtle
-                            } else {
-                                palette.fg
-                            },
-                            palette,
-                            state,
-                            &format!("{key}-inline"),
-                        )),
-                )
-        }
-        BlockKind::Bullet { text: raw } => list_item("•", raw, &key, state, palette),
+                        } else {
+                            palette.fg
+                        },
+                        palette,
+                        state,
+                        &format!("{key}-inline"),
+                    )),
+            ),
+        BlockKind::Bullet { text: raw } => list_item("•", raw, &key, state, palette, typo),
         BlockKind::Numbered { number, text: raw } => {
-            list_item(&format!("{number}."), raw, &key, state, palette)
+            list_item(&format!("{number}."), raw, &key, state, palette, typo)
         }
         BlockKind::Quote { text: raw } => palette
             .style_well(
@@ -333,13 +371,14 @@ fn render_block(block: &Block, index: usize, state: &RainApp, palette: &ThemePal
                     .key(key.clone())
                     .w_full()
                     .min_w(0.0)
-                    .gap(8.0)
-                    .padding(8.0),
+                    .gap(10.0)
+                    .px(14.0)
+                    .py(10.0),
             )
             .child(
                 el().key(format!("{key}-bar"))
                     .w(3.0)
-                    .min_h(18.0)
+                    .min_h(24.0)
                     .radius(2.0)
                     .fill(palette.accent),
             )
@@ -349,7 +388,7 @@ fn render_block(block: &Block, index: usize, state: &RainApp, palette: &ThemePal
                     .min_w(0.0)
                     .child(render_inline(
                         raw,
-                        palette.ui_font(13.0, 420.0),
+                        typo.quote,
                         palette.fg_muted,
                         palette,
                         state,
@@ -361,46 +400,44 @@ fn render_block(block: &Block, index: usize, state: &RainApp, palette: &ThemePal
                 .as_deref()
                 .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
             {
-                return crate::ui::mermaid_render::view(
-                    code,
-                    &format!("split-mermaid-{index}"),
-                    palette,
-                );
-            }
-            let mut code_col = col()
-                .key(key.clone())
-                .w_full()
-                .min_w(0.0)
-                .padding(10.0)
-                .gap(4.0)
-                .radius(6.0)
-                .fill(palette.well)
-                .border(1.0, palette.border);
-            if let Some(language) = language.as_deref().filter(|lang| !lang.trim().is_empty()) {
-                code_col = code_col.child(
-                    text(language.trim())
-                        .key(format!("{key}-lang"))
-                        .font(TextStyle::new(10.0, 600.0).family(Family::Mono))
-                        .color(palette.fg_subtle),
-                );
-            }
-            code_col.child(
-                el().key(format!("{key}-scroll"))
+                crate::ui::mermaid_render::view(code, &format!("split-mermaid-{index}"), palette)
+            } else {
+                let mut code_col = col()
+                    .key(key.clone())
                     .w_full()
                     .min_w(0.0)
-                    .scroll_x()
-                    .child(
-                        text(code.as_str())
-                            .key(format!("{key}-code"))
-                            .font(TextStyle::new(12.0, 450.0).family(Family::Mono))
-                            .color(palette.fg),
-                    ),
-            )
+                    .px(16.0)
+                    .py(12.0)
+                    .gap(4.0)
+                    .radius(6.0)
+                    .fill(palette.well)
+                    .border(1.0, palette.border);
+                if let Some(language) = language.as_deref().filter(|lang| !lang.trim().is_empty()) {
+                    code_col = code_col.child(
+                        text(language.trim())
+                            .key(format!("{key}-lang"))
+                            .font(TextStyle::new(10.0, 600.0).family(Family::Mono))
+                            .color(palette.fg_subtle),
+                    );
+                }
+                code_col.child(
+                    el().key(format!("{key}-scroll"))
+                        .w_full()
+                        .min_w(0.0)
+                        .scroll_x()
+                        .child(
+                            text(code.as_str())
+                                .key(format!("{key}-code"))
+                                .font(typo.code)
+                                .color(palette.fg),
+                        ),
+                )
+            }
         }
-        BlockKind::Divider => el().key(key).w_full().h(1.0).fill(palette.border),
+        BlockKind::Divider => el().key(key.clone()).w_full().h(1.0).fill(palette.border),
         BlockKind::Image { alt, url } => text(format!("[Image: {alt} — {url}]"))
-            .key(key)
-            .font(palette.ui_font(12.5, 420.0))
+            .key(key.clone())
+            .font(typo.callout)
             .color(palette.fg_muted)
             .wrap(),
         BlockKind::RawExtension { kind, body } => {
@@ -411,7 +448,8 @@ fn render_block(block: &Block, index: usize, state: &RainApp, palette: &ThemePal
                     .key(key.clone())
                     .w_full()
                     .min_w(0.0)
-                    .padding(10.0)
+                    .px(12.0)
+                    .py(10.0)
                     .gap(4.0)
                     .radius(6.0)
                     .fill(palette.well)
@@ -425,26 +463,40 @@ fn render_block(block: &Block, index: usize, state: &RainApp, palette: &ThemePal
                     .child(
                         text(body.as_str())
                             .key(format!("{key}-raw"))
-                            .font(TextStyle::new(11.5, 430.0).family(Family::Mono))
+                            .font(typo.code)
                             .color(palette.fg_muted)
                             .wrap(),
                     )
             }
         }
-    }
+    };
+    col()
+        .key(format!("{key}-rhythm"))
+        .w_full()
+        .min_w(0.0)
+        .pt(pt)
+        .pb(pb)
+        .child(inner)
 }
 
-fn list_item(marker: &str, raw: &str, key: &str, state: &RainApp, palette: &ThemePalette) -> El {
+fn list_item(
+    marker: &str,
+    raw: &str,
+    key: &str,
+    state: &RainApp,
+    palette: &ThemePalette,
+    typo: &ProseTypography,
+) -> El {
     row()
         .key(key.to_owned())
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
+        .gap(8.0)
         .items_start()
         .child(
             text(marker)
                 .key(format!("{key}-marker"))
-                .font(palette.ui_font(13.0, 500.0))
+                .font(typo.list_marker)
                 .color(palette.fg_subtle),
         )
         .child(
@@ -453,7 +505,7 @@ fn list_item(marker: &str, raw: &str, key: &str, state: &RainApp, palette: &Them
                 .min_w(0.0)
                 .child(render_inline(
                     raw,
-                    palette.ui_font(13.0, 420.0),
+                    typo.list_item,
                     palette.fg,
                     palette,
                     state,

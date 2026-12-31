@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     ActivitySource, AppSettings, BlockKind, CellAssignment, CellAssignments, CellRef, CellValue,
-    CondFormatTone, ConnectionMode, EditBatch, EditOp, FolderPath, PagePath, SavedViewLayout,
-    SearchHit, SpreadsheetPath, ThemePreset, TodoFilter,
+    CondFormatTone, ConnectionMode, EditBatch, EditOp, FolderPath, PagePath, ProseFont, ProseSize,
+    SavedViewLayout, SearchHit, SpreadsheetPath, ThemePreset, TodoFilter,
 };
 use rain_server::{RainServer, ServerConfig};
 use rune::{
@@ -249,6 +249,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
 
     // Scenario 46: Mermaid diagrams render natively, edit live, save plain GFM fences, and open in Split View.
     scenario_45_mermaid_diagrams(&mut rt, tmp.path(), &tokio_rt)?;
+
+    // Scenario 47: Editorial prose typography across fonts, sizes, themes, Editor and Split View.
+    scenario_46_prose_typography(&mut rt, &tokio_rt)?;
 
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
@@ -8948,5 +8951,79 @@ fn scenario_39_quick_capture(
     });
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 40 (done)")?;
+    Ok(())
+}
+
+fn scenario_46_prose_typography(
+    rt: &mut Runtime<RainApp>,
+    tokio_rt: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    rt.enable_key_warnings();
+    let client = rt.state.client.clone();
+    let page = PagePath::new("ProseSmoke.md").map_err(|e| e.to_string())?;
+    let markdown = "# Chapter One\n\nFirst paragraph with **bold** and *italic* text that wraps across several lines inside the editorial measure.\n\nSecond paragraph with [[Welcome]] link.\n\n## Section Two\n\n### Deep Dive\n\n- First bullet\n  - Nested bullet\n- Second bullet\n\n1. First step\n2. Second step\n\n- [ ] Open task\n- [x] Done task\n\n> Quoted italic reading line.\n\n> [!tip] Fast workflow\n\n```rust\nfn main() {\n    println!(\"hello\");\n}\n```\n";
+    tokio_rt
+        .block_on(client.create_page(&page, Some("Prose Smoke"), Some(markdown)))
+        .map_err(|e| format!("scenario 46: seed page: {e}"))?;
+    rt.update(|app, _tx| app.open_page("ProseSmoke.md"));
+    pump_until(rt, "scenario 46: page open", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path == page && doc.blocks.len() >= 10 && !doc.save_in_flight
+            })
+    })?;
+    rt.frame(1.0 / 60.0);
+
+    let split_page = page.clone();
+    rt.update(move |app, _tx| {
+        app.open_in_split(TabTarget::Page(split_page));
+    });
+    pump_until(rt, "scenario 46: split page loaded", |app| {
+        app.split_pane.open
+            && app.split_pane.target == Some(TabTarget::Page(page.clone()))
+            && matches!(app.split_pane.content, Some(SplitContent::Page(_)))
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("editor-column").is_none() || rt.find("split-pane-page").is_none() {
+        return Err("scenario 46: editor or split reading pane missing".into());
+    }
+    assert_no_overflows(rt, "scenario 46 (editor + split page)")?;
+
+    for &preset in ThemePreset::ALL {
+        for mode in [rain_core::ThemeMode::Light, rain_core::ThemeMode::Dark] {
+            for &font in ProseFont::ALL {
+                for &size in ProseSize::ALL {
+                    rt.update(move |app, _tx| {
+                        app.settings.theme_preset = preset;
+                        app.settings.theme = mode;
+                        app.settings.prose_font = font;
+                        app.settings.prose_size = size;
+                        app.sidebar_open = true;
+                        app.backlinks_open = false;
+                        app.active_view = ActiveView::Editor;
+                    });
+                    rt.frame(1.0 / 60.0);
+                    rt.frame(1.0 / 60.0);
+                    assert_no_overflows(
+                        rt,
+                        &format!("scenario 46 ({font:?}, {size:?}, {preset:?}, {mode:?})"),
+                    )?;
+                    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+                        return Err(format!(
+                            "scenario 46: key warnings ({font:?}, {size:?}, {preset:?}, {mode:?}): {:?}",
+                            rt.key_warnings()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    rt.update(|app, _tx| {
+        app.settings.theme_preset = ThemePreset::Atelier;
+        app.settings.theme = rain_core::ThemeMode::Light;
+        app.settings.prose_font = ProseFont::Sans;
+        app.settings.prose_size = ProseSize::Comfortable;
+    });
+    rt.frame(1.0 / 60.0);
     Ok(())
 }
