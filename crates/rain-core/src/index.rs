@@ -625,8 +625,8 @@ impl VaultIndex {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let candidates = self.load_page_identities()?;
-        Ok(resolve_against_candidates(&candidates, &trimmed))
+        let candidates = LinkCandidates::new(self.load_page_identities()?, Vec::new());
+        Ok(resolve_page_against(&candidates.pages, &trimmed))
     }
 
     /// Returns the current Page and Spreadsheet identities used for link resolution.
@@ -645,10 +645,7 @@ impl VaultIndex {
                 spreadsheets.push((path, title));
             }
         }
-        Ok(LinkCandidates {
-            pages,
-            spreadsheets,
-        })
+        Ok(LinkCandidates::new(pages, spreadsheets))
     }
 
     /// Searches indexed Pages and Spreadsheets using FTS5 prefix matching and BM25 ranking.
@@ -1511,12 +1508,12 @@ impl VaultIndex {
 
     pub(crate) fn resolve_all_links(&mut self) -> Result<(), VaultError> {
         let candidates = self.load_link_candidates()?;
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = self.conn.prepare("SELECT rowid, target_raw FROM links")?;
-            stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
+        let rows: Vec<(i64, String, Option<String>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT rowid, target_raw, target_path FROM links")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?
         };
 
         let tx = self
@@ -1524,9 +1521,12 @@ impl VaultIndex {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
             let mut update = tx.prepare("UPDATE links SET target_path = ?1 WHERE rowid = ?2")?;
-            for (rowid, target_raw) in rows {
+            for (rowid, target_raw, current) in rows {
                 let resolved = resolve_link_against(&candidates, &target_raw);
-                update.execute(params![resolved.as_ref().map(VaultItemPath::as_str), rowid])?;
+                let resolved = resolved.as_ref().map(VaultItemPath::as_str);
+                if resolved != current.as_deref() {
+                    update.execute(params![resolved, rowid])?;
+                }
             }
         }
         tx.commit()?;
@@ -1534,7 +1534,6 @@ impl VaultIndex {
     }
 
     fn resolve_links_for_source(&mut self, source: &PagePath) -> Result<(), VaultError> {
-        let candidates = self.load_link_candidates()?;
         let rows: Vec<(i64, String)> = {
             let mut stmt = self
                 .conn
@@ -1547,6 +1546,7 @@ impl VaultIndex {
         if rows.is_empty() {
             return Ok(());
         }
+        let candidates = self.load_link_candidates()?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1566,7 +1566,6 @@ impl VaultIndex {
         names: &BTreeSet<String>,
         paths: &BTreeSet<String>,
     ) -> Result<(), VaultError> {
-        let candidates = self.load_link_candidates()?;
         let mut affected_map: BTreeMap<i64, String> = BTreeMap::new();
         {
             let mut stmt = self
@@ -1616,6 +1615,7 @@ impl VaultIndex {
         if affected.is_empty() {
             return Ok(());
         }
+        let candidates = self.load_link_candidates()?;
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2665,10 +2665,108 @@ fn spreadsheet_link_names(path: &SpreadsheetPath, title: &str) -> BTreeSet<Strin
 }
 
 /// Current Page and Spreadsheet identities used by the single link resolution rule.
+///
+/// Resolving many links must not scan every file per link, so names are looked up in maps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LinkCandidates {
-    pub pages: Vec<(PagePath, String)>,
-    pub spreadsheets: Vec<(SpreadsheetPath, String)>,
+    pages: NameLookup<PagePath>,
+    spreadsheets: NameLookup<SpreadsheetPath>,
+}
+
+impl LinkCandidates {
+    /// Both lists must be sorted by path, which decides between paths differing only in case.
+    fn new(pages: Vec<(PagePath, String)>, spreadsheets: Vec<(SpreadsheetPath, String)>) -> Self {
+        Self {
+            pages: NameLookup::new(pages, PagePath::as_str, PagePath::file_stem),
+            spreadsheets: NameLookup::new(
+                spreadsheets,
+                SpreadsheetPath::as_str,
+                SpreadsheetPath::file_stem,
+            ),
+        }
+    }
+}
+
+/// Maps from each name a wikilink can use to the file that wins that name.
+#[derive(Clone, Debug)]
+struct NameLookup<P> {
+    paths: Vec<P>,
+    by_path: HashMap<String, usize>,
+    by_path_lower: HashMap<String, usize>,
+    by_title_lower: HashMap<String, usize>,
+    by_stem_lower: HashMap<String, usize>,
+}
+
+impl<P> Default for NameLookup<P> {
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            by_path: HashMap::new(),
+            by_path_lower: HashMap::new(),
+            by_title_lower: HashMap::new(),
+            by_stem_lower: HashMap::new(),
+        }
+    }
+}
+
+impl<P> NameLookup<P> {
+    fn new(files: Vec<(P, String)>, as_str: fn(&P) -> &str, stem: fn(&P) -> &str) -> Self {
+        let count = files.len();
+        let mut lookup = Self {
+            paths: Vec::with_capacity(count),
+            by_path: HashMap::with_capacity(count),
+            by_path_lower: HashMap::with_capacity(count),
+            by_title_lower: HashMap::with_capacity(count),
+            by_stem_lower: HashMap::with_capacity(count),
+        };
+        let mut ranked: Vec<usize> = (0..count).collect();
+        ranked.sort_by_key(|&index| {
+            let path = as_str(&files[index].0);
+            (path.len(), path)
+        });
+        // A shared title or stem goes to the shortest path, then the alphabetically first.
+        for index in ranked {
+            let (path, title) = &files[index];
+            lookup
+                .by_title_lower
+                .entry(title.to_ascii_lowercase())
+                .or_insert(index);
+            lookup
+                .by_stem_lower
+                .entry(stem(path).to_ascii_lowercase())
+                .or_insert(index);
+        }
+        for (index, (path, _)) in files.into_iter().enumerate() {
+            let text = as_str(&path);
+            lookup.by_path.insert(text.to_owned(), index);
+            lookup
+                .by_path_lower
+                .entry(text.to_ascii_lowercase())
+                .or_insert(index);
+            lookup.paths.push(path);
+        }
+        lookup
+    }
+
+    /// Finds `path` exactly, then ignoring ASCII case.
+    fn find_path(&self, path: &str) -> Option<&P> {
+        self.by_path
+            .get(path)
+            .or_else(|| self.by_path_lower.get(&path.to_ascii_lowercase()))
+            .map(|&index| &self.paths[index])
+    }
+
+    fn find_title(&self, lower: &str) -> Option<&P> {
+        self.by_title_lower
+            .get(lower)
+            .map(|&index| &self.paths[index])
+    }
+
+    fn find_stem(&self, lower: &str) -> Option<&P> {
+        self.by_stem_lower
+            .get(lower)
+            .map(|&index| &self.paths[index])
+    }
 }
 
 /// Decides what a wikilink target means. Used by opening, Backlinks, search and rename.
@@ -2689,153 +2787,61 @@ pub(crate) fn resolve_link_against(
             .map(VaultItemPath::Spreadsheet);
     }
     if lower.ends_with(".md") {
-        return resolve_against_candidates(&candidates.pages, &target).map(VaultItemPath::Page);
+        return resolve_page_against(&candidates.pages, &target).map(VaultItemPath::Page);
     }
-    if let Some(page) = resolve_against_candidates(&candidates.pages, &target) {
+    if let Some(page) = resolve_page_against(&candidates.pages, &target) {
         return Some(VaultItemPath::Page(page));
     }
     resolve_spreadsheet_against(&candidates.spreadsheets, &target, false)
         .map(VaultItemPath::Spreadsheet)
 }
 
-fn resolve_against_candidates(candidates: &[(PagePath, String)], raw: &str) -> Option<PagePath> {
-    let target = raw.trim().replace('\\', "/");
-    if target.is_empty() {
-        return None;
-    }
-    let with_md = if target.ends_with(".md") {
-        target.clone()
-    } else {
-        format!("{target}.md")
-    };
-    let target_lower = target.to_ascii_lowercase();
-    let with_md_lower = with_md.to_ascii_lowercase();
-
-    // 1. Exact path
-    if let Some((p, _)) = candidates.iter().find(|(p, _)| p.as_str() == target) {
-        return Some(p.clone());
-    }
-    // 2. Case-insensitive path
-    if let Some((p, _)) = candidates
-        .iter()
-        .find(|(p, _)| p.as_str().eq_ignore_ascii_case(&target))
-    {
-        return Some(p.clone());
-    }
-    // 3. Exact <target>.md
-    if let Some((p, _)) = candidates.iter().find(|(p, _)| p.as_str() == with_md) {
-        return Some(p.clone());
-    }
-    // 4. Case-insensitive <target>.md
-    if let Some((p, _)) = candidates
-        .iter()
-        .find(|(p, _)| p.as_str().eq_ignore_ascii_case(&with_md_lower))
-    {
-        return Some(p.clone());
-    }
-    // 5. Case-insensitive title match (deterministic shortest path then alpha)
-    let mut title_matches: Vec<&PagePath> = candidates
-        .iter()
-        .filter(|(_, title)| title.to_ascii_lowercase() == target_lower)
-        .map(|(p, _)| p)
-        .collect();
-    title_matches.sort_by(|a, b| {
-        a.as_str()
-            .len()
-            .cmp(&b.as_str().len())
-            .then_with(|| a.as_str().cmp(b.as_str()))
-    });
-    if let Some(best) = title_matches.first() {
-        return Some((*best).clone());
-    }
-    // 6. Case-insensitive filename stem match
-    let mut stem_matches: Vec<&PagePath> = candidates
-        .iter()
-        .filter(|(p, _)| p.file_stem().eq_ignore_ascii_case(&target))
-        .map(|(p, _)| p)
-        .collect();
-    stem_matches.sort_by(|a, b| {
-        a.as_str()
-            .len()
-            .cmp(&b.as_str().len())
-            .then_with(|| a.as_str().cmp(b.as_str()))
-    });
-    stem_matches.first().map(|p| (*p).clone())
+/// Tries the path, the path plus `.md`, the title, then the filename stem.
+fn resolve_page_against(pages: &NameLookup<PagePath>, target: &str) -> Option<PagePath> {
+    let lower = target.to_ascii_lowercase();
+    pages
+        .find_path(target)
+        .or_else(|| {
+            (!target.ends_with(".md"))
+                .then(|| pages.find_path(&format!("{target}.md")))
+                .flatten()
+        })
+        .or_else(|| pages.find_title(&lower))
+        .or_else(|| pages.find_stem(&lower))
+        .cloned()
 }
 
+/// Tries the path, the path plus `.sheet`, then titles and filename stems together.
 fn resolve_spreadsheet_against(
-    candidates: &[(SpreadsheetPath, String)],
-    raw: &str,
+    sheets: &NameLookup<SpreadsheetPath>,
+    target: &str,
     explicit: bool,
 ) -> Option<SpreadsheetPath> {
-    let target = raw.trim().replace('\\', "/");
-    if target.is_empty() {
-        return None;
-    }
-    let stem_target = if explicit {
-        &target[..target.len() - ".sheet".len()]
+    let lower = target.to_ascii_lowercase();
+    let stem = if explicit {
+        &lower[..lower.len() - ".sheet".len()]
     } else {
-        target.as_str()
+        lower.as_str()
     };
-    let with_sheet = if explicit {
-        target.clone()
-    } else {
-        format!("{target}.sheet")
-    };
-    let with_sheet_lower = with_sheet.to_ascii_lowercase();
-
-    if let Some((p, _)) = candidates.iter().find(|(p, _)| p.as_str() == target) {
-        return Some(p.clone());
-    }
-    if let Some((p, _)) = candidates
-        .iter()
-        .find(|(p, _)| p.as_str().eq_ignore_ascii_case(&target))
-    {
-        return Some(p.clone());
-    }
-    if let Some((p, _)) = candidates.iter().find(|(p, _)| p.as_str() == with_sheet) {
-        return Some(p.clone());
-    }
-    if let Some((p, _)) = candidates
-        .iter()
-        .find(|(p, _)| p.as_str().eq_ignore_ascii_case(&with_sheet_lower))
-    {
-        return Some(p.clone());
-    }
-    let mut title_matches: Vec<&SpreadsheetPath> = candidates
-        .iter()
-        .filter(|(p, title)| {
-            title.eq_ignore_ascii_case(&target)
-                || title.eq_ignore_ascii_case(stem_target)
-                || format!("{title}.sheet").eq_ignore_ascii_case(&target)
-                || format!("{title}.sheet").eq_ignore_ascii_case(&with_sheet)
-                || p.file_stem().eq_ignore_ascii_case(stem_target)
+    sheets
+        .find_path(target)
+        .or_else(|| {
+            (!explicit)
+                .then(|| sheets.find_path(&format!("{target}.sheet")))
+                .flatten()
         })
-        .map(|(p, _)| p)
-        .collect();
-    title_matches.sort_by(|a, b| {
-        a.as_str()
-            .len()
-            .cmp(&b.as_str().len())
-            .then_with(|| a.as_str().cmp(b.as_str()))
-    });
-    if let Some(best) = title_matches.first() {
-        return Some((*best).clone());
-    }
-    let mut stem_matches: Vec<&SpreadsheetPath> = candidates
-        .iter()
-        .filter(|(p, _)| p.file_stem().eq_ignore_ascii_case(stem_target))
-        .map(|(p, _)| p)
-        .collect();
-    stem_matches.sort_by(|a, b| {
-        a.as_str()
-            .len()
-            .cmp(&b.as_str().len())
-            .then_with(|| a.as_str().cmp(b.as_str()))
-    });
-    stem_matches.first().map(|p| (*p).clone())
+        .or_else(|| {
+            [
+                sheets.find_title(&lower),
+                sheets.find_title(stem),
+                sheets.find_stem(stem),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|path| (path.as_str().len(), path.as_str()))
+        })
+        .cloned()
 }
-
 fn normalize_link_target(raw: &str) -> String {
     raw.trim().replace('\\', "/").to_ascii_lowercase()
 }
