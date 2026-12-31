@@ -1,13 +1,13 @@
 //! Elevated 260 px workspace sidebar with bespoke Rain brand mark, primary CTA,
 //! search bar, smart navigation, recursive color/icon folders with drag-and-drop,
-//! recent pages, and Vault Status card.
+//! recent pages, and a footer with the Vault Status card, Settings, Trash, and Reveal Vault.
 
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use rain_core::{
     ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, SpreadsheetPath,
-    SpreadsheetSummary, ThemeMode, ThemePreset, VaultItemPath,
+    SpreadsheetSummary, VaultItemPath,
 };
 use rune::{
     Color, El, Family, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx, col,
@@ -1122,7 +1122,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .scroll(ScrollSpec::default())
         .child(tree);
 
-    // Elevated bottom Vault Status card + utility strip
+    // Elevated bottom Vault Status card + Settings / Trash / Reveal Vault strip
     let footer = vault_footer(state, palette, small_style, mono_num);
 
     let inset = if palette.floating_sidebar {
@@ -1848,140 +1848,7 @@ fn vault_footer(
                         .child(text(todo_summary).font(mono_num).color(palette.fg_subtle)),
                 )
                 .child(progress_track),
-        )
-        .child(el().w_full().h(1.0).fill(palette.border))
-        .child(
-            row()
-                .w_full()
-                .gap(4.0)
-                .center_y()
-                .child(
-                    row()
-                        .key("sidebar-connect-btn")
-                        .role("button")
-                        .label("Connect Device")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .px(6.0)
-                        .py(4.0)
-                        .radius(6.0)
-                        .hover(palette.surface_hover)
-                        .justify_between()
-                        .center_y()
-                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                            app.open_pair_modal();
-                        })
-                        .child(
-                            row()
-                                .min_w(0.0)
-                                .gap(6.0)
-                                .center_y()
-                                .child(icon(&icons::DEVICES, 13.0).color(palette.fg_muted))
-                                .child(
-                                    text("Connect")
-                                        .font(small_style)
-                                        .color(palette.fg)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(icon(&icons::ARROW_UP_RIGHT, 11.5).color(palette.fg_subtle)),
-                )
-                .child(
-                    row()
-                        .key("sidebar-settings-btn")
-                        .role("button")
-                        .label("Settings")
-                        .px(6.0)
-                        .py(4.0)
-                        .gap(5.0)
-                        .radius(6.0)
-                        .hover(palette.surface_hover)
-                        .center_y()
-                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                            app.open_settings_modal();
-                        })
-                        .child(icon(&icons::SLIDERS, 12.5).color(palette.fg_subtle))
-                        .child(text("Settings").font(small_style).color(palette.fg_muted)),
-                ),
         );
-
-    let (theme_icon, theme_label) = match state.settings.theme {
-        ThemeMode::Light => (&icons::SUN, "Light"),
-        ThemeMode::Dark => (&icons::MOON, "Dark"),
-        ThemeMode::System => (&icons::MONITOR, "System"),
-    };
-    let preset = state.settings.theme_preset;
-    let preset_icon = if preset == ThemePreset::Atelier {
-        &icons::LAYERS
-    } else {
-        &icons::SPARKLES
-    };
-    let mut swatches = row().gap(4.0).center_y();
-    for &p in ThemePreset::ALL {
-        let active = p == preset;
-        let (top, bot) = ThemePalette::preset_swatch(p, palette.is_dark);
-        let slug = match p {
-            ThemePreset::Atelier => "atelier",
-            ThemePreset::Sunshower => "sunshower",
-            ThemePreset::Cloudberry => "cloudberry",
-            ThemePreset::Greenhouse => "greenhouse",
-        };
-        swatches = swatches.child(
-            el().key(format!("sidebar-preset-{slug}"))
-                .role("button")
-                .label(format!("Theme {}", p.display_name()))
-                .w(18.0)
-                .h(18.0)
-                .radius(9.0)
-                .fill(top)
-                .gradient(top, bot)
-                .border(
-                    if active { 2.0 } else { 1.0 },
-                    if active {
-                        palette.fg
-                    } else {
-                        palette.border_strong
-                    },
-                )
-                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                    app.set_theme_preset(p);
-                }),
-        );
-    }
-    let preset_row = row()
-        .key("sidebar-theme-presets")
-        .w_full()
-        .px(2.0)
-        .justify_between()
-        .center_y()
-        .child(
-            row()
-                .key("sidebar-style-cycle-btn")
-                .role("button")
-                .label("Cycle Theme Preset")
-                .px(6.0)
-                .py(3.5)
-                .gap(5.0)
-                .radius(palette.badge_radius)
-                .hover(palette.surface_hover)
-                .center_y()
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.cycle_theme_preset();
-                })
-                .child(
-                    icon(preset_icon, 12.5).color(if preset == ThemePreset::Atelier {
-                        palette.fg_subtle
-                    } else {
-                        palette.accent
-                    }),
-                )
-                .child(
-                    text(preset.label())
-                        .font(small_style)
-                        .color(palette.fg_muted),
-                ),
-        )
-        .child(swatches);
 
     let trash_count = state.trash.items.len();
     let trash_active = state.active_view == ActiveView::Trash;
@@ -2035,9 +1902,9 @@ fn vault_footer(
         .center_y()
         .child(
             row()
-                .key("sidebar-theme-btn")
+                .key("sidebar-settings-btn")
                 .role("button")
-                .label("Cycle Theme")
+                .label("Settings")
                 .px(6.0)
                 .py(4.0)
                 .gap(5.0)
@@ -2045,10 +1912,10 @@ fn vault_footer(
                 .hover(palette.surface_hover)
                 .center_y()
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.cycle_theme();
+                    app.open_settings_modal();
                 })
-                .child(icon(theme_icon, 12.5).color(palette.fg_subtle))
-                .child(text(theme_label).font(small_style).color(palette.fg_muted)),
+                .child(icon(&icons::SLIDERS, 12.5).color(palette.fg_subtle))
+                .child(text("Settings").font(small_style).color(palette.fg_muted)),
         )
         .child(
             row().gap(2.0).center_y().child(trash_btn).child(
@@ -2078,7 +1945,6 @@ fn vault_footer(
         .pb(10.0)
         .gap(6.0)
         .child(card)
-        .child(preset_row)
         .child(utility)
 }
 

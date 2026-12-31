@@ -4161,7 +4161,7 @@ fn scenario_30_update_banner_and_settings(rt: &mut Runtime<RainApp>) -> Result<(
     });
     rt.frame(1.0 / 60.0);
 
-    rt.update(|app, _tx| app.open_settings_modal());
+    rt.click("sidebar-settings-btn");
     pump_until(rt, "scenario 30: settings modal opens", |app| {
         app.settings_modal
             .as_ref()
