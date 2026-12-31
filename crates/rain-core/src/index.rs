@@ -1,6 +1,8 @@
 //! Disposable SQLite WAL + FTS5 derived index stored at `.rain/index.db`.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::convert::Infallible;
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -29,6 +31,9 @@ pub const MAX_HITS_PER_SPREADSHEET: usize = 5;
 /// Maximum displayed-cells row preview length returned in a Spreadsheet search hit.
 const ROW_PREVIEW_CHARS: usize = 160;
 
+/// Above this many links, loading every name once is cheaper than querying per link.
+const MAX_LINKS_BY_QUERY: usize = 100;
+
 /// Pages written per transaction during a full sync: few commits, short write locks.
 const SYNC_BATCH_PAGES: usize = 256;
 
@@ -37,12 +42,16 @@ CREATE TABLE pages (
     id         INTEGER PRIMARY KEY,
     path       TEXT NOT NULL UNIQUE,
     title      TEXT NOT NULL,
+    stem_lower TEXT NOT NULL,
     rev        INTEGER NOT NULL DEFAULT 1,
     mtime_ns   INTEGER NOT NULL,
     size_bytes INTEGER NOT NULL,
     body_plain TEXT NOT NULL,
     updated_at TEXT
 );
+CREATE INDEX idx_pages_path_lower ON pages(lower(path));
+CREATE INDEX idx_pages_title_lower ON pages(lower(title));
+CREATE INDEX idx_pages_stem_lower ON pages(stem_lower);
 
 CREATE VIRTUAL TABLE pages_fts USING fts5(
     path UNINDEXED,
@@ -659,8 +668,7 @@ impl VaultIndex {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let candidates = self.load_link_candidates()?;
-        Ok(resolve_link_against(&candidates, &trimmed))
+        Ok(resolve_link_with(&IndexedNames::new(self), &trimmed)?)
     }
 
     /// Resolves a wikilink target string to an indexed [`PagePath`] only.
@@ -669,13 +677,22 @@ impl VaultIndex {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let candidates = LinkCandidates::new(self.load_page_identities()?, Vec::new());
-        Ok(resolve_page_against(&candidates.pages, &trimmed))
+        Ok(resolve_page_with(&IndexedNames::new(self), &trimmed)?)
     }
 
     /// Returns the current Page and Spreadsheet identities used for link resolution.
     pub(crate) fn load_link_candidates(&self) -> Result<LinkCandidates, VaultError> {
-        let pages = self.load_page_identities()?;
+        Ok(LinkCandidates {
+            pages: NameLookup::new(
+                self.load_page_identities()?,
+                PagePath::as_str,
+                PagePath::file_stem,
+            ),
+            spreadsheets: self.load_spreadsheet_names()?,
+        })
+    }
+
+    fn load_spreadsheet_names(&self) -> Result<NameLookup<SpreadsheetPath>, rusqlite::Error> {
         let mut stmt = self
             .conn
             .prepare("SELECT path, title FROM spreadsheets ORDER BY path ASC")?;
@@ -689,7 +706,11 @@ impl VaultIndex {
                 spreadsheets.push((path, title));
             }
         }
-        Ok(LinkCandidates::new(pages, spreadsheets))
+        Ok(NameLookup::new(
+            spreadsheets,
+            SpreadsheetPath::as_str,
+            SpreadsheetPath::file_stem,
+        ))
     }
 
     /// Searches indexed Pages and Spreadsheets using FTS5 prefix matching and BM25 ranking.
@@ -1506,16 +1527,27 @@ impl VaultIndex {
         if affected.is_empty() {
             return Ok(());
         }
-        let candidates = self.load_link_candidates()?;
+        let resolved: Vec<(i64, Option<VaultItemPath>)> = if affected.len() > MAX_LINKS_BY_QUERY {
+            let candidates = self.load_link_candidates()?;
+            affected
+                .into_iter()
+                .map(|(rowid, raw)| (rowid, resolve_link_against(&candidates, &raw)))
+                .collect()
+        } else {
+            let names = IndexedNames::new(self);
+            affected
+                .into_iter()
+                .map(|(rowid, raw)| Ok((rowid, resolve_link_with(&names, &raw)?)))
+                .collect::<Result<_, rusqlite::Error>>()?
+        };
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
             let mut update =
                 tx.prepare_cached("UPDATE links SET target_path = ?1 WHERE rowid = ?2")?;
-            for (rowid, target_raw) in affected {
-                let resolved = resolve_link_against(&candidates, &target_raw);
-                update.execute(params![resolved.as_ref().map(VaultItemPath::as_str), rowid])?;
+            for (rowid, target) in &resolved {
+                update.execute(params![target.as_ref().map(VaultItemPath::as_str), rowid])?;
             }
         }
         tx.commit()?;
@@ -2578,20 +2610,6 @@ pub(crate) struct LinkCandidates {
     spreadsheets: NameLookup<SpreadsheetPath>,
 }
 
-impl LinkCandidates {
-    /// Both lists must be sorted by path, which decides between paths differing only in case.
-    fn new(pages: Vec<(PagePath, String)>, spreadsheets: Vec<(SpreadsheetPath, String)>) -> Self {
-        Self {
-            pages: NameLookup::new(pages, PagePath::as_str, PagePath::file_stem),
-            spreadsheets: NameLookup::new(
-                spreadsheets,
-                SpreadsheetPath::as_str,
-                SpreadsheetPath::file_stem,
-            ),
-        }
-    }
-}
-
 /// Maps from each name a wikilink can use to the file that wins that name.
 #[derive(Clone, Debug)]
 struct NameLookup<P> {
@@ -2615,6 +2633,7 @@ impl<P> Default for NameLookup<P> {
 }
 
 impl<P> NameLookup<P> {
+    /// `files` must be sorted by path, which decides between paths differing only in case.
     fn new(files: Vec<(P, String)>, as_str: fn(&P) -> &str, stem: fn(&P) -> &str) -> Self {
         let count = files.len();
         let mut lookup = Self {
@@ -2674,46 +2693,149 @@ impl<P> NameLookup<P> {
     }
 }
 
-/// Decides what a wikilink target means. Used by opening, Backlinks, search and rename.
-///
-/// `[[Name.sheet]]` always means a Spreadsheet. `[[Name.md]]` only a Page.
-/// A plain `[[Name]]` tries every existing Page rule first, then Spreadsheets.
+/// Where the link resolution rule looks names up. Names ending in `_lower` are ASCII lowercase.
+trait LinkNames {
+    type Error;
+
+    /// Finds a Page by path: exactly, then ignoring ASCII case.
+    fn page_by_path(&self, path: &str) -> Result<Option<PagePath>, Self::Error>;
+    fn page_by_title(&self, title_lower: &str) -> Result<Option<PagePath>, Self::Error>;
+    fn page_by_stem(&self, stem_lower: &str) -> Result<Option<PagePath>, Self::Error>;
+    fn spreadsheets(&self) -> Result<&NameLookup<SpreadsheetPath>, Self::Error>;
+}
+
+impl LinkNames for LinkCandidates {
+    type Error = Infallible;
+
+    fn page_by_path(&self, path: &str) -> Result<Option<PagePath>, Infallible> {
+        Ok(self.pages.find_path(path).cloned())
+    }
+
+    fn page_by_title(&self, title_lower: &str) -> Result<Option<PagePath>, Infallible> {
+        Ok(self.pages.find_title(title_lower).cloned())
+    }
+
+    fn page_by_stem(&self, stem_lower: &str) -> Result<Option<PagePath>, Infallible> {
+        Ok(self.pages.find_stem(stem_lower).cloned())
+    }
+
+    fn spreadsheets(&self) -> Result<&NameLookup<SpreadsheetPath>, Infallible> {
+        Ok(&self.spreadsheets)
+    }
+}
+
+/// Looks Page names up in SQLite, so resolving a few links does not load every Page.
+struct IndexedNames<'a> {
+    index: &'a VaultIndex,
+    spreadsheets: OnceCell<NameLookup<SpreadsheetPath>>,
+}
+
+impl<'a> IndexedNames<'a> {
+    fn new(index: &'a VaultIndex) -> Self {
+        Self {
+            index,
+            spreadsheets: OnceCell::new(),
+        }
+    }
+
+    fn page(&self, sql: &str, name: &str) -> Result<Option<PagePath>, rusqlite::Error> {
+        let path: Option<String> = self
+            .index
+            .conn
+            .prepare_cached(sql)?
+            .query_row(params![name], |row| row.get(0))
+            .optional()?;
+        Ok(path.and_then(|path| PagePath::new(path).ok()))
+    }
+}
+
+impl LinkNames for IndexedNames<'_> {
+    type Error = rusqlite::Error;
+
+    fn page_by_path(&self, path: &str) -> Result<Option<PagePath>, rusqlite::Error> {
+        let exact = self.page("SELECT path FROM pages WHERE path = ?1", path)?;
+        if exact.is_some() {
+            return Ok(exact);
+        }
+        self.page(
+            "SELECT path FROM pages WHERE lower(path) = ?1 ORDER BY path LIMIT 1",
+            &path.to_ascii_lowercase(),
+        )
+    }
+
+    fn page_by_title(&self, title_lower: &str) -> Result<Option<PagePath>, rusqlite::Error> {
+        self.page(
+            "SELECT path FROM pages WHERE lower(title) = ?1
+             ORDER BY octet_length(path), path LIMIT 1",
+            title_lower,
+        )
+    }
+
+    fn page_by_stem(&self, stem_lower: &str) -> Result<Option<PagePath>, rusqlite::Error> {
+        self.page(
+            "SELECT path FROM pages WHERE stem_lower = ?1
+             ORDER BY octet_length(path), path LIMIT 1",
+            stem_lower,
+        )
+    }
+
+    fn spreadsheets(&self) -> Result<&NameLookup<SpreadsheetPath>, rusqlite::Error> {
+        if let Some(names) = self.spreadsheets.get() {
+            return Ok(names);
+        }
+        let names = self.index.load_spreadsheet_names()?;
+        Ok(self.spreadsheets.get_or_init(|| names))
+    }
+}
+
+/// Resolves a wikilink target against names loaded for bulk work.
 pub(crate) fn resolve_link_against(
     candidates: &LinkCandidates,
     raw: &str,
 ) -> Option<VaultItemPath> {
+    let Ok(resolved) = resolve_link_with(candidates, raw);
+    resolved
+}
+
+/// Decides what a wikilink target means. Used by opening, Backlinks, search and rename.
+///
+/// `[[Name.sheet]]` always means a Spreadsheet. `[[Name.md]]` only a Page.
+/// A plain `[[Name]]` tries every existing Page rule first, then Spreadsheets.
+fn resolve_link_with<N: LinkNames>(
+    names: &N,
+    raw: &str,
+) -> Result<Option<VaultItemPath>, N::Error> {
     let target = raw.trim().replace('\\', "/");
     if target.is_empty() {
-        return None;
+        return Ok(None);
     }
     let lower = target.to_ascii_lowercase();
-    if lower.ends_with(".sheet") {
-        return resolve_spreadsheet_against(&candidates.spreadsheets, &target, true)
-            .map(VaultItemPath::Spreadsheet);
+    let explicit_sheet = lower.ends_with(".sheet");
+    if !explicit_sheet {
+        let page = resolve_page_with(names, &target)?;
+        if page.is_some() || lower.ends_with(".md") {
+            return Ok(page.map(VaultItemPath::Page));
+        }
     }
-    if lower.ends_with(".md") {
-        return resolve_page_against(&candidates.pages, &target).map(VaultItemPath::Page);
-    }
-    if let Some(page) = resolve_page_against(&candidates.pages, &target) {
-        return Some(VaultItemPath::Page(page));
-    }
-    resolve_spreadsheet_against(&candidates.spreadsheets, &target, false)
-        .map(VaultItemPath::Spreadsheet)
+    let sheet = resolve_spreadsheet_against(names.spreadsheets()?, &target, explicit_sheet);
+    Ok(sheet.map(VaultItemPath::Spreadsheet))
 }
 
 /// Tries the path, the path plus `.md`, the title, then the filename stem.
-fn resolve_page_against(pages: &NameLookup<PagePath>, target: &str) -> Option<PagePath> {
+fn resolve_page_with<N: LinkNames>(names: &N, target: &str) -> Result<Option<PagePath>, N::Error> {
+    if let Some(page) = names.page_by_path(target)? {
+        return Ok(Some(page));
+    }
+    if !target.ends_with(".md")
+        && let Some(page) = names.page_by_path(&format!("{target}.md"))?
+    {
+        return Ok(Some(page));
+    }
     let lower = target.to_ascii_lowercase();
-    pages
-        .find_path(target)
-        .or_else(|| {
-            (!target.ends_with(".md"))
-                .then(|| pages.find_path(&format!("{target}.md")))
-                .flatten()
-        })
-        .or_else(|| pages.find_title(&lower))
-        .or_else(|| pages.find_stem(&lower))
-        .cloned()
+    if let Some(page) = names.page_by_title(&lower)? {
+        return Ok(Some(page));
+    }
+    names.page_by_stem(&lower)
 }
 
 /// Tries the path, the path plus `.sheet`, then titles and filename stems together.
@@ -3023,8 +3145,9 @@ fn upsert_page_in_tx(
 
     let page_id: i64 = conn
         .prepare_cached(
-            "INSERT INTO pages (path, title, rev, mtime_ns, size_bytes, body_plain, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO pages
+                (path, title, stem_lower, rev, mtime_ns, size_bytes, body_plain, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(path) DO UPDATE SET
                 title = excluded.title,
                 rev = excluded.rev,
@@ -3038,6 +3161,7 @@ fn upsert_page_in_tx(
             params![
                 page.path.as_str(),
                 page.title,
+                page.path.file_stem().to_ascii_lowercase(),
                 page.rev.value() as i64,
                 mtime_ns,
                 size_bytes,
@@ -3272,4 +3396,60 @@ fn map_calendar_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarE
         status: CalendarEventStatus::from_storage(&status_raw),
         linked_page: linked_raw.and_then(|s| PagePath::new(s).ok()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bulk and single-link resolution look names up differently and must never disagree.
+    #[test]
+    fn map_and_sql_lookups_resolve_links_the_same_way() {
+        let mut seed = 42_u64;
+        let mut pick = |options: &[&'static str]| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            options[(seed >> 33) as usize % options.len()]
+        };
+        let folders = ["", "d/", "D/", "d/e/", "é/"];
+        let names = [
+            "a", "A", "b", "Ab", "aB", "a.md", "b.sheet", "É", "é", "x.MD", "a b",
+        ];
+        let suffixes = ["", "", ".md", ".sheet", ".MD", ".Sheet"];
+
+        let mut resolved_count = 0;
+        for _ in 0..200 {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(SCHEMA_SQL).unwrap();
+            let index = VaultIndex { conn };
+            for _ in 0..6 {
+                let path = PagePath::new(format!("{}{}.md", pick(&folders), pick(&names))).unwrap();
+                let mut page = parse_markdown(path, PageRevision::new(1), "");
+                page.title = pick(&names).to_owned();
+                upsert_page_in_tx(&index.conn, &page, 0, 0).unwrap();
+            }
+            for _ in 0..3 {
+                let path = format!("{}{}.sheet", pick(&folders), pick(&names));
+                index
+                    .conn
+                    .execute(
+                        "INSERT OR IGNORE INTO spreadsheets (path, title) VALUES (?1, ?2)",
+                        params![path, pick(&names)],
+                    )
+                    .unwrap();
+            }
+            let candidates = index.load_link_candidates().unwrap();
+            for _ in 0..40 {
+                let target = format!("{}{}{}", pick(&folders), pick(&names), pick(&suffixes));
+                let by_map = resolve_link_against(&candidates, &target);
+                assert_eq!(by_map, index.resolve_link(&target).unwrap(), "{target}");
+                resolved_count += usize::from(by_map.is_some());
+            }
+        }
+        assert!(
+            resolved_count > 1_000,
+            "only {resolved_count} links resolved"
+        );
+    }
 }
