@@ -29,6 +29,9 @@ pub const MAX_HITS_PER_SPREADSHEET: usize = 5;
 /// Maximum displayed-cells row preview length returned in a Spreadsheet search hit.
 const ROW_PREVIEW_CHARS: usize = 160;
 
+/// Pages written per transaction during a full sync: few commits, short write locks.
+const SYNC_BATCH_PAGES: usize = 256;
+
 const SCHEMA_SQL: &str = "
 CREATE TABLE pages (
     id         INTEGER PRIMARY KEY,
@@ -262,29 +265,41 @@ impl VaultIndex {
             tx.commit()?;
         }
 
-        for (page_path, (mtime_ns, size_bytes)) in &disk_files {
-            if let Some(&(old_mtime, old_size, _old_rev)) = indexed_meta.get(page_path.as_str())
-                && old_mtime == *mtime_ns
-                && old_size == *size_bytes
-            {
-                report.unchanged += 1;
-                continue;
-            }
+        let changed: Vec<(&PagePath, i64, i64)> = disk_files
+            .iter()
+            .filter(|(path, stat)| {
+                !indexed_meta
+                    .get(path.as_str())
+                    .is_some_and(|&(mtime, size, _)| (mtime, size) == **stat)
+            })
+            .map(|(path, &(mtime_ns, size_bytes))| (path, mtime_ns, size_bytes))
+            .collect();
+        report.unchanged = disk_files.len() - changed.len();
 
-            let abs = vault_root.join(page_path.to_relative_path());
-            let content = match fs::read_to_string(&abs) {
-                Ok(c) => c,
-                Err(_) => continue,
-            };
-            let next_rev = indexed_meta
-                .get(page_path.as_str())
-                .map_or(PageRevision::new(1), |&(_, _, rev)| {
-                    PageRevision::new(rev).next()
-                });
-            let page = parse_markdown(page_path.clone(), next_rev, &content);
-            self.upsert_parsed_page(&page, *mtime_ns, *size_bytes)?;
-            report.indexed += 1;
-            any_changed = true;
+        for batch in changed.chunks(SYNC_BATCH_PAGES) {
+            let mut pages = Vec::with_capacity(batch.len());
+            for &(page_path, mtime_ns, size_bytes) in batch {
+                let abs = vault_root.join(page_path.to_relative_path());
+                let Ok(content) = fs::read_to_string(&abs) else {
+                    continue;
+                };
+                let next_rev = indexed_meta
+                    .get(page_path.as_str())
+                    .map_or(PageRevision::new(1), |&(_, _, rev)| {
+                        PageRevision::new(rev).next()
+                    });
+                let page = parse_markdown(page_path.clone(), next_rev, &content);
+                pages.push((page, mtime_ns, size_bytes));
+            }
+            let tx = self
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for (page, mtime_ns, size_bytes) in &pages {
+                upsert_page_in_tx(&tx, page, *mtime_ns, *size_bytes)?;
+            }
+            tx.commit()?;
+            report.indexed += pages.len();
+            any_changed |= !pages.is_empty();
         }
 
         if any_changed {
@@ -447,7 +462,11 @@ impl VaultIndex {
             )
             .optional()?;
         let page = parse_markdown(path.clone(), rev, &content);
-        self.upsert_parsed_page(&page, mtime_ns, size_bytes)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        upsert_page_in_tx(&tx, &page, mtime_ns, size_bytes)?;
+        tx.commit()?;
         self.resolve_links_for_source(path)?;
         if old_title.as_deref() != Some(page.title.as_str()) {
             let mut names = page_link_names(path, &page.title);
@@ -1232,121 +1251,6 @@ impl VaultIndex {
             }
         }
         Ok(out)
-    }
-
-    fn upsert_parsed_page(
-        &mut self,
-        page: &Page,
-        mtime_ns: i64,
-        size_bytes: i64,
-    ) -> Result<(), VaultError> {
-        let body_plain = page_body_plain(page);
-        let wikilinks = extract_wikilinks_from_blocks(&page.blocks);
-        let updated_at = page.frontmatter.updated.as_deref();
-
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let page_id: i64 = tx.query_row(
-            "INSERT INTO pages (path, title, rev, mtime_ns, size_bytes, body_plain, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(path) DO UPDATE SET
-                title = excluded.title,
-                rev = excluded.rev,
-                mtime_ns = excluded.mtime_ns,
-                size_bytes = excluded.size_bytes,
-                body_plain = excluded.body_plain,
-                updated_at = excluded.updated_at
-             RETURNING id",
-            params![
-                page.path.as_str(),
-                page.title,
-                page.rev.value() as i64,
-                mtime_ns,
-                size_bytes,
-                body_plain,
-                updated_at,
-            ],
-            |row| row.get(0),
-        )?;
-
-        tx.execute("DELETE FROM pages_fts WHERE rowid = ?1", params![page_id])?;
-        tx.execute(
-            "INSERT INTO pages_fts (rowid, path, title, body) VALUES (?1, ?2, ?3, ?4)",
-            params![page_id, page.path.as_str(), page.title, body_plain],
-        )?;
-
-        tx.execute(
-            "DELETE FROM todos WHERE page_path = ?1",
-            params![page.path.as_str()],
-        )?;
-        for (idx, block) in page.blocks.iter().enumerate() {
-            if let BlockKind::Todo { checked, text } = &block.kind {
-                tx.execute(
-                    "INSERT INTO todos (page_path, block_index, indent, checked, text)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        page.path.as_str(),
-                        idx as i64,
-                        block.indent as i64,
-                        i64::from(*checked),
-                        text,
-                    ],
-                )?;
-            }
-        }
-
-        tx.execute(
-            "DELETE FROM links WHERE source_path = ?1",
-            params![page.path.as_str()],
-        )?;
-        for (block_idx, link) in wikilinks {
-            let snippet = block_plain_snippet(page, block_idx);
-            tx.execute(
-                "INSERT INTO links (source_path, block_index, target_raw, alias, target_norm, target_path, snippet)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-                params![
-                    page.path.as_str(),
-                    block_idx as i64,
-                    link.target,
-                    link.alias,
-                    normalize_link_target(&link.target),
-                    snippet,
-                ],
-            )?;
-        }
-
-        tx.execute(
-            "DELETE FROM page_tags WHERE page_path = ?1",
-            params![page.path.as_str()],
-        )?;
-        for tag in extract_page_tags(page) {
-            tx.execute(
-                "INSERT OR IGNORE INTO page_tags (page_path, tag) VALUES (?1, ?2)",
-                params![page.path.as_str(), tag],
-            )?;
-        }
-
-        tx.execute(
-            "DELETE FROM calendar_links WHERE page_path = ?1",
-            params![page.path.as_str()],
-        )?;
-        if let Some(uid) = page
-            .frontmatter
-            .extra
-            .get("calendar_event_uid")
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tx.execute(
-                "INSERT OR REPLACE INTO calendar_links (event_uid, page_path) VALUES (?1, ?2)",
-                params![uid, page.path.as_str()],
-            )?;
-        }
-
-        tx.commit()?;
-        Ok(())
     }
 
     /// Replaces the disposable calendar sources and events cache in one transaction.
@@ -2497,7 +2401,9 @@ fn configure_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
-    )
+    )?;
+    conn.set_prepared_statement_cache_capacity(64);
+    Ok(())
 }
 
 fn remove_db_files(db_path: &Path) {
@@ -3103,6 +3009,113 @@ fn escape_like(raw: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Writes one parsed page and everything derived from it; its links stay unresolved.
+fn upsert_page_in_tx(
+    conn: &Connection,
+    page: &Page,
+    mtime_ns: i64,
+    size_bytes: i64,
+) -> Result<(), rusqlite::Error> {
+    let body_plain = page_body_plain(page);
+    let wikilinks = extract_wikilinks_from_blocks(&page.blocks);
+    let updated_at = page.frontmatter.updated.as_deref();
+
+    let page_id: i64 = conn
+        .prepare_cached(
+            "INSERT INTO pages (path, title, rev, mtime_ns, size_bytes, body_plain, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(path) DO UPDATE SET
+                title = excluded.title,
+                rev = excluded.rev,
+                mtime_ns = excluded.mtime_ns,
+                size_bytes = excluded.size_bytes,
+                body_plain = excluded.body_plain,
+                updated_at = excluded.updated_at
+             RETURNING id",
+        )?
+        .query_row(
+            params![
+                page.path.as_str(),
+                page.title,
+                page.rev.value() as i64,
+                mtime_ns,
+                size_bytes,
+                body_plain,
+                updated_at,
+            ],
+            |row| row.get(0),
+        )?;
+
+    conn.prepare_cached("DELETE FROM pages_fts WHERE rowid = ?1")?
+        .execute(params![page_id])?;
+    conn.prepare_cached(
+        "INSERT INTO pages_fts (rowid, path, title, body) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![page_id, page.path.as_str(), page.title, body_plain])?;
+
+    conn.prepare_cached("DELETE FROM todos WHERE page_path = ?1")?
+        .execute(params![page.path.as_str()])?;
+    for (idx, block) in page.blocks.iter().enumerate() {
+        if let BlockKind::Todo { checked, text } = &block.kind {
+            conn.prepare_cached(
+                "INSERT INTO todos (page_path, block_index, indent, checked, text)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?
+            .execute(params![
+                page.path.as_str(),
+                idx as i64,
+                block.indent as i64,
+                i64::from(*checked),
+                text,
+            ])?;
+        }
+    }
+
+    conn.prepare_cached("DELETE FROM links WHERE source_path = ?1")?
+        .execute(params![page.path.as_str()])?;
+    for (block_idx, link) in wikilinks {
+        let snippet = block_plain_snippet(page, block_idx);
+        conn.prepare_cached(
+            "INSERT INTO links
+                (source_path, block_index, target_raw, alias, target_norm, target_path, snippet)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
+        )?
+        .execute(params![
+            page.path.as_str(),
+            block_idx as i64,
+            link.target,
+            link.alias,
+            normalize_link_target(&link.target),
+            snippet,
+        ])?;
+    }
+
+    conn.prepare_cached("DELETE FROM page_tags WHERE page_path = ?1")?
+        .execute(params![page.path.as_str()])?;
+    for tag in extract_page_tags(page) {
+        conn.prepare_cached("INSERT OR IGNORE INTO page_tags (page_path, tag) VALUES (?1, ?2)")?
+            .execute(params![page.path.as_str(), tag])?;
+    }
+
+    conn.prepare_cached("DELETE FROM calendar_links WHERE page_path = ?1")?
+        .execute(params![page.path.as_str()])?;
+    if let Some(uid) = page
+        .frontmatter
+        .extra
+        .get("calendar_event_uid")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO calendar_links (event_uid, page_path) VALUES (?1, ?2)",
+        )?
+        .execute(params![uid, page.path.as_str()])?;
+    }
+
+    Ok(())
 }
 
 /// Deletes a page and its search row. `pages_fts.rowid` equals `pages.id`, because finding the
