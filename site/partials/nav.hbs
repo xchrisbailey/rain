@@ -1,0 +1,26 @@
+<header class="site-nav {{#if surface == 'sky'}}site-nav-sky{{/if}}">
+  <div class="site-nav-inner">
+    <a class="brand" href="{{ $site.base_path }}/">
+      <span class="brand-mark"><rubric:inline src="icons/cloud-mark.svg" /></span>
+      <span class="brand-word">Rain</span>
+    </a>
+
+    <nav class="site-nav-links" aria-label="Primary">
+      <a href="{{ $site.base_path }}/docs/">Handbook</a>
+      <a href="{{ $site.base_path }}/docs/mcp-and-skill/">MCP &amp; Skill</a>
+      <a href="{{ $site.base_path }}/docs/spreadsheets/">Spreadsheets</a>
+      <a href="{{ $site.base_path }}/docs/cli-reference/">CLI</a>
+      <a href="{{ $site.base_path }}/docs/server-sync-and-architecture/">Architecture</a>
+    </nav>
+
+    <div class="site-nav-meta">
+      {{#if show_chapters == 'true'}}
+      <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" aria-label="Toggle handbook chapters">Chapters</button>
+      {{/if}}
+      <a class="version-pill" href="{{ $site.releases_url }}" rel="noopener">
+        <span class="version-dot" aria-hidden="true"></span>
+        <span>v{{ $site.version }}</span>
+      </a>
+    </div>
+  </div>
+</header>
