@@ -1,6 +1,6 @@
 //! Block editor document model, slash commands, autocomplete menus, and page undo stack.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use rain_core::{Block, BlockKind, Frontmatter, Page, PagePath, PageRevision};
@@ -329,6 +329,7 @@ pub enum SlashCommand {
     Quote,
     Callout,
     Code,
+    Mermaid,
     Divider,
     Image,
     Table,
@@ -349,6 +350,7 @@ impl SlashCommand {
         Self::Quote,
         Self::Callout,
         Self::Code,
+        Self::Mermaid,
         Self::Divider,
         Self::Image,
         Self::Table,
@@ -370,6 +372,7 @@ impl SlashCommand {
             Self::Quote => "Quote",
             Self::Callout => "Callout",
             Self::Code => "Code block",
+            Self::Mermaid => "Mermaid diagram",
             Self::Divider => "Divider",
             Self::Image => "Image",
             Self::Table => "Table",
@@ -392,6 +395,7 @@ impl SlashCommand {
             Self::Quote => "> ",
             Self::Callout => "[!note]",
             Self::Code => "```",
+            Self::Mermaid => "```mermaid",
             Self::Divider => "---",
             Self::Image => "![]",
             Self::Table => "| a | b |",
@@ -404,6 +408,7 @@ impl SlashCommand {
     const fn aliases(self) -> &'static [&'static str] {
         match self {
             Self::Callout => &["note", "tip", "warning", "callout-block"],
+            Self::Mermaid => &["mermaid", "diagram", "flowchart"],
             Self::EmbedSheet => &["sheet-embed", "embed-sheet", "rain-sheet"],
             Self::EmbedQuery => &["query", "rain-query"],
             _ => &[],
@@ -595,6 +600,8 @@ pub struct EditorDoc {
     pub edit_baseline: Option<(String, EditorSnapshot)>,
     /// Collapsible Page Properties inspector state.
     pub properties: PropertiesInspectorState,
+    /// Mermaid code block IDs currently open in raw source-edit mode.
+    pub mermaid_edit_blocks: BTreeSet<String>,
 }
 
 impl EditorDoc {
@@ -633,6 +640,7 @@ impl EditorDoc {
             highlight_dark: None,
             edit_baseline: None,
             properties,
+            mermaid_edit_blocks: BTreeSet::new(),
         };
         apply_code_highlights(&mut doc, false);
         doc
@@ -756,6 +764,7 @@ impl EditorDoc {
         self.wikilink_menu = None;
         self.selected_blocks = None;
         self.edit_baseline = None;
+        self.mermaid_edit_blocks.clear();
         apply_code_highlights(self, highlight_dark);
         self.mark_dirty();
     }

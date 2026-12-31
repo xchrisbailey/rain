@@ -413,17 +413,25 @@ fn render_block_html(block: &Block, out: &mut String) {
             let _ = writeln!(out, "<blockquote><p>{joined}</p></blockquote>");
         }
         BlockKind::Code { language, code } => {
-            match language.as_deref().filter(|lang| !lang.trim().is_empty()) {
-                Some(lang) => {
-                    let _ = writeln!(
-                        out,
-                        "<pre><code class=\"language-{}\">{}</code></pre>",
-                        escape_html(lang.trim()),
-                        escape_html(code)
-                    );
-                }
-                None => {
-                    let _ = writeln!(out, "<pre><code>{}</code></pre>", escape_html(code));
+            let rendered_mermaid = language
+                .as_deref()
+                .filter(|lang| lang.trim().eq_ignore_ascii_case("mermaid"))
+                .and_then(|_| crate::mermaid_svg::render_mermaid_svg(code));
+            if let Some(svg) = rendered_mermaid {
+                let _ = writeln!(out, "<figure class=\"mermaid-diagram\">{svg}</figure>");
+            } else {
+                match language.as_deref().filter(|lang| !lang.trim().is_empty()) {
+                    Some(lang) => {
+                        let _ = writeln!(
+                            out,
+                            "<pre><code class=\"language-{}\">{}</code></pre>",
+                            escape_html(lang.trim()),
+                            escape_html(code)
+                        );
+                    }
+                    None => {
+                        let _ = writeln!(out, "<pre><code>{}</code></pre>", escape_html(code));
+                    }
                 }
             }
         }
@@ -513,6 +521,8 @@ pub fn export_page_html(page: &Page, options: &PageExportOptions) -> String {
          code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;background:#f3f4f6;padding:.12em .35em;border-radius:4px}\n\
          pre{background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;padding:14px 16px;overflow:auto}\n\
          pre code{background:transparent;padding:0;font-size:.88em}\n\
+         figure.mermaid-diagram{margin:1.2em 0;padding:14px;background:#f6f8fa;border:1px solid #e5e7eb;border-radius:8px;overflow:auto;text-align:center}\n\
+         figure.mermaid-diagram svg{max-width:100%;height:auto}\n\
          blockquote{margin:1em 0;padding:.1em 1em;border-left:3px solid #d0d7de;color:#57606a}\n\
          ul,ol{margin:.6em 0;padding-left:1.6em}\n\
          ul.todo-list{list-style:none;padding-left:.2em}\n\

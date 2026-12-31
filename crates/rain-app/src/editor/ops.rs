@@ -17,6 +17,10 @@ const SHEET_EMBED_STARTER: &str = "path: Budget.sheet\nsheet: Sheet1\nrange: A1:
 const QUERY_EMBED_STARTER: &str =
     "tag: project\ncolumns: status, due\nsort: updated desc\nlimit: 20";
 
+/// Starter Mermaid flowchart inserted by the `/mermaid` slash command.
+pub const MERMAID_STARTER: &str =
+    "flowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Yes| C[Ship it]\n  B -->|No| D[Iterate]";
+
 /// Checks if a `Paragraph` block begins with a live Markdown prefix trigger
 /// (`# `, `## `, `### `, `- [ ] `, `[] `, `[x] `, `- `, `1. `, `> `, ```` ``` ````, `---`)
 /// and converts the block in place.
@@ -574,6 +578,9 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
         SlashCommand::Numbered => EditorBlockKind::Numbered,
         SlashCommand::Quote | SlashCommand::Callout => EditorBlockKind::Quote,
         SlashCommand::Code => EditorBlockKind::Code { language: None },
+        SlashCommand::Mermaid => EditorBlockKind::Code {
+            language: Some("mermaid".to_owned()),
+        },
         SlashCommand::Divider => EditorBlockKind::Divider,
         SlashCommand::Image => EditorBlockKind::Image {
             alt: String::new(),
@@ -601,6 +608,13 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
             edit.focus = end;
             edit
         }
+        EditorBlockKind::Code { .. } if matches!(cmd, SlashCommand::Mermaid) => {
+            let mut edit = TextEdit::new(MERMAID_STARTER).allow_color(true);
+            let end = edit.text.len();
+            edit.anchor = end;
+            edit.focus = end;
+            edit
+        }
         EditorBlockKind::Code { .. } => TextEdit::new("").allow_color(true),
         EditorBlockKind::RawExtension {
             body,
@@ -617,6 +631,10 @@ pub fn apply_slash_command(doc: &mut EditorDoc, cmd: SlashCommand) -> bool {
     }
     doc.blocks[idx].kind = kind;
     doc.blocks[idx].edit = edit;
+    if matches!(cmd, SlashCommand::Mermaid) {
+        let block_id = doc.blocks[idx].id.clone();
+        doc.mermaid_edit_blocks.insert(block_id);
+    }
     if matches!(cmd, SlashCommand::Divider) {
         let new_id = doc.fresh_block_id();
         let mut next_edit = TextEdit::new("").rich();

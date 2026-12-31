@@ -12,6 +12,8 @@ pub mod history;
 pub mod import_md;
 pub mod index;
 pub mod markdown;
+pub mod mermaid;
+pub mod mermaid_svg;
 pub mod paths;
 pub mod query;
 pub mod seed;

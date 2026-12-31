@@ -247,6 +247,9 @@ pub fn run_smoke_suite() -> Result<(), String> {
     // Scenario 45: Page Outline, GFM callout cards, and Board drag-and-drop across themes.
     scenario_44_editor_and_views_polish(&mut rt, tmp.path(), &tokio_rt)?;
 
+    // Scenario 46: Mermaid diagrams render natively, edit live, save plain GFM fences, and open in Split View.
+    scenario_45_mermaid_diagrams(&mut rt, tmp.path(), &tokio_rt)?;
+
     // Cleanly shut down the embedded server if still held.
     let maybe_server = rt.state.connection.embedded_server.take();
     if let Some(task) = rt.state.ws_task.take() {
@@ -7696,6 +7699,290 @@ pub fn traffic_light_overlaps(rt: &Runtime<RainApp>) -> Vec<(String, [f32; 4])> 
                 .then_some((e.path, e.visible))
         })
         .collect()
+}
+
+fn scenario_45_mermaid_diagrams(
+    rt: &mut Runtime<RainApp>,
+    vault: &std::path::Path,
+    tokio_rt: &tokio::runtime::Runtime,
+) -> Result<(), String> {
+    rt.enable_key_warnings();
+    let client = rt.state.client.clone();
+    let page = PagePath::new("Mermaid Smoke.md").map_err(|e| e.to_string())?;
+    let markdown = "```mermaid\nflowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Yes| C([Ship it])\n  B -->|No| D((Iterate))\n  subgraph Core\n    A --> D\n  end\n```\n\n```mermaid\nsequenceDiagram\n  participant A as Alice\n  actor B as Bob\n  A->>B: Hello Bob\n  B-->>A: Hi Alice\n  Note right of A: Remember this\n```\n\n```mermaid\nstateDiagram-v2\n  [*] --> Idle\n  Idle --> Done : Finish\n  Done --> [*]\n```\n\n```mermaid\npie showData\n  title Pets\n  \"Dogs\" : 42\n  \"Cats\" : 30\n```\n\n```mermaid\nflowchart TD\n  A -->\n```\n";
+    tokio_rt
+        .block_on(client.update_page_markdown(&page, markdown, None))
+        .map_err(|e| format!("scenario 46: seed page: {e}"))?;
+    rt.update(|app, _tx| app.open_page("Mermaid Smoke.md"));
+    pump_until(rt, "scenario 46: page open", |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path == page && !doc.save_in_flight && doc.blocks.len() >= 5)
+    })?;
+    rt.frame(1.0 / 60.0);
+
+    let ids: Vec<String> = rt
+        .state
+        .doc
+        .as_ref()
+        .ok_or("scenario 46: doc missing")?
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            EditorBlockKind::Code { language } if language.as_deref() == Some("mermaid") => {
+                Some(block.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    if ids.len() != 5 {
+        return Err(format!(
+            "scenario 46: expected 5 mermaid blocks, got {ids:?}"
+        ));
+    }
+    for id in &ids[..4] {
+        if rt.find(&format!("mermaid-diagram-{id}")).is_none()
+            || rt.find(&format!("mermaid-header-{id}")).is_none()
+            || rt.find(&format!("mermaid-edit-toggle-{id}")).is_none()
+            || rt.find(&format!("code-copy-btn-{id}")).is_none()
+            || rt
+                .find(&format!("mermaid-diagram-{id}-stage-canvas"))
+                .is_none()
+        {
+            return Err(format!("scenario 46: missing Mermaid diagram UI for {id}"));
+        }
+    }
+    let bad_id = &ids[4];
+    if rt.find(&format!("mermaid-error-{bad_id}")).is_none()
+        || rt.find(&format!("mermaid-edit-source-{bad_id}")).is_none()
+        || rt.find(&format!("mermaid-raw-{bad_id}")).is_none()
+    {
+        return Err("scenario 46: error banner/raw fallback missing".into());
+    }
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for expected in [
+        "Ready?",
+        "Ship it",
+        "Iterate",
+        "Core",
+        "Alice",
+        "Bob",
+        "Hello Bob",
+        "Remember this",
+        "Idle",
+        "Finish",
+        "Dogs",
+    ] {
+        if !texts.iter().any(|text| text.contains(expected)) {
+            return Err(format!("scenario 46: rendered text missing {expected:?}"));
+        }
+    }
+    assert_no_overflows(rt, "scenario 46 (mermaid cards)")?;
+    for &preset in ThemePreset::ALL {
+        rt.update(move |app, _tx| app.set_theme_preset(preset));
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_no_overflows(rt, &format!("scenario 46 (mermaid {preset:?})"))?;
+        if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+            return Err(format!(
+                "scenario 46: key warnings in {preset:?}: {:?}",
+                rt.key_warnings()
+            ));
+        }
+    }
+    rt.update(|app, _tx| app.set_theme_preset(ThemePreset::Atelier));
+    rt.frame(1.0 / 60.0);
+
+    let edit_id = ids[0].clone();
+    rt.click(&format!("mermaid-edit-toggle-{edit_id}"));
+    rt.frame(1.0 / 60.0);
+    if !rt
+        .state
+        .doc
+        .as_ref()
+        .ok_or("scenario 46: doc missing")?
+        .mermaid_edit_blocks
+        .contains(&edit_id)
+    {
+        return Err("scenario 46: Edit did not open Mermaid source mode".into());
+    }
+    if rt.find(&EditorDoc::block_key(&edit_id)).is_none()
+        || rt.find(&format!("mermaid-diagram-{edit_id}")).is_none()
+    {
+        return Err("scenario 46: Mermaid source editor or live preview missing".into());
+    }
+    let update_id = edit_id.clone();
+    rt.update(move |app, _tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            if let Some(block) = doc.blocks.iter_mut().find(|b| b.id == update_id) {
+                block.edit.replace_text(
+                    "flowchart TD\n  A[Start] --> B{Launch?}\n  B -->|Go| C[Done]".to_owned(),
+                );
+            }
+            doc.mark_dirty();
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    if !rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Launch?"))
+    }) {
+        return Err("scenario 46: live Mermaid preview did not update".into());
+    }
+    rt.update(|app, _tx| app.flush_save(false));
+    pump_until(rt, "scenario 46: mermaid saved", |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    })?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let disk = fs::read_to_string(vault.join("Mermaid Smoke.md")).unwrap_or_default();
+        if disk.contains("B{Launch?}") {
+            if disk.matches("```mermaid").count() != 5 {
+                return Err(format!(
+                    "scenario 46: plain GFM mermaid fences not preserved:\n{disk}"
+                ));
+            }
+            if disk.contains("<!--")
+                || !disk.contains("sequenceDiagram")
+                || !disk.contains("stateDiagram-v2")
+                || !disk.contains("pie showData")
+            {
+                return Err(format!(
+                    "scenario 46: mermaid round-trip lost content:\n{disk}"
+                ));
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("scenario 46: mermaid edit did not save:\n{disk}"));
+        }
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rt.click(&format!("mermaid-edit-toggle-{edit_id}"));
+    rt.frame(1.0 / 60.0);
+    if rt
+        .state
+        .doc
+        .as_ref()
+        .ok_or("scenario 46: doc missing")?
+        .mermaid_edit_blocks
+        .contains(&edit_id)
+    {
+        return Err("scenario 46: Done did not close Mermaid source mode".into());
+    }
+
+    // /mermaid inserts the starter diagram in edit mode with focus preserved.
+    let slash_page = PagePath::new("Mermaid Slash Smoke.md").map_err(|e| e.to_string())?;
+    let create_path = slash_page.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            create_path,
+            Some("Mermaid Slash Smoke".into()),
+            Some(String::new()),
+        );
+    });
+    pump_until(rt, "scenario 46: slash page open", |app| {
+        app.active_view == ActiveView::Editor
+            && app.doc.as_ref().is_some_and(|doc| {
+                doc.path.as_str() == "Mermaid Slash Smoke.md" && !doc.save_in_flight
+            })
+    })?;
+    rt.frame(1.0 / 60.0);
+    let para_id = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.first())
+        .map(|block| block.id.clone())
+        .ok_or("scenario 46: slash page empty")?;
+    let para_key = EditorDoc::block_key(&para_id);
+    rt.update(move |_app, tx| {
+        tx.focus(para_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    type_text(rt, "/mermaid");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let slash_block = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.iter().find(|b| b.id == para_id))
+        .ok_or("scenario 46: /mermaid block missing")?;
+    if !matches!(&slash_block.kind, EditorBlockKind::Code { language: Some(lang) } if lang == "mermaid")
+        || !slash_block.edit.text.contains("A[Start]")
+    {
+        return Err(format!(
+            "scenario 46: /mermaid block wrong kind/text: {:?}",
+            slash_block.kind
+        ));
+    }
+    if !rt
+        .state
+        .doc
+        .as_ref()
+        .is_some_and(|doc| doc.mermaid_edit_blocks.contains(&para_id))
+    {
+        return Err("scenario 46: /mermaid did not open source edit mode".into());
+    }
+    if rt.find(&format!("mermaid-diagram-{para_id}")).is_none()
+        || rt.find(&format!("mermaid-error-{para_id}")).is_some()
+    {
+        return Err("scenario 46: /mermaid starter preview missing or invalid".into());
+    }
+    if !rt
+        .elements()
+        .iter()
+        .any(|e| e.key.as_deref() == Some(&EditorDoc::block_key(&para_id)) && e.focused)
+    {
+        return Err("scenario 46: /mermaid lost focus".into());
+    }
+
+    // Split View renders Mermaid diagrams instead of raw code.
+    let split_page = page.clone();
+    rt.update(move |app, _tx| app.open_in_split(TabTarget::Page(split_page)));
+    pump_until(rt, "scenario 46: split page loaded", |app| {
+        matches!(app.split_pane.content, Some(SplitContent::Page(_)))
+    })?;
+    rt.frame(1.0 / 60.0);
+    for index in 0..4 {
+        if rt.find(&format!("split-mermaid-{index}")).is_none()
+            || rt
+                .find(&format!("split-mermaid-{index}-stage-canvas"))
+                .is_none()
+        {
+            return Err(format!("scenario 46: split mermaid {index} missing"));
+        }
+    }
+    if rt.find("split-mermaid-4").is_none() {
+        return Err("scenario 46: split invalid mermaid error card missing".into());
+    }
+    assert_no_overflows(rt, "scenario 46 (mermaid split)")?;
+    if !rt.key_warnings().unwrap_or(&[]).is_empty() {
+        return Err(format!(
+            "scenario 46: key warnings after split: {:?}",
+            rt.key_warnings()
+        ));
+    }
+    Ok(())
 }
 
 fn scenario_38_activity_history(

@@ -4,6 +4,7 @@ pub mod callout;
 pub mod find;
 pub mod highlight;
 pub mod inline;
+pub mod mermaid;
 pub mod model;
 pub mod ops;
 pub mod properties;

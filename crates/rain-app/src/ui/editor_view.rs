@@ -14,6 +14,7 @@ use crate::app::{
 use crate::editor::callout::{CalloutInfo, callout_style, parse_callout_prefix};
 use crate::editor::highlight::apply_code_highlights;
 use crate::editor::inline::apply_inline_shortcut;
+use crate::editor::mermaid::parse_mermaid;
 use crate::editor::model::{
     EditorBlock, EditorBlockKind, EditorDoc, LinkPopoverState, SlashCommand,
     compute_numbered_ordinals, filter_code_languages,
@@ -1299,6 +1300,12 @@ fn render_block_row(
             },
         ),
         EditorBlockKind::Code { language } => {
+            if language
+                .as_deref()
+                .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+            {
+                return render_mermaid_block(state, block, palette, indent_px, selected);
+            }
             let lang_label = language.as_deref().unwrap_or("plain");
             let id_edit = id.clone();
             let id_key = id.clone();
@@ -1761,6 +1768,313 @@ fn render_callout_block(
         .child(container)
 }
 
+fn render_mermaid_block(
+    state: &RainApp,
+    block: &EditorBlock,
+    palette: &ThemePalette,
+    indent_px: f32,
+    selected: bool,
+) -> El {
+    let id = block.id.clone();
+    let source = block.edit.text.clone();
+    let editing = state
+        .doc
+        .as_ref()
+        .is_some_and(|doc| doc.mermaid_edit_blocks.contains(&id));
+    let parsed = parse_mermaid(&source);
+    let copied = state
+        .copied_code_block
+        .as_ref()
+        .is_some_and(|(block, at)| block == &id && at.elapsed() < COPY_FEEDBACK_DURATION);
+    let mono_badge = TextStyle::new(10.5, 600.0).family(Family::Mono);
+    let button_style = TextStyle::new(10.5, 550.0).family(Family::Mono);
+
+    let kind_label = match &parsed {
+        Ok(diagram) => diagram.kind_label(),
+        Err(_) => "Error",
+    };
+    let toggle_id = id.clone();
+    let focus_id = id.clone();
+    let toggle_btn = el()
+        .key(format!("mermaid-edit-toggle-{id}"))
+        .role("button")
+        .label(if editing {
+            "Done editing Mermaid diagram"
+        } else {
+            "Edit Mermaid diagram"
+        })
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(if editing {
+            palette.accent_soft
+        } else {
+            palette.surface
+        })
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+            let now_editing = if let Some(doc) = app.doc.as_mut() {
+                if doc.mermaid_edit_blocks.contains(&toggle_id) {
+                    doc.mermaid_edit_blocks.remove(&toggle_id);
+                    false
+                } else {
+                    doc.mermaid_edit_blocks.insert(toggle_id.clone());
+                    true
+                }
+            } else {
+                false
+            };
+            app.code_lang_picker = None;
+            if now_editing {
+                tx.focus(EditorDoc::block_key(&focus_id), false);
+            }
+        })
+        .child(
+            text(if editing { "Done" } else { "Edit" })
+                .font(button_style)
+                .color(if editing {
+                    palette.accent
+                } else {
+                    palette.fg_muted
+                }),
+        );
+
+    let copy_id = id.clone();
+    let copy_btn = el()
+        .key(format!("code-copy-btn-{id}"))
+        .role("button")
+        .label("Copy Mermaid source")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+            app.copy_code_block(&copy_id, tx);
+            app.code_lang_picker = None;
+        })
+        .child(
+            text(if copied { "Copied" } else { "Copy" })
+                .font(button_style)
+                .color(if copied {
+                    palette.success
+                } else {
+                    palette.fg_muted
+                }),
+        );
+
+    let header = row()
+        .key(format!("mermaid-header-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .justify_between()
+        .center_y()
+        .child(
+            row()
+                .key(format!("mermaid-badges-{id}"))
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el().key(format!("mermaid-badge-{id}"))
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(palette.accent_soft)
+                        .border(1.0, palette.accent)
+                        .child(text("MERMAID").font(mono_badge).color(palette.accent)),
+                )
+                .child(
+                    el().key(format!("mermaid-kind-{id}"))
+                        .min_w(0.0)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(palette.surface)
+                        .border(1.0, palette.border)
+                        .child(
+                            text(kind_label)
+                                .key(format!("mermaid-kind-text-{id}"))
+                                .font(button_style)
+                                .color(if parsed.is_ok() {
+                                    palette.fg_muted
+                                } else {
+                                    palette.warning
+                                })
+                                .truncate(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key(format!("mermaid-actions-{id}"))
+                .gap(6.0)
+                .center_y()
+                .child(toggle_btn)
+                .child(copy_btn),
+        );
+
+    let mut card = col()
+        .key(format!("editor-row-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .pl(indent_px)
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .radius(palette.well_radius)
+        .fill(palette.surface)
+        .border(1.0, palette.border);
+    if selected {
+        card = card.fill(palette.accent_soft).border(1.0, palette.accent);
+    }
+    card = card.child(header);
+
+    if editing {
+        let id_edit = id.clone();
+        let id_key = id.clone();
+        let id_paste = id.clone();
+        let id_chg = id.clone();
+        card = card.child(
+            text_input(
+                &block.edit,
+                TextStyle::new(12.5, 400.0).family(Family::Mono),
+            )
+            .key(EditorDoc::block_key(&id))
+            .label("Mermaid source")
+            .w_full()
+            .min_w(0.0)
+            .color(palette.fg)
+            .caret(palette.accent, palette.sel)
+            .on_edit_opt(edit_access_opt(move |app: &mut RainApp| {
+                app.doc.as_mut().and_then(|doc| {
+                    doc.blocks
+                        .iter_mut()
+                        .find(|b| b.id == id_edit)
+                        .map(|b| &mut b.edit)
+                })
+            }))
+            .on_focus_change(move |app: &mut RainApp, focused, _tx| {
+                if focused {
+                    app.code_lang_picker = None;
+                }
+            })
+            .on_input_paste(
+                move |app: &mut RainApp, content: &ClipboardContent, tx: &mut Tx| {
+                    app.handle_editor_paste(&id_paste, content, tx)
+                },
+            )
+            .on_input_key(move |app: &mut RainApp, ev: &KeyEvent, tx: &mut Tx| {
+                handle_block_key(app, &id_key, ev, tx)
+            })
+            .on_input_change(move |app: &mut RainApp, _tx| {
+                let is_dark = app.effective_is_dark();
+                if let Some(doc) = app.doc.as_mut()
+                    && doc.blocks.iter().any(|b| b.id == id_chg)
+                {
+                    doc.clear_block_selection();
+                    apply_code_highlights(doc, is_dark);
+                    doc.mark_dirty();
+                }
+                app.sync_find_matches_after_edit();
+            }),
+        );
+    }
+
+    match parsed {
+        Ok(_) => {
+            card = card.child(crate::ui::mermaid_render::view(
+                &source,
+                &format!("mermaid-diagram-{id}"),
+                palette,
+            ));
+        }
+        Err(message) => {
+            card = card.child(render_mermaid_error(&message, &source, &id, palette));
+        }
+    }
+    card
+}
+
+fn render_mermaid_error(message: &str, source: &str, id: &str, palette: &ThemePalette) -> El {
+    let edit_id = id.to_owned();
+    let button_style = TextStyle::new(10.5, 550.0).family(Family::Mono);
+    let edit_btn = el()
+        .key(format!("mermaid-edit-source-{id}"))
+        .role("button")
+        .label("Edit Mermaid source")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(palette.surface)
+        .border(1.0, palette.border)
+        .hover(palette.surface_hover)
+        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+            if let Some(doc) = app.doc.as_mut() {
+                doc.mermaid_edit_blocks.insert(edit_id.clone());
+            }
+            app.code_lang_picker = None;
+            tx.focus(EditorDoc::block_key(&edit_id), false);
+        })
+        .child(
+            text("Edit source")
+                .font(button_style)
+                .color(palette.fg_muted),
+        );
+
+    col()
+        .key(format!("mermaid-error-{id}"))
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(palette.warning_soft)
+        .border(1.0, palette.warning)
+        .child(
+            row()
+                .key(format!("mermaid-error-head-{id}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .justify_between()
+                .center_y()
+                .child(
+                    text("Mermaid diagram error")
+                        .key(format!("mermaid-error-title-{id}"))
+                        .font(palette.ui_font(12.0, 650.0))
+                        .color(palette.fg)
+                        .truncate(),
+                )
+                .child(edit_btn),
+        )
+        .child(
+            text(message.to_owned())
+                .key(format!("mermaid-error-message-{id}"))
+                .font(palette.ui_font(11.5, 450.0))
+                .color(palette.fg_muted)
+                .wrap(),
+        )
+        .child(
+            el().key(format!("mermaid-raw-{id}"))
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(palette.surface)
+                .border(1.0, palette.border)
+                .child(
+                    text(source.to_owned())
+                        .key(format!("mermaid-raw-text-{id}"))
+                        .font(TextStyle::new(11.5, 420.0).family(Family::Mono))
+                        .color(palette.fg_muted)
+                        .wrap(),
+                ),
+        )
+}
 struct EmbedRenderCtx<'a> {
     palette: &'a ThemePalette,
     indent_px: f32,

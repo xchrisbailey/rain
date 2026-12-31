@@ -357,6 +357,16 @@ fn render_block(block: &Block, index: usize, state: &RainApp, palette: &ThemePal
                     )),
             ),
         BlockKind::Code { language, code } => {
+            if language
+                .as_deref()
+                .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+            {
+                return crate::ui::mermaid_render::view(
+                    code,
+                    &format!("split-mermaid-{index}"),
+                    palette,
+                );
+            }
             let mut code_col = col()
                 .key(key.clone())
                 .w_full()

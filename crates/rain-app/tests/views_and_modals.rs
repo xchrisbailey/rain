@@ -8842,3 +8842,332 @@ fn editor_markdown_prefix_and_slash_commands_preserve_focus() {
         rt.key_warnings()
     );
 }
+
+#[test]
+fn mermaid_diagrams_render_edit_save_split_and_themes() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+    std::thread::sleep(Duration::from_millis(150));
+
+    let page = PagePath::new("Mermaid Showcase.md").unwrap();
+    let markdown = "\u{60}\u{60}\u{60}mermaid\nflowchart TD\n  A[Start] --> B{Ready?}\n  B -->|Yes| C([Ship it])\n  B -->|No| D((Iterate))\n  subgraph Core\n    A --> D\n  end\n\u{60}\u{60}\u{60}\n\n\u{60}\u{60}\u{60}mermaid\nsequenceDiagram\n  participant A as Alice\n  actor B as Bob\n  A->>B: Hello Bob\n  B-->>A: Hi Alice\n  Note right of A: Remember this\n\u{60}\u{60}\u{60}\n\n\u{60}\u{60}\u{60}mermaid\nstateDiagram-v2\n  [*] --> Idle\n  Idle --> Done : Finish\n  Done --> [*]\n\u{60}\u{60}\u{60}\n\n\u{60}\u{60}\u{60}mermaid\npie showData\n  title Pets\n  \"Dogs\" : 42\n  \"Cats\" : 30\n\u{60}\u{60}\u{60}\n\n\u{60}\u{60}\u{60}mermaid\nflowchart TD\n  A -->\n\u{60}\u{60}\u{60}\n";
+    rt.state
+        .rt
+        .block_on(client.update_page_markdown(&page, markdown, None))
+        .unwrap();
+    rt.update(|app, _tx| app.open_page("Mermaid Showcase.md"));
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path == page && !doc.save_in_flight && doc.blocks.len() >= 5)
+    });
+    rt.frame(1.0 / 60.0);
+
+    let mermaid_ids: Vec<String> = rt
+        .state
+        .doc
+        .as_ref()
+        .unwrap()
+        .blocks
+        .iter()
+        .filter_map(|block| match &block.kind {
+            EditorBlockKind::Code { language } if language.as_deref() == Some("mermaid") => {
+                Some(block.id.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(mermaid_ids.len(), 5, "expected 5 mermaid blocks");
+    for id in &mermaid_ids[..4] {
+        assert!(
+            rt.find(&format!("mermaid-diagram-{id}")).is_some(),
+            "mermaid diagram card missing for {id}"
+        );
+        assert!(
+            rt.find(&format!("mermaid-header-{id}")).is_some(),
+            "mermaid header missing for {id}"
+        );
+        assert!(
+            rt.find(&format!("mermaid-edit-toggle-{id}")).is_some(),
+            "mermaid edit toggle missing for {id}"
+        );
+        assert!(
+            rt.find(&format!("code-copy-btn-{id}")).is_some(),
+            "mermaid copy button missing for {id}"
+        );
+        assert!(
+            rt.find(&format!("mermaid-diagram-{id}-stage-canvas"))
+                .is_some(),
+            "mermaid vector canvas missing for {id}"
+        );
+    }
+    let bad_id = &mermaid_ids[4];
+    assert!(rt.find(&format!("mermaid-error-{bad_id}")).is_some());
+    assert!(rt.find(&format!("mermaid-edit-source-{bad_id}")).is_some());
+    assert!(rt.find(&format!("mermaid-raw-{bad_id}")).is_some());
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    for expected in [
+        "Ready?",
+        "Ship it",
+        "Iterate",
+        "Core",
+        "Alice",
+        "Bob",
+        "Hello Bob",
+        "Remember this",
+        "Idle",
+        "Finish",
+        "Dogs",
+    ] {
+        assert!(
+            texts.iter().any(|text| text.contains(expected)),
+            "rendered diagram text missing {expected:?}: {texts:?}"
+        );
+    }
+
+    // All four theme presets in Light and Dark render without overflow or key warnings.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "mermaid overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "mermaid key warnings ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Clicking Edit opens the source editor with a live preview below it.
+    let edit_id = mermaid_ids[0].clone();
+    rt.click(&format!("mermaid-edit-toggle-{edit_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .mermaid_edit_blocks
+            .contains(&edit_id)
+    );
+    assert!(rt.find(&EditorDoc::block_key(&edit_id)).is_some());
+    assert!(rt.find(&format!("mermaid-diagram-{edit_id}")).is_some());
+
+    // Editing the source updates the preview live.
+    let update_id = edit_id.clone();
+    rt.update(move |app, _tx| {
+        if let Some(doc) = app.doc.as_mut() {
+            if let Some(block) = doc.blocks.iter_mut().find(|b| b.id == update_id) {
+                block.edit.replace_text(
+                    "flowchart TD\n  A[Start] --> B{Launch?}\n  B -->|Go| C[Done]".to_owned(),
+                );
+            }
+            doc.mark_dirty();
+        }
+    });
+    rt.frame(1.0 / 60.0);
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    assert!(
+        texts.iter().any(|text| text.contains("Launch?")),
+        "live preview did not update: {texts:?}"
+    );
+    assert!(texts.iter().any(|text| text.contains("Done")));
+
+    // Saving keeps plain GFM ```mermaid fences on disk.
+    rt.update(|app, _tx| app.flush_save(false));
+    pump_until(&mut rt, |app| {
+        app.doc
+            .as_ref()
+            .is_some_and(|doc| !doc.dirty && !doc.save_in_flight)
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let disk = fs::read_to_string(tmp.path().join("Mermaid Showcase.md")).unwrap_or_default();
+        if disk.contains("B{Launch?}") {
+            assert_eq!(
+                disk.matches("```mermaid").count(),
+                5,
+                "plain GFM mermaid fences not preserved: {disk}"
+            );
+            assert!(disk.contains("sequenceDiagram"));
+            assert!(disk.contains("stateDiagram-v2"));
+            assert!(disk.contains("pie showData"));
+            assert!(!disk.contains("<!--"));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mermaid edit did not save: {disk}"
+        );
+        rt.update(|app, _tx| {
+            app.drain_messages();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Done closes the source editor cleanly.
+    rt.click(&format!("mermaid-edit-toggle-{edit_id}"));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .mermaid_edit_blocks
+            .contains(&edit_id)
+    );
+    assert!(rt.find(&EditorDoc::block_key(&edit_id)).is_none());
+    assert!(rt.find(&format!("mermaid-diagram-{edit_id}")).is_some());
+    assert!(rt.key_warnings().unwrap_or(&[]).is_empty());
+
+    // /mermaid inserts a valid starter diagram and opens it in edit mode with focus kept.
+    let slash_path = PagePath::new("Mermaid Slash.md").unwrap();
+    let slash_create = slash_path.clone();
+    rt.update(move |app, _tx| {
+        app.create_page(
+            slash_create,
+            Some("Mermaid Slash".into()),
+            Some(String::new()),
+        );
+    });
+    pump_until(&mut rt, |app| {
+        app.active_view == ActiveView::Editor
+            && app
+                .doc
+                .as_ref()
+                .is_some_and(|doc| doc.path.as_str() == "Mermaid Slash.md")
+    });
+    rt.frame(1.0 / 60.0);
+    let para_id = rt.state.doc.as_ref().unwrap().blocks[0].id.clone();
+    let para_key = EditorDoc::block_key(&para_id);
+    rt.update(move |_app, tx| {
+        tx.focus(para_key, false);
+    });
+    rt.frame(1.0 / 60.0);
+    type_text(&mut rt, "/mermaid");
+    assert!(
+        rt.state
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.slash_menu.as_ref())
+            .is_some_and(|menu| menu.query == "mermaid")
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    let slash_block = rt
+        .state
+        .doc
+        .as_ref()
+        .and_then(|doc| doc.blocks.iter().find(|b| b.id == para_id))
+        .expect("mermaid block inserted");
+    assert!(matches!(
+        &slash_block.kind,
+        EditorBlockKind::Code { language: Some(lang) } if lang == "mermaid"
+    ));
+    assert!(slash_block.edit.text.contains("A[Start] --> B{Ready?}"));
+    assert!(
+        rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .mermaid_edit_blocks
+            .contains(&para_id)
+    );
+    assert!(rt.find(&format!("mermaid-diagram-{para_id}")).is_some());
+    assert!(rt.find(&format!("mermaid-error-{para_id}")).is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(&EditorDoc::block_key(&para_id)) && e.focused),
+        "focus not preserved after /mermaid slash command"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(&EditorDoc::block_key(&para_id)) && e.focused),
+        "mermaid source input not focused after /mermaid"
+    );
+
+    // Split View renders Mermaid diagrams in the reading pane.
+    let split_page = page.clone();
+    rt.update(move |app, _tx| app.open_in_split(TabTarget::Page(split_page)));
+    pump_until(&mut rt, |app| {
+        matches!(app.split_pane.content, Some(SplitContent::Page(_)))
+    });
+    rt.frame(1.0 / 60.0);
+    for index in 0..4 {
+        assert!(
+            rt.find(&format!("split-mermaid-{index}")).is_some(),
+            "split view mermaid diagram {index} missing"
+        );
+        assert!(
+            rt.find(&format!("split-mermaid-{index}-stage-canvas"))
+                .is_some(),
+            "split view mermaid canvas {index} missing"
+        );
+    }
+    assert!(rt.find("split-mermaid-4").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("MERMAID")),
+        "editor mermaid badge missing"
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.settings.theme = mode;
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(
+                rt.overflow_warnings().is_empty(),
+                "mermaid split overflows ({preset:?}, {mode:?}): {:?}",
+                rt.overflow_warnings()
+            );
+            assert!(
+                rt.key_warnings().unwrap_or(&[]).is_empty(),
+                "mermaid split key warnings ({preset:?}, {mode:?}): {:?}",
+                rt.key_warnings()
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.settings.theme = ThemeMode::Light;
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.overflow_warnings().is_empty());
+}
