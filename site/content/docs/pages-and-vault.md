@@ -61,7 +61,7 @@ On macOS, Rain syncs calendars via the bundled `rain-eventkit-helper` (iCloud, G
 
 ## Themes
 
-Rain includes four aesthetic presets, each paired with **Light**, **Dark**, or **System** mode. Cycle presets anytime with **`Cmd+Shift+T`** or from the **View** menu:
+Rain includes four aesthetic presets, each paired with **Light**, **Dark**, or **System** mode. Choose a preset and mode in **Settings → Appearance** (**`Cmd+,`**), or cycle presets anytime with **`Cmd+Shift+T`** or from the **View** menu:
 
 | Preset | Vibe |
 | --- | --- |

@@ -4752,6 +4752,52 @@ fn settings_modal_shortcut_tabs_and_theme_presets_stay_overflow_free() {
 }
 
 #[test]
+fn sidebar_footer_leaves_theme_and_pairing_to_settings() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+
+    for key in [
+        "sidebar-vault-count",
+        "sidebar-settings-btn",
+        "sidebar-trash-btn",
+        "sidebar-reveal-btn",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key} in sidebar footer");
+    }
+
+    rt.click("sidebar-settings-btn");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-tab-appearance");
+    rt.frame(1.0 / 60.0);
+    for (key, mode) in [
+        ("settings-theme-light", ThemeMode::Light),
+        ("settings-theme-dark", ThemeMode::Dark),
+        ("settings-theme-system", ThemeMode::System),
+    ] {
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.theme, mode);
+    }
+    for &preset in ThemePreset::ALL {
+        rt.click(&format!("settings-preset-{}", preset.as_str()));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.settings.theme_preset, preset);
+        assert!(
+            rt.overflow_warnings().is_empty(),
+            "overflows with {preset:?}: {:?}",
+            rt.overflow_warnings()
+        );
+    }
+
+    rt.click("settings-tab-connection");
+    rt.frame(1.0 / 60.0);
+    rt.click("settings-open-pair-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.settings_modal.is_none());
+    assert!(rt.state.pair_modal_open);
+    pump_until(&mut rt, |app| app.pair_modal.active_pair.is_some());
+}
+#[test]
 fn settings_appearance_and_folders_persist_to_disk() {
     let tmp = TempDir::new().unwrap();
     let (mut rt, _client) = make_runtime(&tmp);
