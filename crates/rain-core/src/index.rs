@@ -441,6 +441,22 @@ impl VaultIndex {
         path: &PagePath,
         explicit_rev: Option<PageRevision>,
     ) -> Result<Page, VaultError> {
+        let mut stale_links = StaleLinks::default();
+        let page =
+            self.reindex_file_deferring_links(vault_root, path, explicit_rev, &mut stale_links)?;
+        self.resolve_stale_links(&stale_links)?;
+        Ok(page)
+    }
+
+    /// Like [`Self::reindex_file`], but leaves link resolution to a later
+    /// [`Self::resolve_stale_links`], which costs the same for one page as for many.
+    pub(crate) fn reindex_file_deferring_links(
+        &mut self,
+        vault_root: &Path,
+        path: &PagePath,
+        explicit_rev: Option<PageRevision>,
+        stale_links: &mut StaleLinks,
+    ) -> Result<Page, VaultError> {
         let abs = vault_root.join(path.to_relative_path());
         let meta = fs::metadata(&abs)?;
         let (mtime_ns, size_bytes) = file_stat_tuple(&meta);
@@ -467,20 +483,30 @@ impl VaultIndex {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         upsert_page_in_tx(&tx, &page, mtime_ns, size_bytes)?;
         tx.commit()?;
-        self.resolve_links_for_source(path)?;
+        stale_links.sources.insert(path.as_str().to_owned());
         if old_title.as_deref() != Some(page.title.as_str()) {
-            let mut names = page_link_names(path, &page.title);
+            stale_links.names.extend(page_link_names(path, &page.title));
             if let Some(old_title) = old_title {
-                names.extend(page_link_names(path, &old_title));
+                stale_links.names.extend(page_link_names(path, &old_title));
             }
-            let paths = BTreeSet::from([path.as_str().to_ascii_lowercase()]);
-            self.resolve_links_for_names(&names, &paths)?;
+            stale_links.paths.insert(path.as_str().to_ascii_lowercase());
         }
         Ok(page)
     }
 
     /// Removes a page and cascades its todos/links from the index.
     pub fn remove_page(&mut self, path: &PagePath) -> Result<(), VaultError> {
+        let mut stale_links = StaleLinks::default();
+        self.remove_page_deferring_links(path, &mut stale_links)?;
+        self.resolve_stale_links(&stale_links)
+    }
+
+    /// Like [`Self::remove_page`], but leaves link resolution to the caller.
+    pub(crate) fn remove_page_deferring_links(
+        &mut self,
+        path: &PagePath,
+        stale_links: &mut StaleLinks,
+    ) -> Result<(), VaultError> {
         let old_title: Option<String> = self
             .conn
             .query_row(
@@ -495,9 +521,8 @@ impl VaultIndex {
         delete_page_in_tx(&tx, path.as_str())?;
         tx.commit()?;
         if let Some(old_title) = old_title {
-            let names = page_link_names(path, &old_title);
-            let paths = BTreeSet::from([path.as_str().to_ascii_lowercase()]);
-            self.resolve_links_for_names(&names, &paths)?;
+            stale_links.names.extend(page_link_names(path, &old_title));
+            stale_links.paths.insert(path.as_str().to_ascii_lowercase());
         }
         Ok(())
     }
@@ -1437,85 +1462,47 @@ impl VaultIndex {
         Ok(())
     }
 
-    fn resolve_links_for_source(&mut self, source: &PagePath) -> Result<(), VaultError> {
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT rowid, target_raw FROM links WHERE source_path = ?1")?;
-            stmt.query_map(params![source.as_str()], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?
-        };
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let candidates = self.load_link_candidates()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut update = tx.prepare("UPDATE links SET target_path = ?1 WHERE rowid = ?2")?;
-            for (rowid, target_raw) in rows {
-                let resolved = resolve_link_against(&candidates, &target_raw);
-                update.execute(params![resolved.as_ref().map(VaultItemPath::as_str), rowid])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     fn resolve_links_for_names(
         &mut self,
         names: &BTreeSet<String>,
         paths: &BTreeSet<String>,
     ) -> Result<(), VaultError> {
-        let mut affected_map: BTreeMap<i64, String> = BTreeMap::new();
+        self.resolve_stale_links(&StaleLinks {
+            sources: BTreeSet::new(),
+            names: names.clone(),
+            paths: paths.clone(),
+        })
+    }
+
+    /// Resolves again every link that a set of file changes may have affected.
+    pub(crate) fn resolve_stale_links(&mut self, stale: &StaleLinks) -> Result<(), VaultError> {
+        let mut affected: BTreeMap<i64, String> = BTreeMap::new();
         {
+            let mut collect = |condition: &str, values: &BTreeSet<String>| {
+                let mut stmt = self.conn.prepare_cached(&format!(
+                    "SELECT rowid, target_raw FROM links WHERE {condition}"
+                ))?;
+                for value in values {
+                    let mut rows = stmt.query(params![value])?;
+                    while let Some(row) = rows.next()? {
+                        affected.insert(row.get(0)?, row.get(1)?);
+                    }
+                }
+                Ok::<(), rusqlite::Error>(())
+            };
+            collect("source_path = ?1", &stale.sources)?;
+            collect("lower(target_path) = ?1", &stale.paths)?;
+            collect("target_norm = ?1", &stale.names)?;
+        }
+        if !stale.names.is_empty() || !stale.paths.is_empty() {
             let mut stmt = self
                 .conn
-                .prepare("SELECT rowid, target_raw FROM links WHERE target_path IS NULL")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (rowid, target_raw) = row?;
-                affected_map.insert(rowid, target_raw);
+                .prepare_cached("SELECT rowid, target_raw FROM links WHERE target_path IS NULL")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                affected.insert(row.get(0)?, row.get(1)?);
             }
         }
-        if !paths.is_empty() {
-            let placeholders = std::iter::repeat_n("?", paths.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT rowid, target_raw FROM links WHERE lower(target_path) IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(paths.iter()), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (rowid, target_raw) = row?;
-                affected_map.insert(rowid, target_raw);
-            }
-        }
-        if !names.is_empty() {
-            let placeholders = std::iter::repeat_n("?", names.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!(
-                "SELECT rowid, target_raw FROM links WHERE target_norm IN ({placeholders})"
-            );
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(names.iter()), |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })?;
-            for row in rows {
-                let (rowid, target_raw) = row?;
-                affected_map.insert(rowid, target_raw);
-            }
-        }
-        let affected: Vec<(i64, String)> = affected_map.into_iter().collect();
         if affected.is_empty() {
             return Ok(());
         }
@@ -1524,7 +1511,8 @@ impl VaultIndex {
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         {
-            let mut update = tx.prepare("UPDATE links SET target_path = ?1 WHERE rowid = ?2")?;
+            let mut update =
+                tx.prepare_cached("UPDATE links SET target_path = ?1 WHERE rowid = ?2")?;
             for (rowid, target_raw) in affected {
                 let resolved = resolve_link_against(&candidates, &target_raw);
                 update.execute(params![resolved.as_ref().map(VaultItemPath::as_str), rowid])?;
@@ -2568,6 +2556,17 @@ fn spreadsheet_link_names(path: &SpreadsheetPath, title: &str) -> BTreeSet<Strin
     names.insert(title.to_ascii_lowercase());
     names.insert(format!("{}.sheet", title.to_ascii_lowercase()));
     names
+}
+
+/// Links whose target may have changed since they were last resolved.
+#[derive(Debug, Default)]
+pub(crate) struct StaleLinks {
+    /// Pages whose own links were rewritten.
+    sources: BTreeSet<String>,
+    /// Lowercase names that a changed file gained or lost.
+    names: BTreeSet<String>,
+    /// Lowercase paths of files that were added, retitled or removed.
+    paths: BTreeSet<String>,
 }
 
 /// Current Page and Spreadsheet identities used by the single link resolution rule.
