@@ -10,7 +10,8 @@ use rune::{
 use crate::app::{RainApp, SettingsTab};
 use crate::ui::icons;
 use crate::ui::theme::ThemePalette;
-use crate::updater::CURRENT_VERSION;
+use crate::ui::update_banner::progress_bar;
+use crate::updater::{CURRENT_VERSION, UpdateInstallPhase};
 
 /// Renders the Settings modal overlay.
 pub fn view(state: &RainApp, palette: &ThemePalette) -> El {
@@ -1310,7 +1311,8 @@ fn updates_card(
         .last_checked_status
         .clone()
         .unwrap_or_else(|| "Not checked yet".to_owned());
-    let status_color = if status.starts_with("Update check failed") {
+    let install_failed = matches!(update_state.install_phase, UpdateInstallPhase::Failed(_));
+    let status_color = if status.starts_with("Update check failed") || install_failed {
         palette.danger
     } else if update_state.available.is_some() {
         palette.accent
@@ -1449,24 +1451,95 @@ fn updates_card(
 
     if let Some(update) = update_state.available.as_ref() {
         let version = update.version.clone();
+        let phase = &update_state.install_phase;
+        let in_progress = phase.is_in_progress();
+        if in_progress || matches!(phase, UpdateInstallPhase::ReadyToRelaunch { .. }) {
+            card = card.child(
+                col()
+                    .key("settings-update-progress")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(
+                        text(phase.status_line())
+                            .key("settings-update-progress-label")
+                            .font(small_style)
+                            .color(palette.fg_muted)
+                            .truncate(),
+                    )
+                    .child(progress_bar(
+                        palette,
+                        "settings-update-progress-bar",
+                        phase.progress_fraction().unwrap_or(0.0),
+                    )),
+            );
+        }
+        if let UpdateInstallPhase::Failed(message) = phase {
+            card = card.child(
+                text(message.clone())
+                    .key("settings-update-error")
+                    .font(small_style)
+                    .color(palette.danger)
+                    .wrap(),
+            );
+        }
+        if matches!(phase, UpdateInstallPhase::OpenedDmgFallback { .. }) {
+            card = card.child(
+                text(phase.status_line())
+                    .key("settings-update-fallback")
+                    .font(small_style)
+                    .color(palette.fg_muted)
+                    .wrap(),
+            );
+        }
+        let install_label = if matches!(phase, UpdateInstallPhase::Failed(_)) {
+            format!("Retry Install v{version}")
+        } else {
+            format!("Install v{version}")
+        };
+        let install_btn = palette
+            .style_cta(
+                el().key("settings-install-update-btn")
+                    .role("button")
+                    .label(format!("{install_label} and restart"))
+                    .px(11.0)
+                    .py(6.0)
+                    .shrink()
+                    .disabled(in_progress),
+            )
+            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                app.install_available_update();
+            })
+            .child(text(install_label).font(small_style).color(palette.cta_fg));
+        let download_btn = palette
+            .style_control(
+                el().key("settings-download-update-btn")
+                    .role("button")
+                    .label(format!("Download Manually (Rain {version})"))
+                    .px(11.0)
+                    .py(6.0)
+                    .fill(palette.well)
+                    .border(1.0, palette.border)
+                    .hover(palette.surface_hover)
+                    .shrink(),
+            )
+            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                app.open_update_download();
+            })
+            .child(
+                text("Download Manually")
+                    .font(small_style)
+                    .color(palette.fg),
+            );
         card = card.child(
-            palette
-                .style_cta(
-                    el().key("settings-download-update-btn")
-                        .role("button")
-                        .label(format!("Download v{version}"))
-                        .px(11.0)
-                        .py(6.0)
-                        .shrink(),
-                )
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_update_download();
-                })
-                .child(
-                    text(format!("Download v{version}"))
-                        .font(small_style)
-                        .color(palette.cta_fg),
-                ),
+            row()
+                .key("settings-update-actions")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(install_btn)
+                .child(download_btn),
         );
     }
 

@@ -120,7 +120,10 @@ use crate::ui::palette::PaletteState;
 use crate::ui::quit_modal::QuitConfirmState;
 use crate::ui::template_modal::TemplateModalState;
 use crate::ui::theme::{ThemePalette, color_scheme_of};
-use crate::updater::{AvailableUpdate, CURRENT_VERSION, RELEASES_API_URL, fetch_latest_update};
+use crate::updater::{
+    AvailableUpdate, CURRENT_VERSION, RELEASES_API_URL, UpdateInstallPhase,
+    detect_running_app_bundle, download_and_stage_update, fetch_latest_update,
+};
 
 /// What a deferred close, quit or server switch is waiting for.
 #[derive(Clone, Debug)]
@@ -398,6 +401,14 @@ pub struct UpdateCheckState {
     pub update_endpoint: String,
     /// Whether the in-flight check was explicitly requested by the person.
     pub manual_check: bool,
+    /// Live progress of the verified DMG self-updater.
+    pub install_phase: UpdateInstallPhase,
+    /// Allows loopback HTTP update URLs for deterministic tests and smoke runs.
+    pub allow_local_update_urls: bool,
+    /// Skips hdiutil/codesign/swap when tests exercise download and checksum verification.
+    pub skip_os_install: bool,
+    /// Optional temp directory root for update downloads (tests keep this inside a TempDir).
+    pub update_temp_root: Option<PathBuf>,
 }
 
 impl Default for UpdateCheckState {
@@ -409,6 +420,10 @@ impl Default for UpdateCheckState {
             suppress_update_check: true,
             update_endpoint: RELEASES_API_URL.to_owned(),
             manual_check: false,
+            install_phase: UpdateInstallPhase::Idle,
+            allow_local_update_urls: false,
+            skip_os_install: false,
+            update_temp_root: None,
         }
     }
 }
@@ -683,6 +698,7 @@ pub enum AppMsg {
     GitCommitted(Result<GitCommitResult, String>),
     GitSynced(Result<GitSyncResult, String>),
     UpdateCheckFinished(Result<Option<AvailableUpdate>, String>),
+    UpdateInstallProgress(UpdateInstallPhase),
     SplitPaneLoaded {
         generation: u64,
         target: TabTarget,
@@ -1778,6 +1794,73 @@ impl RainApp {
     pub fn toggle_check_for_updates(&mut self) {
         self.settings.check_for_updates = !self.settings.check_for_updates;
         self.persist_settings();
+    }
+
+    /// Starts the verified DMG self-updater for the available release.
+    pub fn install_available_update(&mut self) {
+        if self.update_state.install_phase.is_in_progress() {
+            return;
+        }
+        let Some(update) = self.update_state.available.clone() else {
+            return;
+        };
+        self.flush_save_if_dirty();
+        self.flush_sheet_edits_async();
+        let allow_local_test_urls = self.update_state.allow_local_update_urls;
+        let skip_os_install = self.update_state.skip_os_install;
+        let suppress_open = self.suppress_external_open || skip_os_install;
+        let running_bundle = if skip_os_install {
+            None
+        } else {
+            std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(detect_running_app_bundle)
+        };
+        let temp_root = self.update_state.update_temp_root.clone();
+        let tx = self.msg_tx.clone();
+        let waker = self.waker.clone();
+        self.update_state.install_phase = UpdateInstallPhase::Downloading {
+            downloaded_bytes: 0,
+            total_bytes: None,
+        };
+        self.rt.spawn(async move {
+            download_and_stage_update(
+                update,
+                allow_local_test_urls,
+                running_bundle,
+                skip_os_install,
+                suppress_open,
+                temp_root,
+                move |phase| {
+                    let _ = tx.send(AppMsg::UpdateInstallProgress(phase));
+                    if let Some(waker) = &waker {
+                        waker();
+                    }
+                },
+            )
+            .await;
+        });
+    }
+
+    /// Flushes pending saves and performs a clean application quit for an installed update.
+    pub fn request_quit_for_update(&mut self) {
+        if self.update_state.skip_os_install || self.suppress_external_open {
+            return;
+        }
+        self.flush_save_if_dirty();
+        self.flush_sheet_edits_async();
+        let page_busy = self
+            .doc
+            .as_ref()
+            .is_some_and(|doc| doc.dirty || doc.save_in_flight);
+        if self.has_unsaved_sheet_edits() || page_busy || !self.persistence.is_idle() {
+            self.begin_leave(LeaveIntent::Quit);
+            return;
+        }
+        if let Some(handle) = self.app_handle.as_ref() {
+            handle.quit();
+        }
     }
 
     /// Opens the validated DMG download URL for the available update (or its release page).
@@ -7433,6 +7516,16 @@ impl RainApp {
                             self.update_state.last_checked_status =
                                 Some(format!("Update check failed: {error}"));
                         }
+                    }
+                }
+                AppMsg::UpdateInstallProgress(phase) => {
+                    let ready = matches!(phase, UpdateInstallPhase::ReadyToRelaunch { .. });
+                    if let UpdateInstallPhase::ReadyToRelaunch { summary } = &phase {
+                        self.update_state.last_checked_status = Some(summary.clone());
+                    }
+                    self.update_state.install_phase = phase;
+                    if ready {
+                        self.request_quit_for_update();
                     }
                 }
                 AppMsg::SplitPaneLoaded {

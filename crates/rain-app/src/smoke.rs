@@ -4117,9 +4117,12 @@ fn scenario_30_update_banner_and_settings(rt: &mut Runtime<RainApp>) -> Result<(
                 tag_name: "v0.5.0".to_owned(),
                 release_url,
                 dmg_url: Some(dmg_url),
+                sha256: None,
+                sha256_url: None,
                 published_at: Some("2026-01-02T00:00:00Z".to_owned()),
                 is_prerelease: false,
             });
+            app.update_state.skip_os_install = true;
             app.update_state.last_checked_status = Some("Update available: v0.5.0".to_owned());
         }
     });
@@ -4136,7 +4139,7 @@ fn scenario_30_update_banner_and_settings(rt: &mut Runtime<RainApp>) -> Result<(
             assert_no_overflows(rt, &format!("scenario 30 (banner {preset:?} {mode:?})"))?;
             for key in [
                 "update-available-banner",
-                "update-banner-download",
+                "update-banner-install",
                 "update-banner-notes",
                 "update-banner-dismiss",
             ] {
@@ -4166,6 +4169,7 @@ fn scenario_30_update_banner_and_settings(rt: &mut Runtime<RainApp>) -> Result<(
         "settings-updates-status",
         "settings-auto-updates-toggle",
         "settings-check-updates-btn",
+        "settings-install-update-btn",
         "settings-download-update-btn",
     ] {
         if rt.find(key).is_none() {
@@ -4204,9 +4208,26 @@ fn scenario_30_update_banner_and_settings(rt: &mut Runtime<RainApp>) -> Result<(
         ));
     }
 
+    // Installing without a checksum source surfaces the inline error and manual fallback.
+    rt.click("update-banner-install");
+    pump_until(rt, "scenario 30: update install error surfaces", |app| {
+        matches!(
+            app.update_state.install_phase,
+            crate::updater::UpdateInstallPhase::Failed(_)
+        )
+    })?;
+    rt.frame(1.0 / 60.0);
+    if rt.find("update-error-msg").is_none() {
+        return Err("scenario 30: failed install did not show update-error-msg".into());
+    }
+    assert_no_overflows(rt, "scenario 30 (failed update banner)")?;
+
     rt.update(|app, _tx| {
         app.last_opened_external_url = None;
     });
+    if rt.find("update-banner-download").is_none() {
+        return Err("scenario 30: missing manual download fallback after failure".into());
+    }
     rt.click("update-banner-download");
     rt.frame(1.0 / 60.0);
     if rt.state.last_opened_external_url.as_deref() != Some(dmg_url.as_str()) {

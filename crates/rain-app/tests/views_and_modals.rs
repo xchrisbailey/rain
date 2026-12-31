@@ -15,7 +15,7 @@ use rain_app::app::{
     RainApp, RightPanelTab, SheetEmbedState, app_spec, app_titlebar,
 };
 use rain_app::ui::palette::{self, PaletteAction, PaletteEntry};
-use rain_app::updater::AvailableUpdate;
+use rain_app::updater::{AvailableUpdate, UpdateInstallPhase, compute_sha256_hex};
 use rain_client::{ClientError, RainClient};
 use rain_core::{
     ActivitySource, AppSettings, CellAssignment, CellAssignments, CellRef, ConnectionMode,
@@ -5309,6 +5309,85 @@ fn live_query_embed_renders_matches_navigates_and_fits_all_themes() {
     }
 }
 
+fn start_mock_update_server(
+    checksum_body: String,
+    dmg_body: Vec<u8>,
+    requests: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut request_line = String::new();
+            {
+                let mut reader = BufReader::new(&mut stream);
+                let _ = reader.read_line(&mut request_line);
+                let mut header = String::new();
+                loop {
+                    header.clear();
+                    if reader.read_line(&mut header).is_err()
+                        || header == "\r\n"
+                        || header == "\n"
+                        || header.is_empty()
+                    {
+                        break;
+                    }
+                }
+            }
+            let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+            let (content_type, body): (&str, &[u8]) = if path.ends_with(".sha256") {
+                ("text/plain", checksum_body.as_bytes())
+            } else if path.ends_with(".json") {
+                ("application/json", checksum_body.as_bytes())
+            } else {
+                ("application/octet-stream", dmg_body.as_slice())
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+fn assert_update_ui_clean(rt: &Runtime<RainApp>, label: &str) {
+    assert!(
+        rt.overflow_warnings().is_empty(),
+        "overflows in {label}: {:?}",
+        rt.overflow_warnings()
+    );
+    assert!(
+        rt.key_warnings().unwrap_or(&[]).is_empty(),
+        "key warnings in {label}: {:?}",
+        rt.key_warnings()
+    );
+    let a11y_issues: Vec<_> = rt
+        .a11y_audit()
+        .into_iter()
+        .filter(|issue| {
+            issue.key.as_deref().is_some_and(|key| {
+                key.starts_with("update-")
+                    || key.starts_with("settings-update-")
+                    || key.starts_with("settings-install-update")
+                    || key.starts_with("settings-download-update")
+            })
+        })
+        .collect();
+    assert!(
+        a11y_issues.is_empty(),
+        "a11y issues in {label}: {a11y_issues:?}"
+    );
+}
 fn start_mock_releases_server(rt: &Runtime<RainApp>, body: &'static str) -> String {
     let listener = rt
         .state
@@ -5405,6 +5484,7 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
             .and_then(|update| update.dmg_url.as_deref()),
         Some(dmg_url)
     );
+    assert!(rt.find("settings-install-update-btn").is_some());
     assert!(rt.find("settings-download-update-btn").is_some());
     assert!(rt.find("update-available-banner").is_some());
 
@@ -5432,24 +5512,24 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
     });
     rt.frame(1.0 / 60.0);
 
+    rt.update(|app, _tx| {
+        app.last_opened_external_url = None;
+    });
+    rt.click("settings-download-update-btn");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.last_opened_external_url.as_deref(), Some(dmg_url));
+
     rt.update(|app, _tx| app.close_settings_modal());
     rt.frame(1.0 / 60.0);
     for key in [
         "update-available-banner",
-        "update-banner-download",
+        "update-banner-install",
         "update-banner-notes",
         "update-banner-dismiss",
     ] {
         assert!(rt.find(key).is_some(), "missing {key} in update banner");
     }
     assert!(rt.overflow_warnings().is_empty());
-
-    rt.update(|app, _tx| {
-        app.last_opened_external_url = None;
-    });
-    rt.click("update-banner-download");
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.last_opened_external_url.as_deref(), Some(dmg_url));
 
     rt.update(|app, _tx| {
         app.last_opened_external_url = None;
@@ -5475,6 +5555,8 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
         tag_name: "v99.0.0".to_owned(),
         release_url: release_url.to_owned(),
         dmg_url: Some(dmg_url.to_owned()),
+        sha256: Some("0".repeat(64)),
+        sha256_url: None,
         published_at: None,
         is_prerelease: false,
     };
@@ -5495,6 +5577,8 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
         tag_name: "v99.1.0".to_owned(),
         release_url: "https://github.com/xchrisbailey/rain/releases/tag/v99.1.0".to_owned(),
         dmg_url: None,
+        sha256: None,
+        sha256_url: None,
         published_at: None,
         is_prerelease: false,
     };
@@ -5517,6 +5601,252 @@ fn update_checker_banner_download_dismiss_and_settings_persist() {
     assert!(rt.state.update_state.suppress_update_check);
 }
 
+#[test]
+fn verified_update_install_streams_progress_and_verifies_sha256() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    let dmg = vec![0x5au8; 700 * 1024];
+    let digest = compute_sha256_hex(&dmg);
+    let (base, server) =
+        start_mock_update_server(format!("{digest}  Rain-99.0.0-arm64.dmg\n"), dmg, 2);
+    let dmg_url = format!("{base}/Rain-99.0.0-arm64.dmg");
+    let sha_url = format!("{base}/Rain-99.0.0-arm64.dmg.sha256");
+    let update_root = tmp.path().join("updates");
+    let update = AvailableUpdate {
+        version: "99.0.0".to_owned(),
+        tag_name: "v99.0.0".to_owned(),
+        release_url: "https://github.com/xchrisbailey/rain/releases/tag/v99.0.0".to_owned(),
+        dmg_url: Some(dmg_url.clone()),
+        sha256: None,
+        sha256_url: Some(sha_url.clone()),
+        published_at: None,
+        is_prerelease: false,
+    };
+    let update_root_for_app = update_root.clone();
+    rt.update(move |app, _tx| {
+        app.open_home_view();
+        app.update_state.available = Some(update);
+        app.update_state.allow_local_update_urls = true;
+        app.update_state.skip_os_install = true;
+        app.update_state.update_temp_root = Some(update_root_for_app);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-available-banner").is_some());
+    assert!(rt.find("update-banner-install").is_some());
+    assert!(rt.find("update-banner-download").is_none());
+
+    // Idle banner stays clean across every preset and appearance.
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("update-banner-install").is_some());
+            assert_update_ui_clean(&rt, &format!("update banner idle ({preset:?}, {mode:?})"));
+        }
+    }
+
+    // Downloading shows the live status and progress bar cleanly across themes.
+    rt.update(|app, _tx| {
+        app.update_state.install_phase = UpdateInstallPhase::Downloading {
+            downloaded_bytes: 350 * 1024,
+            total_bytes: Some(700 * 1024),
+        };
+    });
+    rt.frame(1.0 / 60.0);
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("update-progress-bar").is_some());
+            assert!(
+                rt.find("update-progress-status").is_some(),
+                "missing progress status"
+            );
+            assert_update_ui_clean(
+                &rt,
+                &format!("update banner downloading ({preset:?}, {mode:?})"),
+            );
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+        app.update_state.install_phase = UpdateInstallPhase::Idle;
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Settings Updates card exposes Install + manual fallback and progress cleanly.
+    rt.update(|app, _tx| app.open_settings_modal());
+    pump_until(&mut rt, |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    });
+    rt.click("settings-tab-connection");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-install-update-btn").is_some());
+    assert!(rt.find("settings-download-update-btn").is_some());
+    rt.update(|app, _tx| {
+        app.update_state.install_phase = UpdateInstallPhase::Downloading {
+            downloaded_bytes: 350 * 1024,
+            total_bytes: Some(700 * 1024),
+        };
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-update-progress-bar").is_some());
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("settings-update-progress-bar").is_some());
+            assert_update_ui_clean(&rt, &format!("settings update card ({preset:?}, {mode:?})"));
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+        app.update_state.install_phase = UpdateInstallPhase::Idle;
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|app, _tx| app.close_settings_modal());
+    rt.frame(1.0 / 60.0);
+
+    // Clicking Install & Restart streams the DMG, verifies SHA-256, and reaches ready state.
+    assert!(rt.find("update-banner-install").is_some());
+    rt.click("update-banner-install");
+    pump_until(&mut rt, |app| {
+        matches!(
+            app.update_state.install_phase,
+            UpdateInstallPhase::ReadyToRelaunch { .. } | UpdateInstallPhase::Failed(_)
+        )
+    });
+    server.join().unwrap();
+    match &rt.state.update_state.install_phase {
+        UpdateInstallPhase::ReadyToRelaunch { summary } => {
+            assert!(summary.contains("99.0.0"), "{summary}");
+        }
+        other => panic!("expected ready state, got {other:?}"),
+    }
+    assert_eq!(
+        rt.state
+            .update_state
+            .last_checked_status
+            .as_deref()
+            .map(|status| status.contains("99.0.0")),
+        Some(true)
+    );
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-progress-bar").is_some());
+    assert_update_ui_clean(&rt, "update banner ready to relaunch");
+}
+
+#[test]
+fn tampered_update_is_rejected_and_offers_manual_fallback() {
+    let tmp = TempDir::new().unwrap();
+    let (mut rt, _client) = make_runtime(&tmp);
+    rt.enable_key_warnings();
+
+    let dmg = vec![0x33u8; 300 * 1024];
+    let wrong_digest = compute_sha256_hex(b"some other dmg");
+    let (base, server) =
+        start_mock_update_server(format!("{wrong_digest}  Rain-99.0.0-arm64.dmg\n"), dmg, 2);
+    let dmg_url = format!("{base}/Rain-99.0.0-arm64.dmg");
+    let sha_url = format!("{base}/Rain-99.0.0-arm64.dmg.sha256");
+    let update_root = tmp.path().join("updates");
+    let update = AvailableUpdate {
+        version: "99.0.0".to_owned(),
+        tag_name: "v99.0.0".to_owned(),
+        release_url: "https://github.com/xchrisbailey/rain/releases/tag/v99.0.0".to_owned(),
+        dmg_url: Some(dmg_url.clone()),
+        sha256: None,
+        sha256_url: Some(sha_url.clone()),
+        published_at: None,
+        is_prerelease: false,
+    };
+    let update_root_for_app = update_root.clone();
+    rt.update(move |app, _tx| {
+        app.open_home_view();
+        app.update_state.available = Some(update);
+        app.update_state.allow_local_update_urls = true;
+        app.update_state.skip_os_install = true;
+        app.update_state.update_temp_root = Some(update_root_for_app);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.find("update-banner-install").is_some());
+    rt.click("update-banner-install");
+    pump_until(&mut rt, |app| {
+        matches!(
+            app.update_state.install_phase,
+            UpdateInstallPhase::Failed(_)
+        )
+    });
+    server.join().unwrap();
+    match &rt.state.update_state.install_phase {
+        UpdateInstallPhase::Failed(message) => {
+            assert!(message.starts_with("Checksum mismatch"), "{message}");
+        }
+        other => panic!("expected failed state, got {other:?}"),
+    }
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("update-error-msg").is_some());
+    assert!(rt.find("update-banner-download").is_some());
+    assert!(rt.find("update-banner-install").is_some());
+    assert_eq!(
+        fs::read_dir(&update_root).unwrap().count(),
+        0,
+        "tampered download temp directory must be deleted"
+    );
+
+    for &preset in ThemePreset::ALL {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            rt.update(move |app, _tx| {
+                app.set_theme_preset(preset);
+                app.set_theme(mode);
+            });
+            rt.frame(1.0 / 60.0);
+            rt.frame(1.0 / 60.0);
+            assert!(rt.find("update-error-msg").is_some());
+            assert!(rt.find("update-banner-download").is_some());
+            assert!(rt.find("update-banner-install").is_some());
+            assert_update_ui_clean(&rt, &format!("update banner failed ({preset:?}, {mode:?})"));
+        }
+    }
+    rt.update(|app, _tx| {
+        app.set_theme_preset(ThemePreset::Atelier);
+        app.set_theme(ThemeMode::System);
+    });
+    rt.frame(1.0 / 60.0);
+
+    rt.update(|app, _tx| app.open_settings_modal());
+    pump_until(&mut rt, |app| {
+        app.settings_modal
+            .as_ref()
+            .is_some_and(|modal| !modal.loading_prefs)
+    });
+    rt.click("settings-tab-connection");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-update-error").is_some());
+    assert!(rt.find("settings-install-update-btn").is_some());
+    assert!(rt.find("settings-download-update-btn").is_some());
+    assert_update_ui_clean(&rt, "settings update card failed");
+}
 #[test]
 fn workspace_tabs_switch_close_rename_and_delete() {
     let tmp = TempDir::new().unwrap();
