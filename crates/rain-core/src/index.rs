@@ -2416,11 +2416,13 @@ fn tag_matches(candidate: &str, filter: &str) -> bool {
 }
 
 fn configure_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // The default 2 MB cache re-reads the file on every listing of a large vault.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA busy_timeout = 5000;
+         PRAGMA cache_size = -32768;",
     )?;
     conn.set_prepared_statement_cache_capacity(64);
     Ok(())
