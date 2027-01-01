@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -112,6 +112,75 @@ impl Pending {
     }
 }
 
+/// Test hook that stops the indexer at its next job with a SQLite write transaction open.
+///
+/// Tests use it to overlap requests with indexing without depending on how long indexing takes.
+#[derive(Clone, Debug, Default)]
+pub struct SpreadsheetIndexHold {
+    shared: Arc<(Mutex<HoldState>, Condvar)>,
+}
+
+#[derive(Debug, Default)]
+struct HoldState {
+    requested: bool,
+    reached: bool,
+}
+
+impl SpreadsheetIndexHold {
+    /// Stops the indexer at its next job until [`Self::release`].
+    pub fn hold(&self) {
+        self.lock().requested = true;
+    }
+
+    /// Lets a held indexer continue.
+    pub fn release(&self) {
+        *self.lock() = HoldState::default();
+        self.shared.1.notify_all();
+    }
+
+    /// Blocks until the indexer is held. Returns false after `timeout`.
+    #[must_use]
+    pub fn wait_until_held(&self, timeout: Duration) -> bool {
+        let (state, _) = self
+            .shared
+            .1
+            .wait_timeout_while(self.lock(), timeout, |state| !state.reached)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reached
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HoldState> {
+        self.shared
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn block_if_requested(
+        &self,
+        db: &mut VaultIndex,
+        cancel: &AtomicBool,
+    ) -> Result<(), VaultError> {
+        if !self.lock().requested {
+            return Ok(());
+        }
+        db.with_write_lock(|| {
+            let mut state = self.lock();
+            state.reached = true;
+            self.shared.1.notify_all();
+            // Wakes up regularly because stopping the server does not release the hold.
+            while state.requested && !cancel.load(Ordering::SeqCst) {
+                state = self
+                    .shared
+                    .1
+                    .wait_timeout(state, Duration::from_millis(20))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        })
+    }
+}
+
 /// Background indexer for Spreadsheet stored contents and calculated results.
 pub struct SpreadsheetIndexer {
     tx: Option<mpsc::Sender<IndexJob>>,
@@ -129,6 +198,7 @@ impl SpreadsheetIndexer {
         db_path: PathBuf,
         calculations: Arc<SpreadsheetCalculations>,
         pending_paths: Vec<SpreadsheetPath>,
+        hold: Option<SpreadsheetIndexHold>,
     ) -> Result<Self, VaultError> {
         let db = VaultIndex::open_secondary(&db_path)?;
         let interrupt = db.interrupt_handle();
@@ -151,6 +221,7 @@ impl SpreadsheetIndexer {
                     calcs_worker,
                     pending_worker,
                     cancel_worker,
+                    hold,
                 );
                 drop(closed_tx);
             })?;
@@ -266,6 +337,7 @@ struct OwedDisplay {
     tokens: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     mut db: VaultIndex,
     root: PathBuf,
@@ -274,6 +346,7 @@ fn worker_loop(
     calculations: Arc<SpreadsheetCalculations>,
     pending: Arc<Pending>,
     cancel: Arc<AtomicBool>,
+    hold: Option<SpreadsheetIndexHold>,
 ) {
     let mut owed: HashMap<SpreadsheetPath, OwedDisplay> = HashMap::new();
     loop {
@@ -298,6 +371,9 @@ fn worker_loop(
         };
         if matches!(&job, IndexJob::Stop) {
             break;
+        }
+        if let Some(hold) = &hold {
+            let _ = hold.block_if_requested(&mut db, &cancel);
         }
         if cancel.load(Ordering::SeqCst) {
             match job {

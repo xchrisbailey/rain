@@ -31,7 +31,7 @@ use crate::index::{
 };
 use crate::markdown::extract_page_tags;
 use crate::query::{FilterOp, PageQuery, PageQueryRow, PropertyFilter, SavedView};
-use crate::sheet_index::SpreadsheetIndexer;
+use crate::sheet_index::{SpreadsheetIndexHold, SpreadsheetIndexer};
 use crate::spreadsheet::{
     AppliedEdit, CalcDigest, CalcQuery, CellRange, CellRef, ChangedRange, ClipboardBlock,
     CommittedSpreadsheetEdit, EdgeDirection, EditBatch, EditCalculationRequest, EditCellChange,
@@ -1389,7 +1389,10 @@ impl Vault {
     }
 
     /// Starts the background Spreadsheet indexer for pending files and live updates.
-    pub fn start_spreadsheet_indexer(&self) -> Result<SpreadsheetIndexer, VaultError> {
+    pub fn start_spreadsheet_indexer(
+        &self,
+        hold: Option<SpreadsheetIndexHold>,
+    ) -> Result<SpreadsheetIndexer, VaultError> {
         let mut pending: BTreeSet<SpreadsheetPath> = self
             .index
             .pending_spreadsheet_paths()?
@@ -1413,6 +1416,7 @@ impl Vault {
             self.root.join(".rain").join("index.db"),
             index_calculations,
             pending,
+            hold,
         )
     }
 

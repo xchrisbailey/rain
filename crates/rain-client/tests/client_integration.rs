@@ -2379,13 +2379,35 @@ async fn structural_edits_update_search_hits_and_undo_restores_them() {
     handle.shutdown().await;
 }
 
+/// Stops a broken server from hanging the test. Not a speed limit: indexing is held, so
+/// a request that waits for it would never finish.
+async fn while_held<T>(what: &str, request: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), request)
+        .await
+        .unwrap_or_else(|_| panic!("{what} waited for indexing"))
+}
+
+async fn wait_until_held(hold: &rain_core::sheet_index::SpreadsheetIndexHold) {
+    let hold = hold.clone();
+    let held = tokio::task::spawn_blocking(move || hold.wait_until_held(Duration::from_secs(20)))
+        .await
+        .unwrap();
+    assert!(held, "no background indexing was scheduled");
+}
+
 #[tokio::test]
 async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
-    use rain_core::{EditBatch, EditOp, PagePath, SearchHit, SpreadsheetPath};
+    use rain_core::sheet_index::SpreadsheetIndexHold;
+    use rain_core::{EditBatch, EditOp, SearchHit, SpreadsheetPath};
+    let has_cell = |hits: &[SearchHit], cell: &str| {
+        hits.iter().any(|hit| {
+            matches!(hit, SearchHit::Spreadsheet(h) if h.path.as_str() == "Heavy.sheet" && h.cell == cell)
+        })
+    };
     let tmp = TempDir::new().unwrap();
     std::fs::write(tmp.path().join("Page.md"), "# Page\n\nhello\n").unwrap();
     let mut text = String::from("# rain-spreadsheet 1\n\n@sheet Heavy\n@rows 1\n");
-    for row in 1..=200_000u32 {
+    for row in 1..=2_000u32 {
         use std::fmt::Write as _;
         let _ = write!(&mut text, "{row}");
         if row <= 40 {
@@ -2394,97 +2416,84 @@ async fn client_search_never_waits_for_heavy_indexing_and_reports_indexing() {
         text.push('\n');
     }
     std::fs::write(tmp.path().join("Heavy.sheet"), text).unwrap();
-    let started = std::time::Instant::now();
-    let handle = RainServer::start(ephemeral_config(&tmp)).await.unwrap();
-    let client = RainClient::new(handle.base_url(), handle.local_token());
 
-    let search_started = std::time::Instant::now();
-    let first = client.search_results("199999", 10).await.unwrap();
-    let search_elapsed = search_started.elapsed();
-    assert!(
-        search_elapsed < Duration::from_millis(500),
-        "search waited for indexing: {search_elapsed:?}"
-    );
-    assert!(first.indexing, "heavy Spreadsheet should still be indexing");
-    assert!(search_elapsed < started.elapsed());
+    let hold = SpreadsheetIndexHold::default();
+    hold.hold();
+    let mut cfg = ephemeral_config(&tmp);
+    cfg.spreadsheet_index_hold = Some(hold.clone());
+    // A late file event for the files above would want the write lock the hold keeps.
+    cfg.enable_watcher = false;
+    let handle = while_held("server start", RainServer::start(cfg))
+        .await
+        .unwrap();
+    let client = RainClient::new(handle.base_url(), handle.local_token());
+    wait_until_held(&hold).await;
+
+    let first = while_held("search", client.search_results("1999", 10))
+        .await
+        .unwrap();
+    assert!(first.indexing, "search did not report pending indexing");
+    assert!(first.hits.is_empty(), "{:?}", first.hits);
 
     // Many concurrent searches must not block opening a Page either.
     let mut search_tasks = Vec::new();
     for _ in 0..40 {
         let searcher = client.clone();
         search_tasks.push(tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let result = searcher.search_results("199999", 10).await.unwrap();
-            (result.hits.len(), started.elapsed())
+            searcher.search_results("1999", 10).await.unwrap()
         }));
     }
-    let page_started = std::time::Instant::now();
-    let page = client
-        .read_page(PagePath::new("Page.md").unwrap().as_str())
+    let page = while_held("Page open", client.read_page("Page.md"))
         .await
         .unwrap();
     assert_eq!(page.title, "Page");
-    assert!(
-        page_started.elapsed() < Duration::from_millis(500),
-        "Page open blocked by searches: {:?}",
-        page_started.elapsed()
-    );
     for task in search_tasks {
-        let (_hits, elapsed) = task.await.unwrap();
-        assert!(
-            elapsed < Duration::from_millis(1000),
-            "concurrent search took {elapsed:?}"
-        );
+        let results = while_held("concurrent search", task).await.unwrap();
+        assert!(results.indexing);
     }
 
-    let hits = search_settled(&client, "199999", 10).await;
-    assert!(hits.iter().any(
-        |hit| matches!(hit, SearchHit::Spreadsheet(h) if h.path.as_str() == "Heavy.sheet" && h.cell == "A199999")
-    ));
+    hold.release();
+    let hits = search_settled(&client, "1999", 10).await;
+    assert!(has_cell(&hits, "A1999"), "{hits:?}");
 
     // A structural edit replies before its background re-index finishes, and search
     // still follows the moved cell once indexing settles.
     let sheet = SpreadsheetPath::new("Heavy.sheet").unwrap();
     let overview = client.read_spreadsheet(&sheet).await.unwrap();
-    let edit_started = std::time::Instant::now();
-    let edited = client
-        .edit_spreadsheet(
-            &sheet,
-            &EditBatch {
-                base_rev: overview.rev,
-                ops: vec![EditOp::InsertRows {
-                    sheet: "Heavy".into(),
-                    row: 1,
-                    count: 1,
-                    restore: None,
-                }],
-                allow_changed_results: false,
-                origin: None,
-            },
-        )
+    hold.hold();
+    let batch = EditBatch {
+        base_rev: overview.rev,
+        ops: vec![EditOp::InsertRows {
+            sheet: "Heavy".into(),
+            row: 1,
+            count: 1,
+            restore: None,
+        }],
+        allow_changed_results: false,
+        origin: None,
+    };
+    let edited = while_held("structural edit", client.edit_spreadsheet(&sheet, &batch))
         .await
         .unwrap();
-    let edit_elapsed = edit_started.elapsed();
     assert!(edited.calculated, "{:?}", edited.calculation_problem);
-    // Generous for debug builds on a busy machine: `indexing` below is what proves the
-    // reply did not wait.
-    assert!(
-        edit_elapsed < Duration::from_secs(10),
-        "structural edit reply took {edit_elapsed:?}"
-    );
-    let right_after = client.search_results("199999", 10).await.unwrap();
+    wait_until_held(&hold).await;
+    let right_after = while_held("search after edit", client.search_results("1999", 10))
+        .await
+        .unwrap();
     assert!(
         right_after.indexing,
         "structural edit did not schedule background indexing"
     );
     assert!(
-        right_after.hits.iter().any(|hit| matches!(
-            hit,
-            SearchHit::Spreadsheet(h) if h.path == sheet && h.cell == "A199999"
-        )),
-        "structural edit waited for indexing before replying: {:?}",
+        has_cell(&right_after.hits, "A1999"),
+        "held indexing already changed the results: {:?}",
         right_after.hits
     );
+
+    hold.release();
+    let hits = search_settled(&client, "1999", 10).await;
+    assert!(has_cell(&hits, "A2000"), "{hits:?}");
+    assert!(!has_cell(&hits, "A1999"), "{hits:?}");
     handle.shutdown().await;
 }
 

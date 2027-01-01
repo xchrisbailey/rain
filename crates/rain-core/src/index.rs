@@ -2315,6 +2315,16 @@ impl VaultIndex {
         Ok(())
     }
 
+    /// Runs `during` while this connection holds the database write lock, changing nothing.
+    pub(crate) fn with_write_lock(&mut self, during: impl FnOnce()) -> Result<(), VaultError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        during();
+        tx.rollback()?;
+        Ok(())
+    }
+
     /// Resets a Spreadsheet for a full background re-index after an outside change.
     pub(crate) fn reset_spreadsheet_for_reindex(
         &mut self,
