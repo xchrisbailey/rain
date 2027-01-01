@@ -229,7 +229,12 @@ fn build_topbar(
         16.0
     };
 
-    let mut left_group = row().grow(1.0).min_w(0.0).gap(10.0).center_y();
+    let mut left_group = row()
+        .key("home-topbar-left")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y();
     if !state.sidebar_open {
         left_group = left_group.child(
             palette
@@ -278,6 +283,7 @@ fn build_topbar(
 
     if !state.sidebar_open {
         let right_group = row()
+            .key("home-topbar-right")
             .gap(8.0)
             .center_y()
             .child(

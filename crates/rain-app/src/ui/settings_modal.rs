@@ -222,8 +222,8 @@ fn vault_tab(
         .key("settings-current-vault-card")
         .w_full()
         .min_w(0.0)
-        .padding(9.0)
-        .gap(6.0)
+        .padding(8.0)
+        .gap(3.0)
         .radius(8.0)
         .fill(palette.well)
         .border(1.0, palette.border)
@@ -242,7 +242,7 @@ fn vault_tab(
                 .child(
                     text(vault_counts)
                         .key("settings-vault-count")
-                        .font(palette.ui_font(11.0, 500.0).features("'tnum' 1"))
+                        .font(palette.ui_font(10.5, 500.0).features("'tnum' 1"))
                         .color(palette.fg_muted),
                 ),
         )
@@ -271,9 +271,9 @@ fn vault_tab(
                                 .key("settings-reveal-vault-btn")
                                 .role("button")
                                 .label("Reveal in Finder")
-                                .px(8.0)
-                                .py(4.0)
-                                .gap(5.0)
+                                .px(7.0)
+                                .py(2.0)
+                                .gap(4.0)
                                 .fill(palette.surface)
                                 .border(1.0, palette.border)
                                 .hover(palette.surface_hover)
@@ -283,10 +283,10 @@ fn vault_tab(
                         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                             app.reveal_vault_in_finder();
                         })
-                        .child(icon(&icons::FOLDER_OPEN, 12.0).color(palette.fg_muted))
+                        .child(icon(&icons::FOLDER_OPEN, 11.5).color(palette.fg_muted))
                         .child(
                             text("Reveal in Finder")
-                                .font(small_style)
+                                .font(palette.ui_font(11.0, 500.0))
                                 .color(palette.fg_muted),
                         ),
                 ),

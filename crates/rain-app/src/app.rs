@@ -8560,6 +8560,7 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root
             .child(
                 el().key("sidebar-menu-backdrop")
+                    .role("presentation")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                     .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                         app.sidebar_menu = None;

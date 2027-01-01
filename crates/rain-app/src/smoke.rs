@@ -2425,7 +2425,9 @@ fn scenario_9_organise_spreadsheets(
             .as_ref()
             .is_some_and(|d| d.path.as_str() == "Inbox.md")
     })?;
-    rt.click("sidebar-new-spreadsheet");
+    rt.click("sidebar-create-btn");
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-create-new-spreadsheet");
     pump_until(rt, "scenario 9: sidebar-created sheet open", |app| {
         app.active_view == ActiveView::Spreadsheet
             && app.spreadsheet.overview.is_some()
@@ -2596,7 +2598,9 @@ fn scenario_9_organise_spreadsheets(
         tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 360.0);
     });
     rt.frame(1.0 / 60.0);
-    rt.click("sidebar-move-btn-Palette Sheet.sheet");
+    rt.click("sidebar-item-more-Palette Sheet.sheet");
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-menu-item-move");
     rt.frame(1.0 / 60.0);
     rt.click("move-target-Smoke Folder");
     pump_until(rt, "scenario 9: moved Spreadsheet", |app| {
@@ -3758,8 +3762,15 @@ fn scenario_15_daily_notes(
         });
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
-        if rt.find("home-topbar-today").is_none() || rt.find("sidebar-today-btn").is_none() {
-            return Err(format!("scenario 15: Today actions missing for {preset:?}"));
+        if rt.find("sidebar-today-btn").is_none() {
+            return Err(format!(
+                "scenario 15: sidebar Today action missing for {preset:?}"
+            ));
+        }
+        if rt.find("home-topbar-today").is_some() {
+            return Err(format!(
+                "scenario 15: duplicate home-topbar-today should be hidden while sidebar is open ({preset:?})"
+            ));
         }
         assert_no_overflows(rt, &format!("scenario 15 (Home {preset:?})"))?;
     }
@@ -3822,9 +3833,10 @@ fn scenario_15_daily_notes(
     )?;
     assert_no_overflows(rt, "scenario 15 (Today button daily note)")?;
 
-    // Home dashboard Today's Note action opens the same page.
+    // Home dashboard Today's Note topbar CTA appears when sidebar is closed and opens the same page.
     rt.update(|app, _tx| {
         app.open_home_view();
+        app.set_sidebar_open(false);
     });
     rt.frame(1.0 / 60.0);
     rt.click("home-topbar-today");
@@ -3835,6 +3847,10 @@ fn scenario_15_daily_notes(
                 .as_ref()
                 .is_some_and(|d| d.path.as_str() == expected)
     })?;
+    rt.update(|app, _tx| {
+        app.set_sidebar_open(true);
+    });
+    rt.frame(1.0 / 60.0);
 
     // Daily editor stays overflow-free under every theme preset too.
     for &preset in ThemePreset::ALL {
@@ -4457,12 +4473,22 @@ fn scenario_16_tags(
             && app.tags.iter().any(|t| t.tag == "scenario/alpha")
     })?;
     rt.update(|_app, tx| {
-        tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 0.0);
+        tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 9999.0);
+    });
+    rt.frame(1.0 / 60.0);
+    assert_no_overflows(rt, "scenario 16 (Home with collapsed tags)")?;
+    if rt.find("sidebar-tag-work").is_some() {
+        return Err("scenario 16: TAGS should be collapsed by default".into());
+    }
+    rt.click("sidebar-tags-header");
+    rt.frame(1.0 / 60.0);
+    rt.update(|_app, tx| {
+        tx.scroll_to_instant_f64("sidebar-scroll", 0.0, 9999.0);
     });
     rt.frame(1.0 / 60.0);
     assert_no_overflows(rt, "scenario 16 (Home with tags)")?;
     if rt.find("sidebar-tag-work").is_none() {
-        return Err("scenario 16: sidebar tag chip missing".into());
+        return Err("scenario 16: sidebar tag chip missing after expanding TAGS".into());
     }
 
     // All four presets stay overflow-free with the TAGS section populated.

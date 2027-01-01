@@ -485,7 +485,11 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .key("sidebar-header")
         .w_full()
         .px(10.0)
-        .pt(if chrome.leading_inset > 0.0 { 2.0 } else { 8.0 })
+        .pt(if chrome.leading_inset > 0.0 {
+            4.0
+        } else {
+            10.0
+        })
         .pb(6.0)
         .justify_between()
         .center_y()
@@ -495,7 +499,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .role("button")
                 .label("Rain Home")
                 .gap(7.0)
-                .px(6.0)
+                .px(8.0)
                 .py(3.0)
                 .radius(6.0)
                 .hover(palette.surface_hover)

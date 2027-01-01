@@ -51,9 +51,10 @@ fn no_overflows(rt: &Runtime<RainApp>, label: &str) {
         "overflows in {label}: {:?}",
         rt.overflow_warnings()
     );
+    let overlaps = rain_app::smoke::traffic_light_overlaps(rt);
     assert!(
-        rain_app::smoke::traffic_light_overlaps(rt).is_empty(),
-        "traffic overlaps in {label}"
+        overlaps.is_empty(),
+        "traffic overlaps in {label}: {overlaps:?}"
     );
 }
 
@@ -96,10 +97,14 @@ fn creates_spreadsheet_from_sidebar_and_palette_in_current_folder() {
         app.doc.as_ref().is_some_and(|d| d.path == note)
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("sidebar-new-page").is_some());
-    assert!(rt.find("sidebar-new-spreadsheet").is_some());
+    assert!(rt.find("sidebar-create-btn").is_some());
+    rt.click("sidebar-create-btn");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sidebar-create-new-page").is_some());
+    assert!(rt.find("sidebar-create-new-spreadsheet").is_some());
+    assert!(rt.find("sidebar-create-from-template").is_some());
 
-    rt.click("sidebar-new-spreadsheet");
+    rt.click("sidebar-create-new-spreadsheet");
     pump_until(&mut rt, "first sheet created and open", |app| {
         app.active_view == ActiveView::Spreadsheet
             && app.spreadsheet.path.as_ref().map(SpreadsheetPath::as_str)
@@ -219,13 +224,18 @@ fn sidebar_tree_holds_both_kinds_rename_move_pin_delete() {
             .set_selection(rain_app::ui::grid::GridSelection::single(1, 1));
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("sidebar-pin-btn-Work/Budget.sheet").is_some());
-    assert!(rt.find("sidebar-move-btn-Work/Budget.sheet").is_some());
-    assert!(rt.find("sidebar-rename-btn-Work/Budget.sheet").is_some());
-    assert!(rt.find("sidebar-delete-btn-Work/Budget.sheet").is_some());
+    assert!(rt.find("sidebar-item-more-Work/Budget.sheet").is_some());
+    assert!(rt.find("sidebar-pin-btn-Work/Budget.sheet").is_none());
+    assert!(rt.find("sidebar-delete-btn-Work/Budget.sheet").is_none());
 
-    // Pin from the row, then Home shows it pinned and recent.
-    rt.click("sidebar-pin-btn-Work/Budget.sheet");
+    // Pin from the row's overflow menu, then Home shows it pinned and recent.
+    rt.click("sidebar-item-more-Work/Budget.sheet");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sidebar-menu-item-pin").is_some());
+    assert!(rt.find("sidebar-menu-item-move").is_some());
+    assert!(rt.find("sidebar-menu-item-rename").is_some());
+    assert!(rt.find("sidebar-menu-item-delete").is_some());
+    rt.click("sidebar-menu-item-pin");
     rt.frame(1.0 / 60.0);
     assert!(
         rt.state
@@ -258,9 +268,12 @@ fn sidebar_tree_holds_both_kinds_rename_move_pin_delete() {
             .set_selection(rain_app::ui::grid::GridSelection::single(1, 1));
     });
     rt.frame(1.0 / 60.0);
-    rt.click("sidebar-rename-btn-Work/Budget.sheet");
+    rt.click("sidebar-item-more-Work/Budget.sheet");
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-menu-item-rename");
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
+    assert!(rt.find("rename-modal").is_some());
     assert!(rt.find("sidebar-rename-input").is_some());
     let focused_keys: Vec<_> = rt
         .elements()
@@ -317,7 +330,9 @@ fn sidebar_tree_holds_both_kinds_rename_move_pin_delete() {
     no_overflows(&rt, "renamed open sheet");
 
     // Move via the Move modal into root keeps the selection too.
-    rt.click("sidebar-move-btn-Work/Spending.sheet");
+    rt.click("sidebar-item-more-Work/Spending.sheet");
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-menu-item-move");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("move-modal").is_some());
     rt.click("move-target-root");
@@ -335,7 +350,9 @@ fn sidebar_tree_holds_both_kinds_rename_move_pin_delete() {
     assert!(tmp.path().join("Spending.sheet").is_file());
 
     // Delete asks first and says Trash.
-    rt.click("sidebar-delete-btn-Spending.sheet");
+    rt.click("sidebar-item-more-Spending.sheet");
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-menu-item-delete");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("delete-modal").is_some());
     let msg = rt
@@ -348,7 +365,9 @@ fn sidebar_tree_holds_both_kinds_rename_move_pin_delete() {
     rt.click("delete-modal-cancel");
     rt.frame(1.0 / 60.0);
     assert!(tmp.path().join("Spending.sheet").is_file());
-    rt.click("sidebar-delete-btn-Spending.sheet");
+    rt.click("sidebar-item-more-Spending.sheet");
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-menu-item-delete");
     rt.frame(1.0 / 60.0);
     rt.click("delete-modal-confirm");
     // The refreshed list can arrive before the reply that closes the dialog and unpins.
@@ -397,7 +416,9 @@ fn folder_delete_reports_counts_and_server_refusal_reason() {
                 .any(|s| s.path.as_str() == "Work/Budget.sheet")
     });
     rt.frame(1.0 / 60.0);
-    rt.click("sidebar-folder-edit-Work");
+    rt.click("sidebar-folder-more-Work");
+    rt.frame(1.0 / 60.0);
+    rt.click("sidebar-menu-folder-edit");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("folder-modal").is_some());
     rt.click("folder-modal-delete");
