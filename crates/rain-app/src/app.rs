@@ -798,6 +798,9 @@ pub struct RainApp {
     pub page_request: u64,
     pub collapsed_folders: Tracked<BTreeSet<String>>,
     pub sidebar_tree: SidebarTreeCache,
+    pub sidebar_menu: Option<crate::ui::sidebar::SidebarMenuState>,
+    pub sidebar_tags_expanded: bool,
+    pub sidebar_workspace_expanded: bool,
     pub pinned_pages: Vec<String>,
     pub recent_items: Tracked<Vec<String>>,
     pub renaming_item: Option<(VaultItemPath, TextEdit)>,
@@ -1086,6 +1089,9 @@ impl RainApp {
             page_request: 0,
             collapsed_folders: collapsed_folders.into(),
             sidebar_tree: SidebarTreeCache::default(),
+            sidebar_menu: None,
+            sidebar_tags_expanded: false,
+            sidebar_workspace_expanded: true,
             pinned_pages,
             recent_items: recent_items.into(),
             renaming_item: None,
@@ -2446,6 +2452,20 @@ impl RainApp {
                 }
             }
         });
+    }
+
+    /// Opens root `Inbox.md` when present, otherwise opens or creates `Inbox`.
+    pub fn open_inbox_page(&mut self) {
+        if let Some(found) = self
+            .pages
+            .iter()
+            .find(|p| p.path.folder().is_none() && p.path.as_str().eq_ignore_ascii_case("inbox.md"))
+        {
+            let path = found.path.as_str().to_owned();
+            self.open_page(&path);
+            return;
+        }
+        self.open_or_create_wikilink("Inbox");
     }
 
     /// Opens an existing Page or Spreadsheet matching `target`, or creates one when missing.
@@ -5097,6 +5117,7 @@ impl RainApp {
         self.capture_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
+        self.sidebar_menu = None;
         let vault_path = self.current_vault_path();
         let mut state = SettingsModalState::new(
             &vault_path,
@@ -6205,6 +6226,7 @@ impl RainApp {
         }
         self.drag_over_target = None;
         self.dismiss_file_overlays();
+        self.sidebar_menu = None;
         self.renaming_item = None;
         self.spreadsheet.chrome.menu = None;
         self.spreadsheet.chrome.rename = None;
@@ -7789,6 +7811,10 @@ impl RainApp {
             return true;
         }
         if ev.key == Key::Escape {
+            if self.sidebar_menu.is_some() {
+                self.sidebar_menu = None;
+                return true;
+            }
             if self.capture_modal.is_some() {
                 self.close_capture_modal();
                 return true;
@@ -8511,6 +8537,20 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(bg);
     }
     root = root.child(layout);
+
+    if state.sidebar_open
+        && let Some(panel) = sidebar::menu_overlay(state, &palette)
+    {
+        root = root
+            .child(
+                el().key("sidebar-menu-backdrop")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.sidebar_menu = None;
+                    }),
+            )
+            .child(panel);
+    }
 
     if let Some(pending) = state.pending_leave.as_ref() {
         root = root.child(quit_modal::saving_view(

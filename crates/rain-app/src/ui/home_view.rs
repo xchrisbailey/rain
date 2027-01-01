@@ -324,7 +324,7 @@ fn build_topbar(
                     .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                         app.open_daily_note(None);
                     })
-                    .child(icon(&icons::CALENDAR, 12.0).color(palette.fg_muted))
+                    .child(icon(&icons::TODAY, 12.0).color(palette.fg_muted))
                     .child(text("Today's Note").font(small_style).color(palette.fg)),
             )
             .child(

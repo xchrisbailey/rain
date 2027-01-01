@@ -1,14 +1,14 @@
-//! Elevated 260 px workspace sidebar with bespoke Rain brand mark, primary CTA,
-//! search bar, smart navigation, recursive color/icon folders with drag-and-drop,
-//! recent pages, and a footer with the Vault Status card, Settings, Trash, and Reveal Vault.
+//! Calm, spacious workspace sidebar with brand header, create menu, search bar,
+//! smart navigation, virtualized folder tree with drag-and-drop, collapsible
+//! tags and workspace sections, and a compact footer utility bar.
 
 use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
 use rain_core::{ConnectionMode, PagePath, SpreadsheetPath, VaultItemPath};
 use rune::{
-    Color, El, Family, GrowthSpec, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx,
-    col, edit_access_opt, el, icon, row, text, text_input,
+    Align, Color, El, Family, GrowthSpec, Key, PayloadHoverPhase, ScrollSpec, Side, TextEdit,
+    TextStyle, Tx, col, edit_access_opt, el, icon, row, text, text_input,
 };
 
 use crate::app::{ActiveView, DropTarget, RainApp, SettingsTab, TITLEBAR_HEIGHT, WindowChrome};
@@ -29,12 +29,157 @@ const FOLDERS_HEADER_HEIGHT: f32 = 32.0;
 const EMPTY_FOLDERS_HEIGHT: f32 = 25.75;
 const TABULAR: &str = "'tnum' 1";
 
+/// Anchor position for a sidebar popover or context menu.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SidebarMenuAnchor {
+    Element(String),
+    Point([f32; 2]),
+}
+
+/// Active menu rendered by [`menu_overlay`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum SidebarMenuKind {
+    Create,
+}
+
+/// Transient popover/context menu open from the sidebar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidebarMenuState {
+    pub kind: SidebarMenuKind,
+    pub anchor: SidebarMenuAnchor,
+}
+
 /// In-app drag payload carried when dragging a Page or Spreadsheet row onto a Folder or Root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraggedItem(pub VaultItemPath);
 
 /// Compatibility alias for callers that used the old Page-only payload name.
 pub type DraggedPage = DraggedItem;
+
+/// Unified restrained count badge shared across Smart Nav and the footer.
+fn count_badge(
+    key: Option<&'static str>,
+    count: usize,
+    active: bool,
+    palette: &ThemePalette,
+    count_style: TextStyle,
+) -> El {
+    let mut badge = el()
+        .px(5.5)
+        .py(1.0)
+        .radius(palette.badge_radius)
+        .fill(if active {
+            palette.surface_active
+        } else {
+            palette.well
+        })
+        .child(text(count.to_string()).font(count_style).color(if active {
+            palette.fg
+        } else {
+            palette.fg_muted
+        }));
+    if let Some(k) = key {
+        badge = badge.key(k);
+    }
+    badge
+}
+
+/// Renders the active sidebar popover menu (create menu or context menu) at root overlay level.
+pub fn menu_overlay(state: &RainApp, palette: &ThemePalette) -> Option<El> {
+    let menu = state.sidebar_menu.as_ref()?;
+    let item_style = palette.ui_font(12.5, 500.0);
+    let kbd_style = TextStyle::new(10.5, 500.0).family(Family::Mono);
+
+    let (menu_key, content) = match &menu.kind {
+        SidebarMenuKind::Create => {
+            let entries = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .key("sidebar-create-new-page")
+                        .role("button")
+                        .label("New Page")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .justify_between()
+                        .center_y()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.create_untitled_page();
+                        })
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .center_y()
+                                .child(icon(&icons::FILE_TEXT, 13.0).color(palette.fg_muted))
+                                .child(text("New Page").font(item_style).color(palette.fg)),
+                        )
+                        .child(text("⌘N").font(kbd_style).color(palette.fg_subtle)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-create-new-spreadsheet")
+                        .role("button")
+                        .label("New Spreadsheet")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.create_untitled_spreadsheet();
+                        })
+                        .child(icon(&icons::SHEET, 13.0).color(palette.fg_muted))
+                        .child(text("New Spreadsheet").font(item_style).color(palette.fg)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-create-from-template")
+                        .role("button")
+                        .label("From Template")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.open_template_modal();
+                        })
+                        .child(icon(&icons::SPARKLES, 13.0).color(palette.fg_muted))
+                        .child(text("From Template").font(item_style).color(palette.fg)),
+                );
+            ("sidebar-create-menu", entries)
+        }
+    };
+
+    let panel = row().key(menu_key).w(196.0).child(
+        palette
+            .style_modal(content.padding(5.0).w_full().min_w(0.0))
+            .w_full()
+            .min_w(0.0),
+    );
+
+    Some(match &menu.anchor {
+        SidebarMenuAnchor::Element(anchor_key) => {
+            panel.anchored(anchor_key.clone(), Side::Bottom, Align::End, 4.0)
+        }
+        SidebarMenuAnchor::Point(pt) => {
+            panel.anchored_rect([pt[0], pt[1], 0.0, 0.0], Side::Bottom, Align::Start, 4.0)
+        }
+    })
+}
 
 /// Text styles shared by every tree row.
 #[derive(Clone, Copy)]
@@ -55,18 +200,15 @@ impl RowStyles {
         }
     }
 }
-/// Renders the collapsible 260 px sidebar.
+/// Renders the collapsible workspace sidebar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
-    let brand_style = palette.display_font(17.5, 650.0).tracking(-0.2);
+    let brand_style = palette.display_font(16.0, 650.0).tracking(-0.2);
     let styles = RowStyles::new(palette);
     let (body_style, active_style, count_style) = (styles.body, styles.active, styles.count);
     let small_style = palette.ui_font(11.5, 500.0);
     let section_style = styles.section;
     let tree = state.sidebar_tree.get(state);
     let kbd_style = TextStyle::new(10.5, 500.0).family(Family::Mono);
-    let mono_num = TextStyle::new(10.5, 500.0)
-        .family(Family::Mono)
-        .features(TABULAR);
 
     // Subtle top macOS traffic-light drag band with trailing collapse button
     let collapse_btn = el()
@@ -83,21 +225,47 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         })
         .child(icon(&icons::PANEL_LEFT, 14.0).color(palette.fg_muted));
 
-    // Brand header: Rain mark badge + serif wordmark + quick actions
-    let mut header_actions = row().gap(2.0).center_y().child(
-        el().key("sidebar-quick-search-btn")
-            .role("button")
-            .label("Search Vault")
-            .w(28.0)
-            .h(28.0)
-            .radius(7.0)
-            .hover(palette.surface_hover)
-            .center()
-            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                app.open_palette();
-            })
-            .child(icon(&icons::SEARCH, 14.0).color(palette.fg_muted)),
-    );
+    let create_menu_open = state
+        .sidebar_menu
+        .as_ref()
+        .is_some_and(|m| m.kind == SidebarMenuKind::Create);
+    let create_btn = palette
+        .style_control(
+            el().key("sidebar-create-btn")
+                .role("button")
+                .label("New")
+                .w(26.0)
+                .h(26.0)
+                .fill(if create_menu_open {
+                    palette.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(palette.surface_hover)
+                .center(),
+        )
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            if app
+                .sidebar_menu
+                .as_ref()
+                .is_some_and(|m| m.kind == SidebarMenuKind::Create)
+            {
+                app.sidebar_menu = None;
+            } else {
+                app.sidebar_menu = Some(SidebarMenuState {
+                    kind: SidebarMenuKind::Create,
+                    anchor: SidebarMenuAnchor::Element("sidebar-create-btn".to_owned()),
+                });
+            }
+        })
+        .child(icon(&icons::PLUS, 14.0).color(if create_menu_open {
+            palette.fg
+        } else {
+            palette.fg_muted
+        }));
+
+    // Row 1: Quiet brand title on the left + compact `+` create button on the right
+    let mut header_actions = row().gap(2.0).center_y().child(create_btn);
     if chrome.leading_inset <= 0.0 {
         header_actions = header_actions.child(collapse_btn.clone());
     }
@@ -105,13 +273,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let header = row()
         .key("sidebar-header")
         .w_full()
-        .px(12.0)
-        .pt(if chrome.leading_inset > 0.0 {
-            4.0
-        } else {
-            10.0
-        })
-        .pb(10.0)
+        .px(10.0)
+        .pt(if chrome.leading_inset > 0.0 { 2.0 } else { 8.0 })
+        .pb(6.0)
         .justify_between()
         .center_y()
         .child(
@@ -119,107 +283,21 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .key("sidebar-brand-home-btn")
                 .role("button")
                 .label("Rain Home")
-                .gap(8.0)
-                .px(4.0)
-                .py(2.0)
-                .radius(7.0)
+                .gap(7.0)
+                .px(6.0)
+                .py(3.0)
+                .radius(6.0)
                 .hover(palette.surface_hover)
                 .center_y()
                 .on_press(|app: &mut RainApp, _tx: &mut Tx| {
                     app.open_home_view();
                 })
-                .child(
-                    palette
-                        .style_cta(el().w(26.0).h(26.0).center())
-                        .child(icon(&icons::RAIN_MARK, 16.0).color(palette.cta_fg)),
-                )
+                .child(icon(&icons::RAIN_MARK, 16.0).color(palette.fg_muted))
                 .child(text("Rain").font(brand_style).color(palette.fg)),
         )
         .child(header_actions);
 
-    // Primary high-contrast CTA button
-    let new_page_btn = palette
-        .style_cta(
-            row()
-                .key("sidebar-new-page")
-                .role("button")
-                .label("New Page")
-                .w_full()
-                .px(12.0)
-                .py(8.5)
-                .justify_between()
-                .center_y(),
-        )
-        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.create_untitled_page();
-        })
-        .child(
-            row()
-                .gap(7.0)
-                .center_y()
-                .child(icon(&icons::PLUS, 14.0).color(palette.cta_fg))
-                .child(
-                    text("New page")
-                        .font(palette.ui_font(13.0, 560.0))
-                        .color(palette.cta_fg),
-                ),
-        )
-        .child(text("⌘N").font(kbd_style).color(palette.cta_fg_muted));
-
-    let new_sheet_btn = palette
-        .style_control(
-            row()
-                .key("sidebar-new-spreadsheet")
-                .role("button")
-                .label("New Spreadsheet")
-                .grow(1.0)
-                .min_w(0.0)
-                .px(8.0)
-                .py(6.5)
-                .gap(6.0)
-                .justify_center()
-                .center_y(),
-        )
-        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.create_untitled_spreadsheet();
-        })
-        .child(icon(&icons::SHEET, 13.0).color(palette.fg_muted))
-        .child(
-            text("Spreadsheet")
-                .font(palette.ui_font(12.0, 520.0))
-                .color(palette.fg_muted),
-        );
-
-    let new_from_template_btn = palette
-        .style_control(
-            row()
-                .key("sidebar-new-from-template")
-                .role("button")
-                .label("New Page from Template")
-                .grow(1.0)
-                .min_w(0.0)
-                .px(8.0)
-                .py(6.5)
-                .gap(6.0)
-                .justify_center()
-                .center_y(),
-        )
-        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.open_template_modal();
-        })
-        .child(icon(&icons::FILE_TEXT, 13.0).color(palette.fg_subtle))
-        .child(
-            text("Template")
-                .font(palette.ui_font(12.0, 500.0))
-                .color(palette.fg_subtle),
-        );
-    let secondary_btns = row()
-        .w_full()
-        .gap(6.0)
-        .child(new_sheet_btn)
-        .child(new_from_template_btn);
-
-    // Sleek search trigger bar (Cmd+K)
+    // Row 2: Compact Search… ⌘K well
     let search_btn = palette
         .style_well(
             row()
@@ -227,8 +305,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .role("button")
                 .label("Quick Switcher")
                 .w_full()
-                .px(10.0)
-                .py(6.5)
+                .px(9.0)
+                .py(5.5)
                 .hover(palette.surface_hover)
                 .justify_between()
                 .center_y(),
@@ -242,7 +320,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .center_y()
                 .child(icon(&icons::SEARCH, 13.0).color(palette.fg_subtle))
                 .child(
-                    text("Search vault...")
+                    text("Search…")
                         .font(palette.ui_font(12.5, 450.0))
                         .color(palette.fg_subtle),
                 ),
@@ -251,7 +329,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             let kbd_r = (palette.well_radius - 5.0).max(4.0);
             let mut kbd = el()
                 .px(5.0)
-                .py(1.5)
+                .py(1.0)
                 .radius(kbd_r)
                 .fill(palette.surface)
                 .border(1.0, palette.border)
@@ -262,7 +340,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             kbd
         });
 
-    // Smart navigation: Home + Inbox + Todos
+    // Pinned Smart Navigation: daily destinations (all rows aligned to px(8.0))
     let home_active = state.active_view == ActiveView::Home;
     let home_row = palette
         .style_nav_item(
@@ -272,7 +350,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .label("Home")
                 .grow(1.0)
                 .min_w(0.0)
-                .px(7.0)
+                .px(8.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
@@ -283,7 +361,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         })
         .child(
             row()
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
                 .child(icon(&icons::HOME, 14.0).color(if home_active {
                     palette.fg
@@ -319,7 +397,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .label("Today")
                 .grow(1.0)
                 .min_w(0.0)
-                .px(7.0)
+                .px(8.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
@@ -330,9 +408,9 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         })
         .child(
             row()
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
-                .child(icon(&icons::CALENDAR, 14.0).color(if today_active {
+                .child(icon(&icons::TODAY, 14.0).color(if today_active {
                     palette.fg
                 } else {
                     palette.fg_muted
@@ -354,7 +432,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
 
     let active_path = state.doc.as_ref().map(|d| &d.path);
     let inbox_active = state.active_view == ActiveView::Editor
-        && active_path.is_some_and(|p| p.as_str().eq_ignore_ascii_case("inbox.md"));
+        && active_path
+            .is_some_and(|p| p.folder().is_none() && p.as_str().eq_ignore_ascii_case("inbox.md"));
     let inbox_open = tree.inbox_open_todos;
 
     let mut inbox_row = palette
@@ -364,18 +443,18 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .role("button")
                 .label("Inbox")
                 .w_full()
-                .px(9.0)
+                .px(8.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
             inbox_active,
         )
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.open_or_create_wikilink("Inbox");
+            app.open_inbox_page();
         })
         .child(
             row()
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
                 .child(icon(&icons::INBOX, 14.0).color(if inbox_active {
                     palette.fg
@@ -397,18 +476,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     if inbox_open > 0 {
-        inbox_row = inbox_row.child(
-            el().px(6.0)
-                .py(1.0)
-                .radius(palette.badge_radius)
-                .fill(palette.well)
-                .border(1.0, palette.border)
-                .child(
-                    text(inbox_open.to_string())
-                        .font(count_style)
-                        .color(palette.fg_muted),
-                ),
-        );
+        inbox_row = inbox_row.child(count_badge(
+            None,
+            inbox_open,
+            inbox_active,
+            palette,
+            count_style,
+        ));
     }
 
     let open_count = tree.open_todos;
@@ -420,7 +494,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .role("button")
                 .label("Todos")
                 .w_full()
-                .px(9.0)
+                .px(8.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
@@ -431,7 +505,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         })
         .child(
             row()
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
                 .child(icon(&icons::CHECK_SQUARE, 14.0).color(if todos_active {
                     palette.fg
@@ -453,26 +527,13 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     if open_count > 0 {
-        todos_row = todos_row.child(
-            el().key("sidebar-todos-badge")
-                .px(6.0)
-                .py(1.0)
-                .radius(palette.badge_radius)
-                .fill(if todos_active {
-                    palette.cta_bg
-                } else {
-                    palette.accent_soft
-                })
-                .child(
-                    text(open_count.to_string())
-                        .font(count_style)
-                        .color(if todos_active {
-                            palette.cta_fg
-                        } else {
-                            palette.accent
-                        }),
-                ),
-        );
+        todos_row = todos_row.child(count_badge(
+            Some("sidebar-todos-badge"),
+            open_count,
+            todos_active,
+            palette,
+            count_style,
+        ));
     }
 
     let calendar_today_count = state.today_calendar_event_count();
@@ -484,7 +545,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .role("button")
                 .label("Calendar")
                 .w_full()
-                .px(9.0)
+                .px(8.0)
                 .py(5.0)
                 .justify_between()
                 .center_y(),
@@ -495,7 +556,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         })
         .child(
             row()
-                .gap(8.0)
+                .gap(7.0)
                 .center_y()
                 .child(icon(&icons::CALENDAR, 14.0).color(if calendar_active {
                     palette.fg
@@ -517,106 +578,16 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     if calendar_today_count > 0 {
-        calendar_row = calendar_row.child(
-            el().key("sidebar-calendar-badge")
-                .px(6.0)
-                .py(1.0)
-                .radius(palette.badge_radius)
-                .fill(palette.well)
-                .border(1.0, palette.border)
-                .child(
-                    text(calendar_today_count.to_string())
-                        .font(count_style)
-                        .color(palette.fg_muted),
-                ),
-        );
+        calendar_row = calendar_row.child(count_badge(
+            Some("sidebar-calendar-badge"),
+            calendar_today_count,
+            calendar_active,
+            palette,
+            count_style,
+        ));
     }
 
-    let graph_active = state.active_view == ActiveView::Graph;
-    let graph_row = palette
-        .style_nav_item(
-            row()
-                .key("sidebar-nav-graph")
-                .role("button")
-                .label("Graph")
-                .grow(1.0)
-                .min_w(0.0)
-                .px(7.0)
-                .py(5.0)
-                .justify_between()
-                .center_y(),
-            graph_active,
-        )
-        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.open_graph_view(false);
-        })
-        .child(
-            row()
-                .gap(7.0)
-                .center_y()
-                .child(icon(&icons::GRAPH, 14.0).color(if graph_active {
-                    palette.fg
-                } else {
-                    palette.fg_muted
-                }))
-                .child(
-                    text("Graph")
-                        .font(if graph_active {
-                            active_style
-                        } else {
-                            body_style
-                        })
-                        .color(if graph_active {
-                            palette.fg
-                        } else {
-                            palette.fg_muted
-                        }),
-                ),
-        );
-
-    let views_active = state.active_view == ActiveView::Views;
-    let views_row = palette
-        .style_nav_item(
-            row()
-                .key("sidebar-nav-views")
-                .role("button")
-                .label("Views")
-                .grow(1.0)
-                .min_w(0.0)
-                .px(7.0)
-                .py(5.0)
-                .justify_between()
-                .center_y(),
-            views_active,
-        )
-        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-            app.open_database_views();
-        })
-        .child(
-            row()
-                .gap(7.0)
-                .center_y()
-                .child(icon(&icons::LAYERS, 14.0).color(if views_active {
-                    palette.fg
-                } else {
-                    palette.fg_muted
-                }))
-                .child(
-                    text("Views")
-                        .font(if views_active {
-                            active_style
-                        } else {
-                            body_style
-                        })
-                        .color(if views_active {
-                            palette.fg
-                        } else {
-                            palette.fg_muted
-                        }),
-                ),
-        );
-
-    // Inline rename bar when active
+    // Inline rename bar when active (moved to modal in next step)
     let rename_bar = state.renaming_item.as_ref().map(|(target_path, edit)| {
         let from = target_path.clone();
         let kind_label = if target_path.is_spreadsheet() {
@@ -679,17 +650,99 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     });
 
     let mut content = col().key("sidebar-tree").w_full().gap(2.0);
+
+    // PAGES section header — hidden when there are 0 root pages (unless dragging over root).
+    let root_drop_active = state.drag_over_target == Some(DropTarget::Root);
+    if tree.root_page_count > 0 || root_drop_active {
+        let pages_header = row()
+            .key("sidebar-pages-header")
+            .w_full()
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(if root_drop_active {
+                palette.accent_soft
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if root_drop_active {
+                    palette.accent
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .justify_between()
+            .center_y()
+            .on_payload_hover(|app: &mut RainApp, hover, _tx| match hover.phase() {
+                PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
+                    app.drag_over_target = Some(DropTarget::Root);
+                }
+                PayloadHoverPhase::Leave => {
+                    if app.drag_over_target == Some(DropTarget::Root) {
+                        app.drag_over_target = None;
+                    }
+                }
+            })
+            .on_payload_drop_as::<RainApp, DraggedItem>(|app, dragged, _pt, _tx| {
+                app.drag_over_target = None;
+                app.move_item_to_folder(dragged.0.clone(), None);
+            })
+            .child(
+                text("PAGES")
+                    .font(section_style)
+                    .color(if root_drop_active {
+                        palette.accent
+                    } else {
+                        palette.fg_subtle
+                    }),
+            )
+            .child(
+                text(tree.root_page_count.to_string())
+                    .key("sidebar-pages-count")
+                    .font(count_style)
+                    .color(palette.fg_subtle),
+            );
+        content = content.child(pages_header);
+    }
+    content = content.child(tree_rows(&tree, palette));
+
+    // Collapsible TAGS section — placed below FOLDERS, collapsed by default unless filtering.
     if !state.tags.is_empty() || state.active_tag_filter.is_some() {
+        let tags_open = state.sidebar_tags_expanded || state.active_tag_filter.is_some();
+        let tags_chev = if tags_open {
+            &icons::CHEVRON_DOWN
+        } else {
+            &icons::CHEVRON_RIGHT
+        };
         let mut tags_col = col().key("sidebar-tags-section").w_full().pt(10.0).gap(4.0);
         tags_col = tags_col.child(
             row()
                 .key("sidebar-tags-header")
+                .role("button")
+                .label(if tags_open {
+                    "Collapse Tags"
+                } else {
+                    "Expand Tags"
+                })
                 .w_full()
                 .px(8.0)
-                .pb(2.0)
+                .py(3.0)
+                .radius(5.0)
+                .hover(palette.surface_hover)
                 .justify_between()
                 .center_y()
-                .child(text("TAGS").font(section_style).color(palette.fg_subtle))
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.sidebar_tags_expanded = !app.sidebar_tags_expanded;
+                })
+                .child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .child(icon(tags_chev, 10.5).color(palette.fg_subtle))
+                        .child(text("TAGS").font(section_style).color(palette.fg_subtle)),
+                )
                 .child(
                     text(state.tags.len().to_string())
                         .key("sidebar-tags-count")
@@ -697,240 +750,235 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                         .color(palette.fg_subtle),
                 ),
         );
-        if let Some(active) = state.active_tag_filter.as_deref() {
-            tags_col = tags_col.child(
-                row()
-                    .key("sidebar-clear-tag-filter")
+        if tags_open {
+            if let Some(active) = state.active_tag_filter.as_deref() {
+                tags_col = tags_col.child(
+                    row()
+                        .key("sidebar-clear-tag-filter")
+                        .role("button")
+                        .label(format!("Clear tag filter #{active}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .radius(6.0)
+                        .fill(palette.accent_soft)
+                        .border(1.0, palette.accent)
+                        .justify_between()
+                        .center_y()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.clear_tag_filter();
+                        })
+                        .child(
+                            el().grow(1.0).min_w(0.0).clip_x().child(
+                                text(format!("#{active}"))
+                                    .font(palette.ui_font(11.5, 560.0))
+                                    .color(palette.accent)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(
+                            text("Clear")
+                                .font(palette.ui_font(10.5, 560.0))
+                                .color(palette.accent),
+                        ),
+                );
+            }
+            let mut chips = row()
+                .key("sidebar-tags-list")
+                .w_full()
+                .px(4.0)
+                .flex_wrap()
+                .gap(4.0);
+            for t in &state.tags {
+                let active = state.active_tag_filter.as_deref() == Some(t.tag.as_str());
+                let tag_owned = t.tag.clone();
+                let chip = row()
+                    .key(format!("sidebar-tag-{}", t.tag))
                     .role("button")
-                    .label(format!("Clear tag filter #{active}"))
-                    .w_full()
-                    .px(8.0)
-                    .py(4.0)
-                    .gap(6.0)
-                    .radius(6.0)
-                    .fill(palette.accent_soft)
-                    .border(1.0, palette.accent)
-                    .justify_between()
+                    .label(format!("Filter by tag #{}, {} pages", t.tag, t.count))
+                    .px(6.0)
+                    .py(2.5)
+                    .gap(4.0)
+                    .radius(5.0)
+                    .fill(if active {
+                        palette.accent_soft
+                    } else {
+                        palette.well
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            palette.accent
+                        } else {
+                            palette.border
+                        },
+                    )
+                    .hover(palette.surface_hover)
                     .center_y()
-                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                        app.clear_tag_filter();
+                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                        app.toggle_tag_filter(&tag_owned);
                     })
                     .child(
-                        el().grow(1.0).min_w(0.0).clip_x().child(
-                            text(format!("#{active}"))
-                                .font(TextStyle::new(11.5, 560.0).family(Family::Sans))
-                                .color(palette.accent)
+                        el().max_w(140.0).clip_x().child(
+                            text(format!("#{}", t.tag))
+                                .font(palette.ui_font(11.0, 520.0))
+                                .color(if active {
+                                    palette.accent
+                                } else {
+                                    palette.fg_muted
+                                })
                                 .truncate(),
                         ),
                     )
                     .child(
-                        text("Clear")
-                            .font(TextStyle::new(10.5, 560.0).family(Family::Sans))
-                            .color(palette.accent),
-                    ),
-            );
+                        text(t.count.to_string())
+                            .font(count_style)
+                            .color(palette.fg_subtle),
+                    );
+                chips = chips.child(chip);
+            }
+            tags_col = tags_col.child(chips);
         }
-        let mut chips = row().key("sidebar-tags-list").w_full().flex_wrap().gap(4.0);
-        for t in &state.tags {
-            let active = state.active_tag_filter.as_deref() == Some(t.tag.as_str());
-            let tag_owned = t.tag.clone();
-            let chip = row()
-                .key(format!("sidebar-tag-{}", t.tag))
-                .role("button")
-                .label(format!("Filter by tag #{}, {} pages", t.tag, t.count))
-                .px(6.0)
-                .py(2.5)
-                .gap(4.0)
-                .radius(5.0)
-                .fill(if active {
-                    palette.accent_soft
-                } else {
-                    palette.well
-                })
-                .border(
-                    1.0,
-                    if active {
-                        palette.accent
-                    } else {
-                        palette.border
-                    },
-                )
-                .hover(palette.surface_hover)
-                .center_y()
-                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                    app.toggle_tag_filter(&tag_owned);
-                })
-                .child(
-                    el().max_w(150.0).clip_x().child(
-                        text(format!("#{}", t.tag))
-                            .font(TextStyle::new(11.0, 520.0).family(Family::Sans))
-                            .color(if active {
-                                palette.accent
-                            } else {
-                                palette.fg_muted
-                            })
-                            .truncate(),
-                    ),
-                )
-                .child(
-                    text(t.count.to_string())
-                        .font(count_style)
-                        .color(palette.fg_subtle),
-                );
-            chips = chips.child(chip);
-        }
-        tags_col = tags_col.child(chips);
         content = content.child(tags_col);
     }
 
-    // PAGES section header — doubles as drop target to move pages back to vault root.
-    let root_drop_active = state.drag_over_target == Some(DropTarget::Root);
-    let pages_header = row()
-        .key("sidebar-pages-header")
+    // Collapsible WORKSPACE section — Graph & Views moved out of the pinned top block.
+    let graph_active = state.active_view == ActiveView::Graph;
+    let views_active = state.active_view == ActiveView::Views;
+    let workspace_open = state.sidebar_workspace_expanded || graph_active || views_active;
+    let workspace_chev = if workspace_open {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+    let mut workspace_col = col()
+        .key("sidebar-workspace-section")
         .w_full()
-        .px(8.0)
-        .py(3.0)
-        .radius(5.0)
-        .fill(if root_drop_active {
-            palette.accent_soft
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if root_drop_active {
-                palette.accent
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .justify_between()
-        .center_y()
-        .on_payload_hover(|app: &mut RainApp, hover, _tx| match hover.phase() {
-            PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
-                app.drag_over_target = Some(DropTarget::Root);
-            }
-            PayloadHoverPhase::Leave => {
-                if app.drag_over_target == Some(DropTarget::Root) {
-                    app.drag_over_target = None;
-                }
-            }
-        })
-        .on_payload_drop_as::<RainApp, DraggedItem>(|app, dragged, _pt, _tx| {
-            app.drag_over_target = None;
-            app.move_item_to_folder(dragged.0.clone(), None);
-        })
+        .pt(10.0)
+        .gap(2.0)
         .child(
-            text("PAGES")
-                .font(section_style)
-                .color(if root_drop_active {
-                    palette.accent
-                } else {
-                    palette.fg_subtle
-                }),
-        )
-        .child(
-            text(tree.root_page_count.to_string())
-                .key("sidebar-pages-count")
-                .font(count_style)
-                .color(palette.fg_subtle),
-        );
-    content = content.child(pages_header).child(tree_rows(&tree, palette));
-
-    let recent = &tree.recent;
-    if !recent.is_empty() {
-        let now = Utc::now();
-        content = content
-            .child(el().key("sidebar-recent-spacer").w_full().h(12.0))
-            .child(
-                row()
-                    .key("sidebar-recent-header")
-                    .w_full()
-                    .px(8.0)
-                    .pb(4.0)
-                    .justify_between()
-                    .center_y()
-                    .child(text("RECENT").font(section_style).color(palette.fg_subtle))
-                    .child(icon(&icons::CLOCK, 11.5).color(palette.fg_subtle)),
-            );
-        for info in recent {
-            let item_open = info.item.clone();
-            let age_label = info
-                .updated_at
-                .map(|age| format_relative_age(now, age))
-                .unwrap_or_default();
-            let mut recent_row = row()
-                .key(format!("sidebar-recent-{}", info.item.as_str()))
+            row()
+                .key("sidebar-workspace-header")
                 .role("button")
-                .label(format!("Recent: {}", info.title))
+                .label(if workspace_open {
+                    "Collapse Workspace"
+                } else {
+                    "Expand Workspace"
+                })
                 .w_full()
-                .min_w(0.0)
                 .px(8.0)
-                .py(4.5)
-                .gap(7.0)
-                .radius(6.0)
+                .py(3.0)
+                .radius(5.0)
                 .hover(palette.surface_hover)
                 .justify_between()
                 .center_y()
-                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_item(&item_open);
+                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                    app.sidebar_workspace_expanded = !app.sidebar_workspace_expanded;
                 })
                 .child(
                     row()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(7.0)
+                        .gap(4.0)
                         .center_y()
-                        .child(icon(info.icon(), 12.5).color(palette.fg_subtle))
+                        .child(icon(workspace_chev, 10.5).color(palette.fg_subtle))
                         .child(
-                            el().grow(1.0).min_w(0.0).clip_x().child(
-                                text(&info.title)
-                                    .font(TextStyle::new(12.5, 440.0).family(Family::Sans))
-                                    .color(palette.fg_muted)
-                                    .truncate(),
-                            ),
+                            text("WORKSPACE")
+                                .font(section_style)
+                                .color(palette.fg_subtle),
                         ),
-                );
-            if !age_label.is_empty() {
-                recent_row =
-                    recent_row.child(text(age_label).font(mono_num).color(palette.fg_subtle));
-            }
-            content = content.child(recent_row);
-        }
-    }
-
-    let mut top_controls = col()
-        .w_full()
-        .px(10.0)
-        .gap(6.0)
-        .child(new_page_btn)
-        .child(secondary_btns)
-        .child(search_btn)
-        .child(
-            col()
-                .w_full()
-                .pt(2.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .key("sidebar-nav-home-today")
-                        .w_full()
-                        .gap(2.0)
-                        .child(home_row)
-                        .child(today_row),
-                )
-                .child(inbox_row)
-                .child(todos_row)
-                .child(calendar_row)
-                .child(
-                    row()
-                        .key("sidebar-nav-graph-views")
-                        .w_full()
-                        .gap(2.0)
-                        .child(graph_row)
-                        .child(views_row),
                 ),
         );
+    if workspace_open {
+        let graph_row = palette
+            .style_nav_item(
+                row()
+                    .key("sidebar-nav-graph")
+                    .role("button")
+                    .label("Graph")
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(7.0)
+                    .center_y(),
+                graph_active,
+            )
+            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                app.open_graph_view(false);
+            })
+            .child(icon(&icons::GRAPH, 14.0).color(if graph_active {
+                palette.fg
+            } else {
+                palette.fg_muted
+            }))
+            .child(
+                text("Graph")
+                    .font(if graph_active {
+                        active_style
+                    } else {
+                        body_style
+                    })
+                    .color(if graph_active {
+                        palette.fg
+                    } else {
+                        palette.fg_muted
+                    }),
+            );
+
+        let views_row = palette
+            .style_nav_item(
+                row()
+                    .key("sidebar-nav-views")
+                    .role("button")
+                    .label("Views")
+                    .w_full()
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(7.0)
+                    .center_y(),
+                views_active,
+            )
+            .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                app.open_database_views();
+            })
+            .child(icon(&icons::LAYERS, 14.0).color(if views_active {
+                palette.fg
+            } else {
+                palette.fg_muted
+            }))
+            .child(
+                text("Views")
+                    .font(if views_active {
+                        active_style
+                    } else {
+                        body_style
+                    })
+                    .color(if views_active {
+                        palette.fg
+                    } else {
+                        palette.fg_muted
+                    }),
+            );
+        workspace_col = workspace_col.child(graph_row).child(views_row);
+    }
+    content = content.child(workspace_col);
+
+    let mut top_controls = col().w_full().px(10.0).gap(6.0).child(search_btn).child(
+        col()
+            .w_full()
+            .pt(2.0)
+            .gap(2.0)
+            .child(
+                row()
+                    .key("sidebar-nav-home-today")
+                    .w_full()
+                    .gap(2.0)
+                    .child(home_row)
+                    .child(today_row),
+            )
+            .child(inbox_row)
+            .child(todos_row)
+            .child(calendar_row),
+    );
     if state.file_transfer.file_drop_target == Some(DropTarget::Root) {
         top_controls = top_controls.child(
             row()
@@ -948,7 +996,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 .child(icon(&icons::SHEET, 12.0).color(palette.accent))
                 .child(
                     text("Drop .xlsx or .csv to import")
-                        .font(TextStyle::new(11.5, 520.0).family(Family::Sans))
+                        .font(palette.ui_font(11.5, 520.0))
                         .color(palette.accent),
                 ),
         );
@@ -1244,7 +1292,7 @@ fn empty_folders_row(palette: &ThemePalette) -> El {
         .child(icon(&icons::FOLDER, 13.0).color(palette.fg_subtle))
         .child(
             text("New folder...")
-                .font(TextStyle::new(12.5, 440.0).family(Family::Sans))
+                .font(palette.ui_font(12.5, 440.0))
                 .color(palette.fg_subtle),
         )
 }
@@ -1354,7 +1402,7 @@ fn folder_row(
                 .child(
                     el().grow(1.0).min_w(0.0).clip_x().child(
                         text(node.path.name())
-                            .font(TextStyle::new(12.5, 520.0).family(Family::Sans))
+                            .font(palette.ui_font(12.5, 520.0))
                             .color(palette.fg)
                             .truncate(),
                     ),
@@ -1371,7 +1419,7 @@ fn folder_row(
                         .shrink()
                         .child(
                             text("Drop to import")
-                                .font(TextStyle::new(10.0, 600.0).family(Family::Sans))
+                                .font(palette.ui_font(10.0, 600.0))
                                 .color(palette.cta_fg),
                         ),
                 );
@@ -1789,18 +1837,13 @@ fn vault_footer(
             palette.fg_muted
         }));
     if trash_count > 0 {
-        trash_btn = trash_btn.child(
-            el().key("sidebar-trash-badge")
-                .px(5.5)
-                .py(1.0)
-                .radius(palette.badge_radius)
-                .fill(palette.well)
-                .child(
-                    text(trash_count.to_string())
-                        .font(count_style)
-                        .color(palette.fg_muted),
-                ),
-        );
+        trash_btn = trash_btn.child(count_badge(
+            Some("sidebar-trash-badge"),
+            trash_count,
+            trash_active,
+            palette,
+            count_style,
+        ));
     }
 
     col()

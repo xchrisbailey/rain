@@ -271,6 +271,20 @@ pub static CALENDAR: Icon = Icon {
     body: r#"<rect x="2.25" y="3.25" width="11.5" height="10.5" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M2.25 6.6H13.75M5.3 2V4.3M10.7 2V4.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
 };
 
+/// Sunrise-over-horizon icon for Today / Daily Note navigation.
+pub static TODAY: Icon = Icon {
+    name: "rain-today",
+    view: 16.0,
+    body: r#"<path d="M2.25 11.75H13.75" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><path d="M4.6 11.75A3.4 3.4 0 0 1 11.4 11.75" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/><path d="M8 3.25V5.1M3.6 6.2L4.9 7.5M12.4 6.2L11.1 7.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" fill="none"/>"#,
+};
+
+/// Horizontal ellipsis icon (`⋯`) for row overflow menus.
+pub static MORE_HORIZONTAL: Icon = Icon {
+    name: "rain-more-horizontal",
+    view: 16.0,
+    body: r#"<circle cx="3.75" cy="8" r="1.15" fill="currentColor"/><circle cx="8" cy="8" r="1.15" fill="currentColor"/><circle cx="12.25" cy="8" r="1.15" fill="currentColor"/>"#,
+};
+
 /// Circular refresh arrow icon for calendar sync.
 pub static REFRESH: Icon = Icon {
     name: "rain-refresh",

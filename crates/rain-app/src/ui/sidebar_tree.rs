@@ -12,11 +12,10 @@ use rain_core::{FolderPath, FolderSummary, PageSummary, SpreadsheetSummary};
 use rune::Tracked;
 
 use crate::app::RainApp;
-use crate::vault_items::{self, VaultItemInfo};
 
 /// Write stamps of every field the flattened rows are derived from.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub struct SidebarStamp([(u64, u64); 7]);
+pub struct SidebarStamp([(u64, u64); 6]);
 
 impl SidebarStamp {
     fn of(state: &RainApp) -> Self {
@@ -30,7 +29,6 @@ impl SidebarStamp {
             stamp(&state.collapsed_folders),
             stamp(&state.active_tag_filter),
             stamp(&state.tag_filtered_pages),
-            stamp(&state.recent_items),
         ])
     }
 }
@@ -72,12 +70,11 @@ pub enum TreeRow {
     Folder(Box<FolderRow>),
 }
 
-/// Flattened rows plus the recent items and vault totals shown around them.
+/// Flattened rows plus the vault totals shown around them.
 #[derive(Debug)]
 pub struct SidebarTree {
     pub stamp: SidebarStamp,
     pub rows: Vec<TreeRow>,
-    pub recent: Vec<VaultItemInfo>,
     pub root_page_count: usize,
     pub inbox_open_todos: usize,
     pub open_todos: usize,
@@ -175,7 +172,15 @@ fn flatten(state: &RainApp, stamp: SidebarStamp) -> SidebarTree {
         node.icon.clone_from(&folder.icon);
         node.color.clone_from(&folder.color);
     }
+    let suppress_root_inbox = state.active_tag_filter.is_none();
     for (index, page) in visible_pages(state).iter().enumerate() {
+        // Smart Nav Inbox opens root `Inbox.md` directly; suppress only that exact root file.
+        if suppress_root_inbox
+            && page.path.folder().is_none()
+            && page.path.as_str().eq_ignore_ascii_case("inbox.md")
+        {
+            continue;
+        }
         root.node_for(page.path.folder()).pages.push(index);
     }
     for (index, sheet) in spreadsheets.iter().enumerate() {
@@ -207,12 +212,11 @@ fn flatten(state: &RainApp, stamp: SidebarStamp) -> SidebarTree {
     SidebarTree {
         stamp,
         rows,
-        recent: vault_items::recent_items(state, 3),
         root_page_count: root.pages.len(),
         inbox_open_todos: state
             .pages
             .iter()
-            .find(|p| p.path.as_str().eq_ignore_ascii_case("inbox.md"))
+            .find(|p| p.path.folder().is_none() && p.path.as_str().eq_ignore_ascii_case("inbox.md"))
             .map_or(0, |p| p.open_todos),
         open_todos: state.pages.iter().map(|p| p.open_todos).sum(),
         total_todos: state.pages.iter().map(|p| p.total_todos).sum(),
