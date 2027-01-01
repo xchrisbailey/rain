@@ -105,6 +105,8 @@ jobs:
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       SHA: ${{ needs.plan.outputs.sha }}
+      # Builds slower, but makes the app about a fifth smaller. Local release builds stay fast.
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
     steps:
       - uses: actions/checkout@v7
         with:
