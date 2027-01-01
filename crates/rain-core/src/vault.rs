@@ -26,8 +26,8 @@ use crate::history::{
     PageHistoryDiff, PageSnapshotSummary, compute_line_diff,
 };
 use crate::index::{
-    IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, index_sheets_from_spreadsheet,
-    resolve_link_against,
+    IndexedDisplayUpdate, LinkCandidates, SpreadsheetFileStamp, StaleLinks,
+    index_sheets_from_spreadsheet, resolve_link_against,
 };
 use crate::markdown::extract_page_tags;
 use crate::query::{FilterOp, PageQuery, PageQueryRow, PropertyFilter, SavedView};
@@ -1544,7 +1544,7 @@ impl Vault {
         summary: &str,
         snapshot_id: Option<String>,
     ) {
-        let entry = ActivityEntry {
+        self.append_activity(&[ActivityEntry {
             id: new_activity_id(),
             timestamp: Utc::now().to_rfc3339(),
             source,
@@ -1552,10 +1552,18 @@ impl Vault {
             path: path.to_owned(),
             summary: summary.to_owned(),
             snapshot_id,
-        };
-        let Ok(line) = serde_json::to_string(&entry) else {
+        }]);
+    }
+
+    /// Every write replaces and syncs the whole log, so a burst must append its entries together.
+    fn append_activity(&self, entries: &[ActivityEntry]) {
+        let new_lines: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| serde_json::to_string(entry).ok())
+            .collect();
+        if new_lines.is_empty() {
             return;
-        };
+        }
         let log_path = self.activity_log_path();
         let mut lines: Vec<String> = fs::read_to_string(&log_path)
             .unwrap_or_default()
@@ -1563,7 +1571,7 @@ impl Vault {
             .filter(|line| !line.trim().is_empty())
             .map(str::to_owned)
             .collect();
-        lines.push(line);
+        lines.extend(new_lines);
         if lines.len() > MAX_ACTIVITY_ENTRIES {
             let drop_count = lines.len() - MAX_ACTIVITY_ENTRIES;
             lines.drain(0..drop_count);
@@ -3853,16 +3861,25 @@ impl Vault {
         found.sort();
         found.dedup();
         let meta = self.load_folder_meta();
-        let mut out = Vec::with_capacity(found.len());
-        for path in found {
-            let entry = meta.get(&path);
-            out.push(self.folder_summary(
-                path,
-                entry.and_then(|m| m.icon.clone()),
-                entry.and_then(|m| m.color.clone()),
-            )?);
-        }
-        Ok(out)
+        // Listing every folder's files separately would read the whole vault once per folder.
+        let pages = self.index.all_paths()?;
+        let page_counts = descendant_counts(pages.iter().map(PagePath::as_str));
+        let mut sheets = Vec::new();
+        collect_spreadsheet_paths(&self.root, &self.root, &mut sheets)?;
+        let sheet_counts = descendant_counts(sheets.iter().map(SpreadsheetPath::as_str));
+        Ok(found
+            .into_iter()
+            .map(|path| {
+                let entry = meta.get(&path);
+                FolderSummary {
+                    icon: entry.and_then(|m| m.icon.clone()),
+                    color: entry.and_then(|m| m.color.clone()),
+                    page_count: page_counts.get(path.as_str()).copied().unwrap_or(0),
+                    spreadsheet_count: sheet_counts.get(path.as_str()).copied().unwrap_or(0),
+                    path,
+                }
+            })
+            .collect())
     }
 
     /// Creates a real directory in the vault and optionally stores its icon/color metadata.
@@ -5213,58 +5230,82 @@ impl Vault {
     /// Resyncs specific paths reported by the filesystem watcher, skipping self-writes.
     pub fn resync_paths(&mut self, paths: &[PagePath]) -> Result<Vec<VaultEvent>, VaultError> {
         let mut events = Vec::new();
+        let mut activity = Vec::new();
+        let mut stale_links = StaleLinks::default();
+        let mut result = Ok(());
         for path in paths {
-            let is_self = self
-                .self_writes
-                .lock()
-                .map(|mut cache| cache.matches_file(&self.root, path))
-                .unwrap_or(false);
-            if is_self {
-                continue;
-            }
-
-            let abs = self.abs_path(path);
-            let existed_in_index = self.index.get_rev(path)?.is_some();
-            if abs.exists() {
-                let page = self.index.reindex_file(&self.root, path, None)?;
-                if existed_in_index {
-                    self.record_activity(
-                        ActivitySource::Watcher,
-                        "page.external_updated",
-                        path.as_str(),
-                        "Changed on disk",
-                        None,
-                    );
-                    events.push(VaultEvent::PageUpdated {
-                        path: path.clone(),
-                        rev: page.rev,
-                    });
-                } else {
-                    self.record_activity(
-                        ActivitySource::Watcher,
-                        "page.external_created",
-                        path.as_str(),
-                        "Created on disk",
-                        None,
-                    );
-                    events.push(VaultEvent::PageCreated {
-                        path: path.clone(),
-                        rev: page.rev,
+            match self.resync_path(path, &mut stale_links) {
+                Ok(Some((event, action, summary))) => {
+                    events.push(event);
+                    activity.push(ActivityEntry {
+                        id: new_activity_id(),
+                        timestamp: Utc::now().to_rfc3339(),
+                        source: ActivitySource::Watcher,
+                        action: action.to_owned(),
+                        path: path.to_string(),
+                        summary: summary.to_owned(),
+                        snapshot_id: None,
                     });
                 }
-            } else if existed_in_index {
-                self.index.remove_page(path)?;
-                self.record_activity(
-                    ActivitySource::Watcher,
-                    "page.external_deleted",
-                    path.as_str(),
-                    "Deleted on disk",
-                    None,
-                );
-                events.push(VaultEvent::PageDeleted { path: path.clone() });
+                Ok(None) => {}
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
             }
         }
+        // Pages handled before a failure are already indexed, so finish their links and activity.
+        let resolved = self.index.resolve_stale_links(&stale_links);
+        self.append_activity(&activity);
+        result?;
+        resolved?;
         Ok(events)
+    }
+
+    /// Reindexes one path and returns its event with the activity action and summary.
+    fn resync_path(
+        &mut self,
+        path: &PagePath,
+        stale_links: &mut StaleLinks,
+    ) -> Result<Option<(VaultEvent, &'static str, &'static str)>, VaultError> {
+        let is_self = self
+            .self_writes
+            .lock()
+            .map(|mut cache| cache.matches_file(&self.root, path))
+            .unwrap_or(false);
+        if is_self {
+            return Ok(None);
+        }
+
+        let existed_in_index = self.index.get_rev(path)?.is_some();
+        if self.abs_path(path).exists() {
+            let page =
+                self.index
+                    .reindex_file_deferring_links(&self.root, path, None, stale_links)?;
+            let (path, rev) = (path.clone(), page.rev);
+            return Ok(Some(if existed_in_index {
+                (
+                    VaultEvent::PageUpdated { path, rev },
+                    "page.external_updated",
+                    "Changed on disk",
+                )
+            } else {
+                (
+                    VaultEvent::PageCreated { path, rev },
+                    "page.external_created",
+                    "Created on disk",
+                )
+            }));
+        }
+        if !existed_in_index {
+            return Ok(None);
+        }
+        self.index.remove_page_deferring_links(path, stale_links)?;
+        Ok(Some((
+            VaultEvent::PageDeleted { path: path.clone() },
+            "page.external_deleted",
+            "Deleted on disk",
+        )))
     }
 
     /// Forces a full incremental sync of the vault against the SQLite index.
@@ -5588,6 +5629,17 @@ fn collect_template_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Vaul
         }
     }
     Ok(())
+}
+
+/// Counts the files below every folder, at any depth, keyed by folder path.
+fn descendant_counts<'a>(files: impl Iterator<Item = &'a str>) -> HashMap<&'a str, usize> {
+    let mut counts = HashMap::new();
+    for file in files {
+        for (slash, _) in file.match_indices('/') {
+            *counts.entry(&file[..slash]).or_insert(0) += 1;
+        }
+    }
+    counts
 }
 
 fn collect_vault_folders(
