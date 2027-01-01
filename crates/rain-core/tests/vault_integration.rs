@@ -539,6 +539,7 @@ fn paths_config_and_seed_behavior() {
         theme: ThemeMode::Dark,
         theme_preset: ThemePreset::Sunshower,
         sidebar_open: false,
+        sidebar_width: Some(264),
         backlinks_open: true,
         connection_mode: ConnectionMode::Remote,
         remote_url: Some("http://host.example.ts.net:7426".into()),

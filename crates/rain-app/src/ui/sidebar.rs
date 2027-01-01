@@ -7,8 +7,8 @@ use std::rc::Rc;
 use chrono::{DateTime, Utc};
 use rain_core::{ConnectionMode, FolderSummary, PagePath, SpreadsheetPath, VaultItemPath};
 use rune::{
-    Align, Color, El, Family, GrowthSpec, PayloadHoverPhase, PointerPress, ScrollSpec, Side,
-    TextStyle, Tx, col, el, icon, row, text,
+    Align, Color, Cursor, Drag, El, Family, GrowthSpec, PayloadHoverPhase, Phase, PointerPress,
+    ScrollSpec, Side, TextStyle, Tx, col, el, icon, row, text,
 };
 
 use crate::app::{ActiveView, DropTarget, RainApp, SettingsTab, TITLEBAR_HEIGHT, WindowChrome};
@@ -18,7 +18,9 @@ use crate::ui::sidebar_tree::{FolderRow, Guides, SidebarTree, TreeRow, visible_p
 use crate::ui::theme::ThemePalette;
 use crate::vault_items::VaultItemInfo;
 
-const SIDEBAR_WIDTH: f32 = 260.0;
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 240.0;
+pub const MIN_SIDEBAR_WIDTH: f32 = 200.0;
+pub const MAX_SIDEBAR_WIDTH: f32 = 340.0;
 // Laid-out row heights. Rows not drawn yet count as this tall, so a wrong value only makes the
 // scroll bar settle as rows are measured.
 const ITEM_ROW_HEIGHT: f32 = 26.25;
@@ -1219,21 +1221,80 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             }
         });
 
+    let width = state
+        .sidebar_width
+        .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
     if palette.floating_sidebar {
         el().key("sidebar-frame")
-            .w(SIDEBAR_WIDTH + inset)
-            .min_w(SIDEBAR_WIDTH + inset)
+            .w(width + inset)
+            .min_w(width + inset)
             .h_full()
             .pl(inset)
             .py(inset)
             .child(panel)
     } else {
         el().key("sidebar-frame")
-            .w(SIDEBAR_WIDTH)
-            .min_w(SIDEBAR_WIDTH)
+            .w(width)
+            .min_w(width)
             .h_full()
             .child(panel)
     }
+}
+
+/// Renders the vertical drag-resize handle along the sidebar's trailing edge.
+pub fn resize_handle(state: &RainApp, palette: &ThemePalette) -> El {
+    let dragging = state.sidebar_resize_start_width.is_some();
+    let handle_w = if palette.floating_sidebar { 6.0 } else { 5.0 };
+    let mut handle = el()
+        .key("sidebar-resize-handle")
+        .role("separator")
+        .label("Resize sidebar")
+        .help("Drag to resize sidebar; double-click to reset")
+        .w(handle_w)
+        .min_w(handle_w)
+        .h_full()
+        .cursor(Cursor::ResizeColumn)
+        .on_drag(|app: &mut RainApp, d: &mut Drag, _tx: &mut Tx| {
+            if d.clicks >= 2 {
+                return;
+            }
+            match d.phase {
+                Phase::Down => app.begin_sidebar_resize(),
+                Phase::Move => app.update_sidebar_resize(d.dx),
+                Phase::Up => app.finish_sidebar_resize(d.dx, d.cancelled()),
+            }
+        })
+        .on_double_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.reset_sidebar_width();
+        });
+
+    if palette.floating_sidebar {
+        let inset = palette.sidebar_inset;
+        handle = handle.py(inset + 12.0).center().child(
+            el().w(2.0)
+                .h_full()
+                .radius(1.0)
+                .fill(if dragging {
+                    palette.accent
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if dragging {
+                    palette.accent
+                } else {
+                    palette.border_strong
+                }),
+        );
+    } else {
+        handle = handle.child(el().w(if dragging { 2.0 } else { 1.0 }).h_full().fill(
+            if dragging {
+                palette.accent
+            } else {
+                palette.border
+            },
+        ));
+    }
+    handle
 }
 
 /// The scrolling tree, which mounts only the rows near the viewport.

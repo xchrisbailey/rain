@@ -758,6 +758,8 @@ pub struct RainApp {
     pub nav_history: NavHistory,
     pub nav_suppress_record: bool,
     pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub sidebar_resize_start_width: Option<f32>,
     pub backlinks_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub palette_open: bool,
@@ -997,6 +999,11 @@ impl RainApp {
         nav_history.push(initial_location);
 
         let sidebar_open = settings.sidebar_open;
+        let sidebar_width = settings
+            .sidebar_width
+            .map_or(sidebar::DEFAULT_SIDEBAR_WIDTH, |w| {
+                f32::from(w).clamp(sidebar::MIN_SIDEBAR_WIDTH, sidebar::MAX_SIDEBAR_WIDTH)
+            });
         let backlinks_open = settings.backlinks_open;
         let collapsed_folders = settings.collapsed_folders.clone();
         let recent_items = recent::load_recent(&settings_path);
@@ -1046,6 +1053,8 @@ impl RainApp {
             nav_history,
             nav_suppress_record: false,
             sidebar_open,
+            sidebar_width,
+            sidebar_resize_start_width: None,
             backlinks_open,
             right_panel_tab: RightPanelTab::Backlinks,
             palette_open: false,
@@ -8475,10 +8484,9 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         });
 
     if state.sidebar_open {
-        layout = layout.child(sidebar::view(state, &palette, chrome));
-        if !palette.floating_sidebar {
-            layout = layout.child(el().w(1.0).h_full().fill(palette.border));
-        }
+        layout = layout
+            .child(sidebar::view(state, &palette, chrome))
+            .child(sidebar::resize_handle(state, &palette));
     }
 
     let main_pane = match state.active_view {
