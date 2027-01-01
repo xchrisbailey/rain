@@ -11,7 +11,7 @@ cargo run --release -p rain-app --example perf -- core --pages 1000,10000 --filt
 | Option | Meaning |
 | --- | --- |
 | `core`, `server`, `app`, `cli`, `all` | Which layer to measure |
-| `--pages 100,1000,10000` | Vault sizes. Each vault also has a 2,000-section page, a 50,000-cell Spreadsheet and a page of Mermaid diagrams |
+| `--pages 100,1000,10000` | Vault sizes. Each vault also has a 2,000-block page, a 50,000-cell Spreadsheet and a page of Mermaid diagrams |
 | `--samples N` | Runs per measurement (slow ones are capped lower) |
 | `--filter a,b` | Only measurements whose name contains one of these |
 | `--rain-bin PATH` | The `rain` binary for the `cli` suite |
@@ -31,7 +31,7 @@ The `app` suite runs the real view code without a window, so it covers layout an
 
 Measured on an Apple M4 Max with Rust 1.101, clean builds of `rain-app` and `rain` without a compiler cache:
 
-| Release profile | Build | `rain-app` | Compressed DMG |
+| Release profile | Build | `rain-app` | Binary as a compressed DMG |
 | --- | --- | --- | --- |
 | Cargo default | 123 s | 85.9 MB | 37.4 MB |
 | `lto = "thin"` | 122 s | 85.7 MB | |
