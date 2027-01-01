@@ -4723,18 +4723,28 @@ impl SyncApp {
         let root = self.root.clone();
         let server_slot = Arc::clone(&self.server_slot);
         let bug = self.bug.clone();
-        let futs = prepared.iter().cloned().enumerate().map(|(idx, prep)| {
-            let clients = clients.clone();
-            let root = root.clone();
-            let server_slot = Arc::clone(&server_slot);
-            let bug = bug.clone();
-            async move { run_prepared_action(idx, prep, clients, root, server_slot, bug).await }
-        });
-        let mut execs: Vec<ExecResult> = self.rt.block_on(async {
-            let results = join_all(futs).await;
-            let mut out: Vec<Option<ExecResult>> = (0..prepared.len()).map(|_| None).collect();
-            for (idx, res) in results {
-                out[idx] = Some(res);
+        let actions = prepared.clone();
+        // Replay tokens record actions, not real scheduling order. Running a
+        // round's actions one at a time in deterministic order keeps server
+        // outcomes reproducible on replay while actions prepared from the same
+        // model revision still exercise overlapping-base conflicts. Restart
+        // last so the replacement server opens post-round files itself rather
+        // than waiting on the watcher for a same-round outside write.
+        let mut execs: Vec<ExecResult> = self.rt.block_on(async move {
+            let mut order: Vec<usize> = (0..actions.len()).collect();
+            order.sort_by_key(|&idx| (matches!(actions[idx].kind, PreparedKind::Restart), idx));
+            let mut out: Vec<Option<ExecResult>> = (0..actions.len()).map(|_| None).collect();
+            for idx in order {
+                let (_, result) = run_prepared_action(
+                    idx,
+                    actions[idx].clone(),
+                    clients.clone(),
+                    root.clone(),
+                    Arc::clone(&server_slot),
+                    bug.clone(),
+                )
+                .await;
+                out[idx] = Some(result);
             }
             out.into_iter().map(|r| r.expect("action result")).collect()
         });
