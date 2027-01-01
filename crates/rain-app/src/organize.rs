@@ -8,6 +8,7 @@ use rain_core::{
     CellRef, ConnectionMode, FolderPath, FolderSummary, MAX_COLUMNS, MAX_ROWS, PagePath,
     SpreadsheetPath, SpreadsheetRevision, VaultItemPath,
 };
+use rune::Tracked;
 
 use crate::app::{ActiveView, AppMsg, RainApp};
 use crate::tabs::TabTarget;
@@ -74,7 +75,7 @@ impl RainApp {
             return false;
         }
         self.folders_list_applied_request = request_id;
-        self.folders = folders;
+        Tracked::set(&mut self.folders, folders);
         true
     }
 
@@ -92,7 +93,15 @@ impl RainApp {
             return false;
         }
         self.pages_list_applied_request = request_id;
-        let old_list = std::mem::replace(&mut self.pages, list);
+        // Autosave reloads this list several times a second while someone types, mostly with the
+        // same paths, and then no Page can have moved.
+        let same_paths = self.pages.len() == list.len()
+            && self.pages.iter().zip(&list).all(|(a, b)| a.path == b.path);
+        if same_paths {
+            Tracked::set(&mut self.pages, list);
+            return true;
+        }
+        let old_list = std::mem::replace(&mut *self.pages, list);
         let old_paths: std::collections::HashSet<String> = old_list
             .iter()
             .map(|p| p.path.as_str().to_owned())
@@ -152,7 +161,7 @@ impl RainApp {
             return false;
         }
         self.spreadsheets_list_applied_request = request_id;
-        let old_list = std::mem::replace(&mut self.spreadsheets, list);
+        let old_list = std::mem::replace(&mut *self.spreadsheets, list);
         let old_paths: std::collections::HashSet<String> = old_list
             .iter()
             .map(|s| s.path.as_str().to_owned())
@@ -187,7 +196,7 @@ impl RainApp {
                 self.remap_pins_exact(&raw, new_path.as_str());
             }
         }
-        let recents: Vec<String> = self.recent_items.clone();
+        let recents: Vec<String> = (*self.recent_items).clone();
         for raw in recents {
             if raw.ends_with(".sheet")
                 && !has(&raw, &self.spreadsheets)
@@ -1116,12 +1125,12 @@ mod tests {
         let mut app = make_app(&tmp);
         let old_sheet = sheet("Budget.sheet", 5);
         let new_sheet = sheet("Spending.sheet", 6);
-        app.spreadsheets = vec![old_sheet.clone()];
+        *app.spreadsheets = vec![old_sheet.clone()];
         app.active_view = ActiveView::Spreadsheet;
         app.spreadsheet.begin_open(old_sheet.path.clone());
         app.pinned_pages = vec!["Budget.sheet".to_owned()];
         app.settings.pinned_pages = app.pinned_pages.clone();
-        app.recent_items = vec!["Budget.sheet".to_owned()];
+        *app.recent_items = vec!["Budget.sheet".to_owned()];
 
         // A list request started before the rename.
         let (old_request, old_epoch) = app.begin_spreadsheets_list_request();
@@ -1177,7 +1186,7 @@ mod tests {
         let mut app = make_app(&tmp);
         let old_page = page("Old.md", "Note", 3);
         let new_page = page("New.md", "Note", 4);
-        app.pages = vec![old_page.clone()];
+        *app.pages = vec![old_page.clone()];
         app.active_view = ActiveView::Editor;
         app.doc = Some(crate::editor::model::EditorDoc::from_page(
             rain_core::Page {
@@ -1189,7 +1198,7 @@ mod tests {
             },
         ));
         app.pinned_pages = vec!["Old.md".to_owned()];
-        app.recent_items = vec!["Old.md".to_owned()];
+        *app.recent_items = vec!["Old.md".to_owned()];
         let (request, epoch) = app.begin_pages_list_request();
         app.bump_pages_mutation();
         app.remap_pins_exact("Old.md", "New.md");
@@ -1214,9 +1223,9 @@ mod tests {
     fn absence_from_a_list_does_not_remove_pins_or_recents() {
         let tmp = TempDir::new().unwrap();
         let mut app = make_app(&tmp);
-        app.pages = vec![page("Keep.md", "Keep", 1)];
+        *app.pages = vec![page("Keep.md", "Keep", 1)];
         app.pinned_pages = vec!["Keep.md".to_owned()];
-        app.recent_items = vec!["Keep.md".to_owned()];
+        *app.recent_items = vec!["Keep.md".to_owned()];
         let (request, epoch) = app.begin_pages_list_request();
         app.msg_tx
             .send(AppMsg::PagesLoaded {
@@ -1230,7 +1239,7 @@ mod tests {
         assert!(app.recent_items.iter().any(|p| p == "Keep.md"));
 
         let kept_sheet = sheet("Keep.sheet", 2);
-        app.spreadsheets = vec![kept_sheet.clone()];
+        *app.spreadsheets = vec![kept_sheet.clone()];
         app.active_view = ActiveView::Spreadsheet;
         app.spreadsheet.begin_open(kept_sheet.path.clone());
         app.pinned_pages.push("Keep.sheet".to_owned());
@@ -1254,12 +1263,12 @@ mod tests {
         let mut app = make_app(&tmp);
         let fin = sheet("Fin/Budget.sheet", 42);
         let copy = sheet("Copy/Budget.sheet", 42);
-        app.spreadsheets = vec![fin.clone(), copy.clone()];
+        *app.spreadsheets = vec![fin.clone(), copy.clone()];
         app.active_view = ActiveView::Spreadsheet;
         app.spreadsheet.begin_open(fin.path.clone());
         app.pinned_pages = vec![fin.path.as_str().to_owned()];
         app.settings.pinned_pages = app.pinned_pages.clone();
-        app.recent_items = vec![fin.path.as_str().to_owned()];
+        *app.recent_items = vec![fin.path.as_str().to_owned()];
         let (request, epoch) = app.begin_spreadsheets_list_request();
         app.msg_tx
             .send(AppMsg::SpreadsheetsLoaded {

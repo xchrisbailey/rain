@@ -649,6 +649,12 @@ fn app_suite(b: &Bench) -> Res<()> {
             rt.wheel_xy(130.0, 600.0, 0.0, -40.0);
         }))
     })?;
+    // A save or an outside edit replaces the page list, so the sidebar's rows are derived again.
+    b.timed("app/sidebar after page change", b.samples, || {
+        Ok(frame_cost(&mut rt, |rt| {
+            rt.update(|app, _| app.pages[0].open_todos ^= 1);
+        }))
+    })?;
     let small = page_rel(20);
     let mut flip = false;
     b.timed("app/open small page", b.samples, || {

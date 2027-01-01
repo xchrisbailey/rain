@@ -26,6 +26,8 @@ The `app` suite runs the real view code without a window, so it covers layout an
 - Resolve many links through `LinkCandidates` and a few through indexed queries. Both follow the one rule in `resolve_link_with`.
 - Collect changes from a burst of files, then resolve links and write the activity log once.
 - Call `snippet()` only for hits that are returned. It is slow on long pages.
+- Lists that grow with the vault use Rune's `virtual_rows`. A plain column lays out every row on every keystroke, on screen or not.
+- The sidebar's rows come from `sidebar_tree`, which flattens again only when one of the `Tracked` fields it reads is written. Borrowing one mutably counts as a write, so check first on paths that run after every save.
 
 ## Build settings
 

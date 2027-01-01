@@ -1094,7 +1094,7 @@ impl RainApp {
                 if let Some(folder) = path.folder()
                     && self.collapsed_folders.remove(folder)
                 {
-                    self.settings.collapsed_folders = self.collapsed_folders.clone();
+                    self.settings.collapsed_folders = (*self.collapsed_folders).clone();
                     self.persist_settings();
                 }
                 self.bump_spreadsheets_mutation();

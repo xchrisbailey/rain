@@ -26,6 +26,7 @@ pub mod sheet_charts;
 pub mod sheet_chrome;
 pub mod sheet_tools;
 pub mod sidebar;
+pub mod sidebar_tree;
 pub mod split_view;
 pub mod spreadsheet_toolbar;
 pub mod spreadsheet_view;

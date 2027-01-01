@@ -2,25 +2,31 @@
 //! search bar, smart navigation, recursive color/icon folders with drag-and-drop,
 //! recent pages, and a footer with the Vault Status card, Settings, Trash, and Reveal Vault.
 
-use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
-use rain_core::{
-    ConnectionMode, FolderPath, FolderSummary, PagePath, PageSummary, SpreadsheetPath,
-    SpreadsheetSummary, VaultItemPath,
-};
+use rain_core::{ConnectionMode, PagePath, SpreadsheetPath, VaultItemPath};
 use rune::{
-    Color, El, Family, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx, col,
-    edit_access_opt, el, icon, row, text, text_input,
+    Color, El, Family, GrowthSpec, Key, PayloadHoverPhase, ScrollSpec, TextEdit, TextStyle, Tx,
+    col, edit_access_opt, el, icon, row, text, text_input,
 };
 
 use crate::app::{ActiveView, DropTarget, RainApp, TITLEBAR_HEIGHT, WindowChrome};
 use crate::ui::delete_modal::DeleteTarget;
 use crate::ui::icons;
+use crate::ui::sidebar_tree::{FolderRow, Guides, SidebarTree, TreeRow, visible_pages};
 use crate::ui::theme::ThemePalette;
-use crate::vault_items::{self, VaultItemInfo};
+use crate::vault_items::VaultItemInfo;
 
 const SIDEBAR_WIDTH: f32 = 260.0;
+// Laid-out row heights. Rows not drawn yet count as this tall, so a wrong value only makes the
+// scroll bar settle as rows are measured.
+const ITEM_ROW_HEIGHT: f32 = 26.25;
+const GUIDED_ROW_HEIGHT: f32 = 28.0;
+const FOLDER_ROW_HEIGHT: f32 = 29.0;
+const SPREADSHEETS_HEADER_HEIGHT: f32 = 26.75;
+const FOLDERS_HEADER_HEIGHT: f32 = 32.0;
+const EMPTY_FOLDERS_HEIGHT: f32 = 25.75;
 const TABULAR: &str = "'tnum' 1";
 
 /// In-app drag payload carried when dragging a Page or Spreadsheet row onto a Folder or Root.
@@ -30,42 +36,33 @@ pub struct DraggedItem(pub VaultItemPath);
 /// Compatibility alias for callers that used the old Page-only payload name.
 pub type DraggedPage = DraggedItem;
 
-struct FolderTreeNode<'a> {
-    path: FolderPath,
-    icon: Option<String>,
-    color: Option<String>,
-    pages: Vec<&'a PageSummary>,
-    spreadsheets: Vec<&'a SpreadsheetSummary>,
-    children: BTreeMap<String, FolderTreeNode<'a>>,
+/// Text styles shared by every tree row.
+#[derive(Clone, Copy)]
+struct RowStyles {
+    body: TextStyle,
+    active: TextStyle,
+    count: TextStyle,
+    section: TextStyle,
 }
 
-impl<'a> FolderTreeNode<'a> {
-    fn total_pages(&self) -> usize {
-        self.pages.len() + self.children.values().map(Self::total_pages).sum::<usize>()
-    }
-
-    fn total_spreadsheets(&self) -> usize {
-        self.spreadsheets.len()
-            + self
-                .children
-                .values()
-                .map(Self::total_spreadsheets)
-                .sum::<usize>()
-    }
-
-    fn total_items(&self) -> usize {
-        self.total_pages() + self.total_spreadsheets()
+impl RowStyles {
+    fn new(palette: &ThemePalette) -> Self {
+        Self {
+            body: palette.ui_font(13.0, 460.0),
+            active: palette.ui_font(13.0, 600.0),
+            count: palette.ui_font(11.0, 500.0).features(TABULAR),
+            section: palette.ui_font(10.5, 620.0).tracking(0.8),
+        }
     }
 }
-
 /// Renders the collapsible 260 px sidebar.
 pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El {
     let brand_style = palette.display_font(17.5, 650.0).tracking(-0.2);
-    let body_style = palette.ui_font(13.0, 460.0);
-    let active_style = palette.ui_font(13.0, 600.0);
+    let styles = RowStyles::new(palette);
+    let (body_style, active_style, count_style) = (styles.body, styles.active, styles.count);
     let small_style = palette.ui_font(11.5, 500.0);
-    let count_style = palette.ui_font(11.0, 500.0).features(TABULAR);
-    let section_style = palette.ui_font(10.5, 620.0).tracking(0.8);
+    let section_style = styles.section;
+    let tree = state.sidebar_tree.get(state);
     let kbd_style = TextStyle::new(10.5, 500.0).family(Family::Mono);
     let mono_num = TextStyle::new(10.5, 500.0)
         .family(Family::Mono)
@@ -358,11 +355,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     let active_path = state.doc.as_ref().map(|d| &d.path);
     let inbox_active = state.active_view == ActiveView::Editor
         && active_path.is_some_and(|p| p.as_str().eq_ignore_ascii_case("inbox.md"));
-    let inbox_open = state
-        .pages
-        .iter()
-        .find(|p| p.path.as_str().eq_ignore_ascii_case("inbox.md"))
-        .map_or(0, |p| p.open_todos);
+    let inbox_open = tree.inbox_open_todos;
 
     let mut inbox_row = palette
         .style_nav_item(
@@ -418,7 +411,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         );
     }
 
-    let open_count = state.open_todo_count();
+    let open_count = tree.open_todos;
     let todos_active = state.active_view == ActiveView::Todos;
     let mut todos_row = palette
         .style_nav_item(
@@ -685,21 +678,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             )
     });
 
-    let mut tree = col().key("sidebar-tree").w_full().gap(2.0);
-    let filtering_tag = state.active_tag_filter.is_some();
-    let visible_pages: &[PageSummary] = if filtering_tag {
-        &state.tag_filtered_pages
-    } else {
-        &state.pages
-    };
-    let visible_sheets: &[SpreadsheetSummary] = if filtering_tag {
-        &[]
-    } else {
-        &state.spreadsheets
-    };
-    let (root_pages, root_sheets, folder_tree) =
-        build_folder_tree(&state.folders, visible_pages, visible_sheets);
-
+    let mut content = col().key("sidebar-tree").w_full().gap(2.0);
     if !state.tags.is_empty() || state.active_tag_filter.is_some() {
         let mut tags_col = col().key("sidebar-tags-section").w_full().pt(10.0).gap(4.0);
         tags_col = tags_col.child(
@@ -801,7 +780,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             chips = chips.child(chip);
         }
         tags_col = tags_col.child(chips);
-        tree = tree.child(tags_col);
+        content = content.child(tags_col);
     }
 
     // PAGES section header — doubles as drop target to move pages back to vault root.
@@ -851,145 +830,17 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 }),
         )
         .child(
-            text(root_pages.len().to_string())
+            text(tree.root_page_count.to_string())
                 .key("sidebar-pages-count")
                 .font(count_style)
                 .color(palette.fg_subtle),
         );
-    tree = tree.child(pages_header);
+    content = content.child(pages_header).child(tree_rows(&tree, palette));
 
-    for page in root_pages {
-        let info = VaultItemInfo::from_page(page);
-        let is_active = item_is_active(state, &info.item);
-        let is_pinned = state.is_item_pinned(&info.item);
-        tree = tree.child(item_row(
-            &info,
-            is_active,
-            is_pinned,
-            palette,
-            body_style,
-            active_style,
-            count_style,
-        ));
-    }
-
-    if !root_sheets.is_empty() {
-        tree = tree.child(
-            row()
-                .key("sidebar-spreadsheets-header")
-                .w_full()
-                .px(8.0)
-                .pt(10.0)
-                .pb(3.0)
-                .justify_between()
-                .center_y()
-                .child(
-                    text("SPREADSHEETS")
-                        .font(section_style)
-                        .color(palette.fg_subtle),
-                )
-                .child(
-                    text(root_sheets.len().to_string())
-                        .key("sidebar-spreadsheets-count")
-                        .font(count_style)
-                        .color(palette.fg_subtle),
-                ),
-        );
-        for sheet in root_sheets {
-            let info = VaultItemInfo::from_spreadsheet(sheet);
-            let is_active = item_is_active(state, &info.item);
-            let is_pinned = state.is_item_pinned(&info.item);
-            tree = tree.child(item_row(
-                &info,
-                is_active,
-                is_pinned,
-                palette,
-                body_style,
-                active_style,
-                count_style,
-            ));
-        }
-    }
-
-    // FOLDERS section — always visible with `+` icon button to create a new folder
-    let folders_header = row()
-        .key("sidebar-folders-header")
-        .w_full()
-        .px(8.0)
-        .pt(10.0)
-        .pb(4.0)
-        .justify_between()
-        .center_y()
-        .child(text("FOLDERS").font(section_style).color(palette.fg_subtle))
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(state.folders.len().to_string())
-                        .key("sidebar-folders-count")
-                        .font(count_style)
-                        .color(palette.fg_subtle),
-                )
-                .child(
-                    el().key("sidebar-new-folder-btn")
-                        .role("button")
-                        .label("New Folder")
-                        .w(18.0)
-                        .h(18.0)
-                        .radius(4.0)
-                        .hover(palette.surface_hover)
-                        .center()
-                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                            app.open_create_folder_modal(None);
-                        })
-                        .child(icon(&icons::PLUS, 11.5).color(palette.fg_muted)),
-                ),
-        );
-    tree = tree.child(folders_header);
-
-    if folder_tree.is_empty() {
-        tree = tree.child(
-            row()
-                .key("sidebar-empty-folders-cta")
-                .role("button")
-                .label("Create first folder")
-                .w_full()
-                .px(8.0)
-                .py(5.0)
-                .gap(7.0)
-                .radius(6.0)
-                .hover(palette.surface_hover)
-                .center_y()
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_create_folder_modal(None);
-                })
-                .child(icon(&icons::FOLDER, 13.0).color(palette.fg_subtle))
-                .child(
-                    text("New folder...")
-                        .font(TextStyle::new(12.5, 440.0).family(Family::Sans))
-                        .color(palette.fg_subtle),
-                ),
-        );
-    } else {
-        for node in folder_tree.values() {
-            tree = render_folder_node(
-                tree,
-                node,
-                state,
-                palette,
-                body_style,
-                active_style,
-                count_style,
-                Vec::new(),
-            );
-        }
-    }
-
-    let recent = vault_items::recent_items(state, 3);
+    let recent = &tree.recent;
     if !recent.is_empty() {
         let now = Utc::now();
-        tree = tree
+        content = content
             .child(el().key("sidebar-recent-spacer").w_full().h(12.0))
             .child(
                 row()
@@ -1044,7 +895,7 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 recent_row =
                     recent_row.child(text(age_label).font(mono_num).color(palette.fg_subtle));
             }
-            tree = tree.child(recent_row);
+            content = content.child(recent_row);
         }
     }
 
@@ -1120,10 +971,10 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .pt(8.0)
         .pb(8.0)
         .scroll(ScrollSpec::default())
-        .child(tree);
+        .child(content);
 
     // Elevated bottom Vault Status card + Settings / Trash / Reveal Vault strip
-    let footer = vault_footer(state, palette, small_style, mono_num);
+    let footer = vault_footer(state, &tree, palette, small_style, mono_num);
 
     let inset = if palette.floating_sidebar {
         palette.sidebar_inset
@@ -1183,24 +1034,234 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_folder_node(
-    mut container: El,
-    node: &FolderTreeNode<'_>,
+/// The scrolling tree, which mounts only the rows near the viewport.
+fn tree_rows(tree: &Rc<SidebarTree>, palette: &ThemePalette) -> El {
+    let (for_keys, for_heights, for_rows) = (Rc::clone(tree), Rc::clone(tree), Rc::clone(tree));
+    let palette = *palette;
+    let styles = RowStyles::new(&palette);
+    col()
+        .key("sidebar-rows")
+        .w_full()
+        .gap(2.0)
+        .growth(GrowthSpec::default())
+        .scroll_anchor_off_top()
+        .virtual_rows_key_with(
+            tree.rows.len(),
+            ITEM_ROW_HEIGHT,
+            move |state: &RainApp, index, emit| emit(&row_key(state, &for_keys.rows[index])),
+            move |state: &RainApp, index| tree_row(state, &for_rows.rows[index], &palette, &styles),
+        )
+        .virtual_rows_version(tree.stamp)
+        .virtual_row_estimates(move |_: &RainApp, index| {
+            row_height_estimate(&for_heights.rows[index])
+        })
+        .virtual_row_estimates_version(tree.stamp)
+        .virtual_overscan(1.0, 0.5)
+}
+
+/// Expected heights before a row is first drawn, so the scroll bar starts out accurate.
+fn row_height_estimate(row: &TreeRow) -> f32 {
+    match row {
+        TreeRow::Page { guides, .. } | TreeRow::Spreadsheet { guides, .. } => {
+            if guides.is_some() {
+                GUIDED_ROW_HEIGHT
+            } else {
+                ITEM_ROW_HEIGHT
+            }
+        }
+        TreeRow::Folder(_) => FOLDER_ROW_HEIGHT,
+        TreeRow::SpreadsheetsHeader { .. } => SPREADSHEETS_HEADER_HEIGHT,
+        TreeRow::FoldersHeader => FOLDERS_HEADER_HEIGHT,
+        TreeRow::EmptyFolders => EMPTY_FOLDERS_HEIGHT,
+    }
+}
+
+fn row_key(state: &RainApp, row: &TreeRow) -> String {
+    let item_key = |path: &str, kind: &str, guides: &Option<Guides>| {
+        if guides.is_some() {
+            format!("sidebar-folder-item-{path}")
+        } else {
+            format!("sidebar-{kind}-{path}")
+        }
+    };
+    match row {
+        TreeRow::Page { index, guides } => visible_pages(state)
+            .get(*index)
+            .map_or_else(String::new, |p| item_key(p.path.as_str(), "page", guides)),
+        TreeRow::Spreadsheet { index, guides } => state
+            .spreadsheets
+            .get(*index)
+            .map_or_else(String::new, |s| {
+                item_key(s.path.as_str(), "spreadsheet", guides)
+            }),
+        TreeRow::SpreadsheetsHeader { .. } => "sidebar-spreadsheets-header".to_owned(),
+        TreeRow::FoldersHeader => "sidebar-folders-header".to_owned(),
+        TreeRow::EmptyFolders => "sidebar-empty-folders-cta".to_owned(),
+        TreeRow::Folder(folder) if folder.ancestors.is_empty() => {
+            format!("sidebar-folder-{}", folder.summary.path)
+        }
+        TreeRow::Folder(folder) => format!("sidebar-folder-branch-{}", folder.summary.path),
+    }
+}
+
+fn tree_row(state: &RainApp, row: &TreeRow, palette: &ThemePalette, styles: &RowStyles) -> El {
+    match row {
+        TreeRow::Page { index, guides } => visible_pages(state).get(*index).map_or_else(el, |p| {
+            guided_item_row(
+                state,
+                &VaultItemInfo::from_page(p),
+                guides.as_ref(),
+                palette,
+                styles,
+            )
+        }),
+        TreeRow::Spreadsheet { index, guides } => {
+            state.spreadsheets.get(*index).map_or_else(el, |s| {
+                guided_item_row(
+                    state,
+                    &VaultItemInfo::from_spreadsheet(s),
+                    guides.as_ref(),
+                    palette,
+                    styles,
+                )
+            })
+        }
+        TreeRow::SpreadsheetsHeader { count } => spreadsheets_header(*count, palette, styles),
+        TreeRow::FoldersHeader => folders_header(state.folders.len(), palette, styles),
+        TreeRow::EmptyFolders => empty_folders_row(palette),
+        TreeRow::Folder(folder) => folder_row(state, folder, palette, styles),
+    }
+}
+
+/// An item row, behind its tree guides when it sits inside a Folder.
+fn guided_item_row(
     state: &RainApp,
+    info: &VaultItemInfo,
+    guides: Option<&Guides>,
     palette: &ThemePalette,
-    body_style: TextStyle,
-    active_style: TextStyle,
-    count_style: TextStyle,
-    ancestor_continues: Vec<bool>,
+    styles: &RowStyles,
 ) -> El {
-    let collapsed = state.collapsed_folders.contains(node.path.as_str());
+    let item = item_row(
+        info,
+        item_is_active(state, &info.item),
+        state.is_item_pinned(&info.item),
+        palette,
+        styles,
+    );
+    let Some(guides) = guides else {
+        return item;
+    };
+    let mut r = row()
+        .key(format!("sidebar-folder-item-{}", info.item.as_str()))
+        .w_full()
+        .min_w(0.0)
+        .center_y();
+    for &continues in guides.ancestors.iter() {
+        r = r.child(ancestor_guide_stem(continues, palette.guide_line));
+    }
+    r.child(tree_guide(guides.is_last, palette.guide_line))
+        .child(el().grow(1.0).min_w(0.0).child(item))
+}
+fn spreadsheets_header(count: usize, palette: &ThemePalette, styles: &RowStyles) -> El {
+    row()
+        .key("sidebar-spreadsheets-header")
+        .w_full()
+        .px(8.0)
+        .pt(10.0)
+        .pb(3.0)
+        .justify_between()
+        .center_y()
+        .child(
+            text("SPREADSHEETS")
+                .font(styles.section)
+                .color(palette.fg_subtle),
+        )
+        .child(
+            text(count.to_string())
+                .key("sidebar-spreadsheets-count")
+                .font(styles.count)
+                .color(palette.fg_subtle),
+        )
+}
+
+/// Always shown, with a `+` button to create a Folder.
+fn folders_header(count: usize, palette: &ThemePalette, styles: &RowStyles) -> El {
+    row()
+        .key("sidebar-folders-header")
+        .w_full()
+        .px(8.0)
+        .pt(10.0)
+        .pb(4.0)
+        .justify_between()
+        .center_y()
+        .child(
+            text("FOLDERS")
+                .font(styles.section)
+                .color(palette.fg_subtle),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(count.to_string())
+                        .key("sidebar-folders-count")
+                        .font(styles.count)
+                        .color(palette.fg_subtle),
+                )
+                .child(
+                    el().key("sidebar-new-folder-btn")
+                        .role("button")
+                        .label("New Folder")
+                        .w(18.0)
+                        .h(18.0)
+                        .radius(4.0)
+                        .hover(palette.surface_hover)
+                        .center()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.open_create_folder_modal(None);
+                        })
+                        .child(icon(&icons::PLUS, 11.5).color(palette.fg_muted)),
+                ),
+        )
+}
+
+fn empty_folders_row(palette: &ThemePalette) -> El {
+    row()
+        .key("sidebar-empty-folders-cta")
+        .role("button")
+        .label("Create first folder")
+        .w_full()
+        .px(8.0)
+        .py(5.0)
+        .gap(7.0)
+        .radius(6.0)
+        .hover(palette.surface_hover)
+        .center_y()
+        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+            app.open_create_folder_modal(None);
+        })
+        .child(icon(&icons::FOLDER, 13.0).color(palette.fg_subtle))
+        .child(
+            text("New folder...")
+                .font(TextStyle::new(12.5, 440.0).family(Family::Sans))
+                .color(palette.fg_subtle),
+        )
+}
+
+fn folder_row(
+    state: &RainApp,
+    folder: &FolderRow,
+    palette: &ThemePalette,
+    styles: &RowStyles,
+) -> El {
+    let node = &folder.summary;
     let drop_target = DropTarget::Folder(node.path.clone());
     let is_drop_hover = state.drag_over_target.as_ref() == Some(&drop_target);
     let file_drop_here = state.file_transfer.file_drop_target.as_ref() == Some(&drop_target);
     let (fg_color, soft_bg) = palette.folder_color(node.color.as_deref());
     let folder_icon = icons::folder_icon_by_slug(node.icon.as_deref());
-    let chev_icon = if collapsed {
+    let chev_icon = if folder.collapsed {
         &icons::CHEVRON_RIGHT
     } else {
         &icons::CHEVRON_DOWN
@@ -1209,13 +1270,7 @@ fn render_folder_node(
     let toggle_id = node.path.as_str().to_owned();
     let add_page_folder = node.path.clone();
     let add_sheet_folder = node.path.clone();
-    let edit_summary = FolderSummary {
-        path: node.path.clone(),
-        icon: node.icon.clone(),
-        color: node.color.clone(),
-        page_count: node.total_pages(),
-        spreadsheet_count: node.total_spreadsheets(),
-    };
+    let edit_summary = node.clone();
     let hover_target = drop_target.clone();
     let leave_target = drop_target;
     let drop_dest = node.path.clone();
@@ -1330,9 +1385,9 @@ fn render_folder_node(
             .gap(2.0)
             .center_y()
             .child(
-                text(node.total_items().to_string())
+                text((node.page_count + node.spreadsheet_count).to_string())
                     .key(format!("sidebar-folder-count-{}", node.path))
-                    .font(count_style)
+                    .font(styles.count)
                     .color(palette.fg_subtle),
             )
             .child(
@@ -1381,14 +1436,14 @@ fn render_folder_node(
     folder_row = folder_row.child(trailing);
 
     // Prepend ancestor guide stems if nested inside a parent folder.
-    if !ancestor_continues.is_empty() {
+    if !folder.ancestors.is_empty() {
         let mut r = row()
             .key(format!("sidebar-folder-branch-{}", node.path))
             .w_full()
             .min_w(0.0)
             .center_y();
-        let last_idx = ancestor_continues.len() - 1;
-        for (idx, &continues) in ancestor_continues.iter().enumerate() {
+        let last_idx = folder.ancestors.len() - 1;
+        for (idx, &continues) in folder.ancestors.iter().enumerate() {
             if idx == last_idx {
                 r = r.child(tree_guide(!continues, palette.guide_line));
             } else {
@@ -1397,85 +1452,7 @@ fn render_folder_node(
         }
         folder_row = r.child(folder_row);
     }
-    container = container.child(folder_row);
-
-    if !collapsed {
-        let total_entries = node.children.len() + node.pages.len() + node.spreadsheets.len();
-        let mut entry_idx = 0usize;
-
-        for child in node.children.values() {
-            let is_last = entry_idx + 1 == total_entries;
-            entry_idx += 1;
-            let mut child_ancestors = ancestor_continues.clone();
-            child_ancestors.push(!is_last);
-            container = render_folder_node(
-                container,
-                child,
-                state,
-                palette,
-                body_style,
-                active_style,
-                count_style,
-                child_ancestors,
-            );
-        }
-
-        for page in &node.pages {
-            let is_last = entry_idx + 1 == total_entries;
-            entry_idx += 1;
-            let info = VaultItemInfo::from_page(page);
-            let is_active = item_is_active(state, &info.item);
-            let mut r = row()
-                .key(format!("sidebar-folder-item-{}", info.item.as_str()))
-                .w_full()
-                .min_w(0.0)
-                .center_y();
-            for &continues in &ancestor_continues {
-                r = r.child(ancestor_guide_stem(continues, palette.guide_line));
-            }
-            r = r.child(tree_guide(is_last, palette.guide_line)).child(
-                el().grow(1.0).min_w(0.0).child(item_row(
-                    &info,
-                    is_active,
-                    state.is_item_pinned(&info.item),
-                    palette,
-                    body_style,
-                    active_style,
-                    count_style,
-                )),
-            );
-            container = container.child(r);
-        }
-
-        for sheet in &node.spreadsheets {
-            let is_last = entry_idx + 1 == total_entries;
-            entry_idx += 1;
-            let info = VaultItemInfo::from_spreadsheet(sheet);
-            let is_active = item_is_active(state, &info.item);
-            let mut r = row()
-                .key(format!("sidebar-folder-item-{}", info.item.as_str()))
-                .w_full()
-                .min_w(0.0)
-                .center_y();
-            for &continues in &ancestor_continues {
-                r = r.child(ancestor_guide_stem(continues, palette.guide_line));
-            }
-            r = r.child(tree_guide(is_last, palette.guide_line)).child(
-                el().grow(1.0).min_w(0.0).child(item_row(
-                    &info,
-                    is_active,
-                    state.is_item_pinned(&info.item),
-                    palette,
-                    body_style,
-                    active_style,
-                    count_style,
-                )),
-            );
-            container = container.child(r);
-        }
-    }
-
-    container
+    folder_row
 }
 
 fn ancestor_guide_stem(continues: bool, color: Color) -> El {
@@ -1542,15 +1519,12 @@ fn item_is_active(state: &RainApp, item: &VaultItemPath) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn item_row(
     info: &VaultItemInfo,
     is_active: bool,
     is_pinned: bool,
     palette: &ThemePalette,
-    body_style: TextStyle,
-    active_style: TextStyle,
-    count_style: TextStyle,
+    styles: &RowStyles,
 ) -> El {
     let item_for_open = info.item.clone();
     let item_for_pin = info.item.clone();
@@ -1616,7 +1590,11 @@ fn item_row(
         .child(
             el().grow(1.0).min_w(0.0).clip_x().child(
                 text(&info.title)
-                    .font(if is_active { active_style } else { body_style })
+                    .font(if is_active {
+                        styles.active
+                    } else {
+                        styles.body
+                    })
                     .color(if is_active {
                         palette.fg
                     } else {
@@ -1714,7 +1692,7 @@ fn item_row(
         if info.open_todos > 0 {
             trail = trail.child(
                 text(info.open_todos.to_string())
-                    .font(count_style)
+                    .font(styles.count)
                     .color(palette.fg_subtle),
             );
         }
@@ -1726,6 +1704,7 @@ fn item_row(
 
 fn vault_footer(
     state: &RainApp,
+    tree: &SidebarTree,
     palette: &ThemePalette,
     small_style: TextStyle,
     mono_num: TextStyle,
@@ -1744,8 +1723,7 @@ fn vault_footer(
 
     let total_pages = state.pages.len();
     let total_sheets = state.spreadsheets.len();
-    let total_todos: usize = state.pages.iter().map(|p| p.total_todos).sum();
-    let open_todos: usize = state.pages.iter().map(|p| p.open_todos).sum();
+    let (total_todos, open_todos) = (tree.total_todos, tree.open_todos);
     let done_todos = total_todos.saturating_sub(open_todos);
     let todo_summary = if total_todos == 0 {
         "All clear".to_owned()
@@ -1946,83 +1924,6 @@ fn vault_footer(
         .gap(6.0)
         .child(card)
         .child(utility)
-}
-
-fn ensure_folder_node<'r, 'a>(
-    roots: &'r mut BTreeMap<String, FolderTreeNode<'a>>,
-    path: &FolderPath,
-) -> &'r mut FolderTreeNode<'a> {
-    let mut parts = path.as_str().split('/');
-    let first = parts.next().expect("non-empty folder path");
-    let mut accum = first.to_owned();
-    let mut current = roots
-        .entry(first.to_owned())
-        .or_insert_with(|| FolderTreeNode {
-            path: FolderPath::new(&accum).expect("valid prefix"),
-            icon: None,
-            color: None,
-            pages: Vec::new(),
-            spreadsheets: Vec::new(),
-            children: BTreeMap::new(),
-        });
-    for seg in parts {
-        accum.push('/');
-        accum.push_str(seg);
-        current = current
-            .children
-            .entry(seg.to_owned())
-            .or_insert_with(|| FolderTreeNode {
-                path: FolderPath::new(&accum).expect("valid prefix"),
-                icon: None,
-                color: None,
-                pages: Vec::new(),
-                spreadsheets: Vec::new(),
-                children: BTreeMap::new(),
-            });
-    }
-    current
-}
-
-fn build_folder_tree<'a>(
-    folders: &[FolderSummary],
-    pages: &'a [PageSummary],
-    spreadsheets: &'a [SpreadsheetSummary],
-) -> (
-    Vec<&'a PageSummary>,
-    Vec<&'a SpreadsheetSummary>,
-    BTreeMap<String, FolderTreeNode<'a>>,
-) {
-    let mut root_pages = Vec::new();
-    let mut root_sheets = Vec::new();
-    let mut tree: BTreeMap<String, FolderTreeNode<'a>> = BTreeMap::new();
-
-    for f in folders {
-        let node = ensure_folder_node(&mut tree, &f.path);
-        node.icon.clone_from(&f.icon);
-        node.color.clone_from(&f.color);
-    }
-
-    for p in pages {
-        if let Some(folder_str) = p.path.folder()
-            && let Ok(fp) = FolderPath::new(folder_str)
-        {
-            ensure_folder_node(&mut tree, &fp).pages.push(p);
-        } else {
-            root_pages.push(p);
-        }
-    }
-
-    for s in spreadsheets {
-        if let Some(folder_str) = s.path.folder()
-            && let Ok(fp) = FolderPath::new(folder_str)
-        {
-            ensure_folder_node(&mut tree, &fp).spreadsheets.push(s);
-        } else {
-            root_sheets.push(s);
-        }
-    }
-
-    (root_pages, root_sheets, tree)
 }
 
 pub(crate) fn format_relative_age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
