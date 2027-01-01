@@ -765,12 +765,19 @@ impl VaultIndex {
     }
 
     fn search_pages(&self, fts_query: &str, limit: usize) -> Result<Vec<SearchHit>, VaultError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT path, title, snippet(pages_fts, 2, '[', ']', '...', 16), -bm25(pages_fts, 0.0, 5.0, 1.0) AS score
-             FROM pages_fts
+        // Snippets of long pages are slow, so build them only for the hits that are returned.
+        let mut stmt = self.conn.prepare_cached(
+            "WITH best AS MATERIALIZED (
+                 SELECT rowid AS id, path, title, -bm25(pages_fts, 0.0, 5.0, 1.0) AS score
+                 FROM pages_fts
+                 WHERE pages_fts MATCH ?1
+                 ORDER BY score DESC, path ASC
+                 LIMIT ?2
+             )
+             SELECT best.path, best.title, snippet(pages_fts, 2, '[', ']', '...', 16), best.score
+             FROM pages_fts CROSS JOIN best ON best.id = +pages_fts.rowid
              WHERE pages_fts MATCH ?1
-             ORDER BY score DESC, path ASC
-             LIMIT ?2",
+             ORDER BY best.score DESC, best.path ASC",
         )?;
         let rows = stmt.query_map(params![fts_query, limit as i64], |row| {
             Ok((
