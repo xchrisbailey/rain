@@ -11,7 +11,7 @@ use rune::{
     col, edit_access_opt, el, icon, row, text, text_input,
 };
 
-use crate::app::{ActiveView, DropTarget, RainApp, TITLEBAR_HEIGHT, WindowChrome};
+use crate::app::{ActiveView, DropTarget, RainApp, SettingsTab, TITLEBAR_HEIGHT, WindowChrome};
 use crate::ui::delete_modal::DeleteTarget;
 use crate::ui::icons;
 use crate::ui::sidebar_tree::{FolderRow, Guides, SidebarTree, TreeRow, visible_pages};
@@ -973,8 +973,8 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .scroll(ScrollSpec::default())
         .child(content);
 
-    // Elevated bottom Vault Status card + Settings / Trash / Reveal Vault strip
-    let footer = vault_footer(state, &tree, palette, small_style, mono_num);
+    // Compact ~36px footer utility row: Settings (+ quiet Remote/Offline pill) and Trash
+    let footer = vault_footer(state, palette, small_style, count_style);
 
     let inset = if palette.floating_sidebar {
         palette.sidebar_inset
@@ -1704,129 +1704,59 @@ fn item_row(
 
 fn vault_footer(
     state: &RainApp,
-    tree: &SidebarTree,
     palette: &ThemePalette,
     small_style: TextStyle,
-    mono_num: TextStyle,
+    count_style: TextStyle,
 ) -> El {
-    let mode_label = match state.connection.mode {
-        ConnectionMode::Local => "Local Vault",
-        ConnectionMode::Remote => "Remote Server",
-    };
     let live = state.connection.ws_connected || state.connection.embedded_server.is_some();
-    let dot_color = if live {
-        palette.success
+    let is_remote = state.connection.mode == ConnectionMode::Remote;
+    let status_pill = if !live {
+        Some(("Offline", palette.warning))
+    } else if is_remote {
+        Some(("Remote", palette.accent))
     } else {
-        palette.warning
+        None
     };
-    let status_word = if live { "Live" } else { "Offline" };
+    let open_connection_tab = status_pill.is_some();
 
-    let total_pages = state.pages.len();
-    let total_sheets = state.spreadsheets.len();
-    let (total_todos, open_todos) = (tree.total_todos, tree.open_todos);
-    let done_todos = total_todos.saturating_sub(open_todos);
-    let todo_summary = if total_todos == 0 {
-        "All clear".to_owned()
-    } else {
-        format!("{done_todos}/{total_todos} todos")
-    };
-
-    let mut progress_track = row()
-        .w_full()
-        .h(4.0)
-        .radius(2.0)
-        .fill(palette.well)
-        .clip_x();
-    if total_todos == 0 {
-        progress_track = progress_track.child(el().grow(1.0).h(4.0).fill(palette.accent_soft));
-    } else {
-        if done_todos > 0 {
-            let mut filled = el()
-                .grow(done_todos as f32)
-                .h(4.0)
-                .fill(if open_todos == 0 {
-                    palette.success
-                } else {
-                    palette.accent
-                });
-            if open_todos > 0
-                && let Some((c0, c1, c2)) = palette.progress_gradient
-            {
-                filled = filled.linear_gradient(
-                    std::f32::consts::FRAC_PI_2,
-                    [(0.0, c0), (0.5, c1), (1.0, c2)],
-                );
+    let mut settings_btn = row()
+        .key("sidebar-settings-btn")
+        .role("button")
+        .label("Settings")
+        .px(6.0)
+        .py(4.0)
+        .gap(5.0)
+        .radius(6.0)
+        .hover(palette.surface_hover)
+        .center_y()
+        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+            if open_connection_tab {
+                app.open_settings_modal_tab(SettingsTab::Connection);
+            } else {
+                app.open_settings_modal();
             }
-            progress_track = progress_track.child(filled);
-        }
-        if open_todos > 0 {
-            progress_track = progress_track.child(el().grow(open_todos as f32).h(4.0));
-        }
-    }
+        })
+        .child(icon(&icons::SLIDERS, 12.5).color(palette.fg_subtle))
+        .child(text("Settings").font(small_style).color(palette.fg_muted));
 
-    let card = palette
-        .style_card(col().w_full().padding(10.0).gap(8.0))
-        .child(
+    if let Some((status_label, dot_color)) = status_pill {
+        settings_btn = settings_btn.child(
             row()
-                .w_full()
-                .justify_between()
+                .key("sidebar-connection-status")
+                .px(5.5)
+                .py(1.0)
+                .gap(4.0)
+                .radius(palette.badge_radius)
+                .fill(palette.well)
                 .center_y()
+                .child(el().w(5.5).h(5.5).radius(3.0).fill(dot_color))
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(el().w(7.0).h(7.0).radius(4.0).fill(dot_color))
-                        .child(
-                            text(mode_label)
-                                .font(TextStyle::new(12.0, 580.0).family(Family::Sans))
-                                .color(palette.fg),
-                        ),
-                )
-                .child(
-                    text(status_word)
-                        .font(TextStyle::new(11.0, 500.0).family(Family::Sans))
-                        .color(if live {
-                            palette.success
-                        } else {
-                            palette.warning
-                        }),
+                    text(status_label)
+                        .font(palette.ui_font(10.0, 520.0))
+                        .color(palette.fg_muted),
                 ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(5.0)
-                .child(
-                    row()
-                        .w_full()
-                        .justify_between()
-                        .center_y()
-                        .child(
-                            text({
-                                let pages_label = if total_pages == 1 {
-                                    "1 page".to_owned()
-                                } else {
-                                    format!("{total_pages} pages")
-                                };
-                                if total_sheets == 0 {
-                                    pages_label
-                                } else {
-                                    let sheets_label = if total_sheets == 1 {
-                                        "1 sheet".to_owned()
-                                    } else {
-                                        format!("{total_sheets} sheets")
-                                    };
-                                    format!("{pages_label} · {sheets_label}")
-                                }
-                            })
-                            .key("sidebar-vault-count")
-                            .font(mono_num)
-                            .color(palette.fg_muted),
-                        )
-                        .child(text(todo_summary).font(mono_num).color(palette.fg_subtle)),
-                )
-                .child(progress_track),
         );
+    }
 
     let trash_count = state.trash.items.len();
     let trash_active = state.active_view == ActiveView::Trash;
@@ -1861,69 +1791,34 @@ fn vault_footer(
     if trash_count > 0 {
         trash_btn = trash_btn.child(
             el().key("sidebar-trash-badge")
-                .px(5.0)
-                .py(0.5)
+                .px(5.5)
+                .py(1.0)
                 .radius(palette.badge_radius)
-                .fill(palette.danger_soft)
+                .fill(palette.well)
                 .child(
                     text(trash_count.to_string())
-                        .font(TextStyle::new(10.0, 600.0).family(Family::Sans))
-                        .color(palette.danger),
+                        .font(count_style)
+                        .color(palette.fg_muted),
                 ),
         );
     }
-
-    let utility = row()
-        .w_full()
-        .px(2.0)
-        .justify_between()
-        .center_y()
-        .child(
-            row()
-                .key("sidebar-settings-btn")
-                .role("button")
-                .label("Settings")
-                .px(6.0)
-                .py(4.0)
-                .gap(5.0)
-                .radius(6.0)
-                .hover(palette.surface_hover)
-                .center_y()
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_settings_modal();
-                })
-                .child(icon(&icons::SLIDERS, 12.5).color(palette.fg_subtle))
-                .child(text("Settings").font(small_style).color(palette.fg_muted)),
-        )
-        .child(
-            row().gap(2.0).center_y().child(trash_btn).child(
-                row()
-                    .key("sidebar-reveal-btn")
-                    .role("button")
-                    .label("Reveal Vault in Finder")
-                    .px(6.0)
-                    .py(4.0)
-                    .gap(5.0)
-                    .radius(6.0)
-                    .hover(palette.surface_hover)
-                    .center_y()
-                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                        app.reveal_vault_in_finder();
-                    })
-                    .child(icon(&icons::FOLDER_OPEN, 12.5).color(palette.fg_subtle))
-                    .child(text("Vault").font(small_style).color(palette.fg_muted)),
-            ),
-        );
 
     col()
         .key("sidebar-footer")
         .w_full()
         .px(10.0)
-        .pt(6.0)
-        .pb(10.0)
-        .gap(6.0)
-        .child(card)
-        .child(utility)
+        .pb(6.0)
+        .child(el().w_full().h(1.0).fill(palette.border))
+        .child(
+            row()
+                .w_full()
+                .pt(5.0)
+                .px(2.0)
+                .justify_between()
+                .center_y()
+                .child(settings_btn)
+                .child(trash_btn),
+        )
 }
 
 pub(crate) fn format_relative_age(now: DateTime<Utc>, then: DateTime<Utc>) -> String {

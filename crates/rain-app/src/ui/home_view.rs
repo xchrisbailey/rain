@@ -263,76 +263,7 @@ fn build_topbar(
                 .color(palette.fg_subtle),
         );
 
-    let right_group = row()
-        .gap(8.0)
-        .center_y()
-        .child(
-            palette
-                .style_control(
-                    row()
-                        .key("home-topbar-search")
-                        .role("button")
-                        .label("Quick Switcher")
-                        .px(8.0)
-                        .py(3.0)
-                        .gap(5.0)
-                        .fill(palette.surface)
-                        .border(1.0, palette.border)
-                        .hover(palette.surface_hover)
-                        .center_y(),
-                )
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_palette();
-                })
-                .child(icon(&icons::SEARCH, 12.0).color(palette.fg_muted))
-                .child(text("Search").font(small_style).color(palette.fg_muted))
-                .child(
-                    text("⌘K")
-                        .font(TextStyle::new(10.0, 500.0).family(Family::Mono))
-                        .color(palette.fg_subtle),
-                ),
-        )
-        .child(
-            palette
-                .style_control(
-                    row()
-                        .key("home-topbar-today")
-                        .role("button")
-                        .label("Today's Note")
-                        .px(9.0)
-                        .py(3.5)
-                        .gap(4.0)
-                        .fill(palette.surface)
-                        .border(1.0, palette.border)
-                        .hover(palette.surface_hover)
-                        .center_y(),
-                )
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.open_daily_note(None);
-                })
-                .child(icon(&icons::CALENDAR, 12.0).color(palette.fg_muted))
-                .child(text("Today's Note").font(small_style).color(palette.fg)),
-        )
-        .child(
-            palette
-                .style_cta(
-                    row()
-                        .key("home-topbar-new-page")
-                        .role("button")
-                        .label("New Page")
-                        .px(9.0)
-                        .py(3.5)
-                        .gap(4.0)
-                        .center_y(),
-                )
-                .on_press(|app: &mut RainApp, _tx: &mut Tx| {
-                    app.create_untitled_page();
-                })
-                .child(icon(&icons::PLUS, 12.0).color(palette.cta_fg))
-                .child(text("New Page").font(small_style).color(palette.cta_fg)),
-        );
-
-    row()
+    let mut bar = row()
         .key("home-topbar")
         .w_full()
         .h(chrome.bar_height)
@@ -343,8 +274,81 @@ fn build_topbar(
         .justify_between()
         .center_y()
         .window_drag()
-        .child(left_group)
-        .child(right_group)
+        .child(left_group);
+
+    if !state.sidebar_open {
+        let right_group = row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                palette
+                    .style_control(
+                        row()
+                            .key("home-topbar-search")
+                            .role("button")
+                            .label("Quick Switcher")
+                            .px(8.0)
+                            .py(3.0)
+                            .gap(5.0)
+                            .fill(palette.surface)
+                            .border(1.0, palette.border)
+                            .hover(palette.surface_hover)
+                            .center_y(),
+                    )
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.open_palette();
+                    })
+                    .child(icon(&icons::SEARCH, 12.0).color(palette.fg_muted))
+                    .child(text("Search").font(small_style).color(palette.fg_muted))
+                    .child(
+                        text("⌘K")
+                            .font(TextStyle::new(10.0, 500.0).family(Family::Mono))
+                            .color(palette.fg_subtle),
+                    ),
+            )
+            .child(
+                palette
+                    .style_control(
+                        row()
+                            .key("home-topbar-today")
+                            .role("button")
+                            .label("Today's Note")
+                            .px(9.0)
+                            .py(3.5)
+                            .gap(4.0)
+                            .fill(palette.surface)
+                            .border(1.0, palette.border)
+                            .hover(palette.surface_hover)
+                            .center_y(),
+                    )
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.open_daily_note(None);
+                    })
+                    .child(icon(&icons::CALENDAR, 12.0).color(palette.fg_muted))
+                    .child(text("Today's Note").font(small_style).color(palette.fg)),
+            )
+            .child(
+                palette
+                    .style_cta(
+                        row()
+                            .key("home-topbar-new-page")
+                            .role("button")
+                            .label("New Page")
+                            .px(9.0)
+                            .py(3.5)
+                            .gap(4.0)
+                            .center_y(),
+                    )
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.create_untitled_page();
+                    })
+                    .child(icon(&icons::PLUS, 12.0).color(palette.cta_fg))
+                    .child(text("New Page").font(small_style).color(palette.cta_fg)),
+            );
+        bar = bar.child(right_group);
+    }
+
+    bar
 }
 
 fn card_shell(key: &'static str, palette: &ThemePalette) -> El {

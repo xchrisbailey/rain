@@ -5080,8 +5080,13 @@ impl RainApp {
             .unwrap_or_else(|| resolve_vault_path_from_env(None))
     }
 
-    /// Opens the unified Settings modal (`Cmd+,`) and refreshes folder preferences.
+    /// Opens the unified Settings modal (`Cmd+,`) on the Vault tab.
     pub fn open_settings_modal(&mut self) {
+        self.open_settings_modal_tab(SettingsTab::Vault);
+    }
+
+    /// Opens the unified Settings modal on a specific tab and refreshes preferences.
+    pub fn open_settings_modal_tab(&mut self, tab: SettingsTab) {
         self.palette_open = false;
         self.pair_modal_open = false;
         self.clip_modal = None;
@@ -5093,12 +5098,13 @@ impl RainApp {
         self.delete_modal = None;
         self.calendar.modal_open = false;
         let vault_path = self.current_vault_path();
-        let state = SettingsModalState::new(
+        let mut state = SettingsModalState::new(
             &vault_path,
             &self.settings,
             &self.calendar.preferences,
             &self.template_preferences,
         );
+        state.active_tab = tab;
         self.settings_modal = Some(Box::new(state));
         self.load_settings_preferences();
         self.refresh_git_status();
