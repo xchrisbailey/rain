@@ -28,7 +28,7 @@ use rain_server::protocol::ServerDiscoveryInfo;
 use rain_server::{RainServer, ServerConfig, ServerHandle};
 use rune::{
     AppHandle, AppSpec, ClipboardContent, Color, Cx, El, ImageCache, Key, KeyEvent, TextEdit,
-    Titlebar, Tx, Waker, col, el, row,
+    Titlebar, Tracked, Tx, Waker, col, el, row,
 };
 
 /// Unified custom titlebar height in points across macOS chrome bands.
@@ -157,6 +157,7 @@ pub struct PendingLeave {
 pub use crate::ui::capture_modal::{CaptureDestination, CaptureModalState};
 use crate::ui::database_view::DatabaseViewState;
 pub use crate::ui::history_modal::{HistoryModalState, HistoryModalTab};
+use crate::ui::sidebar_tree::SidebarTreeCache;
 use crate::ui::todos_view::TodosViewState;
 use crate::ui::trash_view::{TrashConfirm, TrashConflict, TrashViewState};
 use crate::ui::{
@@ -726,13 +727,14 @@ pub struct RainApp {
     pub settings: AppSettings,
     pub settings_path: PathBuf,
     pub update_state: UpdateCheckState,
-    pub pages: Vec<PageSummary>,
-    pub spreadsheets: Vec<SpreadsheetSummary>,
-    pub folders: Vec<FolderSummary>,
+    // `Tracked` fields feed `sidebar_tree`, which flattens again only after one is written.
+    pub pages: Tracked<Vec<PageSummary>>,
+    pub spreadsheets: Tracked<Vec<SpreadsheetSummary>>,
+    pub folders: Tracked<Vec<FolderSummary>>,
     pub tags: Vec<TagSummary>,
-    pub active_tag_filter: Option<String>,
+    pub active_tag_filter: Tracked<Option<String>>,
     pub todos_tag_filter: Option<String>,
-    pub tag_filtered_pages: Vec<PageSummary>,
+    pub tag_filtered_pages: Tracked<Vec<PageSummary>>,
     pub doc: Option<EditorDoc>,
     pub find: Box<FindReplaceState>,
     pub code_lang_picker: Option<CodeLangPickerState>,
@@ -794,9 +796,10 @@ pub struct RainApp {
     pub pending_focus_block: Option<usize>,
     /// Number of the newest request to open a Page; replies to older ones are ignored.
     pub page_request: u64,
-    pub collapsed_folders: BTreeSet<String>,
+    pub collapsed_folders: Tracked<BTreeSet<String>>,
+    pub sidebar_tree: SidebarTreeCache,
     pub pinned_pages: Vec<String>,
-    pub recent_items: Vec<String>,
+    pub recent_items: Tracked<Vec<String>>,
     pub renaming_item: Option<(VaultItemPath, TextEdit)>,
     pub pending_sheet_target: Option<PendingSheetTarget>,
     pub status_notice: Option<String>,
@@ -1012,13 +1015,13 @@ impl RainApp {
             settings,
             settings_path,
             update_state: UpdateCheckState::default(),
-            pages,
-            spreadsheets,
-            folders,
+            pages: pages.into(),
+            spreadsheets: spreadsheets.into(),
+            folders: folders.into(),
             tags,
-            active_tag_filter: None,
+            active_tag_filter: None.into(),
             todos_tag_filter: None,
-            tag_filtered_pages: Vec::new(),
+            tag_filtered_pages: Vec::new().into(),
             doc,
             find: Box::new(FindReplaceState::default()),
             code_lang_picker: None,
@@ -1081,9 +1084,10 @@ impl RainApp {
             history_modal: None,
             pending_focus_block: None,
             page_request: 0,
-            collapsed_folders,
+            collapsed_folders: collapsed_folders.into(),
+            sidebar_tree: SidebarTreeCache::default(),
             pinned_pages,
-            recent_items,
+            recent_items: recent_items.into(),
             renaming_item: None,
             pending_sheet_target: None,
             status_notice: None,
@@ -2559,7 +2563,7 @@ impl RainApp {
         if !self.collapsed_folders.remove(folder_path) {
             self.collapsed_folders.insert(folder_path.to_owned());
         }
-        self.settings.collapsed_folders = self.collapsed_folders.clone();
+        self.settings.collapsed_folders = (*self.collapsed_folders).clone();
         self.persist_settings();
     }
 
@@ -2887,8 +2891,11 @@ impl RainApp {
 
     /// Refreshes the pages matching the active sidebar tag filter.
     pub fn refresh_tag_filtered_pages(&mut self) {
-        let Some(tag) = self.active_tag_filter.clone() else {
-            self.tag_filtered_pages.clear();
+        let Some(tag) = self.active_tag_filter.as_ref().cloned() else {
+            // Runs after every save, so leave an empty list unwritten.
+            if !self.tag_filtered_pages.is_empty() {
+                self.tag_filtered_pages.clear();
+            }
             return;
         };
         let client = self.client.clone();
@@ -2906,7 +2913,7 @@ impl RainApp {
 
     /// Sets or clears the sidebar tag filter and reloads matching pages.
     pub fn set_tag_filter(&mut self, tag: Option<String>) {
-        self.active_tag_filter = tag;
+        *self.active_tag_filter = tag;
         self.refresh_tag_filtered_pages();
     }
 
@@ -3103,7 +3110,7 @@ impl RainApp {
     /// recently updated Page, else its first Spreadsheet, else creates an untitled Page.
     pub fn open_folder_from_home(&mut self, folder: &FolderPath) {
         self.collapsed_folders.remove(folder.as_str());
-        self.settings.collapsed_folders = self.collapsed_folders.clone();
+        self.settings.collapsed_folders = (*self.collapsed_folders).clone();
         self.persist_settings();
 
         let prefix = format!("{}/", folder.as_str());
@@ -5476,7 +5483,7 @@ impl RainApp {
         self.folders.clear();
         self.tags.clear();
         self.tag_filtered_pages.clear();
-        self.active_tag_filter = None;
+        *self.active_tag_filter = None;
         self.todos_tag_filter = None;
         self.doc = None;
         self.workspace_tabs.clear();
@@ -6369,7 +6376,7 @@ impl RainApp {
                         })
                         .collect();
                     self.follow_folder_renamed(&from, &to);
-                    self.settings.collapsed_folders = self.collapsed_folders.clone();
+                    self.settings.collapsed_folders = (*self.collapsed_folders).clone();
                     self.persist_settings();
                     if let Some(modal) = self.delete_modal.as_ref()
                         && modal.target == DeleteTarget::Folder(from.clone())
@@ -6415,7 +6422,7 @@ impl RainApp {
                     self.collapsed_folders
                         .retain(|k| k != path.as_str() && !k.starts_with(&prefix));
                     self.follow_folder_deleted(&path);
-                    self.settings.collapsed_folders = self.collapsed_folders.clone();
+                    self.settings.collapsed_folders = (*self.collapsed_folders).clone();
                     self.persist_settings();
                     if self
                         .doc
@@ -6919,7 +6926,7 @@ impl RainApp {
                 }
                 AppMsg::TagPagesLoaded { tag, pages } => {
                     if self.active_tag_filter.as_deref() == Some(tag.as_str()) {
-                        self.tag_filtered_pages = pages;
+                        Tracked::set(&mut self.tag_filtered_pages, pages);
                     }
                 }
                 AppMsg::InboxCaptured { page, summary } => {

@@ -117,17 +117,27 @@ pub fn recent_items(state: &RainApp, limit: usize) -> Vec<VaultItemInfo> {
             out.push(info);
         }
     }
+    // Runs on every view, so sort only the Pages that can still fit.
+    let wanted = limit - out.len();
+    if wanted == 0 {
+        return out;
+    }
+    let newest_first = |a: &&PageSummary, b: &&PageSummary| {
+        b.updated_at
+            .as_deref()
+            .cmp(&a.updated_at.as_deref())
+            .then_with(|| a.path.cmp(&b.path))
+    };
     let mut pages: Vec<&PageSummary> = state
         .pages
         .iter()
         .filter(|p| !seen.contains(p.path.as_str()))
         .collect();
-    pages.sort_by(|a, b| {
-        b.updated_at
-            .as_deref()
-            .cmp(&a.updated_at.as_deref())
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    if pages.len() > wanted {
+        pages.select_nth_unstable_by(wanted - 1, newest_first);
+        pages.truncate(wanted);
+    }
+    pages.sort_by(newest_first);
     for page in pages {
         if out.len() >= limit {
             break;
