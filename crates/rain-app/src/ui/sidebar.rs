@@ -5,10 +5,10 @@
 use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
-use rain_core::{ConnectionMode, PagePath, SpreadsheetPath, VaultItemPath};
+use rain_core::{ConnectionMode, FolderSummary, PagePath, SpreadsheetPath, VaultItemPath};
 use rune::{
-    Align, Color, El, Family, GrowthSpec, Key, PayloadHoverPhase, ScrollSpec, Side, TextEdit,
-    TextStyle, Tx, col, edit_access_opt, el, icon, row, text, text_input,
+    Align, Color, El, Family, GrowthSpec, PayloadHoverPhase, PointerPress, ScrollSpec, Side,
+    TextStyle, Tx, col, el, icon, row, text,
 };
 
 use crate::app::{ActiveView, DropTarget, RainApp, SettingsTab, TITLEBAR_HEIGHT, WindowChrome};
@@ -40,6 +40,8 @@ pub enum SidebarMenuAnchor {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SidebarMenuKind {
     Create,
+    Folder(FolderSummary),
+    Item(VaultItemPath),
 }
 
 /// Transient popover/context menu open from the sidebar.
@@ -161,6 +163,213 @@ pub fn menu_overlay(state: &RainApp, palette: &ThemePalette) -> Option<El> {
                         .child(text("From Template").font(item_style).color(palette.fg)),
                 );
             ("sidebar-create-menu", entries)
+        }
+        SidebarMenuKind::Folder(folder) => {
+            let add_page_folder = folder.path.clone();
+            let add_sheet_folder = folder.path.clone();
+            let add_sub_folder = folder.path.clone();
+            let edit_summary = folder.clone();
+            let entries = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .key("sidebar-menu-folder-new-page")
+                        .role("button")
+                        .label("New Page")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.create_untitled_page_in_folder(Some(&add_page_folder));
+                        })
+                        .child(icon(&icons::FILE_TEXT, 13.0).color(palette.fg_muted))
+                        .child(text("New Page").font(item_style).color(palette.fg)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-menu-folder-new-spreadsheet")
+                        .role("button")
+                        .label("New Spreadsheet")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.create_untitled_spreadsheet_in_folder(Some(&add_sheet_folder));
+                        })
+                        .child(icon(&icons::SHEET, 13.0).color(palette.fg_muted))
+                        .child(text("New Spreadsheet").font(item_style).color(palette.fg)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-menu-folder-new-subfolder")
+                        .role("button")
+                        .label("New Subfolder")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.open_create_folder_modal(Some(add_sub_folder.clone()));
+                        })
+                        .child(icon(&icons::FOLDER, 13.0).color(palette.fg_muted))
+                        .child(text("New Subfolder").font(item_style).color(palette.fg)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .py(2.0)
+                        .child(el().role("separator").w_full().h(1.0).fill(palette.border)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-menu-folder-edit")
+                        .role("button")
+                        .label("Edit Folder")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.open_edit_folder_modal(&edit_summary);
+                        })
+                        .child(icon(&icons::SLIDERS, 13.0).color(palette.fg_muted))
+                        .child(text("Edit Folder").font(item_style).color(palette.fg)),
+                );
+            ("sidebar-folder-menu", entries)
+        }
+        SidebarMenuKind::Item(item) => {
+            let is_pinned = state.is_item_pinned(item);
+            let item_pin = item.clone();
+            let item_move = item.clone();
+            let item_rename = item.clone();
+            let item_delete = item.clone();
+            let pin_label = if is_pinned { "Unpin" } else { "Pin" };
+            let entries = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .key("sidebar-menu-item-pin")
+                        .role("button")
+                        .label(pin_label)
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.toggle_pin_item(&item_pin);
+                        })
+                        .child(
+                            icon(
+                                if is_pinned {
+                                    &icons::PIN_FILLED
+                                } else {
+                                    &icons::PIN
+                                },
+                                13.0,
+                            )
+                            .color(if is_pinned {
+                                palette.accent
+                            } else {
+                                palette.fg_muted
+                            }),
+                        )
+                        .child(text(pin_label).font(item_style).color(palette.fg)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-menu-item-move")
+                        .role("button")
+                        .label("Move")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            app.open_move_item_modal(item_move.clone());
+                        })
+                        .child(icon(&icons::MOVE_FOLDER, 13.0).color(palette.fg_muted))
+                        .child(text("Move…").font(item_style).color(palette.fg)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-menu-item-rename")
+                        .role("button")
+                        .label("Rename")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.surface_hover)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, tx: &mut Tx| {
+                            app.start_rename_item(item_rename.clone(), tx);
+                        })
+                        .child(icon(&icons::PENCIL, 13.0).color(palette.fg_muted))
+                        .child(text("Rename…").font(item_style).color(palette.fg)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .py(2.0)
+                        .child(el().role("separator").w_full().h(1.0).fill(palette.border)),
+                )
+                .child(
+                    row()
+                        .key("sidebar-menu-item-delete")
+                        .role("button")
+                        .label("Delete")
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .hover(palette.danger_soft)
+                        .center_y()
+                        .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                            app.sidebar_menu = None;
+                            let target = match &item_delete {
+                                VaultItemPath::Page(path) => DeleteTarget::Page(path.clone()),
+                                VaultItemPath::Spreadsheet(path) => {
+                                    DeleteTarget::Spreadsheet(path.clone())
+                                }
+                            };
+                            app.open_delete_modal(target);
+                        })
+                        .child(icon(&icons::TRASH, 13.0).color(palette.danger))
+                        .child(text("Delete").font(item_style).color(palette.danger)),
+                );
+            ("sidebar-item-menu", entries)
         }
     };
 
@@ -452,6 +661,16 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
         .on_press(|app: &mut RainApp, _tx: &mut Tx| {
             app.open_inbox_page();
         })
+        .on_secondary_press(|app: &mut RainApp, press: PointerPress, _tx: &mut Tx| {
+            if let Some(found) = app.pages.iter().find(|p| {
+                p.path.folder().is_none() && p.path.as_str().eq_ignore_ascii_case("inbox.md")
+            }) {
+                app.sidebar_menu = Some(SidebarMenuState {
+                    kind: SidebarMenuKind::Item(VaultItemPath::Page(found.path.clone())),
+                    anchor: SidebarMenuAnchor::Point([press.x, press.y]),
+                });
+            }
+        })
         .child(
             row()
                 .gap(7.0)
@@ -586,68 +805,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
             count_style,
         ));
     }
-
-    // Inline rename bar when active (moved to modal in next step)
-    let rename_bar = state.renaming_item.as_ref().map(|(target_path, edit)| {
-        let from = target_path.clone();
-        let kind_label = if target_path.is_spreadsheet() {
-            "spreadsheet"
-        } else {
-            "page"
-        };
-        col()
-            .key("sidebar-rename-bar")
-            .w_full()
-            .px(8.0)
-            .py(6.0)
-            .gap(4.0)
-            .radius(7.0)
-            .fill(palette.surface)
-            .border(1.0, palette.accent)
-            .child(
-                text(format!("Rename {}", target_path.file_name()))
-                    .font(small_style)
-                    .color(palette.fg_muted)
-                    .truncate(),
-            )
-            .child(
-                text_input(edit, body_style)
-                    .key("sidebar-rename-input")
-                    .label(format!("Rename {kind_label}"))
-                    .w_full()
-                    .px(6.0)
-                    .py(4.0)
-                    .radius(5.0)
-                    .fill(palette.well)
-                    .color(palette.fg)
-                    .caret(palette.accent, palette.sel)
-                    .single_line()
-                    .autofocus()
-                    .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
-                        app.renaming_item.as_mut().map(|(_, e)| e)
-                    }))
-                    .on_submit(move |app: &mut RainApp, _tx| {
-                        submit_rename_bar(app);
-                    })
-                    .on_input_key(|app: &mut RainApp, ev, _tx| match ev.key {
-                        Key::Escape => {
-                            app.renaming_item = None;
-                            true
-                        }
-                        Key::Enter => {
-                            submit_rename_bar(app);
-                            true
-                        }
-                        _ => false,
-                    }),
-            )
-            .child(
-                text(format!("From: {from}"))
-                    .font(TextStyle::new(10.0, 400.0).family(Family::Mono))
-                    .color(palette.fg_subtle)
-                    .truncate(),
-            )
-    });
 
     let mut content = col().key("sidebar-tree").w_full().gap(2.0);
 
@@ -1001,9 +1158,6 @@ pub fn view(state: &RainApp, palette: &ThemePalette, chrome: WindowChrome) -> El
                 ),
         );
     }
-    if let Some(rb) = rename_bar {
-        top_controls = top_controls.child(rb);
-    }
     top_controls = top_controls.child(
         el().w_full()
             .pt(4.0)
@@ -1189,10 +1343,15 @@ fn guided_item_row(
     palette: &ThemePalette,
     styles: &RowStyles,
 ) -> El {
+    let menu_open = state
+        .sidebar_menu
+        .as_ref()
+        .is_some_and(|m| matches!(&m.kind, SidebarMenuKind::Item(p) if *p == info.item));
     let item = item_row(
         info,
         item_is_active(state, &info.item),
         state.is_item_pinned(&info.item),
+        menu_open,
         palette,
         styles,
     );
@@ -1316,9 +1475,14 @@ fn folder_row(
     };
 
     let toggle_id = node.path.as_str().to_owned();
-    let add_page_folder = node.path.clone();
-    let add_sheet_folder = node.path.clone();
-    let edit_summary = node.clone();
+    let menu_summary_ctx = node.clone();
+    let menu_summary_btn = node.clone();
+    let more_key = format!("sidebar-folder-more-{}", node.path);
+    let more_key_press = more_key.clone();
+    let folder_menu_open = state
+        .sidebar_menu
+        .as_ref()
+        .is_some_and(|m| matches!(&m.kind, SidebarMenuKind::Folder(f) if f.path == node.path));
     let hover_target = drop_target.clone();
     let leave_target = drop_target;
     let drop_dest = node.path.clone();
@@ -1360,6 +1524,14 @@ fn folder_row(
         .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
             app.toggle_folder_collapsed(&toggle_id);
         })
+        .on_secondary_press(
+            move |app: &mut RainApp, press: PointerPress, _tx: &mut Tx| {
+                app.sidebar_menu = Some(SidebarMenuState {
+                    kind: SidebarMenuKind::Folder(menu_summary_ctx.clone()),
+                    anchor: SidebarMenuAnchor::Point([press.x, press.y]),
+                });
+            },
+        )
         .on_payload_hover(move |app: &mut RainApp, hover, _tx| match hover.phase() {
             PayloadHoverPhase::Enter | PayloadHoverPhase::Over => {
                 app.drag_over_target = Some(hover_target.clone());
@@ -1430,7 +1602,7 @@ fn folder_row(
         row()
     } else {
         row()
-            .gap(2.0)
+            .gap(4.0)
             .center_y()
             .child(
                 text((node.page_count + node.spreadsheet_count).to_string())
@@ -1439,46 +1611,37 @@ fn folder_row(
                     .color(palette.fg_subtle),
             )
             .child(
-                el().key(format!("sidebar-folder-add-page-{}", node.path))
+                el().key(more_key)
                     .role("button")
-                    .label(format!("New page in {}", node.path.name()))
+                    .label(format!("More actions for folder {}", node.path.name()))
                     .w(18.0)
                     .h(18.0)
                     .radius(4.0)
+                    .fill(if folder_menu_open {
+                        palette.surface_active
+                    } else {
+                        Color::TRANSPARENT
+                    })
                     .hover(palette.surface)
                     .center()
                     .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.create_untitled_page_in_folder(Some(&add_page_folder));
+                        let already = app.sidebar_menu.as_ref().is_some_and(|m| {
+                            matches!(&m.kind, SidebarMenuKind::Folder(f) if f.path == menu_summary_btn.path)
+                        });
+                        if already {
+                            app.sidebar_menu = None;
+                        } else {
+                            app.sidebar_menu = Some(SidebarMenuState {
+                                kind: SidebarMenuKind::Folder(menu_summary_btn.clone()),
+                                anchor: SidebarMenuAnchor::Element(more_key_press.clone()),
+                            });
+                        }
                     })
-                    .child(icon(&icons::PLUS, 10.5).color(palette.fg_subtle)),
-            )
-            .child(
-                el().key(format!("sidebar-folder-add-sheet-{}", node.path))
-                    .role("button")
-                    .label(format!("New spreadsheet in {}", node.path.name()))
-                    .w(18.0)
-                    .h(18.0)
-                    .radius(4.0)
-                    .hover(palette.surface)
-                    .center()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.create_untitled_spreadsheet_in_folder(Some(&add_sheet_folder));
-                    })
-                    .child(icon(&icons::SHEET, 10.5).color(palette.fg_subtle)),
-            )
-            .child(
-                el().key(format!("sidebar-folder-edit-{}", node.path))
-                    .role("button")
-                    .label(format!("Edit folder {}", node.path.name()))
-                    .w(18.0)
-                    .h(18.0)
-                    .radius(4.0)
-                    .hover(palette.surface)
-                    .center()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.open_edit_folder_modal(&edit_summary);
-                    })
-                    .child(icon(&icons::SLIDERS, 10.5).color(palette.fg_subtle)),
+                    .child(icon(&icons::MORE_HORIZONTAL, 12.0).color(if folder_menu_open {
+                        palette.fg
+                    } else {
+                        palette.fg_subtle
+                    })),
             )
     };
     folder_row = folder_row.child(trailing);
@@ -1571,45 +1734,21 @@ fn item_row(
     info: &VaultItemInfo,
     is_active: bool,
     is_pinned: bool,
+    menu_open: bool,
     palette: &ThemePalette,
     styles: &RowStyles,
 ) -> El {
     let item_for_open = info.item.clone();
-    let item_for_pin = info.item.clone();
-    let item_for_move = info.item.clone();
-    let item_for_rename = info.item.clone();
-    let item_for_delete = info.item.clone();
+    let item_for_ctx = info.item.clone();
+    let item_for_more = info.item.clone();
     let key_prefix = if info.item.is_spreadsheet() {
         "spreadsheet"
     } else {
         "page"
     };
-    let is_sheet = info.item.is_spreadsheet();
-    let delete_label = if is_sheet {
-        "Delete spreadsheet"
-    } else {
-        "Delete page"
-    };
-    let pin_label = if is_sheet {
-        "Pin spreadsheet"
-    } else {
-        "Pin page"
-    };
-    let unpin_label = if is_sheet {
-        "Unpin spreadsheet"
-    } else {
-        "Unpin page"
-    };
-    let move_label = if is_sheet {
-        "Move spreadsheet"
-    } else {
-        "Move page"
-    };
-    let rename_label = if is_sheet {
-        "Rename spreadsheet"
-    } else {
-        "Rename page"
-    };
+    let more_key = format!("sidebar-item-more-{}", info.item.as_str());
+    let more_key_press = more_key.clone();
+
     let mut r = palette
         .style_nav_item(
             row()
@@ -1618,7 +1757,7 @@ fn item_row(
                 .label(info.title.clone())
                 .w_full()
                 .min_w(0.0)
-                .px(7.0)
+                .px(8.0)
                 .py(5.0)
                 .gap(6.0),
             is_active,
@@ -1630,6 +1769,14 @@ fn item_row(
         .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
             app.open_item(&item_for_open);
         })
+        .on_secondary_press(
+            move |app: &mut RainApp, press: PointerPress, _tx: &mut Tx| {
+                app.sidebar_menu = Some(SidebarMenuState {
+                    kind: SidebarMenuKind::Item(item_for_ctx.clone()),
+                    anchor: SidebarMenuAnchor::Point([press.x, press.y]),
+                });
+            },
+        )
         .child(icon(info.icon(), 13.0).color(if is_active {
             palette.fg
         } else {
@@ -1653,85 +1800,44 @@ fn item_row(
         );
 
     if is_active {
-        r = r
-            .child(
-                el().key(format!("sidebar-pin-btn-{}", info.item.as_str()))
-                    .role("button")
-                    .label(if is_pinned { unpin_label } else { pin_label })
-                    .w(19.0)
-                    .h(19.0)
-                    .radius(4.0)
-                    .hover(palette.surface)
-                    .center()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.toggle_pin_item(&item_for_pin);
-                    })
-                    .child(
-                        icon(
-                            if is_pinned {
-                                &icons::PIN_FILLED
-                            } else {
-                                &icons::PIN
-                            },
-                            11.0,
-                        )
-                        .color(if is_pinned {
-                            palette.accent
-                        } else {
-                            palette.fg_muted
-                        }),
-                    ),
-            )
-            .child(
-                el().key(format!("sidebar-move-btn-{}", info.item.as_str()))
-                    .role("button")
-                    .label(move_label)
-                    .w(19.0)
-                    .h(19.0)
-                    .radius(4.0)
-                    .hover(palette.surface)
-                    .center()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        app.open_move_item_modal(item_for_move.clone());
-                    })
-                    .child(icon(&icons::MOVE_FOLDER, 11.5).color(palette.fg_muted)),
-            )
-            .child(
-                el().key(format!("sidebar-rename-btn-{}", info.item.as_str()))
-                    .role("button")
-                    .label(rename_label)
-                    .w(19.0)
-                    .h(19.0)
-                    .radius(4.0)
-                    .hover(palette.surface)
-                    .center()
-                    .on_press(move |app: &mut RainApp, tx: &mut Tx| {
-                        let initial = item_for_rename.as_str().to_owned();
-                        app.renaming_item = Some((item_for_rename.clone(), TextEdit::new(initial)));
-                        tx.focus_when_shown("sidebar-rename-input", false);
-                    })
-                    .child(icon(&icons::PENCIL, 11.0).color(palette.fg_muted)),
-            )
-            .child(
-                el().key(format!("sidebar-delete-btn-{}", info.item.as_str()))
-                    .role("button")
-                    .label(delete_label)
-                    .w(19.0)
-                    .h(19.0)
-                    .radius(4.0)
-                    .hover(palette.danger_soft)
-                    .center()
-                    .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
-                        let target = match &item_for_delete {
-                            VaultItemPath::Page(path) => DeleteTarget::Page(path.clone()),
-                            VaultItemPath::Spreadsheet(path) => {
-                                DeleteTarget::Spreadsheet(path.clone())
-                            }
-                        };
-                        app.open_delete_modal(target);
-                    })
-                    .child(icon(&icons::TRASH, 11.0).color(palette.danger)),
-            );
+        let mut trail = row().gap(4.0).center_y();
+        if is_pinned {
+            trail = trail.child(icon(&icons::PIN_FILLED, 10.5).color(palette.accent));
+        }
+        trail = trail.child(
+            el().key(more_key)
+                .role("button")
+                .label(format!("More actions for {}", info.title))
+                .w(18.0)
+                .h(18.0)
+                .radius(4.0)
+                .fill(if menu_open {
+                    palette.surface_active
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(palette.surface)
+                .center()
+                .on_press(move |app: &mut RainApp, _tx: &mut Tx| {
+                    let already = app.sidebar_menu.as_ref().is_some_and(
+                        |m| matches!(&m.kind, SidebarMenuKind::Item(p) if *p == item_for_more),
+                    );
+                    if already {
+                        app.sidebar_menu = None;
+                    } else {
+                        app.sidebar_menu = Some(SidebarMenuState {
+                            kind: SidebarMenuKind::Item(item_for_more.clone()),
+                            anchor: SidebarMenuAnchor::Element(more_key_press.clone()),
+                        });
+                    }
+                })
+                .child(icon(&icons::MORE_HORIZONTAL, 12.0).color(if menu_open {
+                    palette.fg
+                } else {
+                    palette.fg_muted
+                })),
+        );
+        r = r.child(trail);
     } else if is_pinned || info.open_todos > 0 {
         let mut trail = row().gap(4.0).center_y();
         if is_pinned {

@@ -2454,6 +2454,14 @@ impl RainApp {
         });
     }
 
+    /// Opens the compact rename modal for a Page or Spreadsheet without shifting the sidebar tree.
+    pub fn start_rename_item(&mut self, item: VaultItemPath, tx: &mut Tx) {
+        self.sidebar_menu = None;
+        let initial = item.as_str().to_owned();
+        self.renaming_item = Some((item, TextEdit::new(initial)));
+        tx.focus_when_shown("sidebar-rename-input", false);
+    }
+
     /// Opens root `Inbox.md` when present, otherwise opens or creates `Inbox`.
     pub fn open_inbox_page(&mut self) {
         if let Some(found) = self
@@ -8571,6 +8579,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(folder_modal::view_folder_modal(state, &palette));
     } else if state.move_modal.is_some() {
         root = root.child(folder_modal::view_move_modal(state, &palette));
+    } else if state.renaming_item.is_some() {
+        root = root.child(folder_modal::view_rename_modal(state, &palette));
     } else if state.template_modal.is_some() {
         root = root.child(template_modal::view(state, &palette));
     } else if state.capture_modal.is_some() {
