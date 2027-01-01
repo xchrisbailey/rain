@@ -758,6 +758,8 @@ pub struct RainApp {
     pub nav_history: NavHistory,
     pub nav_suppress_record: bool,
     pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub sidebar_resize_start_width: Option<f32>,
     pub backlinks_open: bool,
     pub right_panel_tab: RightPanelTab,
     pub palette_open: bool,
@@ -798,6 +800,9 @@ pub struct RainApp {
     pub page_request: u64,
     pub collapsed_folders: Tracked<BTreeSet<String>>,
     pub sidebar_tree: SidebarTreeCache,
+    pub sidebar_menu: Option<crate::ui::sidebar::SidebarMenuState>,
+    pub sidebar_tags_expanded: bool,
+    pub sidebar_workspace_expanded: bool,
     pub pinned_pages: Vec<String>,
     pub recent_items: Tracked<Vec<String>>,
     pub renaming_item: Option<(VaultItemPath, TextEdit)>,
@@ -994,6 +999,11 @@ impl RainApp {
         nav_history.push(initial_location);
 
         let sidebar_open = settings.sidebar_open;
+        let sidebar_width = settings
+            .sidebar_width
+            .map_or(sidebar::DEFAULT_SIDEBAR_WIDTH, |w| {
+                f32::from(w).clamp(sidebar::MIN_SIDEBAR_WIDTH, sidebar::MAX_SIDEBAR_WIDTH)
+            });
         let backlinks_open = settings.backlinks_open;
         let collapsed_folders = settings.collapsed_folders.clone();
         let recent_items = recent::load_recent(&settings_path);
@@ -1043,6 +1053,8 @@ impl RainApp {
             nav_history,
             nav_suppress_record: false,
             sidebar_open,
+            sidebar_width,
+            sidebar_resize_start_width: None,
             backlinks_open,
             right_panel_tab: RightPanelTab::Backlinks,
             palette_open: false,
@@ -1086,6 +1098,9 @@ impl RainApp {
             page_request: 0,
             collapsed_folders: collapsed_folders.into(),
             sidebar_tree: SidebarTreeCache::default(),
+            sidebar_menu: None,
+            sidebar_tags_expanded: false,
+            sidebar_workspace_expanded: true,
             pinned_pages,
             recent_items: recent_items.into(),
             renaming_item: None,
@@ -2446,6 +2461,28 @@ impl RainApp {
                 }
             }
         });
+    }
+
+    /// Opens the compact rename modal for a Page or Spreadsheet without shifting the sidebar tree.
+    pub fn start_rename_item(&mut self, item: VaultItemPath, tx: &mut Tx) {
+        self.sidebar_menu = None;
+        let initial = item.as_str().to_owned();
+        self.renaming_item = Some((item, TextEdit::new(initial)));
+        tx.focus_when_shown("sidebar-rename-input", false);
+    }
+
+    /// Opens root `Inbox.md` when present, otherwise opens or creates `Inbox`.
+    pub fn open_inbox_page(&mut self) {
+        if let Some(found) = self
+            .pages
+            .iter()
+            .find(|p| p.path.folder().is_none() && p.path.as_str().eq_ignore_ascii_case("inbox.md"))
+        {
+            let path = found.path.as_str().to_owned();
+            self.open_page(&path);
+            return;
+        }
+        self.open_or_create_wikilink("Inbox");
     }
 
     /// Opens an existing Page or Spreadsheet matching `target`, or creates one when missing.
@@ -5080,8 +5117,13 @@ impl RainApp {
             .unwrap_or_else(|| resolve_vault_path_from_env(None))
     }
 
-    /// Opens the unified Settings modal (`Cmd+,`) and refreshes folder preferences.
+    /// Opens the unified Settings modal (`Cmd+,`) on the Vault tab.
     pub fn open_settings_modal(&mut self) {
+        self.open_settings_modal_tab(SettingsTab::Vault);
+    }
+
+    /// Opens the unified Settings modal on a specific tab and refreshes preferences.
+    pub fn open_settings_modal_tab(&mut self, tab: SettingsTab) {
         self.palette_open = false;
         self.pair_modal_open = false;
         self.clip_modal = None;
@@ -5092,13 +5134,15 @@ impl RainApp {
         self.capture_modal = None;
         self.delete_modal = None;
         self.calendar.modal_open = false;
+        self.sidebar_menu = None;
         let vault_path = self.current_vault_path();
-        let state = SettingsModalState::new(
+        let mut state = SettingsModalState::new(
             &vault_path,
             &self.settings,
             &self.calendar.preferences,
             &self.template_preferences,
         );
+        state.active_tab = tab;
         self.settings_modal = Some(Box::new(state));
         self.load_settings_preferences();
         self.refresh_git_status();
@@ -6199,6 +6243,7 @@ impl RainApp {
         }
         self.drag_over_target = None;
         self.dismiss_file_overlays();
+        self.sidebar_menu = None;
         self.renaming_item = None;
         self.spreadsheet.chrome.menu = None;
         self.spreadsheet.chrome.rename = None;
@@ -7783,6 +7828,10 @@ impl RainApp {
             return true;
         }
         if ev.key == Key::Escape {
+            if self.sidebar_menu.is_some() {
+                self.sidebar_menu = None;
+                return true;
+            }
             if self.capture_modal.is_some() {
                 self.close_capture_modal();
                 return true;
@@ -8435,10 +8484,9 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         });
 
     if state.sidebar_open {
-        layout = layout.child(sidebar::view(state, &palette, chrome));
-        if !palette.floating_sidebar {
-            layout = layout.child(el().w(1.0).h_full().fill(palette.border));
-        }
+        layout = layout
+            .child(sidebar::view(state, &palette, chrome))
+            .child(sidebar::resize_handle(state, &palette));
     }
 
     let main_pane = match state.active_view {
@@ -8506,6 +8554,21 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
     }
     root = root.child(layout);
 
+    if state.sidebar_open
+        && let Some(panel) = sidebar::menu_overlay(state, &palette)
+    {
+        root = root
+            .child(
+                el().key("sidebar-menu-backdrop")
+                    .role("presentation")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                        app.sidebar_menu = None;
+                    }),
+            )
+            .child(panel);
+    }
+
     if let Some(pending) = state.pending_leave.as_ref() {
         root = root.child(quit_modal::saving_view(
             pending.intent.saving_message(),
@@ -8525,6 +8588,8 @@ fn view(state: &RainApp, cx: &mut Cx<RainApp>) -> El {
         root = root.child(folder_modal::view_folder_modal(state, &palette));
     } else if state.move_modal.is_some() {
         root = root.child(folder_modal::view_move_modal(state, &palette));
+    } else if state.renaming_item.is_some() {
+        root = root.child(folder_modal::view_rename_modal(state, &palette));
     } else if state.template_modal.is_some() {
         root = root.child(template_modal::view(state, &palette));
     } else if state.capture_modal.is_some() {

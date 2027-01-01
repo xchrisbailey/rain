@@ -290,12 +290,63 @@ impl RainApp {
 
     /// Persists the sidebar visibility immediately.
     pub fn set_sidebar_open(&mut self, open: bool) {
+        if !open {
+            self.sidebar_menu = None;
+        }
         if self.sidebar_open == open && self.settings.sidebar_open == open {
             return;
         }
         self.sidebar_open = open;
         self.settings.sidebar_open = open;
         self.persist_settings();
+    }
+
+    /// Captures the starting sidebar width at the start of a resize drag.
+    pub fn begin_sidebar_resize(&mut self) {
+        self.sidebar_resize_start_width = Some(self.sidebar_width);
+    }
+
+    /// Updates the live sidebar width during a resize drag, clamped to safe bounds.
+    pub fn update_sidebar_resize(&mut self, dx: f32) {
+        if let Some(start) = self.sidebar_resize_start_width {
+            self.sidebar_width = (start + dx).clamp(
+                crate::ui::sidebar::MIN_SIDEBAR_WIDTH,
+                crate::ui::sidebar::MAX_SIDEBAR_WIDTH,
+            );
+        }
+    }
+
+    /// Completes or cancels a sidebar resize drag and persists the final width.
+    pub fn finish_sidebar_resize(&mut self, dx: f32, cancelled: bool) {
+        let Some(start) = self.sidebar_resize_start_width.take() else {
+            return;
+        };
+        if cancelled {
+            self.sidebar_width = start;
+            return;
+        }
+        let next = (start + dx)
+            .clamp(
+                crate::ui::sidebar::MIN_SIDEBAR_WIDTH,
+                crate::ui::sidebar::MAX_SIDEBAR_WIDTH,
+            )
+            .round();
+        self.sidebar_width = next;
+        let stored = next as u16;
+        if self.settings.sidebar_width != Some(stored) {
+            self.settings.sidebar_width = Some(stored);
+            self.persist_settings();
+        }
+    }
+
+    /// Resets the sidebar width back to the default and persists it.
+    pub fn reset_sidebar_width(&mut self) {
+        self.sidebar_resize_start_width = None;
+        self.sidebar_width = crate::ui::sidebar::DEFAULT_SIDEBAR_WIDTH;
+        if self.settings.sidebar_width.is_some() {
+            self.settings.sidebar_width = None;
+            self.persist_settings();
+        }
     }
 
     /// Persists the Backlinks panel visibility immediately.

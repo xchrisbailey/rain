@@ -265,6 +265,9 @@ pub struct AppSettings {
     pub prose_size: ProseSize,
     /// Whether the left sidebar is open.
     pub sidebar_open: bool,
+    /// Persisted left sidebar width in logical pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u16>,
     /// Whether the right backlinks panel is open.
     pub backlinks_open: bool,
     /// Active server connection mode.
@@ -310,6 +313,7 @@ impl Default for AppSettings {
             prose_font: ProseFont::Sans,
             prose_size: ProseSize::Comfortable,
             sidebar_open: true,
+            sidebar_width: None,
             backlinks_open: false,
             connection_mode: ConnectionMode::Local,
             remote_url: None,

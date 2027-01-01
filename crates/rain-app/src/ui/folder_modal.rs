@@ -2,8 +2,8 @@
 
 use rain_core::{FolderPath, VaultItemPath};
 use rune::{
-    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row,
-    text, text_input,
+    Color, El, Family, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Tx, col, edit_access_opt,
+    el, icon, row, text, text_input,
 };
 
 use crate::app::RainApp;
@@ -817,6 +817,158 @@ pub fn view_move_modal(state: &RainApp, palette: &ThemePalette) -> El {
         .child(list);
 
     el().key("move-modal-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .fill(palette.modal_backdrop)
+        .child(dialog)
+}
+
+/// Renders the compact jump-free Rename Page / Spreadsheet modal.
+pub fn view_rename_modal(state: &RainApp, palette: &ThemePalette) -> El {
+    let Some((target_path, edit)) = state.renaming_item.as_ref() else {
+        return el().key("rename-modal-empty");
+    };
+    let title_style = palette.ui_font(15.0, 620.0);
+    let body_style = palette.ui_font(13.0, 480.0);
+    let small_style = palette.ui_font(11.5, 500.0);
+    let mono_style = TextStyle::new(11.0, 450.0).family(Family::Mono);
+    let is_sheet = target_path.is_spreadsheet();
+    let heading = if is_sheet {
+        "Rename spreadsheet"
+    } else {
+        "Rename page"
+    };
+    let from = target_path.as_str().to_owned();
+
+    let dialog = palette
+        .style_modal(
+            col()
+                .key("rename-modal")
+                .role("dialog")
+                .label(heading)
+                .w(380.0)
+                .padding(14.0)
+                .gap(10.0),
+        )
+        .modal_tx(true, |app: &mut RainApp, _tx: &mut Tx| {
+            app.renaming_item = None;
+        })
+        .on_key(|app: &mut RainApp, ev, _tx| match ev.key {
+            Key::Escape => {
+                app.renaming_item = None;
+                true
+            }
+            Key::Enter => {
+                crate::ui::sidebar::submit_rename_bar(app);
+                true
+            }
+            _ => false,
+        })
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(heading).font(title_style).color(palette.fg))
+                        .child(
+                            text(format!("From: {from}"))
+                                .font(mono_style)
+                                .color(palette.fg_subtle)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    el().key("rename-modal-close")
+                        .role("button")
+                        .label("Close")
+                        .w(24.0)
+                        .h(24.0)
+                        .radius(5.0)
+                        .hover(palette.surface_hover)
+                        .center()
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.renaming_item = None;
+                        })
+                        .child(text("×").font(title_style).color(palette.fg_subtle)),
+                ),
+        )
+        .child(
+            palette
+                .style_well(
+                    text_input(edit, body_style)
+                        .key("sidebar-rename-input")
+                        .label(heading)
+                        .w_full()
+                        .px(9.0)
+                        .py(6.5),
+                )
+                .color(palette.fg)
+                .caret(palette.accent, palette.sel)
+                .single_line()
+                .autofocus()
+                .on_edit_opt(edit_access_opt(|app: &mut RainApp| {
+                    app.renaming_item.as_mut().map(|(_, e)| e)
+                }))
+                .on_submit(|app: &mut RainApp, _tx| {
+                    crate::ui::sidebar::submit_rename_bar(app);
+                })
+                .on_input_key(|app: &mut RainApp, ev, _tx| match ev.key {
+                    Key::Escape => {
+                        app.renaming_item = None;
+                        true
+                    }
+                    Key::Enter => {
+                        crate::ui::sidebar::submit_rename_bar(app);
+                        true
+                    }
+                    _ => false,
+                }),
+        )
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    palette
+                        .style_control(
+                            el().key("rename-modal-cancel")
+                                .role("button")
+                                .label("Cancel")
+                                .px(10.0)
+                                .py(5.5)
+                                .fill(palette.surface)
+                                .border(1.0, palette.border)
+                                .hover(palette.surface_hover),
+                        )
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.renaming_item = None;
+                        })
+                        .child(text("Cancel").font(small_style).color(palette.fg_muted)),
+                )
+                .child(
+                    palette
+                        .style_cta(
+                            el().key("rename-modal-submit")
+                                .role("button")
+                                .label("Rename")
+                                .px(12.0)
+                                .py(5.5),
+                        )
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            crate::ui::sidebar::submit_rename_bar(app);
+                        })
+                        .child(text("Rename").font(small_style).color(palette.cta_fg)),
+                ),
+        );
+
+    el().key("rename-modal-backdrop")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .center()
         .fill(palette.modal_backdrop)

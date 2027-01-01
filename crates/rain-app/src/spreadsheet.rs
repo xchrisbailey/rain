@@ -969,6 +969,49 @@ impl SpreadsheetState {
         changes
     }
 
+    /// True when `op` is reflected optimistically in `self.overview` before the server replies.
+    #[must_use]
+    pub fn is_optimistic_op(op: &rain_core::EditOp) -> bool {
+        matches!(
+            op,
+            rain_core::EditOp::Format { .. }
+                | rain_core::EditOp::SetColumnWidths { .. }
+                | rain_core::EditOp::SetFrozen { .. }
+                | rain_core::EditOp::SetConditionalFormats { .. }
+                | rain_core::EditOp::SetCharts { .. }
+        )
+    }
+
+    /// Re-applies optimistic overview ops from edits still saving so a fetched overview from
+    /// before those edits does not roll them back.
+    fn reapply_pending_optimistic_ops(&mut self, path: &SpreadsheetPath) {
+        let in_flight = self
+            .edit
+            .in_flight
+            .iter()
+            .filter(|flight| flight.entry.path == *path)
+            .flat_map(|flight| &flight.batch.ops);
+        let queued = self
+            .edit
+            .queue
+            .iter()
+            .filter_map(|item| match item {
+                crate::spreadsheet_edit::QueueItem::Edit(entry) if entry.path == *path => {
+                    Some(entry)
+                }
+                _ => None,
+            })
+            .flat_map(|entry| entry.batch.as_ref().map_or(&entry.ops, |batch| &batch.ops));
+        let ops: Vec<_> = in_flight
+            .chain(queued)
+            .filter(|op| Self::is_optimistic_op(op))
+            .cloned()
+            .collect();
+        if !ops.is_empty() {
+            self.apply_optimistic_ops(&ops);
+        }
+    }
+
     /// Applies style/layout operations to the displayed overview before the server replies.
     pub fn apply_optimistic_ops(&mut self, ops: &[rain_core::EditOp]) {
         let active_sheet = self.active_sheet_name().map(str::to_owned);
@@ -2550,6 +2593,7 @@ impl SpreadsheetState {
                 if previous_rules != new_rules {
                     self.prepared_formats = PreparedFormats::new(new_rules);
                 }
+                self.reapply_pending_optimistic_ops(&path);
                 self.damaged_problem = None;
                 self.damaged_text = None;
                 if self.rev.is_none_or(|current| new_rev >= current) {
@@ -2772,42 +2816,7 @@ impl RainApp {
         epoch: u64,
         result: Result<SpreadsheetOverview, ClientError>,
     ) -> bool {
-        let refreshed = result.is_ok() && self.spreadsheet.path.as_ref() == Some(&path);
-        let changed = self.spreadsheet.apply_overview(path.clone(), epoch, result);
-        if refreshed {
-            // The overview may be from before edits that are still saving; show them again.
-            let edit = &self.spreadsheet.edit;
-            let in_flight = edit
-                .in_flight
-                .iter()
-                .filter(|flight| flight.entry.path == path)
-                .flat_map(|flight| &flight.batch.ops);
-            let queued = edit
-                .queue
-                .iter()
-                .filter_map(|item| match item {
-                    crate::spreadsheet_edit::QueueItem::Edit(entry) if entry.path == path => {
-                        Some(entry)
-                    }
-                    _ => None,
-                })
-                .flat_map(|entry| entry.batch.as_ref().map_or(&entry.ops, |batch| &batch.ops));
-            let ops: Vec<_> = in_flight
-                .chain(queued)
-                .filter(|op| {
-                    matches!(
-                        op,
-                        rain_core::EditOp::Format { .. }
-                            | rain_core::EditOp::SetColumnWidths { .. }
-                            | rain_core::EditOp::SetFrozen { .. }
-                            | rain_core::EditOp::SetCharts { .. }
-                    )
-                })
-                .cloned()
-                .collect();
-            self.spreadsheet.apply_optimistic_ops(&ops);
-        }
-        changed
+        self.spreadsheet.apply_overview(path, epoch, result)
     }
 
     pub(crate) fn apply_spreadsheet_block(
@@ -4508,5 +4517,82 @@ mod tests {
         assert!(KEPT_VALUE_EXPLANATION.starts_with("Kept Value:"));
         assert!(KEPT_VALUE_EXPLANATION.ends_with('.'));
         assert!(KEPT_VALUE_EXPLANATION.contains("edit the cell"));
+    }
+
+    #[test]
+    fn overview_refresh_preserves_pending_conditional_formats() {
+        let mut state = state_with_overview();
+        let path = test_path("Test.sheet");
+        let epoch = state.epoch;
+        let range = CellRange::parse_a1("B2:B5").unwrap();
+        let rule1 = ConditionalFormatRule {
+            range,
+            op: CondFormatOp::Gt(100.0),
+            tone: CondFormatTone::Green,
+        };
+        let rule2 = ConditionalFormatRule {
+            range,
+            op: CondFormatOp::Lt(0.0),
+            tone: CondFormatTone::Red,
+        };
+        let rule3 = ConditionalFormatRule {
+            range,
+            op: CondFormatOp::NotEmpty,
+            tone: CondFormatTone::Blue,
+        };
+
+        // Server overview from rev 5 only has rule1; rule2 is in flight and rule3 is queued.
+        let mut server_overview = test_overview();
+        server_overview.sheets[0].conditional_formats = vec![rule1.clone()];
+
+        let op2 = rain_core::EditOp::SetConditionalFormats {
+            sheet: "Budget".to_owned(),
+            rules: vec![rule1.clone(), rule2.clone()],
+        };
+        let op3 = rain_core::EditOp::SetConditionalFormats {
+            sheet: "Budget".to_owned(),
+            rules: vec![rule1.clone(), rule2.clone(), rule3.clone()],
+        };
+        state.apply_optimistic_ops(std::slice::from_ref(&op2));
+        state.edit.in_flight = Some(crate::spreadsheet_edit::InFlightEdit {
+            entry: crate::spreadsheet_edit::PendingEdit {
+                id: 1,
+                path: path.clone(),
+                purpose: crate::spreadsheet_edit::EditPurpose::User,
+                cells: Vec::new(),
+                ops: vec![op2.clone()],
+                batch: None,
+                base_rev: Some(SpreadsheetRevision::new(5)),
+            },
+            batch: rain_core::EditBatch {
+                base_rev: SpreadsheetRevision::new(5),
+                ops: vec![op2],
+                allow_changed_results: false,
+                origin: None,
+            },
+            sent_path: path.clone(),
+        });
+
+        assert!(state.apply_overview(path.clone(), epoch, Ok(server_overview.clone())));
+        assert_eq!(state.conditional_formats(), &[rule1.clone(), rule2.clone()]);
+
+        // A queued SetConditionalFormats op after the in-flight one is also preserved in order.
+        state.apply_optimistic_ops(std::slice::from_ref(&op3));
+        state
+            .edit
+            .queue
+            .push_back(crate::spreadsheet_edit::QueueItem::Edit(
+                crate::spreadsheet_edit::PendingEdit {
+                    id: 2,
+                    path: path.clone(),
+                    purpose: crate::spreadsheet_edit::EditPurpose::User,
+                    cells: Vec::new(),
+                    ops: vec![op3],
+                    batch: None,
+                    base_rev: Some(SpreadsheetRevision::new(5)),
+                },
+            ));
+        assert!(state.apply_overview(path, epoch, Ok(server_overview)));
+        assert_eq!(state.conditional_formats(), &[rule1, rule2, rule3]);
     }
 }

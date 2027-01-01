@@ -198,31 +198,97 @@ fn vault_tab(
         return col();
     };
     let current_path = state.current_vault_path();
+    let total_pages = state.pages.len();
+    let total_sheets = state.spreadsheets.len();
+    let vault_counts = {
+        let pages_label = if total_pages == 1 {
+            "1 page".to_owned()
+        } else {
+            format!("{total_pages} pages")
+        };
+        if total_sheets == 0 {
+            pages_label
+        } else {
+            let sheets_label = if total_sheets == 1 {
+                "1 sheet".to_owned()
+            } else {
+                format!("{total_sheets} sheets")
+            };
+            format!("{pages_label} · {sheets_label}")
+        }
+    };
 
     let current_card = col()
         .key("settings-current-vault-card")
         .w_full()
         .min_w(0.0)
-        .padding(9.0)
-        .gap(4.0)
+        .padding(8.0)
+        .gap(3.0)
         .radius(8.0)
         .fill(palette.well)
         .border(1.0, palette.border)
         .child(
-            text("CURRENT VAULT")
-                .font(palette.ui_font(10.5, 620.0).tracking(0.8))
-                .color(palette.fg_subtle),
-        )
-        .child(
-            el().key("settings-current-vault-path")
+            row()
                 .w_full()
                 .min_w(0.0)
-                .clip_x()
+                .justify_between()
+                .center_y()
+                .gap(8.0)
                 .child(
-                    text(current_path.display().to_string())
-                        .font(mono_style)
-                        .color(palette.fg)
-                        .truncate(),
+                    text("CURRENT VAULT")
+                        .font(palette.ui_font(10.5, 620.0).tracking(0.8))
+                        .color(palette.fg_subtle),
+                )
+                .child(
+                    text(vault_counts)
+                        .key("settings-vault-count")
+                        .font(palette.ui_font(10.5, 500.0).features("'tnum' 1"))
+                        .color(palette.fg_muted),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().key("settings-current-vault-path")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .clip_x()
+                        .child(
+                            text(current_path.display().to_string())
+                                .font(mono_style)
+                                .color(palette.fg)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    palette
+                        .style_control(
+                            row()
+                                .key("settings-reveal-vault-btn")
+                                .role("button")
+                                .label("Reveal in Finder")
+                                .px(7.0)
+                                .py(2.0)
+                                .gap(4.0)
+                                .fill(palette.surface)
+                                .border(1.0, palette.border)
+                                .hover(palette.surface_hover)
+                                .center_y()
+                                .shrink(),
+                        )
+                        .on_press(|app: &mut RainApp, _tx: &mut Tx| {
+                            app.reveal_vault_in_finder();
+                        })
+                        .child(icon(&icons::FOLDER_OPEN, 11.5).color(palette.fg_muted))
+                        .child(
+                            text("Reveal in Finder")
+                                .font(palette.ui_font(11.0, 500.0))
+                                .color(palette.fg_muted),
+                        ),
                 ),
         );
 

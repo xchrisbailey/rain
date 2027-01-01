@@ -1051,12 +1051,21 @@ fn daily_note_cmd_d_sidebar_home_palette_and_custom_dates() {
     assert!(tmp.path().join(&expected).is_file());
     assert_eq!(rt.state.doc.as_ref().unwrap().rev.value(), 1);
 
-    // Home dashboard Today's Note action and palette action both open today's note.
+    // Home topbar CTAs are hidden while sidebar is open, and appear once sidebar is closed.
     rt.update(|app, _tx| {
         app.open_home_view();
     });
     rt.frame(1.0 / 60.0);
+    assert!(rt.find("home-topbar-today").is_none());
+    assert!(rt.find("home-topbar-search").is_none());
+    assert!(rt.find("home-topbar-new-page").is_none());
+    rt.update(|app, _tx| {
+        app.set_sidebar_open(false);
+    });
+    rt.frame(1.0 / 60.0);
     assert!(rt.find("home-topbar-today").is_some());
+    assert!(rt.find("home-topbar-search").is_some());
+    assert!(rt.find("home-topbar-new-page").is_some());
     rt.click("home-topbar-today");
     rt.frame(1.0 / 60.0);
     pump_until(&mut rt, |app| {
@@ -1364,6 +1373,10 @@ fn sidebar_todos_and_palette_tag_filters_stay_overflow_free() {
     assert!(rt.state.tags.iter().any(|t| t.tag == "work/rain"));
 
     rt.update(|app, _tx| app.open_home_view());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("sidebar-tags-header").is_some());
+    assert!(rt.find("sidebar-tag-work").is_none());
+    rt.click("sidebar-tags-header");
     rt.frame(1.0 / 60.0);
     assert!(rt.find("sidebar-tag-work").is_some());
     assert!(rt.find("sidebar-clear-tag-filter").is_none());
@@ -4597,7 +4610,7 @@ fn template_modal_creates_page_with_substitution_and_all_theme_presets() {
     rt.frame(1.0 / 60.0);
 
     // Pick a destination path and create the page through the modal button.
-    assert!(rt.find("sidebar-new-from-template").is_some());
+    assert!(rt.find("sidebar-create-btn").is_some());
     rt.update(|app, _tx| {
         app.template_modal
             .as_mut()
@@ -4756,17 +4769,17 @@ fn sidebar_footer_leaves_theme_and_pairing_to_settings() {
     let tmp = TempDir::new().unwrap();
     let (mut rt, _client) = make_runtime(&tmp);
 
-    for key in [
-        "sidebar-vault-count",
-        "sidebar-settings-btn",
-        "sidebar-trash-btn",
-        "sidebar-reveal-btn",
-    ] {
+    for key in ["sidebar-settings-btn", "sidebar-trash-btn"] {
         assert!(rt.find(key).is_some(), "missing {key} in sidebar footer");
     }
+    assert!(rt.find("sidebar-vault-count").is_none());
+    assert!(rt.find("sidebar-reveal-btn").is_none());
+    assert!(rt.find("sidebar-connection-status").is_none());
 
     rt.click("sidebar-settings-btn");
     rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-vault-count").is_some());
+    assert!(rt.find("settings-reveal-vault-btn").is_some());
     rt.click("settings-tab-appearance");
     rt.frame(1.0 / 60.0);
     for (key, mode) in [
