@@ -20,7 +20,7 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{delete, get, post, put};
-use rain_core::sheet_index::SpreadsheetIndexer;
+use rain_core::sheet_index::{SpreadsheetIndexHold, SpreadsheetIndexer};
 use rain_core::{Vault, VaultError, VaultEvent, VaultWatchEvent, VaultWatcher};
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -76,6 +76,8 @@ pub struct ServerConfig {
     pub spreadsheet_timezone: Option<String>,
     /// Optional fault-injection hooks (disabled by default).
     pub fault_injection: FaultInjection,
+    /// Optional hook that lets tests pause background Spreadsheet indexing.
+    pub spreadsheet_index_hold: Option<SpreadsheetIndexHold>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -96,6 +98,7 @@ impl std::fmt::Debug for ServerConfig {
             )
             .field("spreadsheet_timezone", &self.spreadsheet_timezone)
             .field("fault_injection", &self.fault_injection)
+            .field("spreadsheet_index_hold", &self.spreadsheet_index_hold)
             .finish()
     }
 }
@@ -117,6 +120,7 @@ impl ServerConfig {
             spreadsheet_calculation_timeout: Duration::from_secs(10),
             spreadsheet_timezone: None,
             fault_injection: FaultInjection::default(),
+            spreadsheet_index_hold: None,
         }
     }
 }
@@ -264,7 +268,8 @@ impl RainServer {
         if let Some(timezone) = &config.spreadsheet_timezone {
             vault.set_spreadsheet_timezone(timezone);
         }
-        let spreadsheet_indexer = Arc::new(vault.start_spreadsheet_indexer()?);
+        let spreadsheet_indexer =
+            Arc::new(vault.start_spreadsheet_indexer(config.spreadsheet_index_hold)?);
         let vault_path = vault.root().to_path_buf();
         let self_writes = vault.self_write_cache();
 
